@@ -10,15 +10,14 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -83,7 +82,6 @@ const sessions: TmuxSession[] = [];
 afterEach(async () => {
   for (const session of sessions.splice(0)) await session.kill();
   for (const gateway of gateways.splice(0)) gateway.stop();
-  for (const watcher of openOutputWatchers.splice(0)) watcher.close();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -165,27 +163,16 @@ function directCommand(args: string[]): string {
   return [FX_BIN, ...args].map(shellQuote).join(" ");
 }
 
-const openOutputWatchers: Array<ReturnType<typeof watch>> = [];
-
 /**
  * Resolves with the raw pane output once it holds `needle`. The pipe copies the
- * output to the file asynchronously, so each write to the folder checks the file
- * again. The test's own timeout ends a wait that never sees `needle`; afterEach
- * closes any watcher still open.
+ * output to the file asynchronously, so the wait reads the file again until it
+ * does, and fails with the file's end when it never does.
  */
-function readOutputUntil(path: string, needle: string): Promise<string> {
-  return new Promise((resolve) => {
-    let watcher: ReturnType<typeof watch> | undefined;
-    const check = (): void => {
-      const text = existsSync(path) ? readFileSync(path, "utf8") : "";
-      if (!text.includes(needle)) return;
-      watcher?.close();
-      resolve(text);
-    };
-    watcher = watch(dirname(path), check);
-    openOutputWatchers.push(watcher);
-    check();
+async function readOutputUntil(path: string, needle: string): Promise<string> {
+  const text = await waitForFileState(path, (state) => state?.includes(needle) ?? false, {
+    describe: `output that holds ${JSON.stringify(needle)}`,
   });
+  return text ?? "";
 }
 
 function fakeGatewayStreamingText(lines: string[], delayMs: number) {
@@ -443,6 +430,57 @@ describe("fx ask gives back the colors its theme set", () => {
       expect(written).toContain("HOLLY_KEPT_RUNNING");
       expect(written).toContain("__FX_EXIT_0__");
       expect(written).not.toContain("Stopped");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable() || !Bun.which("python3"))(
+    "a stop sent to fx ask that leads its own session is forecast discarded in the trace, and fx ask goes on",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_LEADS_ITS_SESSION");
+      });
+      gateways.push(gateway);
+      const { root, session, wire, wireHas } = await themedAskShell(gateway);
+      const trace = join(root.root, "trace.log");
+      const pidFile = join(root.root, "leader.pid");
+      // A shell's job leads its process group, which setsid(2) refuses, so
+      // a child of it leads the new session: the kernel then discards a stop
+      // sent to fx, as it does for fx under setsid(1).
+      const leader = [
+        "import os, sys",
+        "pid = os.fork()",
+        "if pid == 0:",
+        "    os.setsid()",
+        "    open(sys.argv[1], 'w').write(str(os.getpid()))",
+        "    os.execv(sys.argv[2], sys.argv[2:])",
+        "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))",
+      ].join("\n");
+      await session.sendText(
+        `FX_TRACE_LOG=${shellQuote(trace)} FX_TRACE_SCOPES=ask python3 -c ${shellQuote(leader)} ${shellQuote(pidFile)} ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'; echo "__FX_EXIT_$?__"`,
+      );
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile) && readFileSync(pidFile, "utf8") !== "", TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      // Ctrl+Z reaches only the terminal's foreground group, in the shell's
+      // session, so the stop goes to fx by its pid. kill(2) makes the signal
+      // pending before it returns, so fx takes it before it can read the
+      // reply, whose output restarts the presentation after the suspend.
+      process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTSTP");
+      release!();
+      const restart = "presentation restarts below the shell after a suspend";
+      expect(await waitForCondition(() => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1")), TIMEOUT)).toBe(true);
+      const written = readFileSync(wire, "latin1");
+      expect(written).toContain("HOLLY_LEADS_ITS_SESSION");
+      expect(written).toContain("__FX_EXIT_0__");
+      const traced = readFileSync(trace, "utf8");
+      const forecast = traced.indexOf("[ask] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=process_group_leads_session");
+      expect(forecast).toBeGreaterThanOrEqual(0);
+      expect(forecast).toBeLessThan(traced.indexOf(restart));
     },
     TIMEOUT,
   );
@@ -1108,6 +1146,34 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading missing.txt");
     expect(result.stderr).toContain("Reading fallback.txt");
   }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal past the render cell cap says what fits, ends with 1, and sends no request",
+    async () => {
+      const root = createShortRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("This answer is never asked for.")]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      // 512 x 513 is 262,656 cells, past the 262,144 that fx's grids hold.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Say hi."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        stderrPath,
+        width: 512,
+        height: 513,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_1__", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe(
+        "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
+      );
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TIMEOUT,
+  );
 
   // A failed call's row says why only when the turn ended on it, as in the
   // TUI (R1.4); `fx ask` marks its turn's end when it finishes.

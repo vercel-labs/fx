@@ -21,7 +21,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../e
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
-import { readTapeFrames } from "./render-lab/tape";
+import { readWholeTape } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
@@ -2872,6 +2872,63 @@ tmuxTest(
     await session.waitForText("KEPT_TEAM_RESPONSE", TIMEOUT);
     const signedIn = await session.captureFullScrollback();
     expect(signedIn).toContain("Using Vercel team Other Team (other-team).");
+    expect(gateway.requests[gateway.requests.length - 1]!.headers.get("x-vercel-ai-gateway-team")).toBe("team_456");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+tmuxTest(
+  "a typed team search draws no C1 control and still searches with it",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-search-c1-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startDynamicFakeGateway(() => {
+      const requests = gateway!.requests;
+      const team = requests[requests.length - 1]?.headers.get("x-vercel-ai-gateway-team");
+      if (requests.length > 1 && team === "team_456") return fakeGatewayFinalText("TEAM_SEARCH_RESPONSE");
+      return new Response(JSON.stringify({ error: { message: requests.length === 1 ? "token expired" : "not allowed for this team" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Answer on the team I search for.");
+    await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    // One key at a time, as a person types, so no key reaches fx as a paste.
+    for (const key of Array.from("Oth\u0085\u009b")) await session.sendLiteralText(key);
+    // The search draws the letters alone, but searches with every byte typed,
+    // so no team holds the two controls.
+    await session.waitForPane(
+      (pane) => pane.includes("Vercel team · Search: Oth\n") && pane.includes("No matching Vercel teams"),
+      TIMEOUT,
+    );
+    const drawn = (await session.capturePaneGrid()).join("\n");
+    expect(drawn).not.toContain("\u0085");
+    expect(drawn).not.toContain("\u009b");
+
+    // Each control is one character of the search: two deletes take them out.
+    await session.sendKeys("BSpace");
+    await session.sendKeys("BSpace");
+    await session.waitForPane(
+      (pane) => pane.includes("Vercel team · Search: Oth\n") && pane.includes("› Other Team"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("TEAM_SEARCH_RESPONSE", TIMEOUT);
     expect(gateway.requests[gateway.requests.length - 1]!.headers.get("x-vercel-ai-gateway-team")).toBe("team_456");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -11314,7 +11371,7 @@ tmuxTest(
     );
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
 
-    const frames = readTapeFrames(tapePath);
+    const frames = await readWholeTape(tapePath, TIMEOUT);
     const promptInput = frames.findIndex((frame) => frame.kind === 2 && frame.payload.includes(prompt));
     expect(promptInput).toBeGreaterThanOrEqual(0);
     const enter = frames.findIndex((frame, index) =>

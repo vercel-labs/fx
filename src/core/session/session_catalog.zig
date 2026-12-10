@@ -154,7 +154,7 @@ pub fn workspacePath(summary: session_store.SessionSummary) []const u8 {
 }
 
 pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
-    const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
+    const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "just now";
     if (delta_ms < std.time.ms_per_hour) {
         return fmt_rt.bufPrint(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
@@ -168,7 +168,7 @@ pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u
 // Same buckets as relativeActivityAge without the " ago" suffix, for tight
 // single-line layouts: "now", "5m", "2h", "1d".
 pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
-    const delta_ms: i64 = @max(0, now_ms - updated_at_ms);
+    const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
     if (delta_ms < std.time.ms_per_min) return "now";
     if (delta_ms < std.time.ms_per_hour) {
         return fmt_rt.bufPrint(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
@@ -287,4 +287,14 @@ test "session catalog compact activity age drops the ago suffix" {
     try std.testing.expectEqualStrings("3m", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 3 * std.time.ms_per_min));
     try std.testing.expectEqualStrings("2h", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 2 * std.time.ms_per_hour));
     try std.testing.expectEqualStrings("3d", relativeActivityAgeCompact(&buf, 1_000, 1_000 + 3 * std.time.ms_per_day));
+}
+
+test "an activity time at either end of i64 gives an age, not an overflow" {
+    var buf: [32]u8 = undefined;
+    const now_ms: i64 = 1_800_000_000_000;
+    const longest = comptime std.fmt.comptimePrint("{d}", .{@divFloor(std.math.maxInt(i64), std.time.ms_per_day)});
+    try std.testing.expectEqualStrings(longest ++ "d ago", relativeActivityAge(&buf, std.math.minInt(i64), now_ms));
+    try std.testing.expectEqualStrings(longest ++ "d", relativeActivityAgeCompact(&buf, std.math.minInt(i64), now_ms));
+    try std.testing.expectEqualStrings("just now", relativeActivityAge(&buf, std.math.maxInt(i64), now_ms));
+    try std.testing.expectEqualStrings("now", relativeActivityAgeCompact(&buf, std.math.maxInt(i64), now_ms));
 }

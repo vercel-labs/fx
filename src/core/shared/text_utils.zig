@@ -4597,6 +4597,32 @@ test "the password and cookie rules read at most max_field_line_bytes of a line"
     try std.testing.expect(!fieldEndsAfter(.plain("x  y"), value, null));
 }
 
+test "maskSecrets masks a password flag's 1 MiB backslash run in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const run = try arena.alloc(u8, 1024 * 1024);
+    @memset(run, '\\');
+    const backslashes = try std.mem.concat(arena, u8, &.{ "psql --password ", run, "x -h db" });
+    @memset(run, 'a');
+    const letters = try std.mem.concat(arena, u8, &.{ "psql --password ", run, "x -h db" });
+
+    const t0 = std.Io.Clock.awake.now(io);
+    const plain_masked = try maskSecrets(arena, letters);
+    const t1 = std.Io.Clock.awake.now(io);
+    const run_masked = try maskSecrets(arena, backslashes);
+    const t2 = std.Io.Clock.awake.now(io);
+    // Plain checks, so a failure does not print the 1 MiB value.
+    try std.testing.expect(std.mem.eql(u8, "psql --password [redacted] -h db", plain_masked));
+    try std.testing.expect(std.mem.eql(u8, "psql --password [redacted] -h db", run_masked));
+    // A run read again at each of its bytes costs about a million times the
+    // letters' time; a run read once costs about the same.
+    const letters_ms = t0.durationTo(t1).toMilliseconds();
+    const run_ms = t1.durationTo(t2).toMilliseconds();
+    try std.testing.expect(run_ms <= 10 * letters_ms + 200);
+}
+
 test "maskSecrets masks a long line of password and cookie words in one pass" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

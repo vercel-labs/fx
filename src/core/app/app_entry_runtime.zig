@@ -26,7 +26,6 @@ const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
-const terminal_contracts = @import("../terminal/contracts.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -214,12 +213,6 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
-/// A launch in a terminal larger than fx's grids hold (`ui_terminal.layoutFromSize`).
-const terminal_too_large_message = std.fmt.comptimePrint(
-    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows.\n",
-    .{ terminal_contracts.max_render_cells, ui_terminal.max_side },
-);
-
 /// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
     // This thread is the main loop's: the only one besides agents' workers
@@ -240,7 +233,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return .returned;
         },
         error.TerminalTooLarge => {
-            writeStderr(deps, terminal_too_large_message);
+            writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
         },
         error.RecordingStartFailed,
@@ -681,15 +674,18 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 }
 
 /// The launch's first prompt was for another session than the one the
-/// restart opens (D112), so the restart does not send it. It goes to stderr,
-/// which stays in the terminal's scrollback, so it is not lost (R3.8).
+/// restart opens, or for none (D112), so the restart does not send it. It
+/// goes to stderr, which stays in the terminal's scrollback, so it is not
+/// lost (R3.8).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
-    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart prompt_bytes={d}", .{prompt.len});
-    const message = alloc.print(
-        "fx: the first prompt of the launch was for another session, so it was not sent:\n{f}\n",
-        .{text_utils.terminalSafe(prompt)},
-    ) catch return writeStderr(deps, "fx: the first prompt of the launch was for another session, so it was not sent.\n");
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
+    const reason = relaunch.unsentReason();
+    const message = alloc.print("fx: {s}:\n{f}\n", .{ reason, text_utils.terminalSafe(prompt) }) catch {
+        writeStderr(deps, "fx: ");
+        writeStderr(deps, reason);
+        return writeStderr(deps, ".\n");
+    };
     defer alloc.free(message);
     writeStderr(deps, message);
 }
@@ -2020,7 +2016,7 @@ test "a launch in a terminal fx cannot draw says what fits and ends as the too-s
         .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
-            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows.\n",
+            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
         },
     };
     for (cases) |case| {

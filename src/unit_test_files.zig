@@ -532,6 +532,7 @@ test {
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/ipv6_loopback.zig");
+    _ = @import("core/shared/job_stop.zig");
     _ = @import("core/shared/json_comparison.zig");
     _ = @import("core/shared/json_decode.zig");
     _ = @import("core/shared/json_depth.zig");
@@ -882,6 +883,9 @@ test {
     _ = @import("ui/terminal/theme_protocol.zig");
     _ = @import("ui/tmux_command.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
+    _ = @import("ui/transcript/derived/derived.zig");
+    _ = @import("ui/transcript/derived/floors.zig");
+    _ = @import("ui/transcript/derived/memo.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");

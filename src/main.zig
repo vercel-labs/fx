@@ -1966,7 +1966,7 @@ const App = struct {
     }
 
     fn openUiWaitingForBackground(self: *App) bool {
-        const picker = &self.input_runtime.picker.file_completion;
+        const picker = &self.input_runtime.picker.draft.file_completion;
         const file_listing_in_flight = picker.active and !picker.indexed and picker.directory_request != null;
         // A held `/model <name>` applies as soon as its load ends.
         const model_loading = (self.model_cache.menu.active or self.model_cache.holdsModelQuery()) and self.model_cache.isLoading();
@@ -4271,6 +4271,17 @@ const App = struct {
             self.terminal_input_runtime.native_clear_probe.awaitingLateResponse())
         {
             return;
+        }
+        if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
+            // What a switch held during a paste or the probe, sent before the
+            // read it left here, so the read's guess waits for the report.
+            debug_trace.logf("theme", "theme_held_writes_sent", .{});
+            self.terminal.enableThemeNotifications() catch |err| {
+                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+            };
+            self.terminal.requestThemeColorScheme() catch |err| {
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+            };
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
@@ -7994,6 +8005,8 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
+    // A running turn has an id, which a cancel of it names.
+    if (child.agent.worker.active_turn_id == 0) child.agent.worker.active_turn_id = 7;
     App.AgentsAppRuntime.noteChildWaiting(app, &child.agent, status);
 }
 
@@ -10131,6 +10144,113 @@ test "a picker list Esc hid stays with its own agent's draft, and another agent'
     try std.testing.expect(input.picker.isInlinePickerDismissed(&input.edit_state));
     try input.insertionState().insertSlice(alloc, "d");
     try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
+}
+
+test "a list's highlighted row stays with its own agent's draft through every kind of switch" {
+    const alloc = std.testing.allocator;
+    const Kind = enum { slash, file, model, copy, provider };
+    const Path = enum { show, agent_list };
+    const Lists = struct {
+        fn text(kind: Kind) []const u8 {
+            return switch (kind) {
+                .slash => "/h",
+                .file => "@src",
+                .model => "/model ",
+                .copy => "/copy ",
+                .provider => "/provider ",
+            };
+        }
+
+        // The person moves the list's highlight off its first row: arrows
+        // for the slash list, and the highlight each other list keeps.
+        fn move(app: *App, kind: Kind) !void {
+            const picker = &app.input_runtime.picker;
+            switch (kind) {
+                .slash => try sendTerminalBytes(app, "\x1b[B\x1b[B"),
+                .file => picker.draft.file_completion_index = 2,
+                .model => {
+                    try picker.highlightModel(app.alloc, "openai/gpt-5-nano");
+                    picker.draft.effort_highlight = .auto;
+                    picker.draft.speed_highlight = "fast";
+                },
+                .copy => {
+                    picker.draft.copy_completion_index = 2;
+                    picker.draft.copy_completion_moved = true;
+                },
+                .provider => picker.draft.provider_column_index = 2,
+            }
+        }
+
+        fn moved(app: *App, kind: Kind) bool {
+            const picker = &app.input_runtime.picker;
+            return switch (kind) {
+                .slash => picker.draft.slash_completion_index == 2,
+                .file => picker.draft.file_completion_index == 2,
+                .model => picker.modelHighlight() != null and picker.draft.effort_highlight != null and picker.draft.speed_highlight != null,
+                .copy => picker.draft.copy_completion_index == 2 and picker.draft.copy_completion_moved,
+                .provider => picker.draft.provider_column_index == 2,
+            };
+        }
+
+        fn atFirstRow(app: *App, kind: Kind) bool {
+            const picker = &app.input_runtime.picker;
+            return switch (kind) {
+                .slash => picker.draft.slash_completion_index == 0,
+                .file => picker.draft.file_completion_index == 0,
+                .model => picker.modelHighlight() == null and picker.draft.effort_highlight == null and picker.draft.speed_highlight == null,
+                .copy => picker.draft.copy_completion_index == 0 and !picker.draft.copy_completion_moved,
+                .provider => picker.draft.provider_column_index == 0,
+            };
+        }
+
+        // Shows `target` as the wait card's "Open <name>'s screen" does, or
+        // through the agent list, whose row for main comes first.
+        fn switchTo(app: *App, path: Path, target: ?*app_agents_runtime.ChildAgent) !void {
+            switch (path) {
+                .show => try App.AgentsAppRuntime.show(app, target),
+                .agent_list => {
+                    try app.openAgentsMenu();
+                    _ = try App.AgentsAppRuntime.moveMenu(app, if (target == null) -1 else 1, 10);
+                    try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+                },
+            }
+            try std.testing.expect(app.agent_on_screen == target);
+        }
+    };
+    for (std.enums.values(Path)) |path| {
+        for (std.enums.values(Kind)) |kind| {
+            errdefer std.debug.print("path={s} kind={s}\n", .{ @tagName(path), @tagName(kind) });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const child = try addTestChildAgent(&app, "child-1");
+
+            // The subagent's draft holds the list's text and its first row.
+            try Lists.switchTo(&app, path, child);
+            try sendTerminalBytes(&app, Lists.text(kind));
+            try Lists.switchTo(&app, path, null);
+
+            // Main's draft, with the same text, moves the highlight.
+            try sendTerminalBytes(&app, Lists.text(kind));
+            try Lists.move(&app, kind);
+            try std.testing.expect(Lists.moved(&app, kind));
+
+            // The subagent's list shows its own first row, and main's
+            // shows the row the person moved to when main comes back.
+            try Lists.switchTo(&app, path, child);
+            try std.testing.expectEqualStrings(Lists.text(kind), app.input_runtime.edit_state.input.items);
+            const child_first = Lists.atFirstRow(&app, kind);
+            try Lists.switchTo(&app, path, null);
+            try std.testing.expectEqualStrings(Lists.text(kind), app.input_runtime.edit_state.input.items);
+            try std.testing.expect(child_first);
+            try std.testing.expect(Lists.moved(&app, kind));
+        }
+    }
 }
 
 test "a $ skill list shows only for the draft of the agent on screen, through every kind of switch" {

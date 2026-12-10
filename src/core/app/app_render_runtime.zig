@@ -43,6 +43,7 @@ const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
+const theme_monitor = @import("../../ui/terminal/theme_monitor.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
@@ -602,7 +603,8 @@ pub fn Runtime(comptime App: type) type {
         /// from a terminal of the other mode keeps, draws no theme the
         /// terminal's reply then changes. With nothing to read, returns the
         /// mode to apply at once, which the caller notes once its redraw
-        /// holds.
+        /// holds. During a paste or the native clear probe it writes no
+        /// theme byte, and the loop sends what it held once they end.
         fn watchTerminalMode(app: *App) ?bool {
             const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
             if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
@@ -619,9 +621,10 @@ pub fn Runtime(comptime App: type) type {
             // A frame since the loop last looked can hold fx's background,
             // and a query after it would read fx's color.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
-            var settled: ?bool = null;
             switch (monitor.startBackgroundRead(unanswered, may_ask, now_ms)) {
-                .not_started => settled = unanswered,
+                // Nothing reads the terminal's replies, so fx asks it nothing,
+                // as the loop never rearms such a monitor.
+                .not_started => return unanswered,
                 .waiting => {},
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
@@ -631,13 +634,22 @@ pub fn Runtime(comptime App: type) type {
                     };
                 },
             }
+            if (!may_ask) {
+                // A reply would go into the paste or the probe (R3.8), so fx
+                // writes no theme byte now. Once they end, the loop turns the
+                // notifications on and asks for the color scheme, and then
+                // writes the read's query (`main.zig` `collectThemeFacts`).
+                debug_trace.logf("theme", "theme_writes_held reason=input_hold", .{});
+                monitor.holdSchemeRequest();
+                return null;
+            }
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
             app.terminal.requestThemeColorScheme() catch |err| {
                 debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
             };
-            return settled;
+            return null;
         }
 
         /// Redraws after a switch out of a pin in `settled`, the mode that
@@ -907,20 +919,20 @@ pub fn Runtime(comptime App: type) type {
                 provider_picker_annotations = provider_picker_column.annotations[0..count];
                 switch (picker_query.stage) {
                     .provider => {
-                        provider_picker_index = app.input_runtime.picker.provider_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.provider_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.provider_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.provider_column_window_start;
                     },
                     .method => {
-                        provider_picker_index = app.input_runtime.picker.method_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.method_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.method_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.method_column_window_start;
                     },
                     .team => {
-                        provider_picker_index = app.input_runtime.picker.team_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.team_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.team_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.team_column_window_start;
                     },
                     .key_source => {
-                        provider_picker_index = app.input_runtime.picker.key_source_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.key_source_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.key_source_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.key_source_column_window_start;
                     },
                     .api_key => {},
                 }
@@ -941,7 +953,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
+                .unavailable => app.input_runtime.picker.draft.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -1061,7 +1073,7 @@ pub fn Runtime(comptime App: type) type {
                 .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
+                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -1079,7 +1091,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_completion_index = file_selection orelse 0,
                 .file_completion_has_selection = file_selection != null,
                 .file_completion_status = file_status,
-                .file_completion_window_start = app.input_runtime.picker.file_completion_window_start,
+                .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,
                 .file_completion_anchor = file_anchor,
                 .file_completions_loading = file_view.status == .loading,
                 .file_completions_failed = file_view.status == .unavailable,
@@ -3520,8 +3532,17 @@ const PinExitTestApp = struct {
     applied_themes: shared_theme.AppliedThemes = .{},
     terminal: ThemeQueryTerminal = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
+    /// The paste the input loop reads, as the app's `input_runtime.paste`.
+    input_runtime: struct { paste: TestPaste = .{} } = .{},
     /// Whether the committed frames gave the terminal fx's background.
     shadow_background: bool = false,
+
+    const TestPaste = struct {
+        on: bool = false,
+        pub fn active(self: TestPaste) bool {
+            return self.on;
+        }
+    };
 
     /// Notes the shadow for the monitor, as `main.zig` does.
     pub fn noteOwnBackground(self: *PinExitTestApp) void {
@@ -3553,6 +3574,101 @@ const PinExitTestApp = struct {
         io_mod.resetEnvironForTest();
     }
 };
+
+test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
+    // From #5329's deep review: a settings change that left a pin during a
+    // bracketed paste wrote the theme notifications and the color-scheme
+    // request, and the terminal's `CSI ?997;1n` went into the paste (R3.8).
+    // After the paste the loop sends what the switch held, and then the read's
+    // query, so the read's guess waits for the report.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = true,
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = false,
+            .probe => _ = probe.settle(),
+        }
+        // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
+        // what the switch held first, and then the read.
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(theme_monitor.QueryRequest.response_fence, monitor.takeQueryRequest(now).?);
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch out of a pinned theme writes no theme byte while nothing reads the terminal's replies" {
+    // From #5329's deep review: with the monitor not started, a reply would
+    // be typed into the composer, and the loop never turns the notifications
+    // on for such a terminal either.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("COLORFGBG", "15;0");
+    var app = PinExitTestApp.startPinned(&env, .off, null);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.enabled = false;
+    try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+    // COLORFGBG settles at once.
+    try std.testing.expect(!shared_theme.current().light);
+}
+
+test "a switch out of a pinned theme whose redraw fails notes no terminal mode" {
+    // From #5298's first follow-up: COLORFGBG settles at once with no
+    // terminal to read, but the failed redraw puts the pin back, so the mode
+    // stays unknown (`redrawLeavingPin`).
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("COLORFGBG", "0;15");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    ui_render.resetTerminalModeForTest();
+    defer ui_render.resetTerminalModeForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    var app: RetintFailsApp = .{ .alloc = alloc };
+    try std.testing.expect(!try Runtime(RetintFailsApp).applyThemeSetting(&app, "fx"));
+    try std.testing.expectEqual(shared_theme.Pin.off, shared_theme.sourcePin());
+    try std.testing.expect(shared_theme.terminalLight() == null);
+}
 
 test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
     // From FXC-3652: a launch with the theme pinned never learns the
@@ -5293,26 +5409,26 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         defer app.input_runtime.deinit(alloc);
         try app.input_runtime.textReplacementState().replace(alloc, "@file");
         const picker = &app.input_runtime.picker;
-        _ = picker.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
+        _ = picker.draft.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
         const values = [_]file_index.SearchResult{.{ .path = "file.txt", .kind = .file, .matched_spans = &.{} }};
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.selected(0) != null);
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        try std.testing.expect(picker.draft.file_completion.selected(0) != null);
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.fault = fault;
         app.shell.render_requests.request(.footer);
         if (fault == .preparation_error) {
             try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
         } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared != null);
-        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.file_completion.selected(0) != null);
+        try std.testing.expect(picker.draft.file_completion.prepared != null);
+        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.draft.file_completion.selected(0) != null);
         app.fault = .committed;
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared == null);
-        try std.testing.expectEqualStrings("file.txt", picker.file_completion.selected(0).?.path);
+        try std.testing.expect(picker.draft.file_completion.prepared == null);
+        try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
     }
 }
 
@@ -5888,7 +6004,7 @@ const CoordinatorTestApp = struct {
 
     pub fn prepareDirectoryCompletion(self: *CoordinatorTestApp) void {
         const completion = @import("../input/file_completion_state.zig");
-        const state = &self.input_runtime.picker.file_completion;
+        const state = &self.input_runtime.picker.draft.file_completion;
         const rows = completion.Rows.copy(self.alloc, self.file_completion_values) catch {
             state.stage(self.alloc, .{ .state = .ready }, .unavailable, null);
             return;
@@ -6270,33 +6386,33 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     app.file_completion_values = &first;
     try app.input_runtime.textReplacementState().replace(alloc, "@txt");
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expect(app.input_runtime.picker.file_completion.selected(0) == null);
+    try std.testing.expect(app.input_runtime.picker.draft.file_completion.selected(0) == null);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.file_completion.selected(0).?.path);
+    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.draft.file_completion.selected(0).?.path);
     var grid: std.ArrayList(u8) = .empty;
     defer grid.deinit(alloc);
     try app.shell.shadow_vt.?.snapshot(&grid);
     try std.testing.expect(std.mem.find(u8, grid.items, "c.txt") != null);
     const picker = &app.input_runtime.picker;
-    picker.file_completion.navigate(&picker.file_completion_index, &picker.file_completion_window_start, 1);
+    picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, 1);
     const next = [_]file_index.SearchResult{.{ .path = "a.txt", .kind = .file, .matched_spans = &.{} }} ++ first;
     app.file_completion_values = &next;
-    picker.file_completion.retry();
+    picker.draft.file_completion.retry();
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     // A catalog owns the frame while the completion stays staged.
     app.input_runtime.help_menu.active = true;
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expect(picker.file_completion.prepared != null);
-    try std.testing.expect(picker.file_completion.selected(picker.file_completion_index) == null);
+    try std.testing.expect(picker.draft.file_completion.prepared != null);
+    try std.testing.expect(picker.draft.file_completion.selected(picker.draft.file_completion_index) == null);
     app.input_runtime.help_menu.active = false;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqual(prepared_revision, completion.filePickerView(&app).receipt.?.revision);
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     try std.testing.expectEqual(@as(usize, 2), app.file_completion_calls);
 }
 

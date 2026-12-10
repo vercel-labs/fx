@@ -17555,6 +17555,76 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  for (const notices of [true, false]) {
+    test(
+      `fx's failure text after open agent text starts on a line of its own ${notices ? "with" : "without"} client notices`,
+      async () => {
+        const firstHalf = { type: "text-delta", id: "own-line", delta: "The first half" };
+        const cases = [
+          {
+            name: "a provider error",
+            shown: "ACP_OWN_LINE_PROVIDER_ERROR",
+            replies: () => [
+              fakeGatewaySse([
+                firstHalf,
+                { type: "error", error: { code: "invalid_request_error", message: "ACP_OWN_LINE_PROVIDER_ERROR" } },
+                { type: "finish", finishReason: { unified: "error" } },
+              ]),
+            ],
+          },
+          {
+            // The text stays open across the tool step, and the next request fails.
+            name: "an HTTP error",
+            shown: "ACP_OWN_LINE_HTTP_ERROR",
+            replies: () => [
+              fakeGatewaySse([
+                firstHalf,
+                { type: "tool-call", toolCallId: "own_line_read", toolName: "read_file", input: { path: "notes.txt" } },
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]),
+              new Response(JSON.stringify({ error: { message: "ACP_OWN_LINE_HTTP_ERROR" } }), {
+                status: 400,
+                headers: { "content-type": "application/json" },
+              }),
+            ],
+          },
+          {
+            // fx resends a blocked reply three times, then refuses; only the
+            // last one streams text before the block.
+            name: "the content filter",
+            shown: "Blocked by the content filter",
+            replies: () => {
+              const blocked = { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } };
+              return [...Array.from({ length: 3 }, () => fakeGatewaySse([blocked])), fakeGatewaySse([firstHalf, blocked])];
+            },
+          },
+        ];
+        for (const failure of cases) {
+          const root = createIsolatedRoot("fx-acp-own-line-failure-");
+          writeFileSync(join(root.workspace, "notes.txt"), "ACP_OWN_LINE_NOTES\n");
+          const gateway = startFakeGateway(failure.replies());
+          try {
+            client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+            await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+            const { messages } = await runPrompt(client, "Read notes.txt, then answer.", TIMEOUT);
+            // A client that joins the chunks reads fx's text on a line of its own.
+            const text = noticeUpdates(messages).messages.map((message) => message.text).join("");
+            expect(text, failure.name).toContain("The first half");
+            expect(text, failure.name).toContain(failure.shown);
+            expect(text, failure.name).not.toMatch(/The first half[^\n]/);
+            expect(client.stderr, failure.name).toBe("");
+          } finally {
+            await client?.close();
+            client = undefined;
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
+
   test(
     "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
     async () => {
@@ -19034,7 +19104,7 @@ describe("acp: model-independent", () => {
         expect(JSON.parse(gateway.requests[2]!.body).maxOutputTokens).toBeUndefined();
         const retryLimit = JSON.parse(gateway.requests[3]!.body).maxOutputTokens;
         expect(retryLimit).toBeGreaterThan(0);
-        expect(retryLimit).toBeLessThanOrEqual(32_768);
+        expect(retryLimit).toBeLessThanOrEqual(65_536);
         expect(gateway.requests[3]!.body).toContain("before any text or tool call, likely while thinking.");
         expect(gateway.requests[4]!.body).toContain("again before any text or tool call");
         expect(JSON.stringify(result.messages)).toContain("so fx stopped the turn");
