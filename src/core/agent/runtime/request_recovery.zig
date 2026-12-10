@@ -1617,6 +1617,10 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var cancel_flag = std.atomic.Value(bool).init(false);
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    // An error before the timed close below still ends the ticker, which
+    // holds `request` (R3.9).
+    var closed = false;
+    defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
 
     cancel_flag.store(true, .seq_cst);
@@ -1624,6 +1628,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     // The turn ends with the send still out: `deinit` alone ends the ticker.
     const closed_from_ms = io_mod.awakeMilliTimestamp();
     request.deinit();
+    closed = true;
     try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
     try std.testing.expect(request.ticker == null);
 }

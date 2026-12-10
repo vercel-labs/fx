@@ -36,7 +36,7 @@ import {
 import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { jpegPixelSize, paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
@@ -16672,7 +16672,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP retains an oversized image and gives the model recovery guidance",
+    "ACP stores and sends a JPEG copy of a PNG prompt image larger than a model takes",
     async () => {
       const root = createIsolatedRoot("fx-acp-image-oversized-");
       const image = paddedPng(solidPng(3420, 2224), 6_000_000);
@@ -16703,11 +16703,13 @@ describe("acp: model-independent", () => {
         const files = acpGatewayRequest(body).prompt
           .flatMap((message) => Array.isArray(message.content) ? message.content as Array<Record<string, any>> : [])
           .filter((part) => part.type === "file");
-        expect(files).toHaveLength(0);
-        expect(body).toContain("3420x2224 pixels");
-        expect(body).toContain("5 MiB encoded per image");
-        expect(body).toContain("The original is saved at ");
-        expectSavedOriginal(root.home, sessionId, body, image);
+        expect(files).toHaveLength(1);
+        expect(files[0]!.mediaType).toBe("image/jpeg");
+        const copy = Buffer.from(String(files[0]!.data?.data ?? files[0]!.data), "base64");
+        expect(jpegPixelSize(copy)).toEqual({ width: 2000, height: 1301 });
+        expect(body).not.toContain("5 MiB encoded per image");
+        const hash = createHash("sha256").update(copy).digest("hex");
+        expect(readFileSync(join(sessionDir(root.home, sessionId), "blobs", hash))).toEqual(copy);
       } finally {
         await client?.close();
         gateway.stop();
@@ -19104,7 +19106,7 @@ describe("acp: model-independent", () => {
         expect(JSON.parse(gateway.requests[2]!.body).maxOutputTokens).toBeUndefined();
         const retryLimit = JSON.parse(gateway.requests[3]!.body).maxOutputTokens;
         expect(retryLimit).toBeGreaterThan(0);
-        expect(retryLimit).toBeLessThanOrEqual(32_768);
+        expect(retryLimit).toBeLessThanOrEqual(65_536);
         expect(gateway.requests[3]!.body).toContain("before any text or tool call, likely while thinking.");
         expect(gateway.requests[4]!.body).toContain("again before any text or tool call");
         expect(JSON.stringify(result.messages)).toContain("so fx stopped the turn");

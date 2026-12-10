@@ -1,9 +1,9 @@
 //! The monitors a session had running, saved in the profile as
-//! `monitors/<session-id>.json`, so a restart that kills them, Ctrl+G or a
-//! crash, can tell the agent which ones to start again. fx never runs a
-//! saved command by itself: starting a command is the agent's action and goes
-//! through the permission rules, so the saved record only builds the note
-//! the agent reads. A normal quit removes the record. A missing or damaged
+//! `monitors/<session-id>.json`, so when that session reopens after a quit,
+//! session switch, `/close`, Ctrl+G relaunch, or crash, fx can tell the agent
+//! which ones were running. fx never runs a saved command by itself: starting a
+//! command is the agent's action and goes through the permission rules, so the
+//! saved record only builds the note the agent reads. A missing or damaged
 //! file means no monitors were running.
 
 const std = @import("std");
@@ -223,13 +223,14 @@ fn cappedTo(text: []const u8, limit: usize) []const u8 {
     return text[0..text_utils.utf8BackwardBoundary(text, @min(text.len, limit))];
 }
 
-/// What the agent reads after a restart: which monitors ended with it, and
-/// that it may start them again. The commands are quoted as data in one JSON
-/// string, never as instructions. Caller owns the result.
+/// What the agent reads when a session reopens with saved monitors: which ones
+/// were running before it closed, and that it may start them again. The
+/// commands are quoted as data in one JSON string, never as instructions.
+/// Caller owns the result.
 pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    out.writer.writeAll("fx restarted, and these monitors ended with it. After a crash a command may still run, so check before you start one again. Start them again with the monitor tool if you still need them:\n") catch return error.OutOfMemory;
+    out.writer.writeAll("These monitors were running in this session before it closed and were stopped. After a crash a command may still be running, so check before you start one again. Start them again with the monitor tool if you still need them:\n") catch return error.OutOfMemory;
     for (entries) |entry| {
         out.writer.writeAll("- ") catch return error.OutOfMemory;
         std.json.Stringify.value(.{
@@ -425,4 +426,16 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     }
     const reminder = try note(alloc, loaded.entries);
     defer alloc.free(reminder);
+}
+
+test "restart note wording fits quit, switch, close, restart, and crash" {
+    const alloc = std.testing.allocator;
+    const text = try note(alloc, &.{
+        .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
+    });
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "fx restarted") == null);
+    try std.testing.expect(std.mem.find(u8, text, "were running in this session before it closed") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"id\":\"mon-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"until\":\"merged\"") != null);
 }

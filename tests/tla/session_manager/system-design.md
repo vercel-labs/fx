@@ -2787,10 +2787,15 @@ not drop the cached prompt):
   prints it to stderr instead of sending it, so nothing runs that the
   person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
-  shows and goes to the composer of the session the person opens, unsent.
-  A composer that already holds the person's own text, such as keys typed
-  before fx started, keeps it, and a notice says the prompt was not sent
-  (R3.8). An update's restart
+  shows and goes to the composer of the session the person opens, unsent,
+  and a restart prints it with the words that the launch named no session.
+  A host with no picker (fx-term.wasm) opens a fresh session, and the prompt
+  waits in its composer the same way. A launch prompt waits while any menu
+  holds the composer as its search box, such as the agent list Ctrl+X opens
+  in place of the picker, so it is never typed into a search; when the menu
+  closes, it goes on as it would have. A composer that already holds the person's
+  own text, such as keys typed before fx started, keeps it, and a notice
+  says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
