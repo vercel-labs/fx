@@ -17477,6 +17477,12 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
     defer app.deinit();
     app.workspace_root = try alloc.dupe(u8, home);
+    // A catalog fetched just now for this access, so the fork's warmup
+    // starts no fetch: a unit test has no network (R7.3). A fetch's open
+    // job would outlive the App and leak when its lookup ends late.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
     const persistence = &app.main_agent.session_persistence;
     persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
     app.skills.items = @constCast(&demo_skills);
@@ -17485,6 +17491,8 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
     try std.testing.expect(persistence.fork_menu.active());
     try sendTerminalBytes(&app, "\r");
+    try std.testing.expect(!app.model_cache.fetch_in_flight);
+    try std.testing.expect(app.model_cache.thread == null);
 
     errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
     try std.testing.expect(!persistence.fork_menu.active());
