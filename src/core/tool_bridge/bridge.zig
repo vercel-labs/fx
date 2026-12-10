@@ -1746,12 +1746,20 @@ test "two chats in one process get two sessions, and a chat keeps its own" {
 test "a bridge that stopped numbers the chats from 1 again" {
     if (!supported) return error.SkipZigTest;
     var tool: FakeTool = .{};
+    // A failed check must still end both commands, or the bridge stays open
+    // and the test never returns.
     const first = try register(tool.agentCapability(), null, "", "chat-a");
+    var first_running = true;
+    defer if (first_running) endCommandAndUnfollow(first);
     const second = try register(tool.agentCapability(), null, "", "chat-b");
+    var second_running = true;
+    defer if (second_running) endCommandAndUnfollow(second);
     try std.testing.expectEqual(@as(u32, 2), @backingInt(try sessionOf(second)));
     endCommandAndUnfollow(first);
+    first_running = false;
     // The last command's end stops the bridge, which forgets its chats.
     endCommandAndUnfollow(second);
+    second_running = false;
     const later = try register(tool.agentCapability(), null, "", "chat-b");
     defer endCommandAndUnfollow(later);
     try std.testing.expectEqual(@as(u32, 1), @backingInt(try sessionOf(later)));
