@@ -134,11 +134,22 @@ function summary(values: readonly number[]) {
 
 // fx writes a tape frame's header and its payload in two writes
 // (`src/core/workspace/record_tape.zig`), so a live reader can find the last
-// frame half-written, for as long as fx is kept off the CPU between them. Such
-// a frame is not written yet: every live reader here waits on whole frames and
-// reads again until its own deadline.
-function readWrittenFrames(path: string): TapeFrame[] {
-  return readTapeFrames(path, { ignoreTruncatedTail: true });
+// frame half-written, for as long as fx is kept off the CPU between them.
+// Every live read here waits, within its own limit, until each frame on the
+// tape is whole. A frame is then counted where it starts: a count taken before
+// an action holds every frame that began before it, so a frame written before
+// the action can never pass for the action's own input or paint.
+async function readWholeTape(path: string, timeoutMs = TIMEOUT): Promise<TapeFrame[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      return readTapeFrames(path);
+    } catch (error) {
+      const halfWritten = error instanceof Error && error.message.startsWith("truncated tape frame");
+      if (!halfWritten || Date.now() >= deadline) throw error;
+    }
+    await Bun.sleep(1);
+  }
 }
 
 function stripTerminalEscapes(text: string): string {
@@ -196,14 +207,15 @@ async function measureAction(
   // at this bound.
   tapeWaitMs = TIMEOUT,
 ): Promise<{ firstPaint: number; contentReady: number }> {
-  const fromIndex = readWrittenFrames(tapePath).length;
+  const fromIndex = (await readWholeTape(tapePath)).length;
   action();
   await waitReady();
   const deadline = Date.now() + tapeWaitMs;
   let lastError: unknown;
   while (true) {
     try {
-      const latency = frameLatency(readWrittenFrames(tapePath), fromIndex, contentMarker);
+      const frames = await readWholeTape(tapePath, Math.max(0, deadline - Date.now()));
+      const latency = frameLatency(frames, fromIndex, contentMarker);
       if (latency !== undefined) return latency;
       lastError = new Error(
         `recording did not contain content-ready stdout after input; marker=${JSON.stringify(contentMarker)}`,
@@ -237,11 +249,11 @@ async function waitForTapeQuiescence(
   timeoutMs = TIMEOUT,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  let lastLength = readWrittenFrames(tapePath).length;
+  let lastLength = (await readWholeTape(tapePath, timeoutMs)).length;
   let quietSince = Date.now();
   while (Date.now() < deadline) {
     await Bun.sleep(2);
-    const length = readWrittenFrames(tapePath).length;
+    const length = (await readWholeTape(tapePath, Math.max(0, deadline - Date.now()))).length;
     if (length !== lastLength) {
       lastLength = length;
       quietSince = Date.now();
@@ -275,18 +287,18 @@ async function clearComposerReadByFx(
   tapePath: string,
   timeoutMs = TIMEOUT,
 ): Promise<void> {
-  const fromIndex = readWrittenFrames(tapePath).length;
-  session.sendKeysImmediate(["C-u"]);
   const deadline = Date.now() + timeoutMs;
+  const fromIndex = (await readWholeTape(tapePath, timeoutMs)).length;
+  session.sendKeysImmediate(["C-u"]);
   while (
-    !readWrittenFrames(tapePath)
+    !(await readWholeTape(tapePath, Math.max(0, deadline - Date.now())))
       .slice(fromIndex)
       .some((frame) => frame.kind === 2 && frame.payload.includes(CONTROL_U))
   ) {
     if (Date.now() >= deadline) throw new Error("recording did not contain the C-u stdin frame");
     await Bun.sleep(1);
   }
-  await session.waitForComposer(timeoutMs);
+  await session.waitForComposer(Math.max(1, deadline - Date.now()));
 }
 
 async function closeSurface(
@@ -1338,38 +1350,92 @@ describe("tape helpers", () => {
     }
   });
 
-  test("measureAction starts after a frame that is half-written when the action begins", async () => {
+  test("measureAction counts a paint half-written at its start as before the action", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
     const tapePath = join(dir, "tape.fxtape");
+    // fx writes one frame at a time: it ends the earlier paint at 20 ms, and
+    // the action's key and paint follow at 40 ms.
+    let earlierEnd: ReturnType<typeof setTimeout> | undefined;
+    let actionFrames: ReturnType<typeof setTimeout> | undefined;
     try {
       const earlier = tapeFrameBytes(1, 1, "earlier paint");
       writeFileSync(tapePath, Buffer.concat([tapeHeader(), earlier.subarray(0, 12)]));
-      const latency = await measureAction(
-        tapePath,
-        () => {
-          appendFileSync(tapePath, earlier.subarray(12));
-          appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
-          appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General"));
-        },
-        async () => {},
-        "[All]  General",
-      );
+      earlierEnd = setTimeout(() => appendFileSync(tapePath, earlier.subarray(12)), 20);
+      actionFrames = setTimeout(() => {
+        appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+        appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General"));
+      }, 40);
+      const latency = await measureAction(tapePath, () => {}, async () => {}, "[All]  General");
       expect(latency).toEqual({ firstPaint: 3, contentReady: 3 });
     } finally {
+      clearTimeout(earlierEnd);
+      clearTimeout(actionFrames);
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("waitForTapeQuiescence waits through a half-written frame", async () => {
+  test("measureAction does not take a key half-written at its start for the action's input", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    // An earlier key is half-written when the count starts. fx ends it at
+    // 20 ms with its own paint, which holds the same marker, and writes the
+    // action's key and paint, 7 ms after the key, at 40 ms.
+    let earlierEnd: ReturnType<typeof setTimeout> | undefined;
+    let actionFrames: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const earlierKey = tapeFrameBytes(2, 0, "/help");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), earlierKey.subarray(0, 9)]));
+      earlierEnd = setTimeout(() => {
+        appendFileSync(tapePath, earlierKey.subarray(9));
+        appendFileSync(tapePath, tapeFrameBytes(1, 4, "[All]  General"));
+      }, 20);
+      actionFrames = setTimeout(() => {
+        appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+        appendFileSync(tapePath, tapeFrameBytes(1, 7, "[All]  General"));
+      }, 40);
+      const latency = await measureAction(tapePath, () => {}, async () => {}, "[All]  General");
+      expect(latency).toEqual({ firstPaint: 7, contentReady: 7 });
+    } finally {
+      clearTimeout(earlierEnd);
+      clearTimeout(actionFrames);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction waits for an unmarked action's last paint that is half-written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const last = tapeFrameBytes(1, 5, "second paint");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          appendFileSync(tapePath, tapeFrameBytes(2, 0, "\x1b[5~"));
+          appendFileSync(tapePath, tapeFrameBytes(1, 3, "first paint"));
+          appendFileSync(tapePath, last.subarray(0, 12));
+          late = setTimeout(() => appendFileSync(tapePath, last.subarray(12)), 20);
+        },
+        async () => {},
+      );
+      expect(latency).toEqual({ firstPaint: 3, contentReady: 8 });
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("waitForTapeQuiescence waits through a half-written frame longer than its quiet time", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
     const tapePath = join(dir, "tape.fxtape");
     let late: ReturnType<typeof setTimeout> | undefined;
     try {
       const frame = tapeFrameBytes(1, 1, "paint");
       writeFileSync(tapePath, Buffer.concat([tapeHeader(), frame.subarray(0, 9)]));
-      late = setTimeout(() => appendFileSync(tapePath, frame.subarray(9)), 10);
+      late = setTimeout(() => appendFileSync(tapePath, frame.subarray(9)), 60);
       await waitForTapeQuiescence(tapePath, 20, TAPE_FRAME_WAIT_TIMEOUT_MS * 10);
-      expect(readWrittenFrames(tapePath).length).toBe(1);
+      expect(readTapeFrames(tapePath).length).toBe(1);
     } finally {
       clearTimeout(late);
       rmSync(dir, { recursive: true, force: true });
@@ -1427,6 +1493,33 @@ describe("tape helpers", () => {
       );
       expect(written).toBe(true);
     } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("clearComposerReadByFx does not take a C-u half-written at its start for its own", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let early: ReturnType<typeof setTimeout> | undefined;
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const earlier = tapeFrameBytes(2, 0, "\x15");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), earlier.subarray(0, 9)]));
+      early = setTimeout(() => appendFileSync(tapePath, earlier.subarray(9)), 20);
+      let written = false;
+      await clearComposerReadByFx(
+        tapeOnlySession(() => {
+          late = setTimeout(() => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "\x15"));
+            written = true;
+          }, 60);
+        }),
+        tapePath,
+      );
+      expect(written).toBe(true);
+    } finally {
+      clearTimeout(early);
       clearTimeout(late);
       rmSync(dir, { recursive: true, force: true });
     }
