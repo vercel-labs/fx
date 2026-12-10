@@ -1627,15 +1627,18 @@ pub fn Runtime(comptime App: type) type {
                             return .done;
                         }
                         // Super+R replaces `/effort` and widens an open
-                        // session picker; the agent list takes it first.
+                        // session picker. The agent list on top takes it
+                        // itself; under the sign-in picker it still holds the
+                        // composer, so Super+R opens nothing under it.
                         const blocked_menu: ?[]const u8 = if (composer_menus.active(app, screen_agent)) |menu| switch (menu) {
+                            .agents => "agents",
                             .settings => "settings",
                             .model => "model",
                             .help => "help",
                             .usage => "usage",
                             .mcp => "mcp",
                             .skills => "skills",
-                            .agents, .effort, .sessions => null,
+                            .effort, .sessions => null,
                         } else if (skillsMenuActive(app)) "skills" else null;
                         if (blocked_menu) |menu| {
                             debug_trace.logf("input", "open_all_sessions ignored reason={s}_menu_active", .{menu});
@@ -2339,8 +2342,12 @@ pub fn Runtime(comptime App: type) type {
 
         /// Only the draft the composer shows. Ctrl+C also stops a turn and
         /// arms exit, so over an empty composer it does that and leaves a
-        /// draft that history browsing set aside for Down.
+        /// draft that history browsing set aside for Down. While a menu
+        /// holds the composer, even one the sign-in picker covers, the
+        /// composer shows the menu's search, and the staged images belong to
+        /// the draft the menu set aside (R3.8).
         fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
+            if (composer_menus.active(app, agent) != null) return false;
             return app.input_runtime.edit_state.input.items.len > 0 or
                 app.input_runtime.entities.pasted_blocks.items.len > 0 or
                 agent.pending_images.items.len > 0;
@@ -2412,14 +2419,15 @@ pub fn Runtime(comptime App: type) type {
         /// the edit closes no fork menu or sign-in picker behind it. Under
         /// `/effort` and the agent list such an edit closes them, as it does
         /// over the plain composer. A `$` skill list takes only a space,
-        /// which ends the mention.
+        /// which ends the mention, and only when no surface covers it: it is
+        /// last in `composer_menu.Surface`, and `top` does not list it.
         fn activeCatalogMenuOwnsByte(app: *App, agent: *AppAgent, byte: u8) bool {
             if (composer_menus.keyMenu(app, agent)) |menu| return switch (menu) {
                 .settings, .model, .help, .usage, .mcp, .skills, .sessions => true,
                 .agents, .effort => false,
             };
             if (comptime !@hasField(App, "skills")) return false;
-            return app.skills.menu.active and byte == ' ';
+            return composer_menus.top(app, agent) == null and app.skills.menu.active and byte == ' ';
         }
 
         fn moveAuthPickerIfActive(app: *App, agent: *AppAgent, delta: i32) bool {
@@ -4186,10 +4194,13 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeInterrupt(app, "menu");
                 return;
             }
+            // The agent list covers the prompts even when the sign-in picker
+            // covers the list, so Esc answers a prompt only when it shows.
+            const prompt_shows = modalPromptShows(app, agent);
             // Esc on the wait card ends that subagent's turn, and touches
             // nothing of the view's own agent.
             if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) {
+                if (prompt_shows and agent.wait_card_prompt.isActive()) {
                     _ = try answerWaitCard(app, .cancel);
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "wait_card");
@@ -4209,7 +4220,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (was_cancel_pending) {
-                if (agent.question_prompt.isActive()) {
+                if (prompt_shows and agent.question_prompt.isActive()) {
                     // Freeform answers mirror the composer's Esc contract:
                     // Esc on a non-empty draft arms, a second press within
                     // the window clears it, and only an empty field lets
@@ -4231,7 +4242,7 @@ pub fn Runtime(comptime App: type) type {
                     try question_rt.cancelQuestionPrompt(app, agent);
                     return;
                 }
-                if (agent.approval_prompt.isActive()) {
+                if (prompt_shows and agent.approval_prompt.isActive()) {
                     try approval_rt.cancelApprovalOperation(app, agent);
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "approval_prompt");
@@ -4289,7 +4300,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
-            if (agent.approval_prompt.isActive()) {
+            if (prompt_shows and agent.approval_prompt.isActive()) {
                 _ = disarmEscapeClear(app);
                 return;
             }
@@ -6034,6 +6045,84 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
             // composer, so the edits above skip this.
             try std.testing.expectEqual(under, routingSurfaceOpen(&app, surface));
         }
+    }
+}
+
+test "Ctrl+C on the sign-in picker over a menu arms the exit and keeps the menu's search, the draft it set aside, and the draft's image" {
+    const alloc = std.testing.allocator;
+    for ([_]ComposerMenu{ .help, .effort, .usage }) |menu| {
+        // Idle, and in a turn that waits for this sign-in.
+        for ([_]bool{ false, true }) |turn_waits| {
+            errdefer std.debug.print("menu={t} turn_waits={}\n", .{ menu, turn_waits });
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            defer app.clearPendingImages(app.agent());
+            try stageRoutingImageDraft(&app, "keep [Image #1]");
+            // Each menu sets the draft aside as its command does, and the
+            // image stays staged for it.
+            switch (menu) {
+                .help => app.input_runtime.openHelpMenu(),
+                .effort => try app.input_runtime.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+                .usage => {
+                    app.input_runtime.stashUsageDraft();
+                    app.input_runtime.usage_menu.active = true;
+                },
+                else => unreachable,
+            }
+            // `/effort` searches nothing: a typed key closes it.
+            const search: []const u8 = if (menu == .effort) "" else "mod";
+            try feedRoutingBytes(&app, search);
+            if (turn_waits) {
+                app.agent().stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+            }
+            try openRoutingAuthPicker(&app);
+            try std.testing.expectEqual(@as(?composer_menu.Surface, .sign_in), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
+
+            try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
+
+            try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expect(!app.should_exit);
+            try std.testing.expect(routingComposerMenuActive(&app, menu));
+            try std.testing.expectEqualStrings(search, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+            // The menu's close gives the draft back with its image.
+            try std.testing.expect(app_commands.Handlers(RoutingFakeApp).closeComposerMenus(&app, app.agent(), "test", .{}));
+            try expectRoutingImageDraft(&app, "keep [Image #1]");
+        }
+    }
+}
+
+test "a space on the sign-in picker over a $ skill list closes the picker and goes to the draft, as any typed key does" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "scale",
+        .description = "",
+        .path = "/tmp/scale/SKILL.md",
+        .source = .global_fx,
+    }};
+    // A space ends the mention, and a letter searches the list.
+    const cases = [_]struct { byte: u8, draft: []const u8, list_open: bool }{
+        .{ .byte = ' ', .draft = "$s ", .list_open = false },
+        .{ .byte = 'c', .draft = "$sc", .list_open = true },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("byte=0x{x}\n", .{case.byte});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.skills.items = @constCast(&skills);
+        try feedRoutingBytes(&app, "$s");
+        try std.testing.expect(app.skills.menu.active);
+        app_commands.Handlers(RoutingFakeApp).closeComposerMenusOf(&app, app.agent(), "auth_picker_opened");
+        try openRoutingAuthPicker(&app);
+        try std.testing.expect(app.skills.menu.active);
+        try std.testing.expectEqual(@as(?composer_menu.Surface, .sign_in), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
+
+        try feedRoutingBytes(&app, &.{case.byte});
+
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqualStrings(case.draft, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(case.list_open, app.skills.menu.active);
     }
 }
 
