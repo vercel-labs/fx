@@ -411,6 +411,83 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
   }
 }, TIMEOUT * 3);
 
+// fx forecasts a Ctrl+Z stop that the kernel will discard, before the raise:
+// SIGTSTP ignored, or fx's process group leading its session. Under a shell's
+// job control the stop happens, and there is no forecast.
+for (const mode of ["job control", "own session", "ignored"] as const) {
+  test.skipIf(!tmuxAvailable() || (mode === "own session" && !Bun.which("python3")))(
+    `Ctrl+Z under ${mode}: ${mode === "job control" ? "fx stops, with no forecast line" : "the forecast line comes before the resume redraw, and fx goes on"}`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrlz-forecast-"));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log"), trace = join(root, "trace.log");
+      const gateway = startFakeGateway([]);
+      const env = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TRACE_LOG: trace };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i", cwd: workspace, isolated: true, remainOnExit: true, width: 100, height: 30,
+          env: { ...env, PS1: "STOP_SHELL> " },
+        });
+        await tui.waitForText("STOP_SHELL>", TIMEOUT);
+        // A shell's job leads its process group, which setsid(2) refuses, so
+        // a child of it leads the new session, as fx does under setsid(1).
+        const leader = [
+          "import os, sys",
+          "pid = os.fork()",
+          "if pid == 0:",
+          "    os.setsid()",
+          "    os.execv(sys.argv[1], sys.argv[1:])",
+          "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))",
+        ].join("\n");
+        const fx = shellQuote(FX_BIN);
+        const pidFile = join(root, "fx.pid");
+        // `exec` keeps the pid, and the shell's job, that the wrapper writes.
+        const launch = mode === "job control" ? `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(pidFile)}; exec ${fx}`)}`
+          : mode === "ignored" ? `/bin/sh -c ${shellQuote(`trap '' TSTP; exec ${fx}`)}`
+          : `python3 -c ${shellQuote(leader)} ${fx}`;
+        await tui.sendText(`${launch} 2>${shellQuote(stderr)}; echo "__FX_EXIT_$?__"`);
+        await tui.waitForStableComposer(TIMEOUT);
+        const traced = () => (existsSync(trace) ? readFileSync(trace, "utf8") : "");
+        const before = traced().length;
+        await tui.sendKeys("C-z");
+        if (mode === "job control") {
+          // The shell's prompt shows again only once its job stopped or
+          // ended; dash prints no "Stopped" line. fg then finds fx stopped,
+          // or no job, and no redraw is traced. A shell drops the rest of a
+          // list whose job stopped, so the exit marker follows fg.
+          await tui.waitForPane(pane => pane.trimEnd().endsWith("STOP_SHELL>"), TIMEOUT);
+          // The prompt also comes back when fx ends, so fx must be stopped.
+          const state = execFileSync("ps", ["-o", "stat=", "-p", readFileSync(pidFile, "utf8").trim()], { encoding: "utf8" }).trim();
+          expect(state.startsWith("T")).toBe(true);
+          await tui.sendText(`fg; echo "__FX_EXIT_$?__"`);
+        }
+        await waitForCondition(() => traced().slice(before).includes("event=job_control_resume_redraw"), "fx's redraw after the Ctrl+Z", TIMEOUT);
+        await tui.waitForStableComposer(TIMEOUT);
+        const since = traced().slice(before);
+        const forecast = since.indexOf("[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop");
+        if (mode === "job control") {
+          expect(forecast).toBe(-1);
+        } else {
+          const reason = mode === "ignored" ? "ignored" : "process_group_leads_session";
+          expect(since).toContain(`[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=${reason}`);
+          expect(forecast).toBeLessThan(since.indexOf("event=job_control_resume_redraw"));
+        }
+        await tui.sendText("/quit");
+        await tui.waitForText("__FX_EXIT_0__", TIMEOUT);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",
   async () => {
