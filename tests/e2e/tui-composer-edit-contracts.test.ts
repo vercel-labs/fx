@@ -1580,6 +1580,30 @@ tmuxTest(
 );
 
 tmuxTest(
+  "typed C1 controls never reach the terminal and still reach the model",
+  async () => {
+    let tape = "";
+    const active = await startFx(true, 1, false, undefined, (dir) => (tape = join(dir, "composer.fxtape")));
+    const typed = "pre\u0085post\u009b31m ok";
+
+    // One key at a time, as a person types, so no key reaches fx as a paste.
+    for (const key of Array.from(typed)) await active.sendLiteralText(key);
+    await active.waitForPane((pane) => composerContains(pane, "prepost31m ok"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe(typed);
+    const written = readFileSync(tape);
+    expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
+    for (const control of ["\u0085", "\u009b"]) {
+      expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
+    }
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "typed paste lookalikes remain literal",
   async () => {
     const active = await startFx(true);
