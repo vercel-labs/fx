@@ -45,6 +45,7 @@ pub const ParseError = Allocator.Error || error{
     InvalidRequestFields,
     ReservedRequestField,
     InvalidEffortLevel,
+    UnknownEffortLevel,
     InvalidHeader,
     InvalidHeaderName,
     ReservedHeader,
@@ -131,6 +132,13 @@ pub const ModelMetadata = struct {
     /// The levels fx offers for the model, in the settings' order. Null means
     /// the settings do not say; an empty list says the model has none.
     reasoning_efforts: ?[]const EffortLevel = null,
+    /// The level the model runs at when nothing asks for one: the session
+    /// leaves its effort at `default`. It must be one of `reasoning_efforts`,
+    /// so the fields that carry it are the model's own. A model set to a level
+    /// of its own sends it on every call, which is how a server's own default
+    /// is overridden for one model, such as a reviewer at `none`. A level the
+    /// person picks always wins over it.
+    reasoning_effort: ?[]const u8 = null,
 
     pub fn effort(self: *const ModelMetadata, name: []const u8) ?*const EffortLevel {
         const levels = self.reasoning_efforts orelse return null;
@@ -159,6 +167,14 @@ pub const Definition = struct {
     auth: Auth,
     tool_choice_mode: ToolChoiceMode = .omit,
     reviewer_model: ?[]const u8 = null,
+    /// The effort level a review runs at, so a cheap reviewer answers without
+    /// a reasoning trace while the session's own model keeps the level the
+    /// person chose. Null: reviews run at that model's own level. With a
+    /// `reviewer_model` set it must name a level that model can carry, its own
+    /// or `model_defaults`', because fx sends a level through the fields the
+    /// model declares for it. Without one the review model is the session's, so
+    /// the level is kept and used only on the models that declare it.
+    reviewer_effort: ?[]const u8 = null,
     /// The model that names a session from its first prompt. Null: sessions
     /// on this connection keep the title derived from the prompt.
     title_model: ?[]const u8 = null,
@@ -207,6 +223,9 @@ pub const Definition = struct {
     /// What the connection knows about `id`: the model's own metadata, with
     /// `model_defaults` for each field it leaves out. Null when the settings
     /// say nothing about the model. The result borrows `id` and the registry.
+    ///
+    /// A default effort is always one of the levels the merged metadata
+    /// declares, which the settings parser checks (`parse_model`).
     pub fn metadata_for(self: Definition, id: []const u8) ?ModelMetadata {
         if (id.len > max_model_bytes) return null;
         const declared = self.model(id);
@@ -323,6 +342,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.DuplicateField => "another key here names the same thing, perhaps in other letter case; keep one",
         error.InvalidTimeout => "a timeout is a whole number of milliseconds from 1 to 86400000",
         error.InvalidEffortLevel => "an effort level's name uses letters, digits, -, _, and ., and is not auto, adaptive, or default",
+        error.UnknownEffortLevel => "reasoning_effort and reviewer_effort name one of the levels that model's reasoning_efforts lists",
         error.UnknownField => "fx doesn't know this field; check its spelling or remove it",
         error.MissingField => "this field is required; add it",
         error.InvalidObject => "this must be a JSON object",
@@ -506,7 +526,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     // A mod is new, so it has no old connection to keep: fx's later own
     // providers are refused like the first ones, not skipped with a warning.
     if (mod_source != null and is_late_reserved_id(id)) return error.ReservedProviderId;
-    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
+    try check_fields(value, &.{ "protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "reviewer_effort", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata" }, at);
     enter(at, "protocol");
     const protocol_name = try required(value, "protocol");
     if (protocol_name != .string) return error.InvalidProtocol;
@@ -542,10 +562,30 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
     var model_defaults: ?ModelMetadata = null;
     if (value.object.get("model_defaults")) |defaults| {
         enter(at, "model_defaults");
-        model_defaults = try parse_model(owned, protocol, "", defaults, at);
+        model_defaults = try parse_model(owned, protocol, "", defaults, null, at);
         leave(at);
     }
-    const model_metadata = if (value.object.get("model_metadata")) |metadata| try parse_metadata(owned, protocol, metadata, at) else &.{};
+    const model_metadata = if (value.object.get("model_metadata")) |metadata| try parse_metadata(owned, protocol, metadata, model_defaults, at) else &.{};
+    // Checked against the reviewer model's own levels, which is where fx finds
+    // the fields that carry it: the declared `reviewer_model` when the settings
+    // name one, and nothing when they do not, since the session's model is not
+    // this connection's to know.
+    var reviewer_effort: ?[]const u8 = null;
+    if (value.object.get("reviewer_effort")) |level| {
+        enter(at, "reviewer_effort");
+        if (level != .string) return error.InvalidModelMetadata;
+        try validate_effort_name(level.string);
+        if (reviewer_model) |reviewer| {
+            const levels = carried_efforts(model_metadata, model_defaults, reviewer) orelse return error.UnknownEffortLevel;
+            var declares = false;
+            for (levels) |declared| {
+                if (std.mem.eql(u8, declared.name, level.string)) declares = true;
+            }
+            if (!declares) return error.UnknownEffortLevel;
+        }
+        reviewer_effort = try owned.dupe(u8, level.string);
+        leave(at);
+    }
     return .{
         .id = try owned.dupe(u8, id),
         .protocol = protocol,
@@ -553,6 +593,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .auth = auth,
         .tool_choice_mode = mode,
         .reviewer_model = reviewer_model,
+        .reviewer_effort = reviewer_effort,
         .title_model = title_model,
         .vision_model = vision_model,
         .headers = headers,
@@ -563,6 +604,16 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .working_dir = if (mod_source) |src| try owned.dupe(u8, src.dir) else null,
         .mod_name = if (mod_source) |src| try owned.dupe(u8, src.name) else null,
     };
+}
+
+/// The effort levels that can carry a level for `id`: the ones its own entry
+/// declares, and `model_defaults`' when it declares none. Borrows from the
+/// definition. Null when neither does, which means nothing can carry a level.
+fn carried_efforts(model_metadata: []const ModelMetadata, model_defaults: ?ModelMetadata, id: []const u8) ?[]const EffortLevel {
+    for (model_metadata) |metadata| {
+        if (std.mem.eql(u8, metadata.id, id) and metadata.reasoning_efforts != null) return metadata.reasoning_efforts;
+    }
+    return if (model_defaults) |defaults| defaults.reasoning_efforts else null;
 }
 
 fn optional_model(owned: Allocator, parent: std.json.Value, key: []const u8, at: ?*FailurePath) ParseError!?[]const u8 {
@@ -710,7 +761,7 @@ fn timeout(parent: std.json.Value, key: []const u8, at: ?*FailurePath) ParseErro
     return @intCast(present.integer);
 }
 
-fn parse_metadata(owned: Allocator, protocol: Protocol, value: std.json.Value, at: ?*FailurePath) ParseError![]const ModelMetadata {
+fn parse_metadata(owned: Allocator, protocol: Protocol, value: std.json.Value, defaults: ?ModelMetadata, at: ?*FailurePath) ParseError![]const ModelMetadata {
     enter(at, "model_metadata");
     if (value != .object) return error.InvalidObject;
     if (value.object.count() > max_models) return error.LimitExceeded;
@@ -720,15 +771,15 @@ fn parse_metadata(owned: Allocator, protocol: Protocol, value: std.json.Value, a
     while (iterator.next()) |entry| : (index += 1) {
         enter(at, entry.key_ptr.*);
         try validate_model_id(entry.key_ptr.*);
-        models[index] = try parse_model(owned, protocol, entry.key_ptr.*, entry.value_ptr.*, at);
+        models[index] = try parse_model(owned, protocol, entry.key_ptr.*, entry.value_ptr.*, defaults, at);
         leave(at);
     }
     leave(at);
     return models;
 }
 
-fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: std.json.Value, at: ?*FailurePath) ParseError!ModelMetadata {
-    try check_fields(metadata, &.{ "context_window", "max_output_tokens", "supports_tool_use", "supports_vision", "output_limit_field", "request", "reasoning_efforts" }, at);
+fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: std.json.Value, inherited: ?ModelMetadata, at: ?*FailurePath) ParseError!ModelMetadata {
+    try check_fields(metadata, &.{ "context_window", "max_output_tokens", "supports_tool_use", "supports_vision", "output_limit_field", "request", "reasoning_efforts", "reasoning_effort" }, at);
     const context = try positive_limit(metadata, "context_window", at);
     const output = try positive_limit(metadata, "max_output_tokens", at);
     if (context != null and output != null and output.? >= context.?) {
@@ -756,6 +807,28 @@ fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: s
         efforts = try parse_efforts(owned, levels, fx_fields, at);
         leave(at);
     }
+    var effort_default: ?[]const u8 = null;
+    if (metadata.object.get("reasoning_effort")) |level| {
+        enter(at, "reasoning_effort");
+        if (level != .string) return error.InvalidModelMetadata;
+        try validate_effort_name(level.string);
+        // fx sends a level through the fields the model declares for it, so a
+        // level set here has to be one of them: the model's own, or
+        // `model_defaults`' when the model leaves its levels out. A model that
+        // declares no level at all cannot carry one.
+        const listed = efforts orelse (if (inherited) |known| known.reasoning_efforts orelse null else null);
+        var declares = false;
+        if (listed) |levels| {
+            for (levels) |declared| {
+                if (std.mem.eql(u8, declared.name, level.string)) declares = true;
+            }
+        }
+        if (!declares) return error.UnknownEffortLevel;
+        effort_default = try owned.dupe(u8, level.string);
+        leave(at);
+    } else if (inherited) |known| {
+        effort_default = known.reasoning_effort;
+    }
     return .{
         .id = try owned.dupe(u8, id),
         .context_window = context,
@@ -765,6 +838,7 @@ fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: s
         .output_limit_field = limit_field,
         .request = request,
         .reasoning_efforts = efforts,
+        .reasoning_effort = effort_default,
     };
 }
 
@@ -1351,10 +1425,10 @@ const test_options_json =
     \\"title_model":"small/title","vision_model":"small/vision","fetch_models":true,
     \\"headers":{"X-Org":{"env":"ROUTER_ORG"},"x-trace":{"env":"_TRACE"}},
     \\"timeouts":{"connect_ms":1,"first_response_ms":600000,"stall_ms":86400000},
-    \\"model_defaults":{"context_window":65536,"supports_tool_use":true,"request":{"top_p":0.9},"reasoning_efforts":{"low":{"reasoning_effort":"low"}}},
+    \\"model_defaults":{"context_window":65536,"supports_tool_use":true,"request":{"top_p":0.9},"reasoning_efforts":{"low":{"reasoning_effort":"low"}},"reasoning_effort":"low"},
     \\"model_metadata":{
     \\"thinker":{"max_output_tokens":4096,"output_limit_field":"max_completion_tokens","request":{"temperature":0.2},
-    \\"reasoning_efforts":{"high":{"reasoning":{"effort":"high"}},"low":{"reasoning":{"effort":"low"}},"x-high.2":{}}},
+    \\"reasoning_efforts":{"high":{"reasoning":{"effort":"high"}},"low":{"reasoning":{"effort":"low"}},"x-high.2":{}},"reasoning_effort":"high"},
     \\"plain":{"reasoning_efforts":{}}}}}
 ;
 
@@ -1390,6 +1464,8 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expect(merged.supports_vision == null);
     try std.testing.expectEqualStrings("temperature", merged.request.?.fields[0].key);
     try std.testing.expectEqual(@as(usize, 3), merged.reasoning_efforts.?.len);
+    // A model that names a level of its own keeps it over `model_defaults`'.
+    try std.testing.expectEqualStrings("high", merged.reasoning_effort.?);
     // "This model has no levels" is not the same as leaving the levels out.
     try std.testing.expectEqual(@as(usize, 0), router.metadata_for("plain").?.reasoning_efforts.?.len);
     // A model the settings do not declare gets the defaults.
@@ -1398,6 +1474,7 @@ test "configured provider reads connection options, request fields, and effort l
     try std.testing.expectEqual(@as(?u32, 65536), served.context_window);
     try std.testing.expectEqualStrings("top_p", served.request.?.fields[0].key);
     try std.testing.expectEqualStrings("low", served.reasoning_efforts.?[0].name);
+    try std.testing.expectEqualStrings("low", served.reasoning_effort.?);
     try std.testing.expect(served.output_limit_field == null);
 
     for ([_]struct { protocol: []const u8, path: []const u8 }{
@@ -1422,6 +1499,34 @@ test "configured provider reads connection options, request fields, and effort l
         try std.testing.expect(definition.title_model == null and definition.vision_model == null);
         try std.testing.expectEqual(Timeouts{}, definition.timeouts);
     }
+}
+
+test "reviewer_effort names a level the reviewer model can carry" {
+    const alloc = std.testing.allocator;
+    // With a `reviewer_model`, the level has to be one that model declares,
+    // directly or through `model_defaults`, since those are the fields fx sends.
+    var pinned = try Registry.parse_json(alloc, "{\"local\":{\"protocol\":\"openai-responses\",\"base_url\":\"http://localhost:8080/v1\",\"auth\":{\"type\":\"none\"},\"reviewer_model\":\"cheap\",\"reviewer_effort\":\"none\",\"model_metadata\":{\"cheap\":{\"reasoning_efforts\":{\"none\":{\"reasoning\":{\"effort\":\"none\"}},\"high\":{\"reasoning\":{\"effort\":\"high\"}}}},\"session\":{\"reasoning_efforts\":{\"high\":{\"reasoning\":{\"effort\":\"high\"}}}}}}}");
+    defer pinned.deinit(alloc);
+    const local = pinned.get("local").?;
+    try std.testing.expectEqualStrings("none", local.reviewer_effort.?);
+    // The reviewer's level stays off the session model, which keeps its own.
+    try std.testing.expect(local.model("session").?.reasoning_effort == null);
+
+    // A level inherited from `model_defaults` is carried too.
+    var inherited = try Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-responses","base_url":"http://localhost:8080/v1","auth":{"type":"none"},
+        \\"reviewer_model":"cheap","reviewer_effort":"low",
+        \\"model_defaults":{"reasoning_efforts":{"low":{"reasoning_effort":"low"}}}}}
+    );
+    defer inherited.deinit(alloc);
+    try std.testing.expectEqualStrings("low", inherited.get("local").?.reviewer_effort.?);
+
+    // Without a `reviewer_model` the review model is the session's, which this
+    // connection cannot know, so the level is kept and used only on models that
+    // declare it.
+    var shared = try Registry.parse_json(alloc, "{\"local\":{" ++ test_required_fields ++ ",\"reviewer_effort\":\"none\"}}");
+    defer shared.deinit(alloc);
+    try std.testing.expectEqualStrings("none", shared.get("local").?.reviewer_effort.?);
 }
 
 test "configured provider connection options do not change a connection's identity, and its protocol does" {
@@ -1454,6 +1559,14 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
         .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"auto\":{}}}}", .err = error.InvalidEffortLevel, .path = "local.model_metadata.m.reasoning_efforts.auto" },
         .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"Default\":{}}}}", .err = error.InvalidEffortLevel, .path = "local.model_metadata.m.reasoning_efforts.Default" },
         .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"" ++ text_utils.repeat("e", max_effort_name_bytes + 1) ++ "\":{}}}}", .err = error.LimitExceeded, .path = "local.model_metadata.m.reasoning_efforts." ++ text_utils.repeat("e", FailurePath.max_key_bytes) ++ FailurePath.cut_mark },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_effort\":null}}", .err = error.InvalidModelMetadata, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_effort\":0}}", .err = error.InvalidModelMetadata, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"low\":{}},\"reasoning_effort\":\"auto\"}}", .err = error.InvalidEffortLevel, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_effort\":\"none\"}}", .err = error.UnknownEffortLevel, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"low\":{}},\"reasoning_effort\":\"max\"}}", .err = error.UnknownEffortLevel, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{\"low\":{}},\"reasoning_effort\":\"Low\"}}", .err = error.UnknownEffortLevel, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_metadata\":{\"m\":{\"reasoning_efforts\":{},\"reasoning_effort\":\"low\"}}", .err = error.UnknownEffortLevel, .path = "local.model_metadata.m.reasoning_effort" },
+        .{ .json = "\"model_defaults\":{\"reasoning_effort\":\"ultra\"}", .err = error.UnknownEffortLevel, .path = "local.model_defaults.reasoning_effort" },
         .{ .json = "\"model_metadata\":{\"m\":{\"output_limit_field\":\"max_output_tokens\"}}", .err = error.InvalidModelMetadata, .path = "local.model_metadata.m.output_limit_field" },
         .{ .json = "\"model_metadata\":{\"m\":{\"output_limit_field\":true}}", .err = error.InvalidModelMetadata, .path = "local.model_metadata.m.output_limit_field" },
         .{ .json = "\"model_metadata\":{\"gpt-4.1\":{\"context_window\":\"big\"}}", .err = error.InvalidModelMetadata, .path = "local.model_metadata.\"gpt-4.1\".context_window" },
@@ -1486,6 +1599,14 @@ test "configured provider refuses fx's own fields and headers, and malformed opt
         .{ .json = "\"title_model\":\"\"", .err = error.InvalidModelId, .path = "local.title_model" },
         .{ .json = "\"vision_model\":7", .err = error.InvalidModelId, .path = "local.vision_model" },
         .{ .json = "\"tool_choice_mode\":\"always\"", .err = error.InvalidToolChoiceMode, .path = "local.tool_choice_mode" },
+        .{ .json = "\"reviewer_effort\":0", .err = error.InvalidModelMetadata, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_effort\":null", .err = error.InvalidModelMetadata, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_effort\":\"auto\"", .err = error.InvalidEffortLevel, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_effort\":\"very high\"", .err = error.InvalidEffortLevel, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_model\":\"cheap\",\"reviewer_effort\":\"max\",\"model_metadata\":{\"cheap\":{\"reasoning_efforts\":{\"low\":{}}}}", .err = error.UnknownEffortLevel, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_model\":\"cheap\",\"reviewer_effort\":\"Low\",\"model_metadata\":{\"cheap\":{\"reasoning_efforts\":{\"low\":{}}}}", .err = error.UnknownEffortLevel, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_model\":\"cheap\",\"reviewer_effort\":\"low\",\"model_metadata\":{\"cheap\":{\"reasoning_efforts\":{}}}", .err = error.UnknownEffortLevel, .path = "local.reviewer_effort" },
+        .{ .json = "\"reviewer_model\":\"cheap\",\"reviewer_effort\":\"low\"", .err = error.UnknownEffortLevel, .path = "local.reviewer_effort" },
         .{ .json = "\"bogus\":1", .err = error.UnknownField, .path = "local.bogus" },
     };
     for (cases) |case| {
