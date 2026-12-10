@@ -77,6 +77,12 @@ pub fn signalServersForExit() void {
     mcp.stdio.signalAllForExit(io_mod.getIo());
 }
 
+/// How many of the servers `signalServersForExit` signalled still run.
+pub fn serversLeftForExit() usize {
+    if (comptime host_target.is_wasm) return 0;
+    return mcp.stdio.runningForExit(io_mod.getIo());
+}
+
 /// Retired runtimes, in the whole program, from when they were replaced until
 /// their servers are gone and the host that holds them is freed: still in use by
 /// calls that began on them, or stopping on a thread of their own (`Host.stop`).
