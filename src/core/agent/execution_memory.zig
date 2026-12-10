@@ -7,6 +7,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -223,13 +224,17 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+    // The arguments parse in scratch: `alloc` is often the turn's arena,
+    // which frees nothing until the turn ends, and the evidence copies what
+    // it keeps.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const object = parsed.value.object;
+    if (parsed != .object) return;
+    const object = parsed.object;
 
     const path = switch (action) {
         .search => non_empty_string_field(object, "path") orelse
@@ -1576,6 +1581,23 @@ test "read evidence trusts typed model coverage instead of output text" {
     try std.testing.expect(!files.items[1].model_view_covers_full_file);
     try std.testing.expect(files.items[2].model_view_covers_full_file);
     try std.testing.expect(!files.items[3].model_view_covers_full_file);
+}
+
+test "file evidence parses a call's arguments in scratch, so the turn keeps only the evidence" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const alloc = turn.allocator();
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    // A write whose 64 KB of content the evidence does not keep.
+    const call = ToolCall{
+        .id = "call_write",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"" ++ text_utils.repeat("line of the file\\n", 4_000) ++ "\"}",
+    };
+    try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("notes.txt", files.items[0].path);
+    try std.testing.expect(turn.requested_bytes < 1024);
 }
 
 test "normal execution memory attaches marked permission feedback to its tool result" {
