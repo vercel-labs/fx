@@ -700,6 +700,19 @@ fn questionOptionLabelWidths(
     };
 }
 
+/// Where the cursor's reverse cell ends in a line that ends at `end`: after
+/// the unit at the cursor, and after any unit with no width, such as a pasted
+/// control drawn as nothing, up to the next one with width, so the cursor
+/// shows on the cell it stands before.
+fn cursorCellEnd(buffer: []const u8, cursor: usize, end: usize) usize {
+    var cell_end = cursor;
+    while (cell_end < end) {
+        cell_end = @min(cell_end + @max(display_width.displayUnitAt(buffer, cell_end).byte_len, 1), end);
+        if (display_width.visibleWidth(buffer[cursor..cell_end]) > 0) break;
+    }
+    return cell_end;
+}
+
 fn writeSelectedFreeformOptionLines(
     writer: *std.Io.Writer,
     entry: question_prompt.EntryProjection,
@@ -747,9 +760,11 @@ fn writeSelectedFreeformOptionLines(
             try text_utils.writeWithoutControls(writer, buffer[start..cursor]);
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll(reverse);
-            const cursor_unit = display_width.displayUnitAt(buffer, cursor);
-            const cursor_end = @min(cursor + cursor_unit.byte_len, end);
+            const cursor_end = cursorCellEnd(buffer, cursor, end);
             try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
+            if (display_width.visibleWidth(buffer[cursor..cursor_end]) == 0 and last_width < content_width) {
+                try writer.writeByte(' ');
+            }
             try writer.writeAll(ui_render.reset_style);
             if (cursor_end < end) {
                 try writer.writeAll(ui_render.selected_completion_style);
@@ -1955,6 +1970,33 @@ test "a typed answer that is not selected keeps its lines" {
     }
     try std.testing.expect(found >= 3);
     try std.testing.expect(std.mem.find(u8, text, "line-one") != null);
+}
+
+test "the answer cursor shows on a control the answer starts or ends with" {
+    const Case = struct { answer: []const u8, left_moves: usize, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .answer = "\u{85}hello", .left_moves = 6, .drawn = reverse_style ++ "h" },
+        .{ .answer = "hello\u{9b}", .left_moves = 1, .drawn = reverse_style ++ " " },
+    };
+    for (cases) |case| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(std.testing.allocator);
+        const options = [_]types.QuestionOption{
+            .{ .label = "Yes", .description = "go ahead" },
+            .{ .label = "No", .description = null },
+        };
+        const entries = [_]types.QuestionBatchEntry{
+            .{ .question = "Should we proceed?", .options = &options },
+        };
+        try prompt.syncFrom(std.testing.allocator, &entries);
+        prompt.moveChoice(-1);
+        _ = try prompt.insertFreeformSlice(std.testing.allocator, case.answer, 64);
+        for (0..case.left_moves) |_| prompt.freeformCursorLeft();
+
+        const text = try composeQuestionPanelText(std.testing.allocator, prompt.projection().?, 60, unbounded_rows);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.find(u8, text, case.drawn) != null);
+    }
 }
 
 test "compose question panel hides placeholder when freeform slot is selected" {

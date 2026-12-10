@@ -1264,13 +1264,29 @@ pub const UnitOnRow = struct {
 /// `?` takes the character's place in its style and link, and its zero-width
 /// marks go with it; a mark is never ASCII, so a line break or a tab after it
 /// stays. `markUnfitCharacters` and the full transcript's rows draw one so.
+/// Nothing draws at 0 columns, so there every character stays as it is, as
+/// `markUnfitCharacters` keeps the text then.
 pub fn unitOnRow(text: []const u8, index: usize, unit: display_width.DisplayUnit, cols: u16) UnitOnRow {
     const unit_end = index + unit.byte_len;
-    if (unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
+    if (cols == 0 or unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
     const marks_end = display_width.zeroWidthMarksEnd(text, unit_end);
     var end = unit_end;
     while (end < marks_end and text[end] >= 0x80) end += 1;
     return .{ .bytes = "?", .cell_width = 1, .end = end, .replaced = true };
+}
+
+test "a row draws a character wider than it as ? and keeps every character at 0 columns" {
+    const text = "日\u{301}x";
+    const unit = display_width.displayUnitAt(text, 0);
+    const one = unitOnRow(text, 0, unit, 1);
+    try std.testing.expectEqualStrings("?", one.bytes);
+    try std.testing.expectEqual("日\u{301}".len, one.end);
+    const two = unitOnRow(text, 0, unit, 2);
+    try std.testing.expectEqualStrings("日", two.bytes);
+    const none = unitOnRow(text, 0, unit, 0);
+    try std.testing.expectEqualStrings("日", none.bytes);
+    try std.testing.expectEqual(@as(usize, 2), none.cell_width);
+    try std.testing.expect(!none.replaced);
 }
 
 /// Reflows logical diff rows for the current terminal width. The caller owns
@@ -6088,7 +6104,7 @@ test "tool status preview draws a row that holds only its marker plain" {
         }
         if (!marker_only) continue;
         marker_rows += 1;
-        for (1..cols + 1) |col| try std.testing.expect(!grid.cellAt(2, @intCast(col)).?.style.flags.reverse);
+        for (1..cols + 1) |col| try std.testing.expect(grid.cellAt(2, @intCast(col)).?.style.eql(.{}));
     }
     try std.testing.expect(marker_rows > 0);
 
@@ -6110,9 +6126,8 @@ test "tool status preview draws a row that holds only its marker plain" {
         for (1..7) |col| {
             const cell = grid.cellAt(2, @intCast(col)).?;
             try std.testing.expect(cell.codepoint == ' ' or cell.codepoint == '.');
-            try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            try std.testing.expect(cell.style.eql(.{}));
             try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
-            try std.testing.expect(!cell.style.flags.bold);
         }
     }
 }
@@ -6215,8 +6230,8 @@ const left_out_styles = [_]LeftOutStyle{
     .{ .open = "\x1b[1;31m", .end = "\x1b[0m" },
 };
 
-/// Fails unless `rendered`, a tool row's rows, leaves no link, color, or bold
-/// open for the transcript entry after it, which draws `Z`.
+/// Fails unless `rendered`, a tool row's rows, leaves no style, color, or
+/// link open for the transcript entry after it, which draws `Z`.
 fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void {
     const joined = try std.mem.concat(alloc, u8, &.{ rendered, if (std.mem.endsWith(u8, rendered, "\n")) "Z" else "\nZ" });
     defer alloc.free(joined);
@@ -6229,9 +6244,7 @@ fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void
     for (1..height + 1) |row| {
         const cell = grid.cellAt(@intCast(row), 1).?;
         if (cell.codepoint != 'Z') continue;
-        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
-        try std.testing.expect(cell.style.fg.eql(.default));
-        try std.testing.expect(!cell.style.flags.bold);
+        try std.testing.expect(cell.style.eql(.{}));
         return;
     }
     return error.TestUnexpectedResult;
