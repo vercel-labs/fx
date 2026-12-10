@@ -19102,7 +19102,10 @@ test "a model call record keeps its request estimate through the session log" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const identity: [32]u8 = @splat(7);
+    // An image identity is a hash, which is seldom UTF-8, so `std.json`
+    // writes it as an array of numbers.
+    var identity: [32]u8 = @splat(7);
+    identity[0] = 0xff;
     const record: types.ModelCallRecord = .{
         .at_ms = 1,
         .provider = "gateway",
@@ -19112,6 +19115,7 @@ test "a model call record keeps its request estimate through the session log" {
     };
     var out: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(record, .{}, &out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\"image_identity\":[255,7,") != null);
     const decoded = (try decodeModelCall(a, out.written())) orelse return error.TestUnexpectedResult;
     const estimate = decoded.request_estimate orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 4000), estimate.serialized_bytes);
