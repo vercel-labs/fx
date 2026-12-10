@@ -875,36 +875,37 @@ pub fn suspendToJobControl(
     try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
 }
 
-/// Why the kernel discards a SIGTSTP fx raises, so that Ctrl+Z stops
-/// nothing.
-const StopDiscard = enum { ignored, process_group_orphaned };
+/// Why the kernel will likely discard the SIGTSTP that Ctrl+Z raises.
+const StopDiscard = enum { ignored, process_group_leads_session };
 
-/// Whether the kernel will discard the stop fx raises, read before the raise
-/// from facts fx holds. The kernel discards a stop when SIGTSTP is ignored,
-/// and when fx's process group is orphaned. A group that leads its session
-/// is orphaned: a session leader's parent is always outside the session, as
-/// when fx leads a session of its own. An orphan this cannot see, such as a
-/// group whose parent shell exited, gets null, so its trace line is missing,
-/// never false.
-fn stopWillBeDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
+/// A forecast, from facts fx holds before the raise, that the kernel will
+/// discard the stop; the kernel decides. It discards a stop when SIGTSTP is
+/// ignored, which is certain, and when fx's process group is orphaned. A
+/// group that leads its session is orphaned in every common case, since a
+/// session leader's parent is always outside the session, as when fx leads a
+/// session of its own; a member of that group whose parent is in another
+/// group of the session keeps it from being orphaned, and then the kernel
+/// stops fx after the forecast. An orphan this cannot see, such as a group
+/// whose parent shell exited, gets null.
+fn stopLikelyDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
     if (stop_ignored) return .ignored;
-    if (group == session) return .process_group_orphaned;
+    if (group == session) return .process_group_leads_session;
     return null;
 }
 
 extern "c" fn getpgrp() std.c.pid_t;
 extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
 
-/// Stops fx for Ctrl+Z. A stop the kernel would discard is not raised; the
-/// resume's redraw follows at once, so the person's key does nothing: trace
-/// why (R3.8).
+/// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
+/// resume's redraw, so the person's key does nothing: before the raise, fx
+/// traces that this is likely and why (R3.8). The raise happens in every
+/// case, so the trace never changes what Ctrl+Z does.
 fn stopForJobControl() void {
     var stop_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TSTP, null, &stop_action);
     const stop_ignored = stop_action.handler.handler == std.posix.SIG.IGN;
-    if (stopWillBeDiscarded(stop_ignored, getpgrp(), getsid(0))) |reason| {
-        debug_trace.logf("app", "event=suspend_not_stopped dropped=ctrl_z_stop reason={s}", .{@tagName(reason)});
-        return;
+    if (stopLikelyDiscarded(stop_ignored, getpgrp(), getsid(0))) |reason| {
+        debug_trace.logf("app", "event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason={s}", .{@tagName(reason)});
     }
     _ = std.c.raise(std.posix.SIG.TSTP);
 }
@@ -2042,7 +2043,7 @@ test "every exit and suspend gives the terminal its own background back" {
     }
 }
 
-test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced, never taken for a stop" {
+test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced before the raise" {
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2070,17 +2071,17 @@ test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced, never taken for 
         else => return error.TestExpectedBytes,
     };
     defer alloc.free(trace_text);
-    try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_not_stopped dropped=ctrl_z_stop reason=ignored") != null);
+    try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=ignored") != null);
 }
 
-test "a stop is named discarded only when SIGTSTP is ignored or fx's group leads its session" {
-    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopWillBeDiscarded(true, 41, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopWillBeDiscarded(true, 7, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, .process_group_orphaned), stopWillBeDiscarded(false, 7, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, null), stopWillBeDiscarded(false, 41, 7));
+test "a stop is forecast discarded only when SIGTSTP is ignored or fx's group leads its session" {
+    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopLikelyDiscarded(true, 41, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopLikelyDiscarded(true, 7, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, .process_group_leads_session), stopLikelyDiscarded(false, 7, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, null), stopLikelyDiscarded(false, 41, 7));
 }
 
-test "a process that leads its session is named orphaned, and the kernel does discard its stop" {
+test "a stop is forecast discarded for a process that leads its session, and the kernel does discard it" {
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const pid = std.c.fork();
     if (pid < 0) return error.Unexpected;
@@ -2094,10 +2095,10 @@ test "a process that leads its session is named orphaned, and the kernel does di
             .flags = 0,
         };
         std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
-        const named = stopWillBeDiscarded(false, getpgrp(), getsid(0));
+        const named = stopLikelyDiscarded(false, getpgrp(), getsid(0));
         // Raised anyway: the kernel must discard it, or the parent sees a stop.
         _ = std.c.raise(std.posix.SIG.TSTP);
-        std.c._exit(if (named == .process_group_orphaned) 0 else 1);
+        std.c._exit(if (named == .process_group_leads_session) 0 else 1);
     }
     var status: c_int = undefined;
     while (true) {
@@ -2120,7 +2121,7 @@ fn spinUntilExit() void {
     while (spin_until_exit.load(.monotonic)) std.atomic.spinLoopHint();
 }
 
-test "a process group under a parent in its session raises every stop, and each one stops it" {
+test "a process group under a parent in its session gets no forecast, and each stop stops it" {
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const stops = 20;
     const pid = std.c.fork();
@@ -2139,7 +2140,7 @@ test "a process group under a parent in its session raises every stop, and each 
         _ = std.Thread.spawn(.{}, spinUntilExit, .{}) catch std.c._exit(100);
         var named_discarded: u8 = 0;
         for (0..stops) |_| {
-            if (stopWillBeDiscarded(false, getpgrp(), getsid(0)) != null) named_discarded += 1;
+            if (stopLikelyDiscarded(false, getpgrp(), getsid(0)) != null) named_discarded += 1;
             _ = std.c.raise(std.posix.SIG.TSTP);
         }
         std.c._exit(named_discarded);
