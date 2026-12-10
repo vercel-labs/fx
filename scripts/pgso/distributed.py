@@ -77,12 +77,20 @@ DEFAULT_WEIGHTS = REPO_ROOT / "scripts" / "pgso" / "shard-weights.json"
 REQUIRED_BUN_VERSION = "1.3.14"
 REQUIRED_HYPERFINE_VERSION = "1.20.0"
 
-# Jobs for each planned phase. Every job pays a runner's setup and the wait
-# for a free runner, and macOS runners are few, so each phase uses as few jobs
-# as keep its longest one near the longest single item: verify-tui-resume
-# alone takes about 34 minutes of behavior on macOS, and file-index-100k about
-# 14 minutes of measurement.
-SHARD_COUNTS = {"training": 5, "behavior": 7, "measure": 2}
+SHARD_PHASES = ("training", "behavior", "measure")
+
+# Jobs for each planned phase on each build target. Every job pays a runner's
+# setup and, on macOS, a long wait for one of the few runners, so macOS uses as
+# few jobs as keep its longest one near its longest single item:
+# verify-tui-resume alone takes about 34 minutes of behavior there. Linux
+# runners have no wait, so Linux uses as many jobs as bring its longest one
+# down to its longest single item: e2e-mcp-stdio, about 10 minutes of
+# training, and verify-tui-resume, about 19 minutes of behavior.
+SHARD_COUNTS = {
+    "aarch64-macos": {"training": 5, "behavior": 7, "measure": 2},
+    "aarch64-linux": {"training": 7, "behavior": 9, "measure": 2},
+    "x86_64-linux": {"training": 7, "behavior": 9, "measure": 2},
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -970,11 +978,15 @@ def _load_documents(
 
 def run_plan(
     phase: str,
+    target: str,
     corpus_path: pathlib.Path,
     weights_path: pathlib.Path,
 ) -> dict[str, object]:
-    if phase not in SHARD_COUNTS:
+    if phase not in SHARD_PHASES:
         raise PgsoError(f"unsupported shard plan phase: {phase}")
+    if target not in SHARD_COUNTS:
+        raise PgsoError(f"unsupported shard plan target: {target}")
+    shard_count = SHARD_COUNTS[target][phase]
     weights = load_shard_weights(weights_path)
     if phase == "measure":
         names = measurement_names()
@@ -982,7 +994,7 @@ def run_plan(
         return measure_matrix_payload(
             plan_shards(
                 [(name, weights.measurements[name]) for name in names],
-                maximum_shards=SHARD_COUNTS[phase],
+                maximum_shards=shard_count,
                 prefix=phase,
             )
         )
@@ -996,7 +1008,7 @@ def run_plan(
     return matrix_payload(
         plan_shards(
             [(scenario.name, weights.scenarios[scenario.name]) for scenario in scenarios],
-            maximum_shards=SHARD_COUNTS[phase],
+            maximum_shards=shard_count,
             prefix=phase,
         )
     )
@@ -1552,7 +1564,8 @@ def _parser() -> argparse.ArgumentParser:
 
     plan = subparsers.add_parser("plan")
     _add_common(plan)
-    plan.add_argument("--phase", choices=tuple(SHARD_COUNTS), required=True)
+    plan.add_argument("--phase", choices=SHARD_PHASES, required=True)
+    plan.add_argument("--target", choices=tuple(SHARD_COUNTS), required=True)
     plan.add_argument("--weights", type=pathlib.Path, default=DEFAULT_WEIGHTS)
 
     training = subparsers.add_parser("train-shard")
@@ -1608,6 +1621,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arguments.command == "plan":
                 payload = run_plan(
                     arguments.phase,
+                    arguments.target,
                     arguments.corpus,
                     arguments.weights,
                 )

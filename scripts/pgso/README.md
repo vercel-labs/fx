@@ -68,19 +68,23 @@ python3 -m scripts.pgso all \
 `all` runs the complete fresh-build path: training, profile use, candidate verification, the candidate behavior corpus, four startup comparisons, and six heavy-workload comparisons. It is the canonical CI entry point. `report --output-dir <path>` is the only command that may reuse an existing directory, and it only reads a complete eligible manifest.
 
 The production workflow runs the same gate as a distributed DAG. One seed job
-builds the control, bitcode, and instrumented binary. Five training jobs
-execute non-overlapping corpus assignments, one coordinator validates and
+builds the control, bitcode, and instrumented binary. Training jobs execute
+non-overlapping corpus assignments, one coordinator validates and
 merges every shard profile, builds three dedicated heavy-workload benchmark
 pairs, adds their hash-compatible speed evidence to the production profile,
-and builds the candidate. Seven behavior jobs then verify non-overlapping
-candidate assignments, and two measure jobs run the four startup and six
-heavy-workload comparisons. A measure job runs its comparisons one after
+and builds the candidate. Behavior jobs then verify non-overlapping candidate
+assignments, and two measure jobs run the four startup and six heavy-workload
+comparisons. A measure job runs its comparisons one after
 another, each with its own fresh binary copies, runner probe, and evidence
 document, as a job that measured only that one would, and it measures every
 assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
 
-`SHARD_COUNTS` in `distributed.py` sets the job count of each phase.
+`SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
+build target, and `plan --target` reads it. macOS runners are few and each
+job waits for one, so macOS uses 5 training and 7 behavior jobs. Linux
+runners do not wait, so Linux uses 7 training and 9 behavior jobs, as many as
+bring its longest job down to its longest single scenario.
 [`shard-weights.json`](shard-weights.json) holds the measured run time in
 seconds of each training and verification scenario, under `scenarios`, and of
 each startup command and heavy workload, under `measurements`. The planner
