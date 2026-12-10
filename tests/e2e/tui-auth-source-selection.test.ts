@@ -5079,6 +5079,82 @@ tmuxTest(
   60_000,
 );
 
+// A request's sign-in opens over help, which it leaves open
+// (`composer_menu.own_draft_menus`), and the footer draws the team list on
+// top. The arrows, Enter, and Esc go to the team list, and help is still
+// there after.
+for (const key of ["Enter", "Escape"] as const) {
+  tmuxTest(
+    `${key === "Enter" ? "Down and Enter" : "Esc"} on a sign-in that opens over help go to the team list the footer draws`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const tracePath = join(home, "trace.log");
+      let refreshArrived!: () => void;
+      const arrived = new Promise<void>((resolve) => {
+        refreshArrived = resolve;
+      });
+      let releaseRefresh!: () => void;
+      const released = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+      gateway = startFakeGateway([
+        () => new Response(JSON.stringify({ error: { message: "token expired" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        }),
+        fakeGatewayFinalText("SIGN_IN_OVER_HELP_RESPONSE"),
+      ]);
+      // The refresh waits, so the sign-in opens later, on its own, and is
+      // then rejected.
+      oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+        rejectRefreshGrant: true,
+        beforeRefreshResponse: async () => {
+          refreshArrived();
+          await released;
+        },
+        teams: [
+          { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+          { id: "team_456", slug: "other-team", name: "Other Team" },
+        ],
+      });
+      writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+      session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "input,auth",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Answer after I sign in again.");
+      await arrived;
+      await session.sendText("/help");
+      await session.waitForText("Commands ", TIMEOUT);
+      releaseRefresh();
+      const picker = await session.waitForPane(
+        (pane) => pane.includes("Vercel team · Search:") && pane.includes("› Vercel Labs"),
+        TIMEOUT,
+      );
+      expect(picker).not.toContain("Commands ");
+
+      if (key === "Enter") {
+        await session.sendKeys("Down");
+        await session.waitForText("› Other Team", TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForText("SIGN_IN_OVER_HELP_RESPONSE", TIMEOUT);
+        expect(await session.captureFullScrollback()).toContain("Changed Vercel team to Other Team (other-team).");
+      } else {
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
+      }
+      await session.waitForText("Commands ", TIMEOUT);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("reason=escape menu=help");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    60_000,
+  );
+}
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {
