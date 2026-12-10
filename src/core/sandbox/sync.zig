@@ -595,8 +595,18 @@ fn initCommandContext(
         writeErrFmt(arena, cb, "fx: could not resolve current directory: {s}\n", .{@errorName(err)});
         return .{ .exit = 125 };
     };
-    const raw_root = root_opt orelse findWorktreeRoot(arena, real_cwd);
-    const real_root = io_mod.realpathAlloc(arena, raw_root) catch real_cwd;
+    const explicit_root: ?[]const u8 = if (root_opt) |r|
+        io_mod.realpathAlloc(arena, r) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not resolve root {f}: {s}\n", .{ text_utils.terminalSafe(r), @errorName(err) });
+            return .{ .exit = 125 };
+        }
+    else
+        null;
+    // Resolve the canonical git worktree toplevel BEFORE checking copy consent
+    // so consent covers the exact tree that will be bundled (`vercel-labs/fx/68`).
+    const probe_dir = explicit_root orelse real_cwd;
+    const git_top = try git_ops.resolveGitToplevel(arena, probe_dir);
+    const real_root = git_top orelse (explicit_root orelse findWorktreeRoot(arena, real_cwd));
 
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     errdefer policy.destroy();
@@ -722,7 +732,18 @@ pub fn executePush(
     const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
     const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
     const wt = switch (wt_res) {
-        .ok => |info| info,
+        .ok => |info| blk: {
+            if (!std.mem.eql(u8, info.top, ctx.real_root)) {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to push.\n",
+                    .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(ctx.real_root) },
+                );
+                return 125;
+            }
+            break :blk info;
+        },
         else => {
             reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, null);
             return 125;
@@ -1322,7 +1343,7 @@ fn pullArchivePaths(
         return false;
     };
 
-    const count = archive.extractGzipTarSafe(alloc, gz_bytes, local_dest_dir, allow_overwrite) catch |err| {
+    const count = archive.extractGzipTarSafe(alloc, gz_bytes, local_dest_dir, paths, allow_overwrite) catch |err| {
         if (err == error.FileAlreadyExists) {
             writeErr(
                 cb,

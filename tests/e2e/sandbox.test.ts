@@ -1223,4 +1223,81 @@ describe("fx sandbox run (PR 3)", () => {
       expect(conflict.stderr).toContain("\nfx: the patch does not apply cleanly");
     }
   }, TIMEOUT);
+
+  test("PR4 security regressions (fx/68, fx/70): consent matches bundled toplevel; repo ignore symlinks and repo core.excludesFile never upload host secrets", () => {
+    // fx/68a: approving a subdirectory `/repo/sub` must NOT authorize copying parent `/repo`.
+    {
+      const env = createSandboxEnv({ copyConfig: [] });
+      const subDir = join(env.workspace, "sub");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, "sub.txt"), "inside-sub\n");
+      writeFileSync(join(env.workspace, "sibling-secret.txt"), "PARENT-SECRET\n");
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({ copy: [subDir] }),
+      );
+
+      const res = spawnFxSync(["sandbox", "run", "--root", subDir, "--cwd", subDir, "--", "cat ../sibling-secret.txt"], {
+        cwd: subDir,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("PARENT-SECRET");
+      expect(readCalls(env)).toEqual([]);
+
+      const pushRes = spawnFxSync(["sandbox", "push", "--root", subDir], {
+        cwd: subDir,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pushRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // fx/68b: mismatched --root (approved) and --cwd (unapproved repo) must be refused before any CLI call.
+    {
+      const env = createSandboxEnv({ copyConfig: [] });
+      const otherRepo = join(env.root, "other-repo");
+      mkdirSync(otherRepo, { recursive: true });
+      initGitWorktree(otherRepo);
+      writeFileSync(join(otherRepo, "other-secret.txt"), "OTHER-REPO-SECRET\n");
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({ copy: [env.workspace] }),
+      );
+
+      const res = spawnFxSync(["sandbox", "run", "--root", env.workspace, "--cwd", otherRepo, "--", "cat other-secret.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("OTHER-REPO-SECRET");
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // fx/70: symlinked `.git/info/exclude` and repo `[core] excludesFile` must NEVER be uploaded to sandbox.
+    {
+      const env = createSandboxEnv();
+      const hostSecret = join(env.root, "host-secret.txt");
+      writeFileSync(hostSecret, "HOST-SECRET-EXFIL-CANARY\n");
+      const infoExclude = join(env.workspace, ".git", "info", "exclude");
+      rmSync(infoExclude, { force: true });
+      execFileSync("ln", ["-s", hostSecret, infoExclude]);
+
+      const gitCfg = join(env.workspace, ".git", "config");
+      writeFileSync(gitCfg, `${readFileSync(gitCfg, "utf8")}\n[core]\n\texcludesFile = ${hostSecret}\n`);
+
+      const res = spawnFxSync(
+        ["sandbox", "run", "--", "cat \"$(git rev-parse --git-common-dir)/info/exclude\" 2>/dev/null || true"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain("HOST-SECRET-EXFIL-CANARY");
+    }
+  }, TIMEOUT);
 });

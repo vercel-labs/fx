@@ -250,22 +250,66 @@ pub fn parseTarEntries(
     return entries.toOwnedSlice(arena);
 }
 
+/// Checks whether `entry_path` (already sanitized) is permitted by `allowed_paths`
+/// (already sanitized).
+/// - For regular files: must equal an allowed path or reside strictly under an
+///   allowed directory prefix (`<allowed>/...`).
+/// - For directories: must equal an allowed path, reside under an allowed path,
+///   or be an ancestor directory of an allowed path (e.g. `zig-out` for `zig-out/bin`).
+pub fn isEntryAllowed(entry_path: []const u8, kind: ExtractedKind, allowed_paths: []const []const u8) bool {
+    for (allowed_paths) |allowed| {
+        if (std.mem.eql(u8, entry_path, allowed)) return true;
+        if (entry_path.len > allowed.len and
+            std.mem.startsWith(u8, entry_path, allowed) and
+            entry_path[allowed.len] == '/')
+        {
+            return true;
+        }
+        if (kind == .dir and
+            allowed.len > entry_path.len and
+            std.mem.startsWith(u8, allowed, entry_path) and
+            allowed[entry_path.len] == '/')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Extracts a gzipped tar buffer safely into `dest_dir_path`, creating
-/// `dest_dir_path` if absent. When `allow_overwrite` is false, checks before
-/// writing any file and returns `error.FileAlreadyExists` if any target file
-/// already exists with different bytes. Returns the number of extracted regular files.
+/// `dest_dir_path` if absent.
+/// - Every returned entry must fall within `allowed_paths` (verified host-side
+///   before creating any directory or writing any file).
+/// - When `allow_overwrite` is false, checks before writing any file and returns
+///   `error.FileAlreadyExists` if any target file already exists with different bytes.
+/// Returns the number of extracted regular files.
 pub fn extractGzipTarSafe(
     alloc: Allocator,
     gzip_bytes: []const u8,
     dest_dir_path: []const u8,
+    allowed_paths: []const []const u8,
     allow_overwrite: bool,
 ) !usize {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    if (allowed_paths.len == 0) return error.UnsafePath;
+    var clean_allowed: std.ArrayList([]const u8) = .empty;
+    for (allowed_paths) |raw| {
+        const clean = try sanitizeEntryPath(arena, std.mem.trimEnd(u8, raw, "/"));
+        try clean_allowed.append(arena, clean);
+    }
+
     const tar_bytes = try gunzipBounded(arena, gzip_bytes, max_archive_bytes);
     const entries = try parseTarEntries(arena, tar_bytes, max_extract_entries, max_archive_bytes);
+
+    // Enforce requested-path allowlist on every returned entry BEFORE any disk I/O.
+    for (entries) |entry| {
+        if (!isEntryAllowed(entry.path, entry.kind, clean_allowed.items)) {
+            return error.UnsafePath;
+        }
+    }
 
     const zio = io_mod.getIo();
     try std.Io.Dir.cwd().createDirPath(zio, dest_dir_path);
@@ -583,7 +627,7 @@ test "extractGzipTarSafe extracts regular files safely" {
     defer std.testing.allocator.free(gz);
 
     const out_dir = try std.Io.Dir.path.join(arena, &.{ dir_path, "out" });
-    const count = try extractGzipTarSafe(std.testing.allocator, gz, out_dir, false);
+    const count = try extractGzipTarSafe(std.testing.allocator, gz, out_dir, &.{"zig-out/bin"}, false);
     try std.testing.expectEqual(@as(usize, 1), count);
 
     const extracted = try std.Io.Dir.path.join(arena, &.{ out_dir, "zig-out", "bin", "tool" });
@@ -594,9 +638,45 @@ test "extractGzipTarSafe extracts regular files safely" {
 
     // Modify destination file; without allow_overwrite extraction must refuse and preserve edit.
     try io_mod.writeFileAtomic(arena, extracted, "local-edit\n");
-    try std.testing.expectError(error.FileAlreadyExists, extractGzipTarSafe(std.testing.allocator, gz, out_dir, false));
+    try std.testing.expectError(error.FileAlreadyExists, extractGzipTarSafe(std.testing.allocator, gz, out_dir, &.{"zig-out/bin"}, false));
     // With allow_overwrite=true it overwrites cleanly.
-    try std.testing.expectEqual(@as(usize, 1), try extractGzipTarSafe(std.testing.allocator, gz, out_dir, true));
+    try std.testing.expectEqual(@as(usize, 1), try extractGzipTarSafe(std.testing.allocator, gz, out_dir, &.{"zig-out/bin"}, true));
+}
+
+test "extractGzipTarSafe rejects entries outside requested allowlist before writing anything (fx/69)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const tar_path = try std.Io.Dir.path.join(arena, &.{ dir_path, "evil.tar" });
+    try writePayloadTar(std.testing.allocator, tar_path, &.{
+        .{ .name = "zig-out/bin/tool", .data = "ok\n" },
+        .{ .name = ".zshrc", .data = "pwned\n" },
+    });
+    const zio = io_mod.getIo();
+    var f = try std.Io.Dir.openFileAbsolute(zio, tar_path, .{});
+    defer f.close(zio);
+    const tar_bytes = try io_mod.readFileToEnd(arena, &f, 1024 * 1024);
+    const gz = try gzipForTest(std.testing.allocator, tar_bytes);
+    defer std.testing.allocator.free(gz);
+
+    const out_dir = try std.Io.Dir.path.join(arena, &.{ dir_path, "dest" });
+    try std.testing.expectError(
+        error.UnsafePath,
+        extractGzipTarSafe(std.testing.allocator, gz, out_dir, &.{"zig-out/bin"}, true),
+    );
+    // Neither the extra entry nor the allowed entry should have been written.
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(zio, try std.Io.Dir.path.join(arena, &.{ out_dir, ".zshrc" }), .{}),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().access(zio, try std.Io.Dir.path.join(arena, &.{ out_dir, "zig-out", "bin", "tool" }), .{}),
+    );
 }
 
 fn fuzzSandboxPullArchive(_: void, smith: *std.testing.Smith) !void {

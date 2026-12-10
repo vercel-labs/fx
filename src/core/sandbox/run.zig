@@ -12,6 +12,7 @@ const cold_blob = @import("../shared/cold_blob.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const copy_scope = @import("../runner/copy_scope.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const git_ops = @import("git_ops.zig");
 const link = @import("link.zig");
@@ -266,16 +267,36 @@ pub fn execute(
         return 125;
     }
 
-    // Resolve worktree root and working directory.
+    // Resolve working directory and canonical root to be copied BEFORE checking
+    // copy consent (`vercel-labs/fx/68`): consent must authorize the exact git
+    // worktree root that will be bundled, and --cwd must stay inside --root.
     const raw_cwd = args.cwd orelse ".";
     const real_cwd = io_mod.realpathAlloc(arena, raw_cwd) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not resolve cwd {f}: {s}\n", .{ text_utils.terminalSafe(raw_cwd), @errorName(err) });
         return 125;
     };
-    const raw_root = args.root orelse sync.findWorktreeRoot(arena, real_cwd);
-    const real_root = io_mod.realpathAlloc(arena, raw_root) catch real_cwd;
+    const explicit_root: ?[]const u8 = if (args.root) |r|
+        io_mod.realpathAlloc(arena, r) catch |err| {
+            sync.writeErrFmt(arena, cb, "fx: could not resolve root {f}: {s}\n", .{ text_utils.terminalSafe(r), @errorName(err) });
+            return 125;
+        }
+    else
+        null;
+    if (explicit_root) |er| {
+        if (!copy_scope.covers(.{ .folders = &.{er} }, real_cwd)) {
+            sync.writeErrFmt(
+                arena,
+                cb,
+                "fx: --cwd ({f}) must be inside --root ({f}).\n",
+                .{ text_utils.terminalSafe(real_cwd), text_utils.terminalSafe(er) },
+            );
+            return 125;
+        }
+    }
+    const git_top = if (!args.no_copy) try git_ops.resolveGitToplevel(arena, real_cwd) else null;
+    const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
 
-    // Reuse PR 2's `copy` consent check on every run (R1.4).
+    // Reuse PR 2's `copy` consent check on the exact root that will be copied (R1.4).
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     defer policy.destroy();
     if (policy.message().len > 0) {
@@ -362,7 +383,18 @@ pub fn execute(
     if (!args.no_copy) {
         const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
         switch (wt_res) {
-            .ok => |info| wt_opt = info,
+            .ok => |info| {
+                if (!std.mem.eql(u8, info.top, effective_root)) {
+                    sync.writeErrFmt(
+                        arena,
+                        cb,
+                        "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                        .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                    );
+                    return 125;
+                }
+                wt_opt = info;
+            },
             else => {
                 sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
                 return 125;
@@ -404,7 +436,18 @@ pub fn execute(
         if (!args.no_copy) {
             const fresh_wt = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
             switch (fresh_wt) {
-                .ok => |info| wt_opt = info,
+                .ok => |info| {
+                    if (!std.mem.eql(u8, info.top, effective_root)) {
+                        sync.writeErrFmt(
+                            arena,
+                            cb,
+                            "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                            .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                        );
+                        return 125;
+                    }
+                    wt_opt = info;
+                },
                 else => {
                     sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);
                     return 125;

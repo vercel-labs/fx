@@ -15,6 +15,9 @@ const max_include_files: usize = 5000;
 const max_include_total_bytes: u64 = 200 * 1024 * 1024;
 const max_exclude_bytes: usize = 256 * 1024;
 const max_bundle_bytes: usize = 256 * 1024 * 1024;
+const max_patch_bytes: usize = 64 * 1024 * 1024;
+const max_patch_path_bytes: usize = 4096;
+const max_symlink_target_bytes: usize = 4096;
 
 pub const BundleStrategy = enum {
     remotes,
@@ -51,6 +54,40 @@ pub const ApplyPatchResult = union(enum) {
     refused: safe_git.Refusal,
     git_failed: []const u8,
 };
+
+/// Resolves the canonical git worktree toplevel for `dir` using hardened git,
+/// returning `null` if `dir` is not inside a git worktree (or git is unavailable).
+/// Makes no network or Vercel calls. Returned slice lives in `arena`.
+pub fn resolveGitToplevel(arena: Allocator, dir: []const u8) Allocator.Error!?[]const u8 {
+    const prep = try safe_git.prepare(arena, dir);
+    const ready = switch (prep) {
+        .ready => |r| r,
+        .refused => return null,
+    };
+    if (ready.git_dir == null) return null;
+
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const run = try safe_git.runHardened(
+        arena,
+        ready,
+        dir,
+        &.{ "rev-parse", "--show-toplevel" },
+        &.{},
+        null,
+        null,
+        limits,
+    );
+    const stdout = switch (run.result) {
+        .ok => |s| s,
+        .failed => return null,
+    };
+    const top = std.mem.trim(u8, stdout, " \t\r\n");
+    if (top.len == 0) return null;
+    return io_mod.realpathAlloc(arena, top) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => top,
+    };
+}
 
 /// Inspects the Mac git worktree around `cwd`, expanding only the profile's
 /// `include_specs` (never `.fx-cloud-include`, R4.4), and computes the working
@@ -371,18 +408,22 @@ pub fn readOriginUrl(arena: Allocator, wt: WorktreeInfo) Allocator.Error![]const
     };
 }
 
-/// Reads the Mac's local `info/exclude` and global git ignore rules as plain data.
+/// Reads the Mac's local `info/exclude` (no-follow, regular-file only so a
+/// repository symlink can never disclose host files, fx/70) and the user's
+/// trusted global git ignore file (`--global` only; repository-scoped
+/// `core.excludesFile` is ignored).
 pub fn readMacExcludes(arena: Allocator, wt: WorktreeInfo, home: []const u8) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    const info_exclude = try std.Io.Dir.path.join(arena, &.{ wt.git_common_dir, "info", "exclude" });
-    appendFileCapped(&out.writer, arena, info_exclude, max_exclude_bytes / 2);
+    appendRepoInfoExcludeNoFollow(&out.writer, arena, wt.git_common_dir, max_exclude_bytes / 2);
 
     const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    // Read ONLY `--global` core.excludesFile so repository `.git/config` cannot
+    // point at arbitrary host files outside the worktree (fx/70).
     const gx_run = try safe_git.runHardened(
         arena,
         wt.ready,
         wt.top,
-        &.{ "config", "--path", "core.excludesFile" },
+        &.{ "config", "--global", "--path", "core.excludesFile" },
         &.{},
         null,
         null,
@@ -407,9 +448,31 @@ pub fn readMacExcludes(arena: Allocator, wt: WorktreeInfo, home: []const u8) All
     if (global_ignore) |p| {
         // Separating optional exclude files with a newline is best-effort.
         if (out.written().len > 0) out.writer.writeByte('\n') catch {};
-        appendFileCapped(&out.writer, arena, p, max_exclude_bytes / 2);
+        appendTrustedFileCapped(&out.writer, arena, p, max_exclude_bytes / 2);
     }
     return out.toOwnedSlice();
+}
+
+/// Reads `<git_common_dir>/info/exclude` without following symlinks at `info`
+/// or `exclude`, accepting only a regular file up to `max_bytes`.
+fn appendRepoInfoExcludeNoFollow(
+    w: *std.Io.Writer,
+    arena: Allocator,
+    git_common_dir: []const u8,
+    max_bytes: usize,
+) void {
+    const zio = io_mod.getIo();
+    const real_common = io_mod.realpathAlloc(arena, git_common_dir) catch return;
+    var common_dir = io_mod.openDirAbsoluteNoFollow(real_common, .{ .iterate = false }) catch return;
+    defer common_dir.close(zio);
+    var common_root: io_mod.VerifiedDir = .{ .dir = common_dir };
+    var info_dir = (io_mod.openRealDirIfPresent(&common_root, "info") catch return) orelse return;
+    defer info_dir.close();
+    var file = io_mod.openExistingReadOnlyRegularFile(info_dir.dir, "exclude", .no_follow) catch return;
+    defer file.close(zio);
+    const bytes = io_mod.readFileToEnd(arena, &file, max_bytes) catch return;
+    // Appending optional exclude rules is best-effort.
+    w.writeAll(bytes) catch {};
 }
 
 /// Creates a git bundle at `bundle_path` containing `cwip_oid` using `strategy`.
@@ -514,15 +577,22 @@ fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Lim
     return null;
 }
 
-/// Validates a git patch from the sandbox before `git apply`:
+/// Validates a git patch from the sandbox before `git apply` in a single
+/// linear O(N) pass with strict length bounds (`vercel-labs/fx/72`):
+/// - Rejects patches larger than `max_patch_bytes` and paths longer than `max_patch_path_bytes`.
 /// - Rejects any target path leaving the worktree (`..`, leading `/`, `.git`).
-/// - Rejects any added or modified symlink (`120000`) whose target is absolute,
-///   escapes above the worktree root, targets `.git`, or uses a binary patch
-///   where the target cannot be verified.
+/// - Precomputes parent depth once per file header (never per hunk line) and
+///   rejects any added or modified symlink (`120000`) whose target is overlong,
+///   multi-line, absolute, escapes above the worktree root, targets `.git`, or
+///   uses a binary patch where the target cannot be verified.
 /// Returns `null` when safe, or a short reason string when refused.
 pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
-    var current_path: []const u8 = "";
+    if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
+
+    var current_parent_depth: isize = 0;
+    var has_current_path = false;
     var creates_or_edits_symlink = false;
+    var symlink_added_lines: usize = 0;
     var deleting_file = false;
     var in_hunk = false;
 
@@ -530,8 +600,10 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "diff --git ")) {
-            current_path = "";
+            current_parent_depth = 0;
+            has_current_path = false;
             creates_or_edits_symlink = false;
+            symlink_added_lines = 0;
             deleting_file = false;
             in_hunk = false;
             continue;
@@ -540,11 +612,13 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
             const p = line[4..];
             if (std.mem.eql(u8, p, "/dev/null")) {
                 deleting_file = true;
-                current_path = "";
+                has_current_path = false;
+                current_parent_depth = 0;
             } else {
                 const rel = stripGitDiffPrefix(p, "b/");
                 if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
-                current_path = rel;
+                has_current_path = true;
+                current_parent_depth = parentDepth(rel);
             }
             continue;
         }
@@ -580,8 +654,15 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
             }
         } else if (creates_or_edits_symlink and !deleting_file) {
             if (std.mem.startsWith(u8, line, "+") and !std.mem.startsWith(u8, line, "+++ ")) {
+                symlink_added_lines += 1;
+                if (symlink_added_lines > 1) {
+                    return "patch contains a malformed multi-line symlink target";
+                }
+                if (!has_current_path) {
+                    return "patch contains a symlink hunk without a target path";
+                }
                 const target = line[1..];
-                if (!isSafeSymlinkTarget(current_path, target)) {
+                if (!isSafeSymlinkTargetDepth(current_parent_depth, target)) {
                     return "patch creates or modifies a symlink pointing outside the worktree or into .git";
                 }
             } else if (std.mem.startsWith(u8, line, "@@ ")) {
@@ -603,7 +684,8 @@ fn stripGitDiffPrefix(raw: []const u8, prefix: []const u8) []const u8 {
 }
 
 fn isSafeRelativePatchPath(rel: []const u8) bool {
-    if (rel.len == 0 or rel[0] == '/' or rel[0] == '\\') return false;
+    if (rel.len == 0 or rel.len > max_patch_path_bytes) return false;
+    if (rel[0] == '/' or rel[0] == '\\') return false;
     if (std.mem.findScalar(u8, rel, 0) != null) return false;
     var it = std.mem.splitScalar(u8, rel, '/');
     while (it.next()) |seg| {
@@ -614,11 +696,7 @@ fn isSafeRelativePatchPath(rel: []const u8) bool {
     return true;
 }
 
-fn isSafeSymlinkTarget(link_rel_path: []const u8, target: []const u8) bool {
-    if (target.len == 0 or target[0] == '/' or target[0] == '\\') return false;
-    if (std.mem.findScalar(u8, target, 0) != null) return false;
-
-    // Count directory depth of the symlink's parent within the worktree.
+fn parentDepth(link_rel_path: []const u8) isize {
     var depth: isize = 0;
     if (std.Io.Dir.path.dirname(link_rel_path)) |parent| {
         var pit = std.mem.splitScalar(u8, parent, '/');
@@ -627,7 +705,15 @@ fn isSafeSymlinkTarget(link_rel_path: []const u8, target: []const u8) bool {
             depth += 1;
         }
     }
+    return depth;
+}
 
+fn isSafeSymlinkTargetDepth(initial_depth: isize, target: []const u8) bool {
+    if (target.len == 0 or target.len > max_symlink_target_bytes) return false;
+    if (target[0] == '/' or target[0] == '\\') return false;
+    if (std.mem.findScalar(u8, target, 0) != null) return false;
+
+    var depth = initial_depth;
     var tit = std.mem.splitScalar(u8, target, '/');
     while (tit.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
@@ -748,12 +834,12 @@ fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
     }
 }
 
-fn appendFileCapped(w: *std.Io.Writer, arena: Allocator, path: []const u8, max_bytes: usize) void {
+fn appendTrustedFileCapped(w: *std.Io.Writer, arena: Allocator, path: []const u8, max_bytes: usize) void {
     const zio = io_mod.getIo();
     var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch return;
     defer file.close(zio);
     const bytes = io_mod.readFileToEnd(arena, &file, max_bytes) catch return;
-    // Appending optional exclude rules is best-effort.
+    // Appending optional trusted global exclude rules is best-effort.
     w.writeAll(bytes) catch {};
 }
 
@@ -857,4 +943,77 @@ test "validatePullPatch rejects escaping symlinks and .git paths while allowing 
         "@@ -0,0 +1 @@\n" ++
         "+../tracked.txt\n";
     try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatch(safe_symlink));
+
+    // fx/72: reject multi-line symlink hunk and overlong patch paths immediately.
+    const multiline_symlink =
+        "diff --git a/sub/ok b/sub/ok\n" ++
+        "new file mode 120000\n" ++
+        "index 0000000..1111111\n" ++
+        "--- /dev/null\n" ++
+        "+++ b/sub/ok\n" ++
+        "@@ -0,0 +1,2 @@\n" ++
+        "+../tracked.txt\n" ++
+        "+extra-line\n";
+    try std.testing.expect(validatePullPatch(multiline_symlink) != null);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long_dir = try arena.alloc(u8, max_patch_path_bytes + 64);
+    @memset(long_dir, 'a');
+    for (0..long_dir.len) |i| {
+        if (i % 4 == 3) long_dir[i] = '/';
+    }
+    const overlong_patch = try arena.print(
+        "diff --git a/{s}x b/{s}x\nnew file mode 120000\n--- /dev/null\n+++ b/{s}x\n@@ -0,0 +1 @@\n+ok\n",
+        .{ long_dir, long_dir, long_dir },
+    );
+    try std.testing.expect(validatePullPatch(overlong_patch) != null);
+}
+
+test "readMacExcludes refuses symlinked .git/info/exclude and ignores repo core.excludesFile (fx/70)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const tmp_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const secret = try std.Io.Dir.path.join(arena, &.{ tmp_root, "secret.txt" });
+    try io_mod.writeFileAtomic(arena, secret, "SECRET-DO-NOT-DISCLOSE\n");
+
+    const env_map = try safe_git.environment(arena);
+    var init_env = env_map;
+    try init_env.put("GIT_AUTHOR_NAME", "Example");
+    try init_env.put("GIT_AUTHOR_EMAIL", "example@fx.invalid");
+    try init_env.put("GIT_COMMITTER_NAME", "Example");
+    try init_env.put("GIT_COMMITTER_EMAIL", "example@fx.invalid");
+
+    const process_group = @import("../shared/process_group.zig");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "init", "-q" }, .environ_map = &init_env });
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, "a.txt" }), "ok\n");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "add", "a.txt" }, .environ_map = &init_env });
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init" }, .environ_map = &init_env });
+
+    // Replace .git/info/exclude with a symlink to secret.txt and point repo core.excludesFile at secret.txt.
+    const info_exc = try std.Io.Dir.path.join(arena, &.{ repo, ".git", "info", "exclude" });
+    // Default info/exclude may or may not exist in a fresh repo; delete before creating symlink.
+    std.Io.Dir.deleteFileAbsolute(zio, info_exc) catch {};
+    var info_dir = try std.Io.Dir.openDirAbsolute(zio, try std.Io.Dir.path.join(arena, &.{ repo, ".git", "info" }), .{});
+    defer info_dir.close(zio);
+    try info_dir.symLink(zio, secret, "exclude", .{ .is_directory = false });
+
+    const cfg_path = try std.Io.Dir.path.join(arena, &.{ repo, ".git", "config" });
+    var cfg_file = try std.Io.Dir.openFileAbsolute(zio, cfg_path, .{});
+    const orig_cfg = try io_mod.readFileToEnd(arena, &cfg_file, 64 * 1024);
+    cfg_file.close(zio);
+    try io_mod.writeFileAtomic(arena, cfg_path, try arena.print("{s}\n[core]\n\texcludesFile = {s}\n", .{ orig_cfg, secret }));
+
+    const wt_res = try inspectWorktree(arena, repo, &.{});
+    try std.testing.expect(wt_res == .ok);
+    const excludes = try readMacExcludes(arena, wt_res.ok, tmp_root);
+    try std.testing.expect(std.mem.find(u8, excludes, "SECRET-DO-NOT-DISCLOSE") == null);
 }
