@@ -1250,11 +1250,12 @@ fn expectStopEndsStalledReattach(stall: Stall) !void {
     const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
 
     var job: RunJob = .{ .ctx = &ctx, .sinks = sinks, .limits = test_limits, .grace_ms = grace_ms };
-    const thread = try std.Thread.spawn(.{}, RunJob.go, .{&job});
+    // The run is a task this helper owns and awaits (R3.9).
+    var running = try testing.io.concurrent(RunJob.go, .{&job});
     const in_time = job.endsWithin(grace_ms);
-    // Closing the server drops the held reply, so a run that missed the grace still ends and joins.
+    // Closing the server drops the held reply, so a run that missed the grace still ends.
     server.close();
-    thread.join();
+    running.await(testing.io);
 
     try testing.expectEqual(true, in_time);
     try testing.expectEqualDeep(@as(?Outcome, .{ .stopped = false }), job.outcome);
