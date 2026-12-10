@@ -9722,7 +9722,7 @@ pub const BeforeSummary = struct {
 /// far fx's token estimate ran from the provider's count.
 pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
-    size.fixed_tokens = agent.request_fixed_tokens;
+    size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
         if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
@@ -11512,14 +11512,14 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
                 }) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
-                } else null;
+                } else null);
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;

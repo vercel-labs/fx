@@ -1509,10 +1509,12 @@ test "a live resize past the render cell cap keeps a layout the frame grids can 
     try std.testing.expect(@as(usize, shell.layout.cols) * shell.layout.rows <= contracts.max_render_cells);
 }
 
-// FXC-3568: 4 x 65,535 is 262,140 cells, inside the cap, but the frame's row
-// loops count in a `u16` up to one past the last row
-// (`frame_surface.FrameSurface.initFromShadow`, `while (row <= surface.rows) : (row += 1)`),
-// so a frame at 65,535 rows would panic with an integer overflow.
+// FXC-3568: 4 x 65,535 is 262,140 cells, inside the cap, but a frame at 65,535
+// rows panics with an integer overflow. After a live resize in the main view,
+// the frame's row loop overflows (`frame_surface.FrameSurface.initFromShadow`,
+// `while (row <= surface.rows) : (row += 1)`); with Ctrl+O open, and at launch,
+// the frame's layout overflows first (`frame_layout.rectFromTopHeight`,
+// `top + height_rows - 1`).
 test "a live resize to 65,535 rows keeps a layout the frame's row loops can count past" {
     if (!supports_resize_signal) return error.SkipZigTest;
     const alloc = std.testing.allocator;

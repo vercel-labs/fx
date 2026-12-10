@@ -3844,6 +3844,10 @@ test "a refused probe option is reported instead of failing the request" {
 /// Starts the watch of one connected request as an Io task. Its owner sets
 /// `done` when the request ends and then awaits the task (R3.9), which reuses
 /// a worker of the process Io instead of starting a thread each request.
+/// The watch runs while its owner reads, so unlike the other turn tasks it
+/// cannot run inline in a single-threaded build, where `concurrent` fails at
+/// run time. No such build sends a request on a socket, and the refusal keeps
+/// that true at build time, as `std.Thread.spawn` did here before.
 fn spawn_gateway_cancel_watcher(
     done: *std.Io.Event,
     cancel_flag: *std.atomic.Value(bool),
@@ -3851,6 +3855,9 @@ fn spawn_gateway_cancel_watcher(
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
 ) !std.Io.Future(void) {
+    if (comptime builtin.single_threaded) {
+        @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
+    }
     if (builtin.is_test) {
         if (test_cancel_watcher_spawn_error) |err| return err;
     }

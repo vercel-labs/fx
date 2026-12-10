@@ -16616,6 +16616,38 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
+  test("a restarted answer's line on stderr has no blank line around it in --json, --quiet and --stream-events", async () => {
+    for (const mode of ["--json", "--quiet", "--stream-events"]) {
+      const root = createFixtureRoot(`restart-line${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      let requestIndex = 0;
+      // The first reply streams text, then ends with no finish, so fx sends the request again and
+      // restarts the answer.
+      const gateway = startGateway(() =>
+        requestIndex++ === 0
+          ? sse('data: {"type":"text-delta","id":"answer","delta":"visible partial text"}\n\n')
+          : fakeGatewayFinalText("A complete replacement response.")
+      );
+      try {
+        const result = await runFx(["ask", mode, "--auto", "--no-save", "Return the fixture response."], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        });
+
+        expect(result.code, mode).toBe(0);
+        expect(result.stderr, mode).toContain("↻ Restarted the answer\n");
+        // The answer is not on stderr here, so the line breaks that end open answer text show
+        // nothing on it.
+        expect(result.stderr, mode).not.toContain("\n\n↻ Restarted the answer");
+        expect(result.stderr, mode).not.toContain("↻ Restarted the answer\n\n");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
   test("missing provider finish recovers across framing and content variants", async () => {
     const cases = [
       {
