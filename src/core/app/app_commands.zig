@@ -1566,7 +1566,7 @@ pub fn Handlers(comptime App: type) type {
                 .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
                     app.model_choice_target = null;
                 },
-                .google_api_key => provider_picker_runtime.Runtime(App).abandon(app),
+                .google_api_key => return provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app),
                 .ctrl_p => {},
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);

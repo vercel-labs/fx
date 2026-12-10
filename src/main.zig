@@ -4709,6 +4709,12 @@ const App = struct {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
 
+    /// An agent switch closes the sign-in picker and the `/provider` key
+    /// field (`input_completion_runtime.closeAuthForScreenChange`).
+    pub fn closeAuthForScreenChange(self: *App) void {
+        input_completion_runtime.CompletionRuntime(App).closeAuthForScreenChange(self);
+    }
+
     /// The `$` skill list follows the draft that came into the composer.
     pub fn syncSkillListToDraft(self: *App) void {
         InputAppRuntime.syncSkillListToDraft(self);
@@ -16356,6 +16362,95 @@ test "a worker's Google API key prompt sets the draft aside, text and image, and
     }
 }
 
+test "a worker's Google API key prompt that runs out of memory as it opens closes its key field and gives the draft back, text and image" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    for ([_]bool{ false, true }) |with_image| {
+        var fail_after: usize = 0;
+        while (true) : (fail_after += 1) {
+            var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+            const alloc = once.allocator();
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.main_agent.pending_images.deinit(alloc);
+            defer app.clearPendingImages(&app.main_agent);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            const payer = try addTestChildAgent(&app, "payer-id");
+            payer.name = try alloc.dupe(u8, "payer");
+            const draft = if (with_image) "look [Image #1]" else "keep my draft";
+            try app.input_runtime.textReplacementState().replace(alloc, draft);
+            if (with_image) {
+                try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
+                try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
+            }
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+            once.fail_index = once.index + fail_after;
+            const opened = handlers.open_google_api_key_picker(handlers.ctx);
+            const induced = once.induced;
+            once.fail_index = std.math.maxInt(usize);
+
+            const images: usize = if (with_image) 1 else 0;
+            if (opened) |_| {
+                try std.testing.expect(app.auth.apiKeyEntryActive());
+                try std.testing.expect(app.input_runtime.picker.key_field_open);
+                try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings(draft, app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(!app.auth.apiKeyEntryActive());
+                try std.testing.expect(!app.input_runtime.picker.key_field_open);
+                try std.testing.expect(app.input_runtime.model_picker_draft == null);
+                try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(images, app.input_runtime.entities.image_tokens.items.len);
+                try std.testing.expectEqual(images, app.main_agent.pending_images.items.len);
+            }
+            if (!induced) break;
+        }
+    }
+}
+
+test "an edit that removes a worker's Google API key line while the key saves gives back a /provider or /login draft, and the save's end keeps it" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "/provider vercel", "/login vercel" }) |draft| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+        try handlers.open_google_api_key_picker(handlers.ctx);
+        try sendTerminalBytes(&app, "AIza");
+        // Enter leaves the field and hands the key to a save worker;
+        // `running` stands for that worker, as in the test above.
+        app.auth.cancelInlineApiKeyEntry(alloc);
+        app.auth.api_key_save.running = true;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+
+        // Ctrl+U removes the line while the key saves.
+        try sendTerminalBytes(&app, "\x15");
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+
+        app.auth.api_key_save.running = false;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "a worker's Google API key prompt closes /effort and /usage, which give back the draft they set aside" {
     const alloc = std.testing.allocator;
     const Menu = enum { effort, usage };
@@ -16710,9 +16805,9 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
     }
 }
 
-test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, and the list stays under it" {
+test "the sign-in picker over the agent list takes Enter, Esc, the arrows, and Shift+Enter, and the list stays under it" {
     const alloc = std.testing.allocator;
-    const Key = enum { enter, escape, down, super_r };
+    const Key = enum { enter, escape, down, super_r, shift_enter };
     for (std.enums.values(Key)) |key| {
         errdefer std.debug.print("key={t}\n", .{key});
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -16756,9 +16851,91 @@ test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, a
                 try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
                 try std.testing.expect(app.auth.pickerView().active);
             },
+            // A newline would break the list's search, as under help, so
+            // Shift+Enter does nothing and the picker stays.
+            .shift_enter => {
+                try sendTerminalBytes(&app, "\x1b[13;2u");
+                try std.testing.expect(app.auth.pickerView().active);
+                try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            },
         }
         try std.testing.expect(app.instances.agents_menu.open);
         try std.testing.expect(app.agent_on_screen == null);
+    }
+}
+
+test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the agent list reach the picker, not the prompt the list covers" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    const Key = enum { ctrl_j, ctrl_k, ctrl_l, paste };
+    for (std.enums.values(Prompt)) |prompt| {
+        for (std.enums.values(Key)) |key| {
+            errdefer std.debug.print("prompt={t} key={t}\n", .{ prompt, key });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer {
+                app.main_agent.approval_prompt.deinit(alloc);
+                app.main_agent.question_prompt.deinit(alloc);
+            }
+            app.rebindAfterInit(&app.main_agent);
+            const listed = try addTestChildAgent(&app, "listed-id");
+            listed.name = try alloc.dupe(u8, "listed");
+            switch (prompt) {
+                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .question => {
+                    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+                    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+                .approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
+            }
+            // The list covers the prompt, and the picker covers the list.
+            try app.openAgentsMenu();
+            app.auth.openPicker(alloc);
+
+            switch (key) {
+                .ctrl_j => {
+                    try sendTerminalBytes(&app, "\x0a");
+                    try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+                },
+                .ctrl_k => {
+                    try sendTerminalBytes(&app, "\x0a\x0b");
+                    try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().selectedIndex());
+                },
+                // The screen redraws, as under the picker alone.
+                .ctrl_l => {
+                    try sendTerminalBytes(&app, "\x0c");
+                    try std.testing.expect(app.shell.terminal_reset_pending);
+                },
+                // The picker's key field takes the paste whole, as on the
+                // picker alone.
+                .paste => {
+                    app.auth.openApiKeyPickerFromRoot(alloc);
+                    try std.testing.expectEqual(
+                        paste_framing.Owner.auth_picker,
+                        @import("core/app/input_paste_runtime.zig").PasteEditRuntime(App).pasteCaptureTarget(&app, &app.main_agent, App.input_limits.composer_bytes).owner,
+                    );
+                    try sendTerminalBytes(&app, "\x1b[200~vck_key\x1b[201~");
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    try std.testing.expectEqualStrings("vck_key", app.auth.api_key_input.items);
+                },
+            }
+            try std.testing.expect(app.auth.pickerView().active);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.instances.agents_menu.open);
+            try std.testing.expect(switch (prompt) {
+                .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                .question => app.main_agent.question_prompt.isActive(),
+                .approval => app.main_agent.approval_prompt.isActive(),
+            });
+        }
     }
 }
 
@@ -17395,6 +17572,97 @@ test "a wait card's Change model over the /login key entry drops its command lin
     // The pick gives back an empty composer, as Esc on the key field leaves it.
     try std.testing.expectEqualStrings("", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
+}
+
+const SwitchedAuthField = enum { vercel_key, google_key, google_worker_prompt, sign_in };
+
+/// Opens `field` on main, shows a subagent through `show`, as a wait card's
+/// "Open reviewer's screen" does, and types `/help` and Enter there. Nothing
+/// typed there may reach main's field: no key saves, the field is closed, and
+/// main gets back the draft it had, the key line gone as Esc leaves it.
+fn expectAgentSwitchClosesAuthField(field: SwitchedAuthField) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    // Frees a key a failed check left typed in the field.
+    defer app.auth.closePicker(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    // The passing path shows main itself with `try`, so this runs only after a
+    // check already failed the test, and its own error cannot change that.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const reviewer = try addTestChildAgent(&app, "reviewer-id");
+    reviewer.name = try alloc.dupe(u8, "reviewer");
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    switch (field) {
+        // `/provider vercel api-key` (or `google`) and Enter on `new` opened
+        // the masked field: its line is the composer's text, and the auth
+        // runtime owns the field's bytes.
+        .vercel_key, .google_key => {
+            const line = if (field == .vercel_key) "/provider vercel api-key " else "/provider google api-key ";
+            try app.input_runtime.textReplacementState().replace(alloc, line);
+            app.input_runtime.picker.key_field_open = true;
+            if (field == .vercel_key) app.auth.openApiKeyPickerInline(alloc) else app.auth.openGoogleApiKeyPickerInline(alloc);
+        },
+        // The hidden subagent's worker asked for a Gemini key; the prompt set
+        // main's draft aside.
+        .google_worker_prompt => {
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&reviewer.agent);
+            try handlers.open_google_api_key_picker(handlers.ctx);
+            try std.testing.expect(app.input_runtime.model_picker_draft != null);
+        },
+        // `/login` opened its sign-in, and a prompt waits for it.
+        .sign_in => {
+            app.auth.picker_active = true;
+            app.auth.picker_stage = .sign_in;
+            app.main_agent.submission.retry_after_auth = true;
+        },
+    }
+    try std.testing.expect(app.auth.pickerView().active);
+
+    try App.AgentsAppRuntime.show(&app, reviewer);
+
+    // Checked before Enter, so a key never saves even when a check fails.
+    try sendTerminalBytes(&app, "/help");
+    try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.auth.api_key_input.items.len);
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try sendTerminalBytes(&app, "\r");
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expect(!app.auth.apiKeySaveInFlight());
+    try sendTerminalBytes(&app, "\x1b[27u");
+
+    try App.AgentsAppRuntime.show(&app, null);
+    const main_draft = switch (field) {
+        .vercel_key, .google_key => "",
+        .google_worker_prompt, .sign_in => "keep my draft",
+    };
+    try std.testing.expectEqualStrings(main_draft, app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
+    try std.testing.expect(!app.main_agent.submission.retry_after_auth);
+}
+
+test "an agent switch closes main's /provider vercel key field, so the subagent's text and Enter save no key" {
+    try expectAgentSwitchClosesAuthField(.vercel_key);
+}
+
+test "an agent switch closes main's /provider google key field, so the subagent's text and Enter save no key" {
+    try expectAgentSwitchClosesAuthField(.google_key);
+}
+
+test "an agent switch closes a worker's Google API key prompt and gives main back the draft it set aside" {
+    try expectAgentSwitchClosesAuthField(.google_worker_prompt);
+}
+
+test "an agent switch closes main's /login sign-in, so the subagent's keys reach its own composer" {
+    try expectAgentSwitchClosesAuthField(.sign_in);
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {

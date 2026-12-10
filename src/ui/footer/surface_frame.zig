@@ -388,7 +388,8 @@ fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
     open.setPresent(.help, ctx.help_menu.active);
     open.setPresent(.sessions, ctx.session_menu.active);
-    open.setPresent(.fork, ctx.fork_menu.active());
+    open.setPresent(.fork_question, ctx.fork_menu.active() and ctx.fork_menu.question != null);
+    open.setPresent(.fork, ctx.fork_menu.active() and ctx.fork_menu.question == null);
     open.setPresent(.model, ctx.model_menu.active);
     open.setPresent(.effort, ctx.effort_menu.active);
     open.setPresent(.usage, ctx.usage_menu.active);
@@ -437,7 +438,8 @@ fn buildFooterSurfaceProjection(
     const show_mcp_menu = top_surface == .mcp;
     const show_help_menu = top_surface == .help;
     const show_session_menu = top_surface == .sessions;
-    const show_fork_menu = top_surface == .fork;
+    // The fork menu draws its question in place of its list.
+    const show_fork_menu = top_surface == .fork or top_surface == .fork_question;
     const show_agents_menu = top_surface == .agents;
     const show_models_menu = top_surface == .model;
     const show_effort_menu = top_surface == .effort;
@@ -2050,6 +2052,36 @@ test "surface footer exposes model picker while a response streams" {
     try std.testing.expect(visible.picker_rows > 0);
 }
 
+test "the footer draws /fork's question over the sign-in picker, and the picker over /fork's list" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const session_adapter = @import("../../core/session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var prompt = "first".*;
+    const points = [_]session_adapter.Session.ForkPoint{.{ .turn = 1, .prompt = &prompt }};
+    for ([_]?usize{ 1, null }) |question| {
+        errdefer std.debug.print("question={?d}\n", .{question});
+        var shell = surfaceTestShell(24, 80);
+        defer shell.deinit(alloc);
+        var ctx = surfaceTestContext(&input);
+        ctx.auth_picker = .{
+            .active = true,
+            .available_sources = auth_runtime.SourceSet.initOne(.fx_login),
+            .selected_choice = null,
+            .active_source = null,
+            .include_skip = false,
+        };
+        ctx.fork_menu = .{ .points = &points, .question = question };
+        var footer = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
+        defer footer.deinit(alloc);
+        try std.testing.expect(footer.show_picker);
+        try std.testing.expectEqual(if (question != null) PickerKind.fork else PickerKind.auth, footer.picker_kind);
+    }
+}
+
 test "the footer reads each surface of its menu block as composer_menu names it" {
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const session_adapter = @import("../../core/session/session_adapter.zig");
@@ -2075,6 +2107,7 @@ test "the footer reads each surface of its menu block as composer_menu names it"
             .mcp => ctx.mcp_host_menu.state.active = true,
             .help => ctx.help_menu.active = true,
             .sessions => ctx.session_menu.active = true,
+            .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
             .fork => ctx.fork_menu.points = &points,
             .model => ctx.model_menu.active = true,
             .effort => ctx.effort_menu.active = true,
