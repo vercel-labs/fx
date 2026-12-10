@@ -64,20 +64,21 @@
 //! whether an argument names something in std.testing, and the call's path.
 //!
 //! `fields` holds each @field call, in source order: the line of its first
-//! token, whether that token is in a top-level test (1 or 0), and each field name its second argument can give (`fieldNames`):
-//! a string with its escapes decoded, or a constant bound to one, as `eql`
-//! reads a value, either branch of an `if` or side of an `orelse` or a
-//! `catch`, and the two sides of `++` joined, each as HEX; none for any
-//! other argument. `switches` holds each switch, in source order: the line
-//! of its first token, whether that token is in a top-level test, and each
-//! name its operand can end in
+//! token, whether that token is in a top-level test (1 or 0), and each
+//! field name its second argument can give (`fieldNames`): a string with
+//! its escapes decoded, either branch of an `if` or side of an `orelse` or
+//! a `catch`, the parts of `++` joined, and a constant bound to any of
+//! these, each as HEX; none for any other argument. `switches` holds each
+//! switch, in source order: the line of its first token, whether that token
+//! is in a top-level test, and each name its operand can end in
 //! (`operandNames`): a field's name, such as `sink` in
 //! `app.session().sink`, or a plain name, through `try`, `comptime`, `.*`,
 //! `.?`, parentheses, either branch of an `if`, and either side of an
 //! `orelse` or a `catch`, each as HEX; none for any other operand, such as
 //! a call. A call or an operand that zig fmt splits over lines, or that
-//! holds a comment, is one. A chain of branches or `++` of any length is
-//! read whole; a `++` keeps at most `max_joined` joined names.
+//! holds a comment, is one. A chain of branches or `++` of any length, nested
+//! either way, is read whole; a `++` keeps at most `max_joined` distinct
+//! joined names.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -806,9 +807,17 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// The most joined names one `++` keeps: each side can give several names,
-/// so the joined names of nested `++` could grow without end.
+/// The most distinct joined names one `++` keeps: each part can give several
+/// names, so the joined names of a long `++` could grow without end.
 const max_joined = 256;
+
+/// The most constants `fieldNames` follows from one argument, so a constant
+/// bound to itself, or a long chain of them, ends the walk.
+const max_constant_follows = 64;
+
+/// The most `++` that `fieldNames` reads inside a part of another `++`, such
+/// as one in a branch of an `if` that is itself a part.
+const max_cat_depth = 64;
 
 /// `node` without its parentheses and a `comptime` before it.
 fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
@@ -819,10 +828,12 @@ fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
 
 /// Appends to `names` each field name `node` can give, as the file's
 /// comment says. A branch or a side is a node of its own in the tree, so
-/// the walk ends; `depth` counts only the `++` sides it reads.
+/// the walk ends; `depth` counts only the `++` it reads inside a part of
+/// another.
 fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
-    if (depth > 64) return;
+    if (depth > max_cat_depth) return;
     const tree = &source.tree;
+    var follows: usize = 0;
     var pending: std.ArrayList(Ast.Node.Index) = .empty;
     try pending.append(source.gpa, node);
     while (pending.pop()) |next| {
@@ -837,6 +848,13 @@ fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *st
                 if (branches.else_expr.unwrap()) |other| try pending.append(source.gpa, other);
                 try pending.append(source.gpa, branches.then_expr);
             },
+            .identifier => {
+                if (follows == max_constant_follows) continue;
+                const token = tree.nodeMainToken(inner);
+                const decl = source.lookup(try source.name(token), token) orelse continue;
+                follows += 1;
+                try pending.append(source.gpa, decl.value.unwrap() orelse continue);
+            },
             .array_cat => try joinedNames(source, inner, depth, names),
             else => switch (try source.resolve(inner, 0)) {
                 .str => |text| try names.append(source.gpa, text),
@@ -847,30 +865,34 @@ fn fieldNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *st
 }
 
 /// Appends to `names` each name the `++` chain `node` can give: every name
-/// of each part joined in order, at most `max_joined`. The chain is read in
-/// a loop, so its length has no limit.
+/// of each part joined in order, at most `max_joined` distinct ones. The
+/// chain is taken apart in a loop, nested either way, so its length and its
+/// nesting have no limit.
 fn joinedNames(source: *const Source, node: Ast.Node.Index, depth: u8, names: *std.ArrayList([]const u8)) Allocator.Error!void {
     const tree = &source.tree;
-    // `a ++ b ++ c` is `(a ++ b) ++ c`: its parts, last first.
+    // Its parts in order: `(a ++ b) ++ (c ++ d)` is a, b, c, d.
     var parts: std.ArrayList(Ast.Node.Index) = .empty;
-    var at = node;
-    while (tree.nodeTag(at) == .array_cat) {
-        const left, const right = tree.nodeData(at).node_and_node;
-        try parts.append(source.gpa, right);
-        at = withoutComptime(tree, left);
+    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    try pending.append(source.gpa, node);
+    while (pending.pop()) |next| {
+        const inner = withoutComptime(tree, next);
+        if (tree.nodeTag(inner) == .array_cat) {
+            const left, const right = tree.nodeData(inner).node_and_node;
+            try pending.appendSlice(source.gpa, &.{ right, left });
+        } else try parts.append(source.gpa, inner);
     }
-    try parts.append(source.gpa, at);
     var joined: std.ArrayList([]const u8) = .empty;
     try joined.append(source.gpa, "");
-    var index = parts.items.len;
-    while (index > 0) {
-        index -= 1;
+    for (parts.items) |part| {
         var values: std.ArrayList([]const u8) = .empty;
-        try fieldNames(source, parts.items[index], depth + 1, &values);
+        try fieldNames(source, part, depth + 1, &values);
         var longer: std.ArrayList([]const u8) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (joined.items) |first| for (values.items) |last| {
             if (longer.items.len == max_joined) break;
-            try longer.append(source.gpa, try std.mem.concat(source.gpa, u8, &.{ first, last }));
+            const name = try std.mem.concat(source.gpa, u8, &.{ first, last });
+            if ((try seen.getOrPut(source.gpa, name)).found_existing) continue;
+            try longer.append(source.gpa, name);
         };
         joined = longer;
         if (joined.items.len == 0) return;

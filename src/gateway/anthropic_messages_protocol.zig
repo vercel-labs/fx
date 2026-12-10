@@ -77,8 +77,10 @@ pub const Error = error{
     ReadFailed,
 };
 
-/// This API requires an output limit, so a request without one gets this.
-const default_max_tokens = 4096;
+/// This API requires an output limit, so a request without one gets this:
+/// accepted by every thinking-capable Anthropic model while leaving room for
+/// always-on thinking.
+const default_max_tokens: u32 = 16_384;
 const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
 const max_history_arguments_bytes = 1024 * 1024;
@@ -1417,7 +1419,7 @@ test "anthropic messages builds the exact body for a full conversation" {
     const root = parsed.value.object;
     try expect_keys(root, &.{ "model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice" });
     try std.testing.expectEqualStrings("claude-local", root.get("model").?.string);
-    try std.testing.expectEqual(@as(i64, 4096), root.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 16_384), root.get("max_tokens").?.integer);
     try std.testing.expect(root.get("stream").?.bool);
     try std.testing.expectEqualStrings("first\n\nsecond", root.get("system").?.string);
 
@@ -1496,7 +1498,7 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const body = try build_request(alloc, request, .{});
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
     , body);
     request.messages = &.{ .{ .role = .assistant, .content = "first" }, .{ .role = .user, .content = "then" } };
     try std.testing.expectError(error.InvalidProviderPrompt, build_request(alloc, request, .{}));
@@ -1509,8 +1511,27 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const measured = try build_request(alloc, request, .{});
     defer alloc.free(measured);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[]}
     , measured);
+}
+
+test "anthropic messages defaults max_tokens to 16384 when unset and keeps explicit limits" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    const defaulted = try build_request(alloc, request, .{});
+    defer alloc.free(defaulted);
+    var parsed_default = try std.json.parseFromSlice(std.json.Value, alloc, defaulted, .{});
+    defer parsed_default.deinit();
+    try std.testing.expectEqual(@as(i64, 16_384), parsed_default.value.object.get("max_tokens").?.integer);
+
+    for ([_]u32{ 4096, 64_000 }) |limit| {
+        request.max_output_tokens = limit;
+        const explicit = try build_request(alloc, request, .{});
+        defer alloc.free(explicit);
+        var parsed_explicit = try std.json.parseFromSlice(std.json.Value, alloc, explicit, .{});
+        defer parsed_explicit.deinit();
+        try std.testing.expectEqual(@as(i64, limit), parsed_explicit.value.object.get("max_tokens").?.integer);
+    }
 }
 
 test "anthropic messages writes the settings' fields last and a level's fields win" {
