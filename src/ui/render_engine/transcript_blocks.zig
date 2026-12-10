@@ -2855,8 +2855,11 @@ fn appendNoticeRow(
         // and opens another link first, turns no underline on for it.
         try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], on_row != null);
         try out.appendSlice(alloc, styles.reset_style);
+    } else if (start == end) {
+        // A blank row after the label resets in the block above, so only
+        // one with no text block resets here.
+        try out.appendSlice(alloc, styles.reset_style);
     }
-    if (start == end) try out.appendSlice(alloc, styles.reset_style);
     link_rows.updateLink(logical[start..end], active_hyperlink);
     link_rows.updateLink(logical[start..end], &on_row);
     if (on_row != null) {
@@ -6655,6 +6658,8 @@ test "tool status preview puts its marker after the last word before a long word
 // From #5352's gate: a row ended before the escapes right before a line
 // break, so that a link opening there opened on the next row (FXC-3686), but
 // no row wrote the styles among them, and the text after the break lost them.
+// From #5352's deep review: in the TUI's styles, whose reset is not empty, a
+// blank row after the label wrote its reset twice.
 test "a notice keeps a style that opens right before a line break for the text after it" {
     const alloc = std.testing.allocator;
     const Case = struct { body: []const u8, after: []const u8, bold: bool, underline: bool };
@@ -6664,10 +6669,16 @@ test "a notice keeps a style that opens right before a line break for the text a
         .{ .body = link_rows.test_link_a ++ "abc\n\x1b[1m\ndef" ++ link_rows.link_close, .after = "def", .bold = true, .underline = true },
         .{ .body = "f\x1b[4m\x1b]8;;\x07\n\n\u{4e2d}wordy", .after = "\u{4e2d}wordy", .bold = false, .underline = true },
     };
-    for (cases) |case| for ([_]u16{ 4, 8, 12, 40 }) |cols| {
-        errdefer std.debug.print("body {f} at {d} columns\n", .{ std.zig.fmtString(case.body), cols });
-        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = case.body }, .{}, cols);
+    for (cases) |case| for ([_]u16{ 4, 8, 12, 40 }) |cols| for (notice_link_test_styles) |styles| {
+        errdefer std.debug.print("body {f} at {d} columns, reset {f}\n", .{ std.zig.fmtString(case.body), cols, std.zig.fmtString(styles.reset_style) });
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .warning, .body = case.body }, styles, cols);
         defer alloc.free(rendered);
+        if (styles.reset_style.len > 0) {
+            const doubled = try std.mem.concat(alloc, u8, &.{ styles.reset_style, styles.reset_style });
+            defer alloc.free(doubled);
+            var rows = std.mem.splitScalar(u8, rendered, '\n');
+            while (rows.next()) |row| try std.testing.expect(!std.mem.endsWith(u8, row, doubled));
+        }
         const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
         defer alloc.free(fed);
         var grid = try vt_emulator.Grid.init(alloc, cols, 12);
