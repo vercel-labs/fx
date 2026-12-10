@@ -13,7 +13,6 @@ const api = @import("api.zig");
 const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const sync = @import("sync.zig");
 const transport = @import("transport.zig");
 const credentials = @import("credentials.zig");
 const test_server = @import("test_server.zig");
