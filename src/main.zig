@@ -673,10 +673,13 @@ const App = struct {
         self.shell.writeProgramResume(&self.metrics, report);
     }
 
-    /// A quit the user chose: the next resume has no monitors to restart.
-    pub fn clearMonitorRecord(self: *Self) void {
+    /// Flushes pending monitor record changes while the session still holds its
+    /// writer lock, keeping the record and logs when monitors were active.
+    pub fn flushMonitorRecordForSession(self: *Self, agent: *const agents.Agent, session_id: []const u8) void {
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled) MonitorAppRuntime.clearRecord(self);
+            if (self.monitor_enabled and agent == &self.main_agent) {
+                MonitorAppRuntime.flushForClose(self, session_id);
+            }
         }
     }
 

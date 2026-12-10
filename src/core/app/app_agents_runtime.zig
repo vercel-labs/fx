@@ -4392,11 +4392,6 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
-            // A close the user chose leaves no monitors to restart, as a quit
-            // does; after it no session is left to name the record by. It
-            // clears the record only once the close can no longer fail and
-            // leave this instance open with its monitors running.
-            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
             first.worker.requestShutdown();
             dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
