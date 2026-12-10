@@ -75,10 +75,11 @@ pub const ProgressFacts = struct {
 /// A bug a test plants in `screenFollowsProgress`.
 pub const TestPlantFollows = enum {
     none,
-    /// With an append, one proven row is enough.
-    run_one_only,
     /// Without an append, a run one row short of the planned rows is enough.
     planned_short_one,
+    /// A recovery that scrolls from its progress plans one row more than
+    /// the flow has after it (`TranscriptRuntime`'s recovering plan).
+    scroll_past_flow,
 };
 
 pub var test_plant_follows: if (builtin.is_test) TestPlantFollows else void = if (builtin.is_test) .none else {};
@@ -97,7 +98,7 @@ pub fn screenFollowsProgress(facts: ProgressFacts) bool {
     const plant = if (builtin.is_test) test_plant_follows else TestPlantFollows.none;
     const needed: u32 = if (!facts.append_writes_unproven_rows)
         if (plant == .planned_short_one) facts.planned_rows -| 1 else facts.planned_rows
-    else if (plant == .run_one_only or (facts.unwritten_under_run and facts.proven_run > 0))
+    else if (facts.unwritten_under_run and facts.proven_run > 0)
         facts.proven_run
     else
         @min(facts.planned_rows, facts.area_rows);
@@ -166,8 +167,25 @@ pub fn expectedGrid(alloc: Allocator, cols: u16, expected: Expected) !vt.Grid {
     // The append turns autowrap on before its document, so a line longer
     // than the width wraps here as it did on the terminal.
     grid.autowrap = true;
+    // A string control, marks or a link past the engine's limits are left
+    // out, as the terminal and fx's own transcript grids leave them out, so
+    // a row that holds one is compared, not refused.
+    grid.over_limit = .drop;
     try grid.feed(expected.wire);
     return grid;
+}
+
+test "the expected grid leaves out marks past the engine's limit, as the terminal does" {
+    const alloc = std.testing.allocator;
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(alloc);
+    try wire.append(alloc, 'a');
+    for (0..40) |_| try wire.appendSlice(alloc, "\u{0301}");
+    try wire.append(alloc, 'b');
+    var grid = try expectedGrid(alloc, 10, .{ .wire = wire.items, .rows = 1 });
+    defer grid.deinit();
+    try std.testing.expectEqual(@as(u21, 'a'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, 'b'), grid.cellAt(1, 2).?.codepoint);
 }
 
 const no_stale_row = std.math.maxInt(u16);

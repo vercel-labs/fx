@@ -15427,14 +15427,12 @@ test "the resumed fill's busy-frame law catches frames that change the screen bu
     try std.testing.expect(busy > 0);
 }
 
-test "the rewrite sweep catches a recovery that trusts one proven row over another view" {
-    // The rule that a run fill the area, or that the rows under it be
-    // unwritten, guards against a loop: one row that equals the progress's
-    // row over another view's rows makes every frame defer again, and the
-    // live rows never land. The planted bug trusts one proven row.
-    screen_proof.test_plant_follows = .run_one_only;
+test "a recovery that would scroll more rows than the flow has after its progress fails the frame" {
+    // The planted bug plans one row more than the flow has after the
+    // progress, which would push a row of no flow row into scrollback.
+    screen_proof.test_plant_follows = .scroll_past_flow;
     defer screen_proof.test_plant_follows = .none;
-    try std.testing.expectError(error.TestLiveRowsNeverWritten, sweepRewriteShrink(.{ .raw_rows = 3 }));
+    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0));
 }
 
 test "the resumed fill's laws catch a screen proof that trusts every row" {
@@ -15634,4 +15632,160 @@ test "an answered question from a saved result shows its control bytes as text, 
             try std.testing.expect(std.mem.count(u8, painted, shown) >= 2);
         }
     }
+}
+
+/// A run of frames on a terminal that can be busy: while `busy` is set, the
+/// terminal takes at most that many bytes per write, owed bytes first.
+const BusyTerminalRun = struct {
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *InputRuntime,
+    approval: *approval_prompt.ApprovalPrompt,
+    tty: transcript_io.TestTty,
+    busy: ?usize = null,
+    next_row: usize = 0,
+
+    fn frame(self: *BusyTerminalRun) !void {
+        if (self.busy) |budget| {
+            self.tty.budget = budget;
+            self.h.shell.test_tty = &self.tty;
+            try self.h.shell.drainOwedBytes(&self.h.metrics);
+            self.tty.budget = budget;
+        } else self.h.shell.test_tty = null;
+        try fillFrame(self.h, self.screen, self.input, self.approval);
+    }
+
+    /// Lands "row N", followed by `letters` letters when it is not 0.
+    fn row(self: *BusyTerminalRun, letters: usize) !void {
+        var buf: [160]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("row {d}", .{self.next_row});
+        self.next_row += 1;
+        if (letters > 0) {
+            try w.writeByte(' ');
+            for (0..letters) |i| try w.writeByte(@as(u8, 'a') + @as(u8, @intCast(i % 26)));
+        }
+        try w.writeByte('\n');
+        _ = try self.h.shell.appendRawTranscriptEntryClassified(self.h.alloc, w.buffered(), .unknown_raw);
+    }
+
+    /// Lands rows with these letter counts, then a frame the terminal takes
+    /// `accept` bytes of; with `block_cleanup` it takes none of the cleanup.
+    fn cutFrame(self: *BusyTerminalRun, rows: []const usize, accept: usize, block_cleanup: bool) !void {
+        for (rows) |letters| try self.row(letters);
+        var cut = PartialFrameSink{ .file = self.h.file, .accept = accept, .shell = &self.h.shell, .block_cleanup = block_cleanup };
+        self.h.shell.test_frame_sink = cut.sink();
+        defer self.h.shell.test_frame_sink = null;
+        try self.frame();
+    }
+
+    fn growFooter(self: *BusyTerminalRun, bytes: usize) !void {
+        for (0..bytes) |_| try self.input.insertionState().insertByte(self.h.alloc, 'k');
+        try self.frame();
+    }
+
+    fn clearFooter(self: *BusyTerminalRun) !void {
+        self.input.inputResetState().clearCurrent(self.h.alloc);
+        try self.frame();
+    }
+};
+
+const FooterReplayCheck = enum { receipt, scrollback };
+
+/// Cuts frames until rows are owed behind the view, then makes the footer
+/// taller twice on a terminal that takes 7 bytes per write, so the second
+/// footer change replays the owed rows with the row it displaces and the
+/// terminal takes 7 bytes of it. With `.receipt` it checks what the
+/// recovery owes; with `.scrollback` it lands live rows on an idle
+/// terminal and checks that every row of the store is in scrollback or on
+/// screen once, in order.
+fn expectFooterReplayBehindViewKeepsRows(check: FooterReplayCheck) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    var run = BusyTerminalRun{ .h = &h, .screen = &screen, .input = &input, .approval = &approval, .tty = .{ .file = h.file, .budget = 0 } };
+    defer h.shell.test_tty = null;
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+    for ([_]usize{ 0, 55, 0, 0, 102, 0 }, 0..) |letters, i| {
+        try run.row(letters);
+        if (i % 2 == 1) try run.frame();
+    }
+    for (0..3) |_| try run.frame();
+
+    try run.cutFrame(&.{0}, 90, false);
+    try run.clearFooter();
+    try run.cutFrame(&.{109}, 600, true);
+    try run.cutFrame(&.{ 32, 0 }, 0, false);
+    try run.cutFrame(&.{34}, 896, false);
+    try run.row(0);
+    try run.row(0);
+    try run.frame();
+    try run.row(31);
+    try run.frame();
+    try run.cutFrame(&.{92}, 629, true);
+    run.busy = 7;
+    try run.cutFrame(&.{ 0, 0 }, 469, true);
+    try run.clearFooter();
+    try run.cutFrame(&.{ 106, 73, 78 }, 247, false);
+    try run.growFooter(40);
+    const anchor = switch (h.shell.transcript_commit_state) {
+        .stable => |value| value,
+        else => return error.TestExpectedStableAnchor,
+    };
+    try std.testing.expect(anchor.history_catchup_pending);
+    try std.testing.expect(anchor.history_visual_offset < anchor.visual_offset);
+    const owed_behind_view = anchor.visual_offset - anchor.history_visual_offset;
+    try run.growFooter(40);
+
+    switch (check) {
+        .receipt => {
+            const receipt = switch (h.shell.transcript_commit_state) {
+                .recovering => |value| value,
+                else => return error.TestExpectedRecoveryReceipt,
+            };
+            errdefer std.debug.print("receipt: accepted {d} history {d} remaining rows {d} progress rows {d} catchup {} behind {} tracks {}\n", .{ receipt.accepted_visual_offset, receipt.accepted_history_visual_offset, receipt.remaining_semantic_rows, receipt.remaining_semantic_progress_rows, receipt.history_catchup_pending, receipt.history_behind_live_view, receipt.tracks_semantic_progress });
+            // The terminal took 7 bytes of the replay, so no owed row is
+            // written: the recovery still owes them behind the view, and
+            // none of them counts as a row the view moved past on screen.
+            try std.testing.expectEqual(anchor.history_visual_offset, receipt.accepted_history_visual_offset);
+            try std.testing.expectEqual(anchor.visual_offset, receipt.accepted_visual_offset);
+            try std.testing.expect(receipt.remaining_semantic_rows > owed_behind_view);
+            try std.testing.expectEqual(@as(u32, 0), receipt.remaining_semantic_progress_rows);
+            try std.testing.expect(receipt.history_behind_live_view);
+            try std.testing.expect(!receipt.tracks_semantic_progress);
+        },
+        .scrollback => {
+            run.busy = null;
+            try run.clearFooter();
+            try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+            try run.frame();
+            for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |live| {
+                _ = try h.shell.appendRawTranscriptEntryClassified(alloc, live, .unknown_raw);
+                try run.frame();
+            }
+            var frames: usize = 0;
+            while (!try fillWritten(&h) or h.shell.hasOwedBytes()) : (frames += 1) {
+                if (frames >= 60) return error.TestOwedRowsNeverWritten;
+                try h.shell.drainOwedBytes(&h.metrics);
+                try run.frame();
+            }
+            try capturePhysicalFrameInto(&h, &screen);
+            try expectFillScrollbackIsStore(&h, &screen, &.{});
+        },
+    }
+}
+
+test "a taller footer that replays rows owed behind the view, cut on a busy terminal, keeps them owed behind the view" {
+    try expectFooterReplayBehindViewKeepsRows(.receipt);
+}
+
+test "a taller footer that replays rows owed behind the view, cut on a busy terminal, then live rows, keeps every row once" {
+    try expectFooterReplayBehindViewKeepsRows(.scrollback);
 }

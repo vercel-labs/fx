@@ -1042,6 +1042,10 @@ pub const TranscriptScrollFacts = struct {
     /// existing catch-up machinery settles the debt; footer displacement
     /// (visual ahead of history with nothing to settle) stays unflagged.
     finality_hold: bool,
+    /// A recovery planned a scroll from its progress of more rows than the
+    /// flow has after it. Only test builds plan one, to fail the frame;
+    /// other builds keep those rows owed instead.
+    scroll_past_flow: bool = false,
 };
 
 pub const RetainedTranscriptBody = render_engine.frame_retention.RetainedTranscriptBody;
@@ -11153,15 +11157,45 @@ pub const TranscriptRuntime = struct {
                     .unwritten_under_run = proven_run > 0 and self.shadowRowsBlank(committed_area.top +| proven_run, committed_area.bottom),
                 });
                 const plant_busy_flip = @import("builtin").is_test and self.test_plant_busy_flip;
+                // A scroll from the progress pushes the rows on screen there,
+                // which are the flow's rows after the progress at most, so it
+                // can push no more rows than the flow has after it
+                // (`tests/tla/screen_proof/ScreenProof.tla` FrameOps). A
+                // receipt that counts more would push rows of no flow row
+                // into scrollback. Test builds plan the scroll and fail the
+                // frame; other builds keep the rows owed behind the view, as
+                // for a screen off the progress.
+                const scrolls_from_progress = screen_follows_progress and
+                    !plant_busy_flip and
+                    recovery_progress_compatible and
+                    recovery_tracks_semantic_progress and
+                    !receipt.history_behind_live_view and
+                    !projection_exceeds_area;
+                const flow_rows_after_progress = target_total_visual_rows -| receipt.accepted_visual_offset;
+                const plant_scroll_past_flow = @import("builtin").is_test and
+                    screen_proof.test_plant_follows == .scroll_past_flow and
+                    scrolls_from_progress;
+                const scrolled_progress_rows = if (plant_scroll_past_flow)
+                    flow_rows_after_progress + 1
+                else
+                    planned_semantic_progress_rows;
+                const scroll_past_flow = scrolls_from_progress and
+                    scrolled_progress_rows > flow_rows_after_progress;
+                const hold_past_flow = scroll_past_flow and !@import("builtin").is_test;
+                if (hold_past_flow) debug_trace.logf(
+                    "scroll",
+                    "transcript_recovery_debt_held semantic_rows={d} progress_rows={d} flow_rows_after_progress={d} reason=scroll_past_flow",
+                    .{ planned_semantic_rows, scrolled_progress_rows, flow_rows_after_progress },
+                );
                 const screen_off_progress = !plant_busy_flip and
-                    !screen_follows_progress and
+                    (!screen_follows_progress or hold_past_flow) and
                     recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     !receipt.history_behind_live_view;
                 const recovery_projection_deferred = plant_busy_flip or
                     (projection_exceeds_area and !screen_off_progress);
-                const semantic_rows: u32 = if (screen_off_progress) 0 else planned_semantic_rows;
-                const semantic_progress_rows: u32 = if (screen_off_progress) 0 else planned_semantic_progress_rows;
+                const semantic_rows: u32 = if (screen_off_progress) 0 else @max(planned_semantic_rows, scrolled_progress_rows);
+                const semantic_progress_rows: u32 = if (screen_off_progress) 0 else scrolled_progress_rows;
                 if (screen_off_progress) debug_trace.logf(
                     "scroll",
                     "transcript_recovery_debt_deferred semantic_rows={d} reason=screen_off_progress",
@@ -11230,6 +11264,7 @@ pub const TranscriptRuntime = struct {
                         self.resize_history_row_delta == null,
                     .finality_hold = false,
                     .publication_hold = .none,
+                    .scroll_past_flow = scroll_past_flow and !hold_past_flow,
                 };
             },
             .invalid => {
@@ -11381,11 +11416,22 @@ pub const TranscriptRuntime = struct {
             anchor.history_catchup_pending and
             !geometry_rebase and
             resize_reflow_rows == 0;
+        // A footer change while rows are owed behind the view replays the
+        // owed rows with the rows it displaces. The owed rows are on no
+        // screen either, so a frame the terminal took part of keeps them
+        // owed behind the view: no later scroll can write them, and one
+        // that counted them would push screen rows into scrollback in their
+        // place.
+        const geometry_replay_behind_live_view = history_behind_viewport and
+            anchor.history_catchup_pending and
+            geometry_rebase and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
         // the flow (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
-        const semantic_progress_rows: u32 = if (replay_behind_live_view)
+        const semantic_progress_rows: u32 = if (writes_behind_live_view)
             0
         else if (source_compatible or geometry_rebase)
             semantic_rows
@@ -11464,12 +11510,13 @@ pub const TranscriptRuntime = struct {
             .recovery_progress_compatible = !recovery_rebase,
             // Only a frame whose view moves tracks view progress. Rows written
             // behind the live view move no view (`semantic_progress_rows` is
-            // 0), so a recovery from such a frame has no view to catch up:
+            // 0), also when a footer change replays them with the rows it
+            // displaces, so a recovery from such a frame has no view to catch up:
             // live rows that land meanwhile grow the debt, never a scroll
             // (`tests/tla/flow_ledger/FlowLedger.tla` Recover).
-            .recovery_tracks_semantic_progress = !replay_behind_live_view and (source_compatible or geometry_rebase),
+            .recovery_tracks_semantic_progress = !writes_behind_live_view and (source_compatible or geometry_rebase),
             .recovery_projection_deferred = false,
-            .history_behind_live_view = replay_behind_live_view and semantic_rows > 0,
+            .history_behind_live_view = writes_behind_live_view and semantic_rows > 0,
         };
     }
 
@@ -12335,7 +12382,15 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
-        const kept = anchor.flow_boundaries.earliest() orelse return null;
+        // Only the append's own states seed the paint, as before the proof
+        // kept one. The proof's state is at any visual row, also inside a
+        // wrapped line, and a paint resumed from there carries that row's
+        // style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
+        // "TTY tables on a four-column pane keep their styles and links out
+        // of the text after them").
+        var append_states = anchor.flow_boundaries;
+        append_states.proof = null;
+        const kept = append_states.earliest() orelse return null;
         if (kept.cols != self.layout.cols or kept.offset > anchor.flow.len or kept.offset > bytes.len) return null;
         if (!std.mem.eql(u8, bytes[0..kept.offset], anchor.flow[0..kept.offset])) return null;
         return kept;
@@ -13055,6 +13110,7 @@ pub const TranscriptRuntime = struct {
         if (scroll_plan.requested_inline_advance_rows != scroll_facts.planned_rows) {
             return error.InvalidFrameScrollPlan;
         }
+        if (@import("builtin").is_test and scroll_facts.scroll_past_flow) return error.FrameScrollPastFlow;
         const accepted = acceptedTranscriptRows(
             scroll_plan,
             scroll_plan.terminal_scroll_rows,
