@@ -16,6 +16,26 @@ pub fn routeKey(alloc: std.mem.Allocator, provider: ProviderId, model: []const u
     return std.mem.concat(alloc, u8, &.{ provider.label(), "\x00", model });
 }
 
+/// Whether `route` is the key `routeKey` makes for the provider labeled
+/// `provider_label` and `model`, as a saved model call names them.
+pub fn routeKeyMatches(route: []const u8, provider_label: []const u8, model: []const u8) bool {
+    return route.len == provider_label.len + 1 + model.len and
+        std.mem.startsWith(u8, route, provider_label) and
+        route[provider_label.len] == 0 and
+        std.mem.endsWith(u8, route, model);
+}
+
+test "a route key matches only its own provider and model" {
+    const alloc = std.testing.allocator;
+    const route = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(route);
+    try std.testing.expect(routeKeyMatches(route, "gateway", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "codex", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "gateway", "openai/gpt-5"));
+    try std.testing.expect(!routeKeyMatches(route, "gate", "way\x00openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches("", "", ""));
+}
+
 test "a route key tells providers that name the same model apart" {
     const alloc = std.testing.allocator;
     const gateway = try routeKey(alloc, .gateway, "openai/gpt-5.5");

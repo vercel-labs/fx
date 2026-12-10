@@ -15739,14 +15739,14 @@ test "a live session switch drops the finishes it holds, so a later report is no
     // Turn A's finish was committed and acknowledged at drain while its
     // presentation stayed in the pacer; turn B's finish is still queued.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     var taken = worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
     worker.acknowledgeFinishCommitted();
     try app.pacer.enqueue(app.alloc, "still showing");
     try std.testing.expect(app.pacer.deferFinish(@import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try std.testing.expectEqual(@as(u32, 1), worker.unacknowledged_finishes);
 
     // The switch cancels and clears the pacer's presentation without touching the
@@ -15761,7 +15761,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.worker_processing = true;
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try worker.postMail(alloc, .{
         .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),

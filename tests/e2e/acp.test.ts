@@ -1657,6 +1657,130 @@ describe("configured provider ACP --provider with no model flag", () => {
   }, 60000);
 });
 
+// A session's pair comes from its own sources: the flags, the environment,
+// its saved pair, and the settings of its workspace. A refusal names only
+// what failed, and a refused request changes nothing, least of all a
+// running prompt (R2.4, R3.8).
+describe("configured provider ACP session pairs from their own sources", () => {
+  const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
+    fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
+  const sessionIds = (fixture: ReturnType<typeof createConfiguredProviderFixture>) => {
+    try { return savedSessionIds(fixture.home); } catch { return []; }
+  };
+  const lastPrefs = (fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string) => {
+    const prefs = endedLogLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+  };
+  async function newSessionTurn(fixture: ReturnType<typeof createConfiguredProviderFixture>, client: AcpClient, cwd: string) {
+    const before = new Set(sessionIds(fixture));
+    const created = await client.request("session/new", { cwd, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+    const sent = fixture.requests.length;
+    const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+    if (prompted.error) throw new Error(JSON.stringify(prompted));
+    const fresh = sessionIds(fixture).find((id) => !before.has(id))!;
+    return { shown, requests: chats(fixture, sent), saved: lastPrefs(fixture, fresh) };
+  }
+  // A fixture whose reply to a last message of "hold this" streams one part
+  // and waits for `release` to finish.
+  function holdingFixture() {
+    let release = () => {};
+    const fixture = createConfiguredProviderFixture((body) => {
+      const lastUser = body.messages.filter((message: any) => message.role === "user").at(-1);
+      if (!JSON.stringify(lastUser?.content ?? "").includes("hold this")) return configuredCompletion(body.model);
+      return new Response(new ReadableStream({ start(controller) {
+        const send = (value: unknown) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
+        send({ id: "held", model: body.model, choices: [{ index: 0, delta: { content: "held part" }, finish_reason: null }] });
+        release = () => {
+          send({ id: "held", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          controller.close();
+        };
+      } }), { headers: { "content-type": "text/event-stream" } });
+    });
+    return { fixture, release: () => release() };
+  }
+
+  test("a valid --provider starts with a stale settings provider or an unknown FX_PROVIDER, also for a session in another workspace", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    // The default names a connection that is gone.
+    fixture.settings.provider = "gone";
+    fixture.save();
+    try {
+      for (const env of [fixture.env, { ...fixture.env, FX_PROVIDER: "missing" }]) {
+        const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env });
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          expect(initialized.error ?? null).toBeNull();
+          for (const cwd of [fixture.workspace, otherWorkspace]) {
+            const turn = await newSessionTurn(fixture, client, cwd);
+            expect(turn).toEqual({ shown: "remote-model", requests: ["remote-model Bearer own-provider-token"], saved: { provider: "remote", model: "remote-model" } });
+          }
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
+        } finally { await client.close(); }
+      }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  test("a new session with no --provider runs and saves its own workspace's model", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { local: "other-local-model" } } } });
+    fixture.save();
+    try {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        expect(await newSessionTurn(fixture, client, otherWorkspace)).toEqual({ shown: "other-local-model", requests: ["other-local-model null"], saved: { provider: "local", model: "other-local-model" } });
+        expect(await newSessionTurn(fixture, client, fixture.workspace)).toEqual({ shown: "local-model", requests: ["local-model null"], saved: { provider: "local", model: "local-model" } });
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  for (const method of ["session/new", "session/load"] as const) {
+    test(`a ${method} refused for a workspace with no model leaves the running prompt to finish`, async () => {
+      const { fixture, release } = holdingFixture();
+      const otherWorkspace = join(fixture.home, "other-workspace");
+      mkdirSync(otherWorkspace);
+      // Only the launch workspace names a model for remote.
+      delete (fixture.settings.models as Record<string, string>).remote;
+      Object.assign(fixture.settings, { workspaces: { [fixture.workspace]: { models: { remote: "remote-model" } } } });
+      fixture.save();
+      const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const active = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+        if (active.error) throw new Error(JSON.stringify(active));
+        const activeId = active.result.sessionId;
+        client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { sessionId: activeId, prompt: [{ type: "text", text: "hold this" }] } });
+        await waitForCondition("held stream", () => client.rawLines.some((line) => line.includes("held part")), 5000);
+        // A new session there, or the active one loaded there.
+        const params = method === "session/new" ? { cwd: otherWorkspace, mcpServers: [] } : { sessionId: activeId, cwd: otherWorkspace, mcpServers: [] };
+        const refused = await client.request(method, params, 901) as any;
+        expect(refused.error?.code).toBe(-32600);
+        expect(refused.error?.message).toContain("no model is selected for this connection");
+        expect(client.rawLines.some((line) => JSON.parse(line).id === 900)).toBe(false);
+        release();
+        await waitForCondition("held prompt result", () => client.rawLines.some((line) => JSON.parse(line).id === 900), 5000);
+        const result = client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 900);
+        expect(result.result?.stopReason).toBe("end_turn");
+        // The session is still the active one.
+        const after = await client.request("session/prompt", { sessionId: activeId, prompt: [{ type: "text", text: "after refusal" }] }) as any;
+        expect(after.error ?? null).toBeNull();
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); fixture.close(); }
+    }, 60000);
+  }
+});
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
