@@ -16194,6 +16194,95 @@ test "a worker's Google API key prompt sets the draft aside, text and image, and
     }
 }
 
+test "a worker's Google API key prompt that runs out of memory as it opens closes its key field and gives the draft back, text and image" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    for ([_]bool{ false, true }) |with_image| {
+        var fail_after: usize = 0;
+        while (true) : (fail_after += 1) {
+            var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+            const alloc = once.allocator();
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.main_agent.pending_images.deinit(alloc);
+            defer app.clearPendingImages(&app.main_agent);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            const payer = try addTestChildAgent(&app, "payer-id");
+            payer.name = try alloc.dupe(u8, "payer");
+            const draft = if (with_image) "look [Image #1]" else "keep my draft";
+            try app.input_runtime.textReplacementState().replace(alloc, draft);
+            if (with_image) {
+                try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
+                try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
+            }
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+            once.fail_index = once.index + fail_after;
+            const opened = handlers.open_google_api_key_picker(handlers.ctx);
+            const induced = once.induced;
+            once.fail_index = std.math.maxInt(usize);
+
+            const images: usize = if (with_image) 1 else 0;
+            if (opened) |_| {
+                try std.testing.expect(app.auth.apiKeyEntryActive());
+                try std.testing.expect(app.input_runtime.picker.key_field_open);
+                try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings(draft, app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(!app.auth.apiKeyEntryActive());
+                try std.testing.expect(!app.input_runtime.picker.key_field_open);
+                try std.testing.expect(app.input_runtime.model_picker_draft == null);
+                try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(images, app.input_runtime.entities.image_tokens.items.len);
+                try std.testing.expectEqual(images, app.main_agent.pending_images.items.len);
+            }
+            if (!induced) break;
+        }
+    }
+}
+
+test "an edit that removes a worker's Google API key line while the key saves gives back a /provider or /login draft, and the save's end keeps it" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "/provider vercel", "/login vercel" }) |draft| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+        try handlers.open_google_api_key_picker(handlers.ctx);
+        try sendTerminalBytes(&app, "AIza");
+        // Enter leaves the field and hands the key to a save worker;
+        // `running` stands for that worker, as in the test above.
+        app.auth.cancelInlineApiKeyEntry(alloc);
+        app.auth.api_key_save.running = true;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+
+        // Ctrl+U removes the line while the key saves.
+        try sendTerminalBytes(&app, "\x15");
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+
+        app.auth.api_key_save.running = false;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "a worker's Google API key prompt closes /effort and /usage, which give back the draft they set aside" {
     const alloc = std.testing.allocator;
     const Menu = enum { effort, usage };

@@ -1077,9 +1077,17 @@ tmuxTest(
   60_000,
 );
 
-for (const close of ["Esc", "a saved key"] as const) {
+// The last case's draft reads as a `/provider` line itself, so no image
+// goes before it. Enter and Ctrl+U reach fx in one write, so the edit lands
+// before the tick that sees the save end: a Gemini key save only writes the
+// profile, and nothing else holds it.
+for (const { close, draft, image: withImage } of [
+  { close: "Esc", draft: "KEY_PROMPT_DRAFT keep me", image: true },
+  { close: "a saved key", draft: "KEY_PROMPT_DRAFT keep me", image: true },
+  { close: "an edit that removes the line while the key saves", draft: "/provider vercel", image: false },
+] as const) {
   tmuxTest(
-    `TUI: a subagent's Gemini API key prompt sets main's draft aside, text and image, and ${close} gives it back`,
+    `TUI: a subagent's Gemini API key prompt sets main's draft aside, ${withImage ? "text and image" : "a /provider line"}, and ${close} gives it back`,
     async () => {
       const home = createIsolatedTestHome("fx-google-tui-subagent-key-");
       cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -1151,12 +1159,14 @@ for (const close of ["Esc", "a saved key"] as const) {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("KEY_PROMPT_TASK start payer");
       await session.waitForText("KEY_PROMPT_MAIN_DONE", TIMEOUT);
-      const image = join(home, "key-draft.png");
-      cpSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
-      await session.sendText(`/image ${image}`);
-      await session.waitForText("attached image: key-draft.png", TIMEOUT);
-      await session.sendLiteralText("KEY_PROMPT_DRAFT keep me");
-      await session.waitForPane((value) => composerRow(value).includes("KEY_PROMPT_DRAFT keep me") && value.includes("[Image 1]"), TIMEOUT);
+      if (withImage) {
+        const image = join(home, "key-draft.png");
+        cpSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+        await session.sendText(`/image ${image}`);
+        await session.waitForText("attached image: key-draft.png", TIMEOUT);
+      }
+      await session.sendLiteralText(draft);
+      await session.waitForPane((value) => composerRow(value).includes(draft) && (!withImage || value.includes("[Image 1]")), TIMEOUT);
       releaseChild();
 
       const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
@@ -1168,24 +1178,28 @@ for (const close of ["Esc", "a saved key"] as const) {
         (value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"),
         TIMEOUT,
       );
-      expect(keyPane).not.toContain("KEY_PROMPT_DRAFT");
+      expect(keyPane).not.toContain(draft);
       expect(keyPane).not.toContain("[Image 1]");
 
       if (close === "Esc") {
         await session.sendKeys("Escape");
       } else {
         await session.sendLiteralText("AIza-e2e-subagent-key-0001");
-        await session.sendKeys("Enter");
+        if (close === "a saved key") await session.sendKeys("Enter");
+        else await session.sendHexBytes(["0d", "15"]);
         await session.waitForText("Gemini API key saved.", TIMEOUT);
         expect(readFileSync(join(home, ".fx", "gemini-api-key"), "utf8")).toBe("AIza-e2e-subagent-key-0001");
       }
       const after = await session.waitForPane(
-        (value) => !value.includes("enter save") && composerRow(value).includes("KEY_PROMPT_DRAFT keep me"),
+        (value) =>
+          !value.includes("enter save") && (withImage ? composerRow(value).includes(draft) : composerRow(value) === `┃ ${draft}`),
         TIMEOUT,
       );
-      expect(after).toContain("[Image 1]");
+      if (withImage) expect(after).toContain("[Image 1]");
       expect(after).not.toContain("/provider google api-key");
-      expect(after.match(/KEY_PROMPT_DRAFT/g) ?? []).toHaveLength(1);
+      // The wait above starts once the save's notice shows, and the save's
+      // end retires the key column in that tick, so the draft outlived it.
+      expect(after.split(draft)).toHaveLength(2);
       expect(childRequests).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },

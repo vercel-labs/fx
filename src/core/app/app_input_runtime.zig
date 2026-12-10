@@ -3148,13 +3148,18 @@ pub fn Runtime(comptime App: type) type {
         /// agent's model is settled with its target instead
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
         /// from submitting. A worker's Gemini API key prompt holds it while
-        /// its line does, and its close gives it back
-        /// (`provider_picker_runtime.closeKeyColumn`).
+        /// its line does; an edit that removes the line closes the prompt
+        /// (`provider_picker_runtime.closeGoogleApiKeyPrompt`).
         pub fn settleModelPickerDraft(app: *App) void {
             settleQueryMenuDraft(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
             switch (picker) {
-                .google_api_key => if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return,
+                .google_api_key => {
+                    if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return;
+                    traceBorrowedComposerDrop(app, picker);
+                    _ = provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app);
+                    return;
+                },
                 .agent_choice, .ctrl_p => {
                     if (comptime @hasField(App, "model_choice_target")) {
                         if (picker == .agent_choice and app.model_choice_target != null) return;
@@ -3162,15 +3167,18 @@ pub fn Runtime(comptime App: type) type {
                     if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
                 },
             }
-            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
-            if (leftover_bytes > 0) {
-                debug_trace.logf(
-                    "input",
-                    "model picker flow ended; discarding borrowed composer bytes={d} picker={t} to restore the draft",
-                    .{ leftover_bytes, picker },
-                );
-            }
+            traceBorrowedComposerDrop(app, picker);
             restoreModelPickerDraft(app);
+        }
+
+        fn traceBorrowedComposerDrop(app: *App, picker: core_input_runtime.ModelPicker) void {
+            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
+            if (leftover_bytes == 0) return;
+            debug_trace.logf(
+                "input",
+                "model picker flow ended; discarding borrowed composer bytes={d} picker={t} to restore the draft",
+                .{ leftover_bytes, picker },
+            );
         }
 
         /// Gives back the draft a menu that searches with the composer set
