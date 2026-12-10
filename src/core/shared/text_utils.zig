@@ -1748,16 +1748,18 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
     const tail = line[window_start..];
     var spans: SecretSpans = .{ .text = tail };
     var last_end: ?usize = null;
-    // A password or cookie value ends with its line, unless its quote is
-    // still open there and does not close within max_field_line_bytes after
-    // the break: a closed one ends before its closing quote, `maskSecrets`
-    // reads one that closes later to that quote, and an unquoted one, as
-    // YAML's `password: x`, is a field of its own.
+    // A password or cookie value ends with its line, unless a quote is still
+    // open there: its own quote that does not close within
+    // max_field_line_bytes after the break (`maskSecrets` reads one that
+    // closes later to that quote), or the quote of a string around an
+    // unquoted value. A closed one ends before its closing quote, and an
+    // unquoted one outside any string, as YAML's `password: x`, is a field
+    // of its own.
     while (spans.next()) |span| {
         const open_at_end = if (!span.structured) true else if (span.quote) |quote|
             after.len > max_field_line_bytes and std.mem.findScalar(u8, after[0..max_field_line_bytes], quote) == null
         else
-            false;
+            span.in_string;
         last_end = if (open_at_end) span.prefix_end + span.value_len else null;
     }
     if (last_end == tail.len) return true;
@@ -2813,6 +2815,10 @@ const SecretSpan = struct {
     /// line's end it is not the start of a secret that a line break splits
     /// (`secretEndsLine`).
     structured: bool = false,
+    /// Whether an unquoted password or cookie value sits inside a string
+    /// that is still open where the value ends, as `abc` in
+    /// `sh -c "mysql -pabc`, whose string can go on on the next line.
+    in_string: bool = false,
 };
 
 const TerminalSafeToken = struct {
@@ -3524,7 +3530,7 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
         i += unit.len;
         if (!isLineSpace(unit.byte)) value_end = i;
     }
-    return .{ .prefix_end = at, .value_len = value_end - at, .kind = "cookie", .quote = quote, .structured = true };
+    return .{ .prefix_end = at, .value_len = value_end - at, .kind = "cookie", .quote = quote, .structured = true, .in_string = quote == null and open != null };
 }
 
 /// The words a type annotation such as `password: str` names, which are not
@@ -3654,7 +3660,7 @@ fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, she
         i += unit.len;
     }
     if (i == start) return null;
-    return .{ .prefix_end = start, .value_len = i - start, .kind = kind, .structured = true };
+    return .{ .prefix_end = start, .value_len = i - start, .kind = kind, .structured = true, .in_string = open != null };
 }
 
 /// Whether `byte` is a shell operator, which ends an unquoted word, as the
@@ -4935,6 +4941,26 @@ test "a quoted password that spans lines is masked to its closing quote" {
     const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, open_json));
     try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
     try std.testing.expect(try std.json.validate(arena, tool_text));
+}
+
+test "a password value inside a string still open at its line's end masks the next line's run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "sh -c \"mysql -pabcS3cret\ndefS3cret db\"",
+        "bash -c 'psql --password abcS3cret\ndefS3cret -h db'",
+        "{\"command\":\"sh -c \\\"mysql -pabcS3cret\\ndefS3cret db\\\"\"}",
+    }) |input| {
+        const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
+        if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, tool_text));
+    }
+    // A field outside any string still ends with its line.
+    try std.testing.expectEqualStrings(
+        "mysql -p[redacted]\nnext line",
+        try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "mysql -pabcS3cret\nnext line")),
+    );
 }
 
 test "the password rules inside a password member read at most max_field_line_bytes of a line" {
