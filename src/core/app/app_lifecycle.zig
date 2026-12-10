@@ -875,44 +875,38 @@ pub fn suspendToJobControl(
     try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
 }
 
-/// What a raised SIGTSTP did to fx. A stop always ends in a SIGCONT, so a
-/// raise that returns with no SIGCONT seen never stopped fx.
-const StopOutcome = enum { stopped, ignored, process_group_orphaned };
+/// Why the kernel discards a SIGTSTP fx raises, so that Ctrl+Z stops
+/// nothing.
+const StopDiscard = enum { ignored, process_group_orphaned };
 
-var continues_seen = std.atomic.Value(u32).init(0);
-
-fn countContinue(_: std.posix.SIG) callconv(.c) void {
-    _ = continues_seen.fetchAdd(1, .monotonic);
+/// Whether the kernel will discard the stop fx raises, read before the raise
+/// from facts fx holds. The kernel discards a stop when SIGTSTP is ignored,
+/// and when fx's process group is orphaned. A group that leads its session
+/// is orphaned: a session leader's parent is always outside the session, as
+/// when fx leads a session of its own. An orphan this cannot see, such as a
+/// group whose parent shell exited, gets null, so its trace line is missing,
+/// never false.
+fn stopWillBeDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
+    if (stop_ignored) return .ignored;
+    if (group == session) return .process_group_orphaned;
+    return null;
 }
 
-/// Raises SIGTSTP and says whether it stopped fx. The kernel discards the
-/// stop when SIGTSTP is ignored, or when fx's process group is orphaned, as
-/// when fx leads a session of its own: no process in its session could
-/// continue it. Async-signal-safe, so a forked child can call it in tests.
-fn raiseStop() StopOutcome {
+extern "c" fn getpgrp() std.c.pid_t;
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
+/// Stops fx for Ctrl+Z. A stop the kernel would discard is not raised; the
+/// resume's redraw follows at once, so the person's key does nothing: trace
+/// why (R3.8).
+fn stopForJobControl() void {
     var stop_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TSTP, null, &stop_action);
-    const counting: std.posix.Sigaction = .{
-        .handler = .{ .handler = countContinue },
-        .mask = std.posix.sigemptyset(),
-        .flags = std.posix.SA.RESTART,
-    };
-    var continue_action: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.CONT, &counting, &continue_action);
-    defer std.posix.sigaction(std.posix.SIG.CONT, &continue_action, null);
-    const before = continues_seen.load(.monotonic);
+    const stop_ignored = stop_action.handler.handler == std.posix.SIG.IGN;
+    if (stopWillBeDiscarded(stop_ignored, getpgrp(), getsid(0))) |reason| {
+        debug_trace.logf("app", "event=suspend_not_stopped dropped=ctrl_z_stop reason={s}", .{@tagName(reason)});
+        return;
+    }
     _ = std.c.raise(std.posix.SIG.TSTP);
-    if (continues_seen.load(.monotonic) != before) return .stopped;
-    if (stop_action.handler.handler == std.posix.SIG.IGN) return .ignored;
-    return .process_group_orphaned;
-}
-
-/// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
-/// resume's redraw, so the person's key did nothing: trace why (R3.8).
-fn stopForJobControl() void {
-    const outcome = raiseStop();
-    if (outcome == .stopped) return;
-    debug_trace.logf("app", "event=suspend_not_stopped dropped=ctrl_z_stop reason={s}", .{@tagName(outcome)});
 }
 
 fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
@@ -2079,13 +2073,20 @@ test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced, never taken for 
     try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_not_stopped dropped=ctrl_z_stop reason=ignored") != null);
 }
 
-test "a stop raised in an orphaned process group is named as one, and the process goes on" {
+test "a stop is named discarded only when SIGTSTP is ignored or fx's group leads its session" {
+    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopWillBeDiscarded(true, 41, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopWillBeDiscarded(true, 7, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, .process_group_orphaned), stopWillBeDiscarded(false, 7, 7));
+    try std.testing.expectEqual(@as(?StopDiscard, null), stopWillBeDiscarded(false, 41, 7));
+}
+
+test "a process that leads its session is named orphaned, and the kernel does discard its stop" {
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
     const pid = std.c.fork();
     if (pid < 0) return error.Unexpected;
     if (pid == 0) {
         // A session of its own orphans the child's process group, as when
-        // fx leads its session; the kernel then discards a stop.
+        // fx leads its session.
         _ = std.c.setsid();
         const default_stop: std.posix.Sigaction = .{
             .handler = .{ .handler = std.posix.SIG.DFL },
@@ -2093,7 +2094,10 @@ test "a stop raised in an orphaned process group is named as one, and the proces
             .flags = 0,
         };
         std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
-        std.c._exit(@backingInt(raiseStop()));
+        const named = stopWillBeDiscarded(false, getpgrp(), getsid(0));
+        // Raised anyway: the kernel must discard it, or the parent sees a stop.
+        _ = std.c.raise(std.posix.SIG.TSTP);
+        std.c._exit(if (named == .process_group_orphaned) 0 else 1);
     }
     var status: c_int = undefined;
     while (true) {
@@ -2107,7 +2111,58 @@ test "a stop raised in an orphaned process group is named as one, and the proces
         return error.TestChildStopped;
     }
     try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
-    try std.testing.expectEqual(@as(u32, @backingInt(StopOutcome.process_group_orphaned)), std.c.W.EXITSTATUS(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
+}
+
+var spin_until_exit = std.atomic.Value(bool).init(true);
+
+fn spinUntilExit() void {
+    while (spin_until_exit.load(.monotonic)) std.atomic.spinLoopHint();
+}
+
+test "a process group under a parent in its session raises every stop, and each one stops it" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    const stops = 20;
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        // A process group of its own, under this test's process in the same
+        // session, is not orphaned, so each raise stops the child.
+        _ = std.c.setpgid(0, 0);
+        const default_stop: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
+        // A running thread, as fx has while it stops.
+        _ = std.Thread.spawn(.{}, spinUntilExit, .{}) catch std.c._exit(100);
+        var named_discarded: u8 = 0;
+        for (0..stops) |_| {
+            if (stopWillBeDiscarded(false, getpgrp(), getsid(0)) != null) named_discarded += 1;
+            _ = std.c.raise(std.posix.SIG.TSTP);
+        }
+        std.c._exit(named_discarded);
+    }
+    var continued: usize = 0;
+    while (true) {
+        var status: c_int = undefined;
+        const waited = std.c.waitpid(pid, &status, std.c.W.UNTRACED);
+        if (waited == -1) {
+            if (std.posix.errno(waited) == .INTR) continue;
+            return error.WaitFailed;
+        }
+        const raw: u32 = @bitCast(status);
+        if (std.c.W.IFSTOPPED(raw)) {
+            continued += 1;
+            _ = std.c.kill(pid, std.posix.SIG.CONT);
+            continue;
+        }
+        try std.testing.expect(std.c.W.IFEXITED(raw));
+        try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(raw));
+        try std.testing.expectEqual(@as(usize, stops), continued);
+        return;
+    }
 }
 
 test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
