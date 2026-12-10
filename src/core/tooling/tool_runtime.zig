@@ -39,6 +39,7 @@ const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
+const sandbox_mod = if (builtin.target.os.tag == .wasi) struct {} else @import("../sandbox/sandbox.zig");
 const pathing = @import("../workspace/pathing.zig");
 const execution_router = @import("../execution/router.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
@@ -322,6 +323,7 @@ pub const Context = struct {
         identity.parent_session_id = session_layout.outerChat(null);
         identity.executable = self_exe.programPath();
         identity.terminal_light = shared_theme.backgroundLight();
+        identity.sandbox_owner = if (comptime builtin.target.os.tag == .wasi) null else sandbox_mod.processOwnerId();
         return identity;
     }
 
@@ -2916,10 +2918,11 @@ fn toolRunCommand(
         std.meta.activeTag(request.environment) != .workspace_clean,
         null,
     )) orelse return error.CommandAdmissionChanged;
+    var remote_launch: ?execution_router.RunnerLaunch = null;
     if (comptime builtin.target.os.tag != .wasi) {
         if (command_ctx.placement == .remote) {
-            if (ctx.sandbox_policy) |sandbox| {
-                const consent = try sandbox.ensureCopyConsent(arena, ctx.workspace_root, ctx.copyConsentContext());
+            if (ctx.sandbox_policy) |policy_ptr| {
+                const consent = try policy_ptr.ensureCopyConsent(arena, ctx.workspace_root, ctx.copyConsentContext());
                 switch (consent) {
                     .refused => |texts| {
                         tool_admission.traceRefusal("tool_run_command_consent", texts.display orelse texts.model);
@@ -2931,8 +2934,26 @@ fn toolRunCommand(
                     },
                     .allowed => {},
                 }
+                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
+                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                    tool_admission.traceRefusal("tool_run_command_unlinked", msg);
+                    return .{
+                        .status = .failure,
+                        .model_output = msg,
+                    };
+                }
+                remote_launch = .{
+                    .run_command = try sandbox_mod.buildRemoteLaunch(arena, .{
+                        .workspace_root = ctx.workspace_root,
+                        .cwd = cwd,
+                        .command = command,
+                        .env_names = policy_ptr.envNames(),
+                    }),
+                    .termination_grace_ms = @intCast(policy_ptr.graceMs()),
+                };
+            } else {
+                return error.RemoteRunnerUnavailable;
             }
-            return error.RemoteRunnerUnavailable;
         }
     }
     const timeout = try effectiveCommandTimeout(
@@ -2966,7 +2987,7 @@ fn toolRunCommand(
     try execution_router.validateConfigContext(.{
         .max_command_output_bytes = ctx.max_command_output_bytes,
     }, command_ctx);
-    var route = try execution_router.prepareAuthorizedRoute(arena, command_ctx, authority);
+    var route = try execution_router.prepareAuthorizedRouteWithLaunch(arena, command_ctx, authority, remote_launch);
     defer route.deinit(arena);
 
     const compatibility_result = try tool_dispatch.dispatchRunCommandCompatibility(

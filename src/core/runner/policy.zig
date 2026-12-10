@@ -250,6 +250,31 @@ pub const Policy = struct {
             .missing, .valid => "",
         };
     }
+
+    pub fn fxHome(self: *const Policy) []const u8 {
+        return self.fx_home;
+    }
+
+    pub fn graceMs(self: *const Policy) u32 {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.grace_ms,
+            .missing, .invalid => (config.Config{}).grace_ms,
+        };
+    }
+
+    pub fn envNames(self: *const Policy) []const []const u8 {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.env,
+            .missing, .invalid => &.{},
+        };
+    }
+
+    pub fn vcpus(self: *const Policy) ?u8 {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.vcpus,
+            .missing, .invalid => null,
+        };
+    }
 };
 
 fn refusalNoChannel(arena: Allocator, display_root: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {

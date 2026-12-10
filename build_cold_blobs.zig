@@ -43,6 +43,9 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
         "src/core/auth/callback_logo_shapes.txt",
         "src/core/auth/callback_page_template.txt",
     });
+    emitPack(b, wf, w, "sandbox_helper", &.{
+        "src/core/sandbox/helper.sh",
+    });
 
     const root_file = wf.add("cold_blobs.zig", generated.written());
     return b.createModule(.{

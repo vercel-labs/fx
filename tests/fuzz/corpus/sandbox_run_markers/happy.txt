@@ -1,0 +1,4 @@
+$ setsid sh /tmp/fx-sandbox/helper-1.sh run abc /w cmd
+fxstart:abc:42:1.5:boot-1
+hello stderr
+fxexit:abc:0

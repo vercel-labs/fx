@@ -102,5 +102,6 @@
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
   { "file": "agent-profile-escalation.test.ts", "weight": 1 },
   { "file": "zig-build.test.ts", "weight": 1 },
-  { "file": "sandbox-copy-consent.test.ts", "weight": 15 }
+  { "file": "sandbox-copy-consent.test.ts", "weight": 15 },
+  { "file": "sandbox.test.ts", "weight": 10 }
 ]

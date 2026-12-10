@@ -121,6 +121,7 @@ VERIFICATION_E2E_TESTS = (
     "agent-profile-escalation.test.ts",
     "tui-slow-terminal.test.ts",
     "sandbox-copy-consent.test.ts",
+    "sandbox.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
