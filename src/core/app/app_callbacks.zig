@@ -1830,13 +1830,10 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker.
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // picker already picks main's model for main's own worker. A
+                // worker's key prompt gives way, as its close below gives back
+                // its draft.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
@@ -1863,19 +1860,28 @@ pub fn Bindings(comptime App: type) type {
                 provider_picker_runtime.supported(App))
             {
                 const reason = "worker_google_api_key_prompt";
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // A picker opened for an agent's model holds the composer,
-                    // and main's own Ctrl+P picker already serves main's worker.
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // A picker opened for an agent's model holds the composer,
+                // and main's own Ctrl+P picker already serves main's worker.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back as its menus close.
+                // flow or an earlier key prompt gives its draft back as its
+                // menus close, and the prompt sets that draft aside.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
+        }
+
+        /// Whether a picker that set the person's draft aside keeps the
+        /// composer from a picker or key prompt `agent`'s worker asks for.
+        fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            return switch (picker) {
+                .agent_choice => true,
+                .ctrl_p => agent.role != .subagent,
+                .google_api_key => false,
+            };
         }
 
         fn workerBridgeSemanticNotice(ctx: *anyopaque, notice: types.SemanticNotice) !void {

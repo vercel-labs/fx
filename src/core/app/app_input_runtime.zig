@@ -3147,14 +3147,21 @@ pub fn Runtime(comptime App: type) type {
         /// query), the set-aside draft comes back. A picker opened for an
         /// agent's model is settled with its target instead
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
-        /// from submitting.
+        /// from submitting. A worker's Gemini API key prompt holds it while
+        /// its line does, and its close gives it back
+        /// (`provider_picker_runtime.closeKeyColumn`).
         pub fn settleModelPickerDraft(app: *App) void {
             settleQueryMenuDraft(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (picker == .agent_choice and app.model_choice_target != null) return;
+            switch (picker) {
+                .google_api_key => if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return,
+                .agent_choice, .ctrl_p => {
+                    if (comptime @hasField(App, "model_choice_target")) {
+                        if (picker == .agent_choice and app.model_choice_target != null) return;
+                    }
+                    if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
+                },
             }
-            if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
             const leftover_bytes = app.input_runtime.edit_state.input.items.len;
             if (leftover_bytes > 0) {
                 debug_trace.logf(
