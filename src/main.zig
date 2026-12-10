@@ -6015,7 +6015,7 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     // Every close asks the MCP servers to end before it kills them.
-    closer.setSignalChildren(mcp_host.signalServersForExit);
+    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
     var close_signals = closer.installAll(hooks_host.exitBySignal);
     defer close_signals.restore();
     // Before the signals go back: a server that ends after fx took a close signal, even before the

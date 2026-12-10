@@ -202,7 +202,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             // ends by the signal, but saves nothing marked clean.
             const finish: closer.Finish = closeFinish;
             // Every close asks the MCP servers to end before it kills them.
-            closer.setSignalChildren(mcp_host.signalServersForExit);
+            closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
                 .mask = std.posix.sigemptyset(),

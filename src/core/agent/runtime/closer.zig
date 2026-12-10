@@ -81,14 +81,25 @@ pub const exit_steps_reserve_ms: i64 = 500;
 /// SIGTERM, before the stop kills what is left.
 const signalled_grace_ms: u32 = 100;
 
-/// Gives the children the host's exit just signalled, such as its MCP
-/// servers, `signalled_grace_ms` to end on their own, within the deadline,
-/// before its save and stop kills what is left (`stopEvery`,
+/// The least that wait takes, also when the deadline passed, as on a machine
+/// that gave the closer no CPU until after it: every stop gives what it
+/// stops a moment to end, and a server SIGTERM reaches gets the time to
+/// handle it before the kill (D13).
+const signalled_floor_ms: u32 = 50;
+
+/// Gives the children the host just signalled, such as its MCP servers, what
+/// is left of the deadline up to `signalled_grace_ms`, but never less than
+/// `signalled_floor_ms`, to end on their own, and ends the wait once `left`
+/// counts none, before the stop kills what is left (`stopEvery`,
 /// `tests/tla/mcp_host/HostLifecycle.tla` Quit, TermExit).
-pub fn letSignalledChildrenEnd() void {
-    const wait: u32 = @intCast(close_latch.waitWithin(signalled_grace_ms));
-    const left = process_group.waitForChildren(wait);
-    debug_trace.logf("app", "event=signalled_children_wait left={d} wait_ms={d}", .{ left, wait });
+fn letSignalledChildrenEnd(left: SignalledLeft) void {
+    const wait = signalledWaitMs();
+    const still = process_group.waitForSignalled(wait, left);
+    debug_trace.logf("app", "event=signalled_children_wait left={d} wait_ms={d}", .{ still, wait });
+}
+
+fn signalledWaitMs() u32 {
+    return @max(signalled_floor_ms, @as(u32, @intCast(close_latch.waitWithin(signalled_grace_ms))));
 }
 
 /// How long the save waits of a close signal that cuts the host's exit, such
@@ -363,10 +374,16 @@ fn stopEveryProcess() void {
 /// stop kills what is left: the MCP host's SIGTERM to its servers
 /// (`mcp_host.signalServersForExit`). Safe from any thread.
 pub const SignalChildren = *const fn () void;
+/// How many of the children `SignalChildren` signalled still run
+/// (`mcp_host.serversLeftForExit`). Safe from any thread.
+pub const SignalledLeft = *const fn () usize;
 var signal_children: std.atomic.Value(?SignalChildren) = .init(null);
+var signalled_left: std.atomic.Value(?SignalledLeft) = .init(null);
 
-/// Sets the host's `SignalChildren`, once, before a close can run.
-pub fn setSignalChildren(signal: SignalChildren) void {
+/// Sets the host's `SignalChildren` and its `SignalledLeft`, once, before a
+/// close can run.
+pub fn setSignalChildren(signal: SignalChildren, left: SignalledLeft) void {
+    signalled_left.store(left, .release);
     signal_children.store(signal, .release);
 }
 
@@ -378,7 +395,7 @@ pub fn setSignalChildren(signal: SignalChildren) void {
 pub fn stopEveryChild() void {
     if (signal_children.load(.acquire)) |signal| {
         signal();
-        letSignalledChildrenEnd();
+        letSignalledChildrenEnd(signalled_left.load(.acquire).?);
     }
     const left = process_group.stopEvery(stopWaitMs());
     // Each command's supervisor stops it once fx is gone.
@@ -564,6 +581,7 @@ pub fn resetForTest() void {
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
     signal_children.store(null, .seq_cst);
+    signalled_left.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
     held_claims_for_test.store(0, .seq_cst);
@@ -865,6 +883,33 @@ test "every wait of an exit ends by its handover, before the cut, within the bud
     try std.testing.expectEqual(stop_floor_ms, stopWaitMs());
 }
 
+test "past the deadline, the signalled children still get the floor, and the wait ends once none is left" {
+    resetAll();
+    defer resetAll();
+    _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() - 1);
+    try std.testing.expectEqual(signalled_floor_ms, signalledWaitMs());
+    const Left = struct {
+        var polls: std.atomic.Value(u32) = .init(0);
+        /// One child that ends at the third look.
+        fn left() usize {
+            return if (polls.fetchAdd(1, .seq_cst) < 2) 1 else 0;
+        }
+        fn never() usize {
+            return 1;
+        }
+    };
+    const began_ms = io_mod.awakeMilliTimestamp();
+    letSignalledChildrenEnd(Left.never);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - began_ms >= signalled_floor_ms);
+    Left.polls.store(0, .seq_cst);
+    letSignalledChildrenEnd(Left.left);
+    try std.testing.expectEqual(@as(u32, 4), Left.polls.load(.seq_cst));
+    // Before the deadline, the wait is the grace, as before.
+    close_latch.resetForTest();
+    _ = close_latch.setEndDeadline(io_mod.awakeMilliTimestamp() + 10_000);
+    try std.testing.expectEqual(signalled_grace_ms, signalledWaitMs());
+}
+
 test "a close's stop asks the host's children to end, once, before it kills what is left" {
     resetAll();
     defer resetAll();
@@ -873,9 +918,12 @@ test "a close's stop asks the host's children to end, once, before it kills what
         fn signal() void {
             _ = calls.fetchAdd(1, .seq_cst);
         }
+        fn left() usize {
+            return 0;
+        }
     };
     Signal.calls.store(0, .seq_cst);
-    setSignalChildren(Signal.signal);
+    setSignalChildren(Signal.signal, Signal.left);
     _ = saveAndStop();
     try std.testing.expectEqual(@as(u32, 1), Signal.calls.load(.seq_cst));
     // A host that set none stops its children by the kill alone.

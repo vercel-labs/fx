@@ -490,14 +490,14 @@ pub fn stopEvery(wait_ms: u32) usize {
     return left;
 }
 
-/// Waits until every listed child has ended, for at most `wait_ms`, and
-/// signals none: for children another owner just signalled, such as the MCP
-/// servers' SIGTERM at exit, before `stopEvery` kills what is left. Returns
-/// how many are still live.
-pub fn waitForChildren(wait_ms: u32) usize {
+/// Waits until `left` says none of the children another owner just
+/// signalled still runs, such as the MCP servers after their SIGTERM at exit,
+/// for at most `wait_ms`, and signals none, before `stopEvery` kills what is
+/// left. Returns how many `left` last counted.
+pub fn waitForSignalled(wait_ms: u32, left: *const fn () usize) usize {
     var waited_ms: u32 = 0;
-    while (liveCount() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
-    return liveCount();
+    while (left() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
+    return left();
 }
 
 /// The wait a close and an idle hang-up give `stopEvery`: a command's

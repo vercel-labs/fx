@@ -218,7 +218,7 @@ fn installAbnormalExitHandlersWithProgress(
     else
         abnormal_exit_restore;
     // Every close and cut asks the MCP servers to end before it kills them.
-    closer.setSignalChildren(mcp_host.signalServersForExit);
+    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = handler },
