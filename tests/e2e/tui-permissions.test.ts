@@ -32,7 +32,7 @@ import {
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stopBusyReader } from "./busy-terminal";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames } from "./render-lab/tape";
 import { onlySessionId, savedText } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -193,10 +193,10 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
   return rows;
 }
 
-function fullDisplayClearCount(tapePath: string): number {
+async function fullDisplayClearCount(tapePath: string): Promise<number> {
   const clear = Buffer.from("\x1b[2J");
   let count = 0;
-  for (const frame of stdoutFrames(tapePath)) {
+  for (const frame of await readWholeStdoutFrames(tapePath, TIMEOUT)) {
     let offset = 0;
     while (offset < frame.payload.length) {
       const next = frame.payload.indexOf(clear, offset);
@@ -208,8 +208,8 @@ function fullDisplayClearCount(tapePath: string): number {
   return count;
 }
 
-function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
-  const frames = stdoutFrames(tapePath).slice(frameStart);
+async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
+  const frames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart);
   const leaveFrames = frames.filter((frame) =>
     frame.payload.includes("\x1b[?1049l")
   );
@@ -572,13 +572,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         expect(readFileSync(target, "utf8")).toBe("original line\n");
         await session.resizeWindow(72, 18, 400);
         await waitForFileApproval(session);
-        const approvalExitFrameStart = stdoutFrames(tapePath).length;
+        const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
         await session.sendKeys(decision);
         await session.waitForPane((pane) => {
           const finished = readFileSync(tracePath, "utf8").match(/event=prompt_finish /g)?.length ?? 0;
           return finished === 2 && composerContains(pane, draft) && !pane.includes(APPLY_QUESTION);
         }, TIMEOUT);
-        expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+        await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
         await expectCompleteHistory();
         expect(readFileSync(target, "utf8")).toBe(
           decision === "1" ? "approved line\n" : "original line\n",
@@ -695,7 +695,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(normalizeVolatileStatusRows(await session.capturePaneGrid())).toEqual(initialReview);
 
       const stdoutBeforeDecision = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const approvalEnter = stdoutBeforeDecision.indexOf("\x1b[?1049h");
       expect(approvalEnter).toBeGreaterThanOrEqual(0);
@@ -709,13 +709,13 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
           .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")).not.toContain(marker);
       }
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await decide(session, 3);
       await session.waitForText("file approval pacer gate completed", 5_000);
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
 
       const stdoutAfterDecision = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const approvalExit = stdoutAfterDecision.indexOf("\x1b[?1049l", approvalEnter);
       expect(approvalExit).toBeGreaterThan(approvalEnter);
@@ -827,11 +827,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         ).join("\n") + "\n",
       );
       await waitForPaneGridChange(session, completeSgrApproval);
-      const approvalFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(tracePath, "utf8")).not.toContain("discard pending mouse report");
 
-      const clears_before_wheel = fullDisplayClearCount(tapePath);
+      const clears_before_wheel = await fullDisplayClearCount(tapePath);
       expect(clears_before_wheel).toBeGreaterThan(0);
       await sendHexUntilPane(
         session,
@@ -843,7 +843,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       approval = (await session.capturePaneGrid()).join("\n");
       expect(approval).not.toContain(APPLY_QUESTION);
       expect(findActiveFileApprovalBlock(approval.split("\n"))).toBeNull();
-      expect(fullDisplayClearCount(tapePath)).toBe(clears_before_wheel);
+      expect(await fullDisplayClearCount(tapePath)).toBe(clears_before_wheel);
 
       for (let index = 0; index < 4; index++) {
         await session.sendHexBytes([
@@ -1015,7 +1015,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(hintRow).toBe(choiceThreeRow + 3);
 
       const stdout = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       );
       expect(stdout.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
@@ -1029,10 +1029,10 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await decide(session, 1);
       await session.waitForText("short review complete", TIMEOUT);
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
       expectCleanStderr(stderrPath);
     },
     TIMEOUT,
@@ -1279,14 +1279,14 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
 
-      const approvalExitFrameStart = stdoutFrames(tapePath).length;
+      const approvalExitFrameStart = (await readWholeStdoutFrames(tapePath, TIMEOUT)).length;
       await launched.session.sendKeys("Escape");
       await launched.session.waitForPane(
         (pane) => !pane.includes(APPLY_QUESTION),
         TIMEOUT,
       );
       await new Promise((resolve) => setTimeout(resolve, 300));
-      expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
+      await expectAtomicApprovalExit(tapePath, approvalExitFrameStart);
 
       expect(existsSync(target)).toBe(false);
       expect(gateway.requests).toHaveLength(1);
