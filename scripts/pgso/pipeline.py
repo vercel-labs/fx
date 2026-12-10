@@ -16,6 +16,7 @@ from typing import Any
 
 from scripts.pgso.model import (
     ArtifactEvidence,
+    PgsoCancelledError,
     PgsoError,
     checked_is_dir,
     checked_is_file,
@@ -2182,6 +2183,7 @@ def _converge_cold_pre_minsize(
     paths: PipelinePaths,
     stage_dir: pathlib.Path,
     ctx: _ColdPreMinsizeContext,
+    attempts_counter: list[int],
 ) -> tuple[pathlib.Path, dict[str, Any], set[str], int]:
     """Iterate profile-use rounds until warnings clear and hot `-O2` sets stabilize."""
     candidate_bc = stage_dir / "candidate.bc"
@@ -2194,6 +2196,7 @@ def _converge_cold_pre_minsize(
 
     for attempt in range(1, COLD_PRE_MINSIZE_MAX_ROUNDS + 1):
         attempts_used = attempt
+        attempts_counter[0] = attempt
         stderr = _run_cold_pre_minsize_round(
             toolchain, paths, stage_dir, ctx, cold_mark, attempt, candidate_bc
         )
@@ -2390,14 +2393,19 @@ def _verify_and_finalize_cold_pre_minsize(
     return tuple(sorted(expected_hot))
 
 
-def _record_cold_pre_minsize_fallback(paths: PipelinePaths, reason: str) -> None:
+def _record_cold_pre_minsize_fallback(
+    paths: PipelinePaths,
+    reason: str,
+    *,
+    attempts: int = 0,
+) -> None:
     """Record a clean fallback to base profile-use bitcode and emit one warning line."""
     summary_record = {
         "applied": False,
         "fallback": True,
         "fallback_reason": reason,
         "selector": paths.selector,
-        "attempts": 0,
+        "attempts": attempts,
         "marked_cold": 0,
         "hot_functions": [],
         "optsize_functions": [],
@@ -2409,7 +2417,8 @@ def _record_cold_pre_minsize_fallback(paths: PipelinePaths, reason: str) -> None
         json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
         "cold pre-minsize summary",
     )
-    emit_progress(f"warning: cold pre-minsize fallback ({paths.selector}): {reason}")
+    one_line_reason = " ".join(reason.split())
+    emit_progress(f"warning: cold pre-minsize fallback ({paths.selector}): {one_line_reason}")
 
 
 def _refine_cold_pre_minsize(
@@ -2432,6 +2441,7 @@ def _refine_cold_pre_minsize(
     stage_dir = paths.candidate / f"{paths.binary_name}.cold-pre-minsize"
     shutil.rmtree(stage_dir, ignore_errors=True)
     make_folder(stage_dir, "cold pre-minsize staging folder")
+    attempts_counter = [0]
     try:
         ctx = _prepare_cold_pre_minsize_context(
             toolchain,
@@ -2462,13 +2472,15 @@ def _refine_cold_pre_minsize(
             )
             return tuple(sorted(ctx.base_hot))
         candidate_bc, cand_info, cold_mark, attempts_used = _converge_cold_pre_minsize(
-            toolchain, paths, stage_dir, ctx
+            toolchain, paths, stage_dir, ctx, attempts_counter
         )
         return _verify_and_finalize_cold_pre_minsize(
             toolchain, paths, stage_dir, ctx, candidate_bc, cand_info, cold_mark, attempts_used
         )
+    except PgsoCancelledError:
+        raise
     except PgsoError as error:
-        _record_cold_pre_minsize_fallback(paths, str(error))
+        _record_cold_pre_minsize_fallback(paths, str(error), attempts=attempts_counter[0])
         return ()
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)

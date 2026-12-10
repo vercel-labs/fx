@@ -52,8 +52,15 @@ if __package__ in (None, ""):
     if str(_REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, read_text, write_text
-from scripts.zig_imports import show_error
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    path_error,
+    read_text,
+    write_text,
+)
+from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
 ATTR_INDEX_FUNCTION = 0xFFFFFFFF
@@ -434,21 +441,38 @@ def apply_warning_round_update(
 
 
 def _compact_selector_summary(path: pathlib.Path) -> dict[str, Any] | None:
-    if not checked_is_file(path):
-        return None
-    raw = json.loads(read_text(path, "cold pre-minsize summary"))
+    try:
+        if not checked_is_file(path):
+            return None
+    except OSError as error:
+        raise PgsoError(
+            f"could not read cold pre-minsize summary: {path_error(path, error)}"
+        ) from error
+    try:
+        raw = json.loads(read_text(path, "cold pre-minsize summary"))
+    except ValueError as error:
+        raise PgsoError(
+            f"invalid cold pre-minsize summary: {display(str(path))}: {error}"
+        ) from error
     if not isinstance(raw, dict):
-        return None
+        raise PgsoError(
+            f"invalid cold pre-minsize summary: {display(str(path))}: expected JSON object"
+        )
     fallback = bool(raw.get("fallback", False))
-    entry: dict[str, Any] = {
-        "applied": bool(raw.get("applied", not fallback and "skipped" not in raw)),
-        "fallback": fallback,
-        "fallback_reason": raw.get("fallback_reason"),
-        "attempts": int(raw.get("attempts", 0)),
-        "marked_cold": int(raw.get("marked_cold", 0)),
-        "cold_only_survivors": int(raw.get("cold_only_survivors", 0)),
-        "hash_warnings": int(raw.get("hash_warnings", 0)),
-    }
+    try:
+        entry: dict[str, Any] = {
+            "applied": bool(raw.get("applied", not fallback and "skipped" not in raw)),
+            "fallback": fallback,
+            "fallback_reason": raw.get("fallback_reason"),
+            "attempts": int(raw.get("attempts", 0)),
+            "marked_cold": int(raw.get("marked_cold", 0)),
+            "cold_only_survivors": int(raw.get("cold_only_survivors", 0)),
+            "hash_warnings": int(raw.get("hash_warnings", 0)),
+        }
+    except (ValueError, TypeError) as error:
+        raise PgsoError(
+            f"invalid cold pre-minsize summary: {display(str(path))}: {error}"
+        ) from error
     if "skipped" in raw:
         entry["skipped"] = raw["skipped"]
     return entry
@@ -462,9 +486,22 @@ def summarize_cold_pre_minsize_evidence(
     """Collect compact `cold-pre-minsize.json` status for `fx` and heavy benchmarks."""
     fx_entry = _compact_selector_summary(logs_dir / "cold-pre-minsize.json")
     benchmarks: dict[str, dict[str, Any]] = {}
-    if heavy_root is not None and checked_is_dir(heavy_root):
-        for child in sorted(heavy_root.iterdir()):
-            if checked_is_dir(child):
+    if heavy_root is not None:
+        try:
+            has_heavy = checked_is_dir(heavy_root)
+            children = sorted(heavy_root.iterdir()) if has_heavy else []
+        except OSError as error:
+            raise PgsoError(
+                f"could not inspect cold pre-minsize benchmark logs: {path_error(heavy_root, error)}"
+            ) from error
+        for child in children:
+            try:
+                is_dir = checked_is_dir(child)
+            except OSError as error:
+                raise PgsoError(
+                    f"could not inspect cold pre-minsize benchmark logs: {path_error(child, error)}"
+                ) from error
+            if is_dir:
                 item = _compact_selector_summary(child / "logs" / "cold-pre-minsize.json")
                 if item is not None:
                     benchmarks[child.name] = item
@@ -480,6 +517,10 @@ def summarize_cold_pre_minsize_evidence(
         "any_fallback": bool(fallbacks),
         "fallbacks": fallbacks,
     }
+
+
+def _md_cell(value: object) -> str:
+    return " ".join(str(value).split()).replace("|", "\\|")
 
 
 def format_cold_pre_minsize_summary_markdown(evidence: Mapping[str, Any]) -> str:
@@ -505,15 +546,15 @@ def format_cold_pre_minsize_summary_markdown(evidence: Mapping[str, Any]) -> str
     for name, item in rows:
         if item.get("fallback"):
             status = "FALLBACK"
-            reason = str(item.get("fallback_reason") or "unknown")
+            reason = _md_cell(item.get("fallback_reason") or "unknown")
         elif item.get("skipped"):
             status = "skipped"
-            reason = str(item.get("skipped"))
+            reason = _md_cell(item.get("skipped"))
         else:
             status = "applied"
             reason = "-"
         lines.append(
-            f"| `{name}` | {status} | {item.get('attempts', 0)} | {item.get('marked_cold', 0)} | {reason} |"
+            f"| `{_md_cell(name)}` | {status} | {item.get('attempts', 0)} | {item.get('marked_cold', 0)} | {reason} |"
         )
     lines.append("")
     return "\n".join(lines)

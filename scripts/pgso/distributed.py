@@ -1415,11 +1415,18 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
                 + ", ".join(str(name) for name in fallbacks)
             )
         else:
-            fx_entry = cold_pre.get("fx") if isinstance(cold_pre.get("fx"), Mapping) else {}
-            emit_progress(
-                f"cold pre-minsize: applied (fx marked={fx_entry.get('marked_cold', 0)}, "
-                f"attempts={fx_entry.get('attempts', 0)}, fallbacks=0)"
-            )
+            fx_entry = cold_pre.get("fx") if isinstance(cold_pre.get("fx"), Mapping) else None
+            if fx_entry is None:
+                emit_progress("cold pre-minsize: not recorded (fallbacks=0)")
+            elif fx_entry.get("skipped"):
+                emit_progress(f"cold pre-minsize: skipped ({fx_entry['skipped']}, fallbacks=0)")
+            elif fx_entry.get("applied"):
+                emit_progress(
+                    f"cold pre-minsize: applied (fx marked={fx_entry.get('marked_cold', 0)}, "
+                    f"attempts={fx_entry.get('attempts', 0)}, fallbacks=0)"
+                )
+            else:
+                emit_progress("cold pre-minsize: inactive (fallbacks=0)")
         append_github_step_summary(format_cold_pre_minsize_summary_markdown(cold_pre))
     return manifest_path
 

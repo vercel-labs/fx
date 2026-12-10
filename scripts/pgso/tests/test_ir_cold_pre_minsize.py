@@ -2627,8 +2627,53 @@ elif cmd == "inspect":
         base_b, cand_b, summary, out = self._run_pair("nonconv", never_converges=True)
         self.assertEqual(base_b, cand_b)
         self.assertTrue(summary["fallback"])
+        self.assertEqual(pipeline.COLD_PRE_MINSIZE_MAX_ROUNDS, summary["attempts"])
         self.assertIn("hash mismatch", str(summary["fallback_reason"]))
         self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_cancellation_propagates_instead_of_falling_back(self) -> None:
+        from scripts.pgso.model import PgsoCancelledError
+
+        with mock.patch.object(
+            pipeline,
+            "_converge_cold_pre_minsize",
+            side_effect=PgsoCancelledError("pipeline cancelled by SIGTERM"),
+        ):
+            with self.assertRaisesRegex(PgsoCancelledError, "SIGTERM"):
+                self._run_pair("cancel")
+
+    def test_summary_helpers_escape_markdown_and_reject_malformed_or_unreadable(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+        from scripts.pgso.tests.test_unreadable_paths import denied
+
+        md = mod.format_cold_pre_minsize_summary_markdown(
+            {
+                "fx": {
+                    "fallback": True,
+                    "fallback_reason": "line1\nfoo | bar",
+                    "attempts": 3,
+                    "marked_cold": 0,
+                },
+                "benchmarks": {},
+            }
+        )
+        table_rows = [l for l in md.splitlines() if l.startswith("| `fx`")]
+        self.assertEqual(1, len(table_rows))
+        self.assertIn("line1 foo \\| bar", table_rows[0])
+
+        bad_logs = self.root / "bad-logs"
+        bad_logs.mkdir()
+        (bad_logs / "cold-pre-minsize.json").write_text("{not-json", encoding="utf-8")
+        with self.assertRaisesRegex(PgsoError, "invalid cold pre-minsize summary"):
+            mod.summarize_cold_pre_minsize_evidence(bad_logs)
+
+        good_logs = self.root / "good-logs"
+        good_logs.mkdir()
+        heavy = self.root / "unreadable-heavy"
+        heavy.mkdir()
+        with denied("stat", heavy):
+            with self.assertRaisesRegex(PgsoError, "could not inspect cold pre-minsize benchmark logs"):
+                mod.summarize_cold_pre_minsize_evidence(good_logs, heavy_root=heavy)
 
     def test_profile_summary_guard_falls_back_to_byte_identical_base_bitcode(self) -> None:
         base_b, cand_b, summary, out = self._run_pair("summary", summary_changes=True)

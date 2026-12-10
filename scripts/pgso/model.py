@@ -32,6 +32,12 @@ class PgsoError(RuntimeError):
     pass
 
 
+class PgsoCancelledError(PgsoError):
+    """Raised when SIGINT or SIGTERM cancels a running PGSO pipeline or command."""
+
+    pass
+
+
 def copy_notes(source: BaseException, target: BaseException) -> BaseException:
     """Adds each note on `source` (BaseException.add_note) to `target`, and
     returns `target`. An error made from `str(source)` keeps only its
