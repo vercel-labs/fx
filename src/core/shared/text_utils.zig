@@ -1705,7 +1705,7 @@ pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]con
         const line = if (joined) out.items[line_start..] else text[line_start..line_end];
         const chain_bytes = if (first_join) |start| out.items.len - start else 0;
         if (next < text.len and inSecretRun(text[next]) and chain_bytes <= max_cut_short_secret_len and
-            secretEndsLine(line) and !startsOwnSecret(text, next))
+            secretEndsLine(line, text[at + 1 ..]) and !startsOwnSecret(text, next))
         {
             if (!joined) {
                 try out.appendSlice(arena, text[0..line_end]);
@@ -1734,7 +1734,8 @@ const secret_line_end_window_bytes = 2 * max_cut_short_secret_len;
 const secret_prefix_room_bytes = 64;
 
 /// Whether the last secret that masking finds near the end of `line` ends at
-/// its end. It reads the last `secret_line_end_window_bytes` of the line. When
+/// its end, where `after` is the text after the line's break. It reads the
+/// last `secret_line_end_window_bytes` of the line. When
 /// none ends there and the run of secret bytes that ends the line starts
 /// before that window, as a long OIDC token after `Bearer ` or a long
 /// `?access_token=` value in a URL can, it also looks for the secret that
@@ -1742,12 +1743,23 @@ const secret_prefix_room_bytes = 64;
 /// `secret_prefix_room_bytes` before the run's start, and inside the run only
 /// where a key can start. So a long run costs one walk over it, not a search
 /// at each of its bytes.
-fn secretEndsLine(line: []const u8) bool {
+fn secretEndsLine(line: []const u8, after: []const u8) bool {
     const window_start = line.len -| secret_line_end_window_bytes;
     const tail = line[window_start..];
     var spans: SecretSpans = .{ .text = tail };
     var last_end: ?usize = null;
-    while (spans.next()) |span| last_end = if (span.structured) null else span.prefix_end + span.value_len;
+    // A password or cookie value ends with its line, unless its quote is
+    // still open there and does not close within max_field_line_bytes after
+    // the break: a closed one ends before its closing quote, `maskSecrets`
+    // reads one that closes later to that quote, and an unquoted one, as
+    // YAML's `password: x`, is a field of its own.
+    while (spans.next()) |span| {
+        const open_at_end = if (!span.structured) true else if (span.quote) |quote|
+            after.len > max_field_line_bytes and std.mem.findScalar(u8, after[0..max_field_line_bytes], quote) == null
+        else
+            false;
+        last_end = if (open_at_end) span.prefix_end + span.value_len else null;
+    }
     if (last_end == tail.len) return true;
     // A line no longer than the window was read whole.
     if (window_start == 0) return false;
@@ -1865,7 +1877,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
         // key starts later in its first run, after the `.` or `:` of a name,
         // can also be the tail of a secret that ends the line before; then
         // the tail is masked with that secret in it.
-        const ends_secret = value_end_break == i or secretEndsLine(text[line_start..i]);
+        const ends_secret = value_end_break == i or secretEndsLine(text[line_start..i], text[i + break_len ..]);
         if (try maskSecretsFrom(arena, &out, &copied, &line_ends, next)) {
             value_end_break = if (lineBreakLen(text, copied) > 0) copied else null;
             i = copied;
@@ -1873,7 +1885,11 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = next;
             continue;
         }
-        if (!ends_secret) {
+        // A line that starts a password or cookie field of its own is that
+        // field, as `joinLinesInsideSecrets` reads it, so its key is left for
+        // `maskSecrets` to find with its value.
+        const own_field = if (lineSecretSpan(text, next, lineEnd(text, next), max_cut_short_secret_len)) |own| own.structured else false;
+        if (!ends_secret or own_field) {
             i += break_len;
             line_start = i;
             continue;
@@ -2793,8 +2809,9 @@ const SecretSpan = struct {
     /// reads it, or null for an unquoted value and every other kind.
     quote: ?u8 = null,
     /// Whether a password or cookie rule found it. Such a value ends where
-    /// its line or string ends, so it is never the start of a secret that a
-    /// line break splits (`secretEndsLine`).
+    /// its line or string ends, so unless its quote is still open at the
+    /// line's end it is not the start of a secret that a line break splits
+    /// (`secretEndsLine`).
     structured: bool = false,
 };
 
@@ -2966,7 +2983,10 @@ fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
     var skip_to = at;
     while (at < covered.prefix_end + covered.value_len and at < seg.end) {
         if (at >= skip_to) {
-            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = line_start };
+            // As `SegmentReader.ruleAt` does, a line start more than
+            // max_field_line_bytes back is not known.
+            const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
+            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start };
             const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
             if (inner) |found| {
                 const inner_end = found.prefix_end + found.value_len;
@@ -3687,10 +3707,10 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
 /// (`endsString`), also on a later line, since a shell's quote can span
 /// lines, as in a password with a line break in it. A closing quote is looked
 /// for at most `max_field_line_bytes` past the first line break, so text full
-/// of unclosed quotes costs linear time. With none there, as when a cut ends
-/// the text inside the value, it ends at its first line break, or at the
-/// segment's end. A backslash run and the quote after it that does not close
-/// it are part of the value.
+/// of unclosed quotes costs linear time. With none there, it ends at its
+/// first line break, or at the segment's end when that comes within the
+/// bound, as when a cut ends the text inside the value. A backslash run and
+/// the quote after it that does not close it are part of the value.
 fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
     const string: OpenQuote = .{ .begin = quote.end, .char = quote.char, .escapes = quote.escapes };
     // Past the first line break, every read stops at `view.end`.
@@ -3712,7 +3732,10 @@ fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
         }
         i += unit.len;
     }
-    return first_break orelse seg.end;
+    // With no closing quote, the value runs to the segment's end when that
+    // comes within the bound, as in text that a cut ends inside the value.
+    const line_end = first_break orelse return seg.end;
+    return if (view.end == seg.end) seg.end else line_end;
 }
 
 /// In a JSON document, the value of an object member whose key names a
@@ -4897,8 +4920,49 @@ test "a quoted password that spans lines is masked to its closing quote" {
         "{\"command\":\"mysql -p\\\"abc\\ndefS3cret\\\" db\"}",
         "{\"command\":\"mysql -p\\\"[redacted]\\\" db\"}",
     );
-    // With no closing quote, as when a cut ends the value, it ends with its line.
-    try expectMaskedEverywhere(arena, "mysql -p\"abcS3cret\nnext line", "mysql -p\"[redacted]\nnext line");
+    // With no closing quote, as when a cut ends the value, it runs to the
+    // text's end when that comes within the bound.
+    const open = "mysql -p\"abcS3cret\nnextS3cret line";
+    try std.testing.expectEqualStrings("mysql -p\"[redacted]", try maskSecrets(arena, open));
+    try std.testing.expectEqualStrings("mysql -p\"[redacted]", try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, open)));
+    // Past the bound it ends with its line, and the trace's tool text masking
+    // also masks the run that starts the next line, which can be the rest of
+    // the value.
+    const far = "mysql -p\"abcS3cret\nnextS3cret line\n" ++ repeat("x", max_field_line_bytes + 8);
+    try std.testing.expect(std.mem.startsWith(u8, try maskSecrets(arena, far), "mysql -p\"[redacted]\nnextS3cret line\n"));
+    try std.testing.expect(std.mem.startsWith(u8, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, far)), "mysql -p\"[redacted]\n[redacted] line\n"));
+    const open_json = "{\"command\":\"mysql -p\\\"abcS3cret\\nnextS3cret line\"}";
+    const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, open_json));
+    try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
+    try std.testing.expect(try std.json.validate(arena, tool_text));
+}
+
+test "the password rules inside a password member read at most max_field_line_bytes of a line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const flags = try arena.alloc(u8, 256 * 1024);
+    const unit = "--password a ";
+    for (0..flags.len) |i| flags[i] = unit[i % unit.len];
+    const letters = try arena.alloc(u8, flags.len);
+    @memset(letters, 'a');
+    const with_flags = try std.mem.concat(arena, u8, &.{ "{\"password\":\"x\\n", flags, "\"}" });
+    const with_letters = try std.mem.concat(arena, u8, &.{ "{\"password\":\"x\\n", letters, "\"}" });
+
+    const t0 = std.Io.Clock.awake.now(io);
+    const letters_masked = try maskSecrets(arena, with_letters);
+    const t1 = std.Io.Clock.awake.now(io);
+    const flags_masked = try maskSecrets(arena, with_flags);
+    const t2 = std.Io.Clock.awake.now(io);
+    try std.testing.expect(std.mem.eql(u8, "{\"password\":\"[redacted]\"}", letters_masked));
+    try std.testing.expect(std.mem.eql(u8, "{\"password\":\"[redacted]\"}", flags_masked));
+    // Reading each flag's line from its start costs about the square of the
+    // line's length; reading at most max_field_line_bytes of it costs about
+    // the same as plain letters, give or take the work of each flag.
+    const letters_ms = t0.durationTo(t1).toMilliseconds();
+    const flags_ms = t1.durationTo(t2).toMilliseconds();
+    try std.testing.expect(flags_ms <= 20 * letters_ms + 500);
 }
 
 test "a quoted value that runs into the next line also masks the field that starts there" {
