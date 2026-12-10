@@ -6880,7 +6880,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
     // of the next work does, before the loop looks at turn 41's notice.
     try std.testing.expect(agent.worker.beginDirectProcessing(42));
-    agent.worker.noteDurableCancel();
+    _ = agent.worker.stopTurn(42, .kept_in_log);
     noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);

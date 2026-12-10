@@ -158,15 +158,15 @@ const Fixture = struct {
         defer prepared.deinit(alloc);
         self.history.commit(alloc, &prepared);
 
-        self.picker.effort_highlight = .auto;
-        self.picker.speed_highlight = "fast";
-        self.picker.slash_completion_index = 4;
-        self.picker.slash_completion_window_start = 2;
+        self.picker.draft.effort_highlight = .auto;
+        self.picker.draft.speed_highlight = "fast";
+        self.picker.draft.slash_completion_index = 4;
+        self.picker.draft.slash_completion_window_start = 2;
         self.picker.dismissInlinePicker(&self.edit, .file);
         try self.picker.highlightModel(alloc, "a/model");
-        self.picker.model_completion_window_start = 3;
-        self.picker.file_completion_index = 6;
-        self.picker.file_completion_window_start = 4;
+        self.picker.draft.model_completion_window_start = 3;
+        self.picker.draft.file_completion_index = 6;
+        self.picker.draft.file_completion_window_start = 4;
 
         {
             const pasted_backing = try alloc.dupe(u8, "pasted backing");
@@ -216,14 +216,14 @@ test "whole composer replacement owns semantic cleanup and cursor state" {
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expect(fixture.history.peekUndo() == null);
     try std.testing.expect(fixture.history.peekRedo() == null);
-    try std.testing.expect(fixture.picker.effort_highlight == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_window_start);
     try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.model_completion_window_start);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.model_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(usize, 0), fixture.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), fixture.entities.image_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 0), fixture.entities.skill_tokens.items.len);
@@ -256,14 +256,14 @@ test "whole composer replacement preserves all state when staging fails" {
         fixture.edit.selectionRange().?,
     );
     try std.testing.expect(fixture.history.peekUndo() != null);
-    try std.testing.expect(fixture.picker.effort_highlight != null);
-    try std.testing.expectEqual(@as(usize, 4), fixture.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 2), fixture.picker.slash_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 4), fixture.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), fixture.picker.draft.slash_completion_window_start);
     try std.testing.expect(fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.picker.modelHighlight() != null);
-    try std.testing.expectEqual(@as(usize, 3), fixture.picker.model_completion_window_start);
-    try std.testing.expectEqual(@as(usize, 6), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 4), fixture.picker.file_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 3), fixture.picker.draft.model_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 6), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 4), fixture.picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(usize, 1), fixture.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), fixture.entities.image_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 1), fixture.entities.skill_tokens.items.len);

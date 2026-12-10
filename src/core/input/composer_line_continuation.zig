@@ -115,11 +115,11 @@ test "line continuation records one edit and reconciles transient state" {
     try fixture.edit.setText(alloc, "x \\");
     _ = fixture.edit.beginSelection(0);
     _ = fixture.edit.extendSelection(fixture.edit.input.items.len);
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
-    fixture.picker.slash_completion_index = 3;
-    fixture.picker.file_completion_index = 4;
-    fixture.picker.file_completion_window_start = 2;
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
+    fixture.picker.draft.slash_completion_index = 3;
+    fixture.picker.draft.file_completion_index = 4;
+    fixture.picker.draft.file_completion_window_start = 2;
     fixture.picker.dismissInlinePicker(&fixture.edit, .file);
     fixture.entities.markFileCompletionSeparator(
         fixture.edit.input.items,
@@ -139,10 +139,10 @@ test "line continuation records one edit and reconciles transient state" {
         @as(?usize, null),
         fixture.vertical_navigation.preferredColumn(),
     );
-    try std.testing.expect(fixture.picker.effort_highlight == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_window_start);
     try std.testing.expect(!fixture.picker.isInlinePickerDismissed(&fixture.edit));
     try std.testing.expect(fixture.entities.pending_auto_separator == null);
 
@@ -162,9 +162,9 @@ test "line continuation no-op only resets vertical navigation" {
     try fixture.edit.setText(alloc, "draft ");
     _ = fixture.edit.beginSelection(0);
     _ = fixture.edit.extendSelection(fixture.edit.input.items.len);
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
-    fixture.picker.file_completion_index = 3;
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
+    fixture.picker.draft.file_completion_index = 3;
     fixture.entities.markFileCompletionSeparator(
         fixture.edit.input.items,
         fixture.edit.cursor,
@@ -185,8 +185,8 @@ test "line continuation no-op only resets vertical navigation" {
         fixture.edit.selectionRange().?,
     );
     try std.testing.expect(fixture.history.peekUndo() != null);
-    try std.testing.expect(fixture.picker.effort_highlight != null);
-    try std.testing.expectEqual(@as(usize, 3), fixture.picker.file_completion_index);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 3), fixture.picker.draft.file_completion_index);
     try std.testing.expect(fixture.entities.pending_auto_separator != null);
     try std.testing.expectEqual(
         @as(?usize, null),

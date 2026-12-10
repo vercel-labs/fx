@@ -1089,6 +1089,57 @@ test "FXC-3457: a model request through the host pulses first and never opens on
     }
 }
 
+/// A pulse whose host loop failed, such as a terminal that hung up.
+const FailingPulse = struct {
+    count: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingPulse = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        return error.TestPulseFailed;
+    }
+
+    fn callback(self: *FailingPulse) stream_provider.CooperativePulse {
+        return .{ .ctx = self, .run = run };
+    }
+};
+
+test "FXC-3608: a request through the host that is cancelled already, with no pulse, opens nothing and marks nothing sent" {
+    // The Node addon has no pulse: its cancel comes from another thread.
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+    defer fake.deinit();
+    fake.cancel_flag.store(true, .seq_cst);
+    var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+    request.cooperative_pulse = null;
+    try std.testing.expectError(error.Cancelled, openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(fake.delivery.load() != .possibly_sent);
+
+    var host: ScriptedGet = .{};
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, getBounded(std.testing.allocator, host.transport(), "https://usage.example.test/v1/report", &.{}, 64, &cancel_flag, null, null));
+    try std.testing.expectEqual(@as(usize, 0), host.opens);
+}
+
+test "FXC-3608: a pulse that fails before a request through the host opens stops it with that error and opens nothing" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+    defer fake.deinit();
+    var pulses: FailingPulse = .{};
+    var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+    request.cooperative_pulse = pulses.callback();
+    try std.testing.expectError(error.TestPulseFailed, openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(fake.delivery.load() != .possibly_sent);
+    try std.testing.expectEqual(@as(usize, 1), pulses.count);
+
+    var host: ScriptedGet = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var get_pulses: FailingPulse = .{};
+    try std.testing.expectError(error.TestPulseFailed, getBounded(std.testing.allocator, host.transport(), "https://usage.example.test/v1/report", &.{}, 64, &cancel_flag, null, get_pulses.callback()));
+    try std.testing.expectEqual(@as(usize, 0), host.opens);
+    try std.testing.expectEqual(@as(usize, 1), get_pulses.count);
+}
+
 test "a host GET over its limit reports ResponseTooLarge" {
     const url = "https://usage.example.test/v1/report";
     var cancel_flag = std.atomic.Value(bool).init(false);

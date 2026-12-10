@@ -439,8 +439,15 @@ fn settle(ctx: *sandbox.Context, shared: *Shared, outcome: Outcome, seen: Seen) 
     return .{ .stopped = seen.code != null };
 }
 
-/// The first pass: send the command and read its stream (V6).
+/// The first pass: send the command and read its stream (V6), then reattach if it ended early (V8).
+/// The ended stream is closed first: its buffers hold its last bytes, which can quote the token (R4.8).
 fn execOnce(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *Shared, sinks: Sinks, seen: *Seen) Outcome {
+    return sendAndRead(ctx, path, body, shared, sinks, seen) orelse reattach(ctx, shared, sinks, seen);
+}
+
+/// Sends the command and reads its stream. Null when the stream ended after the command id and
+/// before its exit code, so the run reattaches.
+fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *Shared, sinks: Sinks, seen: *Seen) ?Outcome {
     var source: std.Io.Reader = .fixed(body);
     const line_stream = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "exec",
@@ -469,7 +476,7 @@ fn execOnce(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared: *
     if (seen.code) |code| return exitOutcome(ctx.alloc, shared, code);
     if (shared.knownId() == null) return .{ .unknown = null };
     if (ctx.cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
-    return reattach(ctx, shared, sinks, seen);
+    return null;
 }
 
 /// The id as the outcome keeps it, copied out of the shared buffer. Out of memory leaves the
@@ -543,7 +550,13 @@ fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) O
     return .{ .unknown = idText(ctx.alloc, shared) };
 }
 
+/// The logs stream is closed before the wait opens, as in `execOnce`.
 fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen, id: []const u8) Attempt {
+    return readLogs(ctx, shared, sinks, seen, id) orelse waitForExit(ctx, shared, seen, id);
+}
+
+/// Reads the logs, skipping what this run wrote. Null when they ended with no exit code, so the run waits for it.
+fn readLogs(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen, id: []const u8) ?Attempt {
     const logs_path = sandbox.commandIdPath(ctx.alloc, ctx.team_id, shared.session_id, id, "logs", "") catch return .failed;
     const logs = stream.open(ctx.alloc, &shared.stream_cancel, ctx.base, ctx.token, ctx.trace, .{
         .step = "reattach",
@@ -557,7 +570,7 @@ fn reattachOnce(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *See
     const logs_ended = readLines(ctx.alloc, logs, shared, sinks, seen, seen.written);
     if (!logs_ended) return .failed;
     if (seen.code != null) return .done;
-    return waitForExit(ctx, shared, seen, id);
+    return null;
 }
 
 /// `GET …/cmd/{id}?wait=true` for the exit code (V8). It reads the answer whole, within a bound.
@@ -577,6 +590,7 @@ fn waitForExit(ctx: *sandbox.Context, shared: *Shared, seen: *Seen, id: []const 
     var answer: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer answer.deinit();
     var chunk: [4096]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const count = wait.read(&chunk) catch return .failed;
         if (count == 0) break;
@@ -1353,6 +1367,118 @@ test "the stop budget is the grace less 200 ms, and never negative (V10)" {
     try testing.expectEqual(@as(i64, 0), stopBudget(100));
 }
 
+/// Tests only: counts the stream line buffers that are alive at once. Each open stream holds one
+/// `stream.max_log_line_bytes` block, and its close wipes and frees it.
+const LineBufferCount = struct {
+    child: Allocator,
+    live: usize = 0,
+    most: usize = 0,
+    /// Frees of a line buffer while none was alive: a stream closed twice.
+    extra_frees: usize = 0,
+
+    fn allocator(self: *LineBufferCount) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        if (len == stream.max_log_line_bytes) {
+            self.live += 1;
+            self.most = @max(self.most, self.live);
+        }
+        return memory;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LineBufferCount = @ptrCast(@alignCast(ctx));
+        if (memory.len == stream.max_log_line_bytes) {
+            if (self.live == 0) self.extra_frees += 1 else self.live -= 1;
+        }
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "an ended stream is closed once, before the next stream of the run opens (V8, R3.9, R4.8)" {
+    // A stream's line buffer and transfer buffer hold its last bytes, which can quote the token,
+    // so a reattach must not keep the stream before it alive.
+    const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
+    const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
+    const logs_with_exit = logs ++ "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0}}\n";
+    const wait_exit = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0}}";
+    const Case = struct { replies: []const test_server.Reply, outcome: Outcome };
+    const cases = [_]Case{
+        // The exec stream ends before the exit, the logs end, and the wait gives the exit.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .mode = .lines_then_close, .body = logs },
+            .{ .body = wait_exit },
+        }, .outcome = .{ .exited = 0 } },
+        // A failed logs call and a failed wait, then logs that give the exit.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .status = "500 Internal Server Error" },
+            .{ .mode = .lines_then_close, .body = logs },
+            .{ .status = "500 Internal Server Error" },
+            .{ .mode = .lines_then_close, .body = logs_with_exit },
+        }, .outcome = .{ .exited = 0 } },
+        // The exec stream gives the exit itself.
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started ++ "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":3}}\n" },
+        }, .outcome = .{ .exited = 3 } },
+        // The sandbox is gone at the exec, and then at the reattach.
+        .{ .replies = &.{.{ .status = "410 Gone" }}, .outcome = .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = sandbox.session_ended_detail } } },
+        .{ .replies = &.{
+            .{ .mode = .lines_then_close, .body = started },
+            .{ .status = "404 Not Found" },
+        }, .outcome = .gone },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        var server: test_server.Server = .{ .replies = case.replies };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buffer: [64]u8 = undefined;
+        const base = try baseFor(&buffer, server.port());
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var count: LineBufferCount = .{ .child = arena_state.allocator() };
+        var ctx = execContext(count.allocator(), &cancel, base, &capture, &state_dir);
+        var out_stdout: std.Io.Writer.Allocating = .init(arena_state.allocator());
+        var out_stderr: std.Io.Writer.Allocating = .init(arena_state.allocator());
+        const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+
+        const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
+        try testing.expectEqualDeep(case.outcome, outcome);
+        server.close();
+        try testing.expectEqual(case.replies.len, server.servedCount());
+        try testing.expectEqual(@as(usize, 1), count.most);
+        try testing.expectEqual(@as(usize, 0), count.live);
+        try testing.expectEqual(@as(usize, 0), count.extra_frees);
+    }
+}
+
 // --- Wiped reply parses (R4.8) ------------------------------------------------
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
@@ -1400,8 +1526,36 @@ test "exec, logs and wait answers that quote the token leave no decoded copy in 
     try scan.expectWiped();
 }
 
+/// Tests only: `child` with every in-place growth refused, so each growth copies and gives its
+/// old block back, as a run arena does once its node is full. Over an arena with room, the last
+/// block grows in place and gives nothing back.
+const MovingGrowth = struct {
+    child: Allocator,
+
+    fn allocator(self: *MovingGrowth) Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *MovingGrowth = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *MovingGrowth = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "a wait answer that quotes the token plain leaves no copy in the arena (V8, R4.8)" {
     // Only the wait answer quotes the token, and it is read whole, not through the line buffer.
+    // The filler after the token makes the answer's buffer grow after it holds the token, and
+    // `MovingGrowth` makes each growth give a block back, so those blocks must be wiped too.
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1409,12 +1563,13 @@ test "a wait answer that quotes the token plain leaves no copy in the arena (V8,
     defer state_dir.close();
 
     const quoted_plain = "invalid token " ++ transport.test_token;
+    const filler: [10_000]u8 = @splat('x');
     const started = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":null}}\n{\"stream\":\"stdout\",\"data\":\"a\"}\n";
     const logs = "{\"stream\":\"stdout\",\"data\":\"a\"}\n{\"stream\":\"stdout\",\"data\":\"b\"}\n";
     var server: test_server.Server = .{ .replies = &.{
         .{ .mode = .lines_then_close, .body = started },
         .{ .mode = .lines_then_close, .body = logs },
-        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\"}}" },
+        .{ .body = "{\"command\":{\"id\":\"cmd_11\",\"exitCode\":0,\"note\":\"" ++ quoted_plain ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}" },
     } };
     try server.listen();
     try server.start();
@@ -1426,7 +1581,8 @@ test "a wait answer that quotes the token plain leaves no copy in the arena (V8,
     var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
     var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
     const arena = arena_state.allocator();
-    var ctx = execContext(arena, &cancel, base, &capture, &state_dir);
+    var moving: MovingGrowth = .{ .child = arena };
+    var ctx = execContext(moving.allocator(), &cancel, base, &capture, &state_dir);
     var out_stdout: std.Io.Writer.Allocating = .init(arena);
     var out_stderr: std.Io.Writer.Allocating = .init(arena);
     const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };

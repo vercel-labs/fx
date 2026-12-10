@@ -11,9 +11,8 @@
 // reply cut off while it wrote a tool call the provider dropped, as Gemini
 // through AI Gateway does, which shows only a short preamble and usage that
 // counts the call: the model's cut_only.
-// The catalog gives the model an output limit as large as its
-// context window, so fx asks for its own bound of 32768 tokens and may raise
-// it to 65536. The driver runs every script up to --depth replies under every
+// The catalog omits the model's output limit, so fx sends no limit first and
+// raises it to 65536 after the first cut. The driver runs every script up to --depth replies under every
 // step limit in Limits, then --random seeded longer scripts. When fx asks for
 // more replies than the script holds, the gateway serves a final answer, and
 // that answer is part of what was observed.
@@ -73,9 +72,9 @@ const modelKind = (served: Served): Kind => (served === "cut_dropped" ? "cut_onl
 const MODEL_KINDS = [...KINDS, "cut_bad_id"];
 const LIMITS = [0, 1, 2];
 const MODEL = "google/gemini-4-carbon";
-// fx's bound on a catalog limit that fills the context window, and the limit
-// a cut reply raises it to (src/core/config/model_capabilities.zig).
-const BOUND = 32768;
+// An unset catalog output limit starts absent and a cut reply raises it to
+// fx's full-window bound (src/core/config/model_capabilities.zig).
+const BOUND: number | null = null;
 const RAISED = 65536;
 // What fx sends back and shows (src/core/agent/runtime/orchestrator.zig).
 const NOTE = "Your last reply reached";
@@ -235,7 +234,7 @@ async function runTurn(helpers: any, id: string, limit: number, script: Served[]
           { type: "reasoning-delta", id: `r${n}`, delta: "planning the edit" },
           { type: "reasoning-end", id: `r${n}` },
           { type: "text-delta", id: `t${n}`, delta: DROPPED_PREAMBLE },
-          { ...cutFinish, usage: { outputTokens: { total: BOUND, text: BOUND - 4096, reasoning: 4096 } } },
+          { ...cutFinish, usage: { outputTokens: { total: RAISED, text: RAISED - 4096, reasoning: 4096 } } },
         ]);
     }
   };
@@ -244,7 +243,7 @@ async function runTurn(helpers: any, id: string, limit: number, script: Served[]
     served.push(modelKind(kind));
     servedAs.push(kind);
     return reply(kind, served.length);
-  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 1_000_000 }] });
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000 }] });
   const root = mkdtempSync(join(scratch, `${id}-`));
   const home = join(root, "home");
   const workspace = join(root, "workspace");

@@ -149,8 +149,9 @@ test "a prompt waits for an MCP reload only until the limit, as long as for a sk
 /// What the launch prompt does on a loop turn after the first frame. Pure.
 pub const LaunchPromptStep = enum {
     submit,
-    /// The picker asks where the launch's session works (D112): the prompt
-    /// waits for the person to open that session.
+    /// A menu holds the composer as its search box, such as the picker that
+    /// asks where the launch's session works (D112), or a menu the person
+    /// opened over it: the prompt waits until no menu does.
     wait,
     /// The picker closed and opened none, or opened another session: the
     /// prompt goes to the composer, unsent, so nothing runs that the person
@@ -158,14 +159,15 @@ pub const LaunchPromptStep = enum {
     to_composer,
 };
 
-pub fn launchPromptStep(waits_for_pick: bool, picker_open: bool) LaunchPromptStep {
-    if (!waits_for_pick) return .submit;
-    return if (picker_open) .wait else .to_composer;
+pub fn launchPromptStep(waits_for_pick: bool, menu_holds_composer: bool) LaunchPromptStep {
+    if (menu_holds_composer) return .wait;
+    return if (waits_for_pick) .to_composer else .submit;
 }
 
-test "a launch prompt waits for the picker's open, and goes to the composer when it opens none (D112)" {
+test "a launch prompt waits while a menu holds the composer, and goes to the composer when the picker opened none (D112)" {
     try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, false));
-    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
+    // A menu's search is the composer, so no prompt is typed into it or sent from it.
+    try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(false, true));
     try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
     try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
 }
@@ -191,12 +193,19 @@ pub const LaunchSession = struct {
     pub fn is(self: *const LaunchSession, id: []const u8) bool {
         return self.len > 0 and std.mem.eql(u8, self.buf[0..self.len], id);
     }
+
+    /// Whether the launch named a session; a bare `fx --resume` names none.
+    pub fn named(self: *const LaunchSession) bool {
+        return self.len > 0;
+    }
 };
 
 test "a launch prompt is only for the session the launch named (D112)" {
     var session: LaunchSession = .{};
     try std.testing.expect(!session.is("abc"));
+    try std.testing.expect(!session.named());
     try std.testing.expect(session.set("abc"));
+    try std.testing.expect(session.named());
     try std.testing.expect(session.is("abc"));
     try std.testing.expect(!session.is("abd"));
     try std.testing.expect(!session.is(""));
