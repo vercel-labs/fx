@@ -198,13 +198,19 @@ const FirstConnect = enum { not_started, under_way, over };
 
 /// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
 /// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at
-/// least a second (`request.reconnectDelay`).
+/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when a sign-in
+/// check made its flags new while it ran or it joined a shared owner that ran it; only idle waits for one.
+/// A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
+/// (`request.reconnectDelay`).
 fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
-    if (phase == .connecting) {
-        if (first.* == .not_started) first.* = .under_way;
-    } else if (first.* == .under_way) {
-        first.* = .over;
+    switch (phase) {
+        .connecting => if (first.* == .not_started) {
+            first.* = .under_way;
+        },
+        .idle => if (first.* == .under_way) {
+            first.* = .over;
+        },
+        .ready, .backoff, .failed => first.* = .over,
     }
     return phase == .connecting and first.* == .under_way;
 }
@@ -3783,6 +3789,15 @@ test "only a server's first connect attempt since fx loaded its config counts, a
     // A reload gives an added or changed server new flags, so its first attempt counts.
     var reloaded = (Runtime.Flags{}).first_connect;
     try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
+}
+
+test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
+    // Its flags were made new while it ran, as a sign-in check does, or it joined a shared owner that ran it.
+    for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
+        var first: FirstConnect = .not_started;
+        try std.testing.expect(!noteFirstConnect(&first, seen));
+        try std.testing.expect(!noteFirstConnect(&first, .connecting));
+    }
 }
 
 test "a server keeps failing from its first failed attempt until an attempt makes it ready" {
