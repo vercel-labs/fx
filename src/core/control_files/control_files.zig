@@ -249,7 +249,20 @@ pub fn check(arena: std.mem.Allocator, point: Point) Outcome {
 pub fn checkBeforeLoad() void {
     if (comptime is_wasm) return;
     const guard = current.load(.acquire) orelse return;
+    const cancel = holdCancel();
+    defer releaseCancel(cancel);
     guard.checkBeforeLoad();
+}
+
+/// A loader can run as a task fx cancels, such as the MCP reload at exit, whose busy-pin waits end on the cancel. The
+/// guard's reads for it are short and catch their errors, so they run with the cancel held: a cancel that comes during
+/// one stays requested for the loader's next wait instead of being used up by the read.
+fn holdCancel() std.Io.CancelProtection {
+    return io_mod.getIo().swapCancelProtection(.blocked);
+}
+
+fn releaseCancel(old: std.Io.CancelProtection) void {
+    _ = io_mod.getIo().swapCancelProtection(old);
 }
 
 /// The person answered question `id`: keep the change, or put it back.
@@ -284,6 +297,8 @@ pub fn accept(item: Item, written: Written) void {
 pub fn guardedRead(alloc: std.mem.Allocator, path: []const u8, disk: ?[]const u8) !AcceptedBytes {
     if (comptime is_wasm) return .disk;
     const guard = current.load(.acquire) orelse return .disk;
+    const cancel = holdCancel();
+    defer releaseCancel(cancel);
     return guard.guardedRead(alloc, path, disk);
 }
 
@@ -312,6 +327,8 @@ pub fn mayLoadNow(item: Item) bool {
 /// Whether the mod `name` may load. A mod whose tree is past the entry cap never loads, with or without a guard (6.8).
 pub fn mayLoadMod(name: []const u8) bool {
     if (comptime is_wasm) return true;
+    const cancel = holdCancel();
+    defer releaseCancel(cancel);
     const guard = current.load(.acquire) orelse return !modTreeOverCap(name);
     return guard.mayLoadMod(name);
 }

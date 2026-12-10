@@ -816,6 +816,13 @@ pub const State = struct {
         self.host_reload_requested.store(true, .release);
     }
 
+    /// On the UI thread: the person kept a change to the MCP config at a turn's start. The next pass reloads it, and
+    /// the reload changes the host only while no turn runs, as for a change to the files: the turn that asked goes on
+    /// with the servers it had, and the kept change reaches the next one.
+    pub fn requestReloadBetweenTurns(self: *State) void {
+        if (self.host_reload_due != .now) self.host_reload_due = .between_turns;
+    }
+
     /// Runs `/mcp ARGS` off the UI thread, since `show` may wait for a
     /// server; what it prints and any reload it asks for reach the UI through
     /// `takeHostNotices` and `takeHostReload`.

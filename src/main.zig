@@ -2813,7 +2813,9 @@ const App = struct {
     pub fn reapplyControlFiles(self: *App, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool) void {
         if (comptime host_target.is_wasm) return;
         if (reapply.contains(.mcp_servers)) {
-            self.requestMcpHostReload();
+            // A narrowing or a put-back stops a server fx no longer accepts at once; a change the person kept reaches
+            // the next turn, as a change to the files does.
+            if (person_kept.contains(.mcp_servers)) self.mcp.requestReloadBetweenTurns() else self.requestMcpHostReload();
             self.applyMcpHostReload(self.screenAgent());
         }
         if (reapply.contains(.permission_mode)) {
