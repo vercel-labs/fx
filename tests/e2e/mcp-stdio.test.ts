@@ -7227,8 +7227,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+    lastAskOutput = result.stdout + result.stderr;
     return seen;
   };
+  let lastAskOutput = "";
 
   test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
     const root = bridgeRoot("bridge-sweep");
@@ -7289,7 +7291,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     // With MCP tools, the bridge registers each command and gives it its own access.
     const withTools = bridgeRoot("bridge-outer-access");
     for (const seen of await runShellCalls(withTools, calls, outer)) {
-      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+      // fx masks the command's own token in what it prints (FXC-1391).
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=\[redacted fx mcp call token\]\*{36} end/);
       expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
       expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
     }
@@ -7381,6 +7384,128 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       120_000,
     );
   }
+
+  // FXC-1391: fx masks a command's own `fx mcp call` token in everything it captures from the command: the tool
+  // result the model reads, the live output, the saved session, and the full-output file, for a captured command and
+  // a terminal, whole, split across writes, written one byte at a time, or deep in a huge output.
+  const masked = "[redacted fx mcp call token]" + "*".repeat(36);
+  const keepToken = (index: number) => `t=$FX_MCP_CALL_TOKEN; printf %s "$t" > token-${index}.txt`;
+  const tokenPart = (from: number, to: number) => `"$(printf %s "$t" | cut -c${from}-${to})"`;
+  const tokenCommands = [
+    (i: number) => `${keepToken(i)}; printf 'WHOLE=%s\\n' "$t"; printf 'ERR=%s\\n' "$t" >&2`,
+    (i: number) => `${keepToken(i)}; printf 'SPLIT=%s' ${tokenPart(1, 32)}; sleep 0.3; printf '%s\\n' ${tokenPart(33, 64)}`,
+    (i: number) => `${keepToken(i)}; printf 'SLOW='; n=1; while [ $n -le 64 ]; do printf %s "$(printf %s "$t" | cut -c$n)"; sleep 0.02; n=$((n+1)); done; echo`,
+    (i: number) => `${keepToken(i)}; { yes 0123456789abcdef | head -c 3000000; printf '\\nMID=%s\\n' "$t"; yes fedcba9876543210 | head -c 3000000; printf '\\nEND=%s\\n' "$t"; }`,
+  ];
+
+  for (const tty of [false, true]) {
+    test(`a ${tty ? "terminal" : "captured"} command's own fx mcp call token never reaches the model, the session, or a saved file, whole, split, slow, or deep in huge output`, async () => {
+      const root = bridgeRoot(`bridge-mask-${tty ? "tty" : "captured"}`);
+      const commands = tty ? tokenCommands.slice(0, 3) : tokenCommands;
+      const calls = commands.map((command, index) => ({ action: "run", command: command(index), ...(tty ? { tty: true } : {}) }));
+      const seen = await runShellCalls(root, calls);
+      const saved = filesUnder(join(root.home, ".fx"));
+      for (let index = 0; index < commands.length; index += 1) {
+        const tokenPath = join(root.workspace, `token-${index}.txt`);
+        if (!existsSync(tokenPath)) throw new Error(`command ${index} never ran; the shell call returned: ${seen[index]}`);
+        const token = readFileSync(tokenPath, "utf8");
+        expect(token).toMatch(/^[0-9a-f]{64}$/);
+        const label = { tty, command: index };
+        expect({ ...label, inResult: seen[index]!.includes(token) }).toEqual({ ...label, inResult: false });
+        expect({ ...label, inAsk: lastAskOutput.includes(token) }).toEqual({ ...label, inAsk: false });
+        expect({ ...label, files: saved.filter((path) => readFileSync(path).includes(token)) }).toEqual({ ...label, files: [] });
+        // No 32-digit half of the token is anywhere either, as a split write would leave it.
+        for (const half of [token.slice(0, 32), token.slice(32)]) {
+          expect({ ...label, half: seen[index]!.includes(half) || saved.some((path) => readFileSync(path).includes(half)) }).toEqual({ ...label, half: false });
+        }
+      }
+      expect(seen[0]).toContain(`WHOLE=${masked}`);
+      if (!tty) expect(seen[0]).toContain(`ERR=${masked}`);
+      expect(seen[1]).toContain(`SPLIT=${masked}`);
+      expect(seen[2]).toContain(`SLOW=${masked}`);
+      if (!tty) {
+        // The huge output's preview ends with its last line, and its full-output file holds both masked tokens.
+        expect(seen[3]).toContain(`END=${masked}`);
+        const full = saved.filter((path) => readFileSync(path).includes(`MID=${masked}`));
+        expect(full.length).toBeGreaterThan(0);
+        expect(readFileSync(full[0]!).includes(`END=${masked}`)).toBe(true);
+      }
+    }, 180_000);
+  }
+
+  // FXC-1391: a held start of the token of 16 digits or more never leaves raw at an end of the output: it leaves as
+  // mask bytes of its own length at the command's exit, at a timeout, and at a terminal's end.
+  test("held token digits leave masked at a normal end, a timeout, and a terminal's end", async () => {
+    const root = bridgeRoot("bridge-mask-ends");
+    const calls = [
+      { action: "run", command: `${keepToken(0)}; printf 'NEND=%s' ${tokenPart(1, 20)}` },
+      { action: "run", timeout_ms: 2000, command: `${keepToken(1)}; printf 'TO=%s' ${tokenPart(1, 20)}; sleep 30` },
+      { action: "run", tty: true, command: `${keepToken(2)}; printf 'TEND=%s' ${tokenPart(1, 20)}; sleep 0.3` },
+    ];
+    const seen = await runShellCalls(root, calls);
+    const saved = filesUnder(join(root.home, ".fx"));
+    for (let index = 0; index < calls.length; index += 1) {
+      const token = readFileSync(join(root.workspace, `token-${index}.txt`), "utf8");
+      expect(token).toMatch(/^[0-9a-f]{64}$/);
+      const first16 = token.slice(0, 16);
+      expect({
+        command: index,
+        result: seen[index]!.includes(first16),
+        ask: lastAskOutput.includes(first16),
+        files: saved.filter((path) => readFileSync(path).includes(first16)),
+      }).toEqual({ command: index, result: false, ask: false, files: [] });
+    }
+    expect(seen[0]).toContain(`NEND=${masked.slice(0, 20)}`);
+    expect(seen[1]).toContain(`TO=${masked.slice(0, 20)}`);
+    expect(seen[2]).toContain(`TEND=${masked.slice(0, 20)}`);
+  }, 120_000);
+
+  // FXC-1391 with an outer fx's access in this fx's environment: a `profile: user` command, whose shell reads the
+  // user's startup files, and a terminal each get their own token, which fx masks, and never the outer token, which
+  // is not a secret of theirs and leaves as it came.
+  test.skipIf(!existsSync("/bin/bash"))("a profile: user command and a terminal get their own token masked, not an outer fx's token", async () => {
+    const outerToken = "ab".repeat(32);
+    const root = bridgeRoot("bridge-mask-outer");
+    writeFileSync(join(root.home, ".bashrc"), "export STARTUP_FILES_RAN=yes\n");
+    writeFileSync(join(root.home, ".bash_profile"), "export STARTUP_FILES_RAN=yes\n");
+    const print = (index: number) =>
+      `${keepToken(index)}; printf 'RAN=%s\\n' "$STARTUP_FILES_RAN"; printf 'OWN=%s\\n' "$t"; ` +
+      `printf 'SPLIT=%s' ${tokenPart(1, 20)}; sleep 0.3; printf '%s\\n' ${tokenPart(21, 64)}; printf 'OUTER=${outerToken}\\n'`;
+    const seen = await runShellCalls(root, [
+      { action: "run", profile: "user", command: print(0) },
+      { action: "run", tty: true, command: print(1) },
+    ], { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: outerToken, SHELL: "/bin/bash" });
+    const saved = filesUnder(join(root.home, ".fx"));
+    for (const index of [0, 1]) {
+      const token = readFileSync(join(root.workspace, `token-${index}.txt`), "utf8");
+      const label = { command: index };
+      expect({ ...label, own: /^[0-9a-f]{64}$/.test(token) && token !== outerToken }).toEqual({ ...label, own: true });
+      expect(seen[index]).toContain(`OWN=${masked}`);
+      expect(seen[index]).toContain(`SPLIT=${masked}`);
+      expect(seen[index]).toContain(`OUTER=${outerToken}`);
+      expect({
+        ...label,
+        result: seen[index]!.includes(token.slice(0, 16)),
+        files: saved.filter((path) => readFileSync(path).includes(token.slice(0, 16))),
+      }).toEqual({ ...label, result: false, files: [] });
+    }
+    // The captured command ran with the user's startup files.
+    expect(seen[0]).toContain("RAN=yes");
+  }, 120_000);
+
+  test("output that only resembles the token leaves byte for byte, and a short start of it at the end shows", async () => {
+    const root = bridgeRoot("bridge-mask-resembles");
+    const seen = await runShellCalls(root, [
+      // 63 of the token's 64 digits, then another digit: not the token.
+      { action: "run", command: `${keepToken(0)}; printf 'NEAR=%sX%s\\n' ${tokenPart(1, 63)} ${tokenPart(2, 64)}` },
+      // The token's first 15 digits as the last bytes, then a pause: they show once output stops.
+      { action: "run", command: `${keepToken(1)}; printf 'TAIL=%s' ${tokenPart(1, 15)}; sleep 2` },
+    ]);
+    const near = readFileSync(join(root.workspace, "token-0.txt"), "utf8");
+    expect(seen[0]).toContain(`NEAR=${near.slice(0, 63)}X${near.slice(1)}\\n`);
+    const tail = readFileSync(join(root.workspace, "token-1.txt"), "utf8");
+    expect(seen[1]).toContain(`TAIL=${tail.slice(0, 15)}`);
+  }, 120_000);
 
   // A tty command's `fx mcp call` that waits in its safety review, with no shell call following the command. The
   // review answers only when the test lets it, or after a long safety limit, so a wait on it shows as a slow stop or
