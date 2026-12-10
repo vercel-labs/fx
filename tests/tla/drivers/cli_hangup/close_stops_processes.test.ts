@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment, worktree } from "../lib/context";
+import { processRuns } from "../../../e2e/tmux-helpers";
 
 const TIMEOUT = 30_000;
 const CALL_ID = "call_process_across_close";
@@ -82,28 +83,10 @@ function tmuxAvailable(): boolean {
   }
 }
 
-// Whether `pid` still runs: a zombie that its parent has not reaped yet has
-// ended.
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  try {
-    return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim().startsWith("Z");
-  } catch (error) {
-    // ps exits 1 for a process that is gone; any other failure, such as a ps
-    // that timed out, also one that exited 1 on its deadline's SIGTERM, says
-    // nothing about the process, so it throws.
-    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
-    if (status !== 1 || code !== undefined || signal) {
-      const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
-      throw new Error(`ps -o stat= -p ${pid} ${reason}`, { cause: error });
-    }
-    return false;
-  }
-}
+// Whether `pid` still runs: a zombie that its parent has not reaped yet, or
+// that it is reaping now, has ended (`processRuns`). A ps that did not answer
+// throws.
+const alive = processRuns;
 
 // The pid of fx's terminal launcher, the child fx starts for each tty
 // command's terminal, or 0.
