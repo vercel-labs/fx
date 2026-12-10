@@ -5939,7 +5939,7 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
   const fixture = createFixture("fx-v2-subagent-image-later-");
   const childBodies: string[] = [];
   let sentImage = false;
-  let reportTurnBody = "";
+  let committedAtReport = -1;
   // The child answers only once main has saved the turn that sent its
   // message, so its report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
@@ -5954,7 +5954,7 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
     // The child's report starts main's next turn, which sends the image on.
     if (isReportTurn(body) && !sentImage) {
       sentImage = true;
-      reportTurnBody = body;
+      committedAtReport = committedRootTurns(fixture.home);
       return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
     }
     if (isReportTurn(body)) return fakeGatewayFinalText("QC_PARENT_DONE");
@@ -5970,8 +5970,10 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
     const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
     expect(images.length).toBe(1);
     expect(sentImage).toBe(true);
-    // The report started a turn of its own: main's first turn had ended.
-    expect(reportTurnBody).toContain("QC_PARENT_OK");
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came. A report that came while that turn's
+    // last request was open joins the turn, with a request of the same shape.
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
     const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
     expect(later).toBeDefined();
     expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
@@ -5987,7 +5989,7 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   const SEEING_MODEL = "google/gemini-2.5-flash";
   let looked = false;
   let seen = "";
-  let reportTurnBody = "";
+  let committedAtReport = -1;
   // The child answers only once main has saved the turn that sent its
   // message, so its report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
@@ -6012,7 +6014,7 @@ test("fx ask: a turn a subagent's report started can look at the session's image
       }
       if (looked) return fakeGatewayFinalText("QV_PARENT_DONE");
       looked = true;
-      reportTurnBody = body;
+      committedAtReport = committedRootTurns(fixture.home);
       return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
     }
     if (!body.includes('"delegate"')) {
@@ -6034,8 +6036,9 @@ test("fx ask: a turn a subagent's report started can look at the session's image
     hold.check();
     expect(result.code).toBe(0);
     expect(looked).toBe(true);
-    // The report started a turn of its own: main's first turn had ended.
-    expect(reportTurnBody).toContain("QV_PARENT_OK");
+    // The report started a turn of its own: main had saved its first turn
+    // when the report's request came (see the test above).
+    expect(committedAtReport).toBeGreaterThanOrEqual(1);
     // The vision call on the report's turn read the session's image.
     expect(seen).toContain("QV_MARK");
     // No request to main's model, which can't see, carries the image.
