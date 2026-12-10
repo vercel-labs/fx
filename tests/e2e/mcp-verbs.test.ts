@@ -1183,7 +1183,7 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("the activity row counts the MCP servers fx connects at launch, and goes once they are ready", async () => {
+  test.skipIf(!tmuxAvailable())("the status line counts the MCP servers fx connects at launch, with no activity row, and goes once they are ready", async () => {
     // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
     const root = createRoot({
       mcpServers: {
@@ -1201,13 +1201,14 @@ describe("/mcp in the shell", () => {
     });
     try {
       await tui.waitForComposer(15_000);
-      // The row names the wait once it lasts the grace, with its seconds, as every wait does.
-      await tui.waitForPane((pane) => /Connecting 1 MCP server \(\d+s\)/.test(pane), 10_000);
-      // Once `slow` is ready, nothing is connecting, and the row goes.
-      await tui.waitForPane((pane) => !pane.includes("Connecting"), 15_000);
+      // The status line names the count; no activity row says it.
+      const connecting = await tui.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
+      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
+      // Once `slow` is ready, nothing is connecting, and the count goes.
+      await tui.waitForPane((pane) => !pane.includes("MCP: connecting"), 15_000);
       await tui.sendText("/mcp");
       const menu = await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
-      expect(menu).not.toContain("Connecting");
+      expect(menu).not.toContain("MCP: connecting");
     } finally {
       await tui?.kill();
       tui = null;
@@ -1235,20 +1236,25 @@ describe("/mcp in the shell", () => {
     return { root, starts };
   }
 
-  test.skipIf(!tmuxAvailable())("a server whose every attempt fails shows on the activity row in its first attempt only", async () => {
+  test.skipIf(!tmuxAvailable())("a server whose every attempt fails is counted in its first attempt, then the status line says it keeps failing", async () => {
     // Each attempt takes 2 s and fails; fx waits 1 s, then 2 s, before the next.
     const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
     try {
       await tui!.waitForComposer(15_000);
-      await tui!.waitForPane((pane) => /Connecting 1 MCP server \(\d+s\)/.test(pane), 10_000);
-      // The second attempt runs while the third has not started: the row stays off through all of it.
-      let shownAgain = "";
+      await tui!.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
+      // From the first failure on, the note stays through the second attempt and the wait before the third, and
+      // no later attempt is counted.
+      await tui!.waitForPane((pane) => pane.includes("flaky keeps failing · /mcp"), 10_000);
+      let counted = "";
+      let quiet = "";
       await tui!.waitForPane((pane) => {
         const attempt = starts();
-        if (attempt === 2 && pane.includes("Connecting")) shownAgain = pane;
+        if (attempt === 2 && pane.includes("MCP: connecting")) counted = pane;
+        if (attempt === 2 && !pane.includes("flaky keeps failing")) quiet = pane;
         return attempt >= 3;
       }, 20_000);
-      expect(shownAgain).toBe("");
+      expect(counted).toBe("");
+      expect(quiet).toBe("");
       await tui!.sendText("/mcp");
       await tui!.waitForPane((pane) => /flaky\s+(retrying|connecting)/.test(pane), 10_000);
     } finally {
@@ -1270,10 +1276,12 @@ describe("/mcp in the shell", () => {
       let shown = "";
       // From the second start until the server answers and fx asks for its tools.
       await tui!.waitForPane((pane) => {
-        if (starts() >= 2 && pane.includes("Connecting")) shown = pane;
+        if (starts() >= 2 && pane.includes("MCP: connecting")) shown = pane;
         return listed();
       }, 20_000);
       expect(shown).toBe("");
+      // Ready at last: nothing keeps failing.
+      await tui!.waitForPane((pane) => !pane.includes("keeps failing"), 10_000);
       await tui!.sendText("/mcp");
       await tui!.waitForPane((pane) => /flaky\s+ready/.test(pane), 10_000);
     } finally {
