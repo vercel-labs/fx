@@ -1408,6 +1408,17 @@ test "fuzz display unit boundaries" {
             "ab\x1b\t cd",
             "ab\x1b \t cd",
             "ab\x1b[1m\u{0301}",
+            // FXC-3703: a long unit that starts 33 to 40 bytes before the end
+            // of a run of non-ASCII text, so the cuts inside it fall where
+            // `finalUnitsEnd` must hold it back. A forward bound k bytes short
+            // hands it on when it is longer than `max_unit_bytes - k` bytes:
+            // the ZWJ family (25 bytes) finds k from 16, the flag (8) from 33,
+            // the tag flag (28) from 13, and the kiss with skin tones (35),
+            // the longest kind, from 6.
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F1EF}\u{1F1F5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F469}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FC}\u{65e5}\u{e9} tl\n",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
