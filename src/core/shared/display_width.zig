@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const unicode_data = @import("unicode_display_data.zig");
 
 const PackedRange = packed struct(u32) {
@@ -354,7 +355,17 @@ pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
     return text[zeroWidthMarksEnd(text, i)..];
 }
 
+/// How many display units tests have read, so a test can pin how much work
+/// a layout does without reading a clock (`RULES.md` R7.3).
+threadlocal var test_unit_reads: usize = 0;
+
+pub fn unitReadsForTest() usize {
+    comptime std.debug.assert(builtin.is_test);
+    return test_unit_reads;
+}
+
 pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
+    if (builtin.is_test) test_unit_reads += 1;
     if (index >= text.len) return .{ .byte_len = 0, .cell_width = 0 };
 
     const first_byte = text[index];

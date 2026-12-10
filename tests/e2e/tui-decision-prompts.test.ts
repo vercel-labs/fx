@@ -3176,6 +3176,38 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "the answer cursor shows on a pasted control right after a full row",
+    async () => {
+      const ctx = await openQuestionPrompt("question full row cursor");
+      await ctx.session.resizeWindow(40, 20);
+      await ctx.session.sendLiteralText("3");
+      const fullRow = "a".repeat(33);
+      const cases: { answer: string; leftMoves: number; cell: RegExp }[] = [
+        { answer: `${fullRow}\u0085hello`, leftMoves: 6, cell: /\x1b\[[0-9;]*7mh/ },
+        { answer: `${fullRow}\u009b`, leftMoves: 1, cell: /\x1b\[[0-9;]*7m / },
+      ];
+      for (const { answer, leftMoves, cell } of cases) {
+        await ctx.session.sendKeys("End");
+        await ctx.session.sendHexBytes(["15"]);
+        await waitForQuestionPane(ctx.session, "question full row cleared", (value) => {
+          const text = stripAnsi(value);
+          return !text.includes("aaaa") && !text.includes("hello");
+        });
+        await ctx.session.pasteText(answer);
+        await waitForQuestionPane(ctx.session, "question full row pasted", (value) =>
+          stripAnsi(value).includes(fullRow),
+        );
+        for (let move = 0; move < leftMoves; move++) await ctx.session.sendKeys("Left");
+        await waitForQuestionPane(ctx.session, "question cursor on the control", (value) => cell.test(value));
+      }
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question full row cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "the answer cursor shows on the first letter after a pasted leading C1 control",
     async () => {
       const ctx = await openQuestionPrompt("question control cursor");
