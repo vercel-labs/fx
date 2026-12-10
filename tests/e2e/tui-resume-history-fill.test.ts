@@ -607,6 +607,21 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     expect(result.quit!.seconds_to_end).toBeLessThan(2);
   }, TIMEOUT * 4);
 
+  test.skipIf(!Bun.which("python3"))("Ctrl+Z while a terminal that reads nothing is owed a redraw: fx stops at once and redraws after it continues", async () => {
+    // fx runs under job control, as under a login shell, and the terminal
+    // never reads before fx stops. Ctrl+Z still stops it at once: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566, FXC-3570).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { suspend: true },
+    });
+    expect(result.suspend).toMatchObject({ owed_at_suspend: true, resumed_before_continue: false, ended: true, status: 0, stderr: "" });
+    expect(result.suspend!.seconds_to_stop).toBeLessThan(2);
+  }, TIMEOUT * 4);
+
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {
     const result = await resumeWithLiveTurn({
       lines: 3000,

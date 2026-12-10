@@ -134,14 +134,25 @@ export type Scenario = {
   /// running turn wrote that many progress reports (5 s apart) the terminal
   /// could not take, and the run goes on (`held_redraw`). With `quit`, Ctrl+C
   /// is pressed twice while the relay still reads nothing, and the run
-  /// returns how fx ended (`quit`).
-  heldRedraw?: { progressReports: number; quit?: never } | { quit: true; progressReports?: never };
+  /// returns how fx ended (`quit`). With `suspend`, fx runs under job control,
+  /// and Ctrl+Z is pressed while the relay still reads nothing; once fx
+  /// stops, it is continued, the relay reads again, and Ctrl+C twice ends fx
+  /// after its redraw (`suspend`).
+  heldRedraw?:
+    | { progressReports: number; quit?: never; suspend?: never }
+    | { quit: true; progressReports?: never; suspend?: never }
+    | { suspend: true; progressReports?: never; quit?: never };
 };
 
 /// The relay `heldRedraw` puts between tmux and fx: fx runs on a terminal of
 /// the relay's own, whose size follows tmux's. The relay passes keys to fx at
 /// all times and passes fx's output on only while it reads: SIGUSR1 stops
 /// that, and the file `held` in its folder then says so; SIGUSR2 reads again.
+/// fx leads a session of its own, whose process group is orphaned, so the
+/// kernel discards a stop signal to it. With `--job-control` first, fx runs
+/// as a login shell runs a job instead: in its own foreground process group,
+/// in a session that the relay's terminal controls, under a parent that waits
+/// through a stop, so Ctrl+Z stops it.
 /// It writes fx's process id to `fx.pid` and its own to `relay.pid`, reads
 /// what fx left once fx ends,
 /// and then writes fx's exit status to `exit` through a rename, so `exit`
@@ -149,13 +160,42 @@ export type Scenario = {
 const READ_HOLDING_RELAY = String.raw`
 import fcntl, os, pty, select, signal, subprocess, sys, termios, tty
 folder, argv = sys.argv[1], sys.argv[2:]
+job_control = argv[:1] == ["--job-control"]
+if job_control: argv = argv[1:]
+JOB_PARENT = """
+import os, signal, sys
+folder, argv = sys.argv[1], sys.argv[2:]
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+pid = os.fork()
+if pid == 0:
+    os.setpgid(0, 0)
+    os.tcsetpgrp(0, os.getpid())
+    signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    os.execvp(argv[0], argv)
+with open(os.path.join(folder, "fx.pid.tmp"), "w") as f: f.write(str(pid))
+os.replace(os.path.join(folder, "fx.pid.tmp"), os.path.join(folder, "fx.pid"))
+while True:
+    _, status = os.waitpid(pid, os.WUNTRACED)
+    if os.WIFSTOPPED(status): continue
+    if os.WIFSIGNALED(status):
+        signal.signal(os.WTERMSIG(status), signal.SIG_DFL)
+        os.kill(os.getpid(), os.WTERMSIG(status))
+    sys.exit(os.WEXITSTATUS(status))
+"""
 master, slave = pty.openpty()
 def follow_size():
     fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8)))
 follow_size()
-fx = subprocess.Popen(argv, stdin=slave, stdout=slave, start_new_session=True)
+def take_terminal(): fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+if job_control:
+    fx = subprocess.Popen([sys.executable, "-c", JOB_PARENT, folder] + argv, stdin=slave, stdout=slave, start_new_session=True, preexec_fn=take_terminal)
+else:
+    fx = subprocess.Popen(argv, stdin=slave, stdout=slave, start_new_session=True)
+    with open(os.path.join(folder, "fx.pid"), "w") as f: f.write(str(fx.pid))
 os.close(slave)
-with open(os.path.join(folder, "fx.pid"), "w") as f: f.write(str(fx.pid))
+while not os.path.exists(os.path.join(folder, "fx.pid")):
+    if fx.poll() is not None: sys.exit(1)
+    select.select([], [], [], 0.01)
 with open(os.path.join(folder, "relay.pid"), "w") as f: f.write(str(os.getpid()))
 wake_read, wake_write = os.pipe()
 os.set_blocking(wake_write, False)
@@ -531,7 +571,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
-    const traceScopes = process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}`;
+    const traceScopes = process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}${scenario.heldRedraw?.suspend ? ",app" : ""}`;
     const terminalEnv = {
       ...env,
       FX_TRACE_LOG: tracePath,
@@ -550,7 +590,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const python = Bun.which("python3");
       if (!scenario.busyTerminal || python === null) throw new Error("heldRedraw needs busyTerminal and python3.");
       mkdirSync(relayFolder);
-      relay = `${shellQuote(python)} -c ${shellQuote(READ_HOLDING_RELAY)} ${shellQuote(relayFolder)} `;
+      relay = `${shellQuote(python)} -c ${shellQuote(READ_HOLDING_RELAY)} ${shellQuote(relayFolder)} ${scenario.heldRedraw.suspend ? "--job-control " : ""}`;
     }
     const launcher = scenario.busyTerminal ? `${relay}/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(bin)}${args}`;
@@ -622,6 +662,46 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const cpuBefore = cpuSeconds(fxPid);
       const heldFrom = performance.now();
       const sinceCut = () => trace().slice(cutAt);
+      if (scenario.heldRedraw.suspend) {
+        // `ps` shows a stopped process's state with a T.
+        const stopped = () => execFileSync("ps", ["-o", "stat=", "-p", String(fxPid)], { encoding: "utf8", timeout: 10_000 }).trim().startsWith("T");
+        const resumeTraced = (since: string) => since.includes("event=job_control_resume_redraw");
+        const owedAtSuspend = owesTerminal(trace());
+        const pressed = performance.now();
+        await terminal.sendKeys("C-z");
+        await waitFor(stopped, "fx to stop after Ctrl+Z while the terminal reads nothing", TIMEOUT);
+        const secondsToStop = (performance.now() - pressed) / 1000;
+        const resumedBeforeContinue = resumeTraced(sinceCut());
+        const continuedAt = trace().length;
+        const sinceContinue = () => trace().slice(continuedAt);
+        process.kill(fxPid, "SIGCONT");
+        process.kill(relayPid, "SIGUSR2");
+        await waitFor(() => !existsSync(heldFile), "the relay to read again", TIMEOUT);
+        await waitFor(() => resumeTraced(sinceContinue()), "fx to redraw once it continues", TIMEOUT);
+        const redrawn = () => {
+          const since = sinceContinue();
+          const drained = since.indexOf("owed bytes drained");
+          return drained !== -1 && since.indexOf("transcript_transition_commit", drained) !== -1;
+        };
+        await waitFor(redrawn, "the owed bytes drained and the redraw committed after the continue", TIMEOUT);
+        await terminal.sendKeys("C-c");
+        await waitFor(() => sinceContinue().includes("ctrl_c_exit_hint_armed"), "fx to read the first Ctrl+C after the redraw", TIMEOUT);
+        await terminal.sendKeys("C-c");
+        await waitFor(() => exitStatus(exitFile) !== undefined, "fx to end after the second Ctrl+C", TIMEOUT);
+        const ended = await terminal.waitForSessionEnd(TIMEOUT);
+        if (ended) terminal = undefined;
+        passed = ended;
+        return {
+          suspend: {
+            owed_at_suspend: owedAtSuspend,
+            seconds_to_stop: secondsToStop,
+            resumed_before_continue: resumedBeforeContinue,
+            ended,
+            status: exitStatus(exitFile),
+            stderr: readFileSync(stderrPath, "utf8"),
+          },
+        };
+      }
       if (scenario.heldRedraw.quit) {
         await terminal.sendKeys("C-c");
         await waitFor(() => sinceCut().includes("ctrl_c_exit_hint_armed"), "fx to read the first Ctrl+C while the terminal reads nothing", TIMEOUT);
