@@ -7,7 +7,7 @@ import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
 import { PtySession } from "./pty-session";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 
 const TIMEOUT_MS = 30_000;
@@ -2109,6 +2109,52 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt written while /mods enable runs waits for the refresh that the enable asks for, and its request lists the mod's skill", async () => {
+    // The enable's refresh forgets the draft refresh (`src/core/skills/skill_runtime.zig` requestRefresh), which
+    // read the skills before the mod was on. The test holds the mod's store lock, which the enable waits up to 2 s
+    // for (`src/core/mods/store.zig` default_lock_deadline_ms), so the draft refresh ends before the enable does.
+    const f = fixture(body => completion(body.model, "enabled reply 1"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const name = "draft-mod";
+    const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Enabled while a prompt is written" }, { [`skills/${name}-skill/SKILL.md`]: skillMd(`${name}-skill`, "A skill the enable brings") });
+    expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+    expect((await fxMod(f, ["off", name])).code).toBe(0);
+    const generations = () => [...readFileSync(tracePath, "utf8").matchAll(/refresh scan ended generation=(\d+) outcome=ok/g)].map(m => Number(m[1]));
+    const scans = () => generations().length;
+    let session: TmuxSession | null = null;
+    let lock: { release: () => void } | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(await waitForCondition(() => scans() >= 1, TIMEOUT_MS)).toBe(true);
+      const first = f.requests.length;
+
+      lock = await holdExclusiveLocks([join(modsDir(f), ".locks", name)]);
+      await sendInOneRead(session, `/mods on ${name}`);
+      const before = scans();
+      await session.sendLiteral("written while the mod turns on");
+      await waitForPane(session, p => p.includes("written while the mod turns on"));
+      expect(await waitForCondition(() => scans() === before + 1, TIMEOUT_MS)).toBe(true);
+      const draft = generations()[before];
+      lock.release();
+      lock = null;
+      await waitForPane(session, p => p.includes(`Enabled ${name}.`));
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("enabled reply 1", TIMEOUT_MS);
+      // The prompt never waited on the draft refresh, which read the skills before the mod was on.
+      const installed = readFileSync(tracePath, "utf8").match(/event=pending_prompt_installed turn_id=\d+ .*draft_skill_refresh=(\d+)/);
+      expect(installed).not.toBeNull();
+      expect(Number(installed![1])).not.toBe(draft);
+      expect(sentSince(f, first)).toContain(`${name}-skill`);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("pending_prompt_skill_refresh_skipped");
+    } finally {
+      lock?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
@@ -3638,13 +3684,6 @@ function childPids(pid: number): number[] {
   // pgrep exits 1 for no child; any other failure throws.
   const out = answeredToolRun(spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${pid}`).stdout ?? "";
   return out.split("\n").map(line => Number(line.trim())).filter(value => Number.isInteger(value) && value > 0);
-}
-
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
-function processRuns(pid: number): boolean {
-  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
-  const stat = (ps.stdout ?? "").trim();
-  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 async function waitForCondition(check: () => boolean, timeoutMs: number): Promise<boolean> {

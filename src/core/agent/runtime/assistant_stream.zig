@@ -1122,15 +1122,18 @@ pub fn emitProviderLengthNotice(hooks: *const AgentRuntimeDeps, disposition: typ
 /// Shows a cut reply's text, then `blocker`, which says why the turn stopped,
 /// and returns the turn's final text: `earlier`, the parts of an answer that
 /// earlier cut replies wrote and that were already shown, then the reply's
-/// text, then `blocker`.
+/// text, then `blocker`. When the text streamed, `blocker` starts on the
+/// next line: a newline at the text's end or a notice after it already
+/// ended the line, so no blank line comes before `blocker`.
 pub fn finishLengthLimitedToolCallCompletion(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     completion: types.ModelCompletion,
-    streamed_content_len: usize,
+    stream_ctx: *StreamChunkContext,
     earlier: []const u8,
     blocker: []const u8,
 ) ![]const u8 {
+    const streamed_content_len = stream_ctx.raw_text.items.len;
     const has_content = completion.content != null and completion.content.?.len > 0;
     const normalized = if (has_content) try normalizeAssistantTextForDisplay(arena, completion.content.?) else "";
     const whole = if (earlier.len == 0)
@@ -1145,13 +1148,18 @@ pub fn finishLengthLimitedToolCallCompletion(
     if (!has_content or streamed_content_len == 0) {
         if (has_content) {
             try hooks.push_text(hooks.ctx, .{ .assistant_source = completion.content.? });
-            try hooks.push_text(hooks.ctx, .{ .assistant_rendered = normalized });
+            // This text skips `MarkdownProcessor`, so it takes the step that
+            // makes each streamed line terminal-safe (`handleModelLine`).
+            try hooks.push_text(hooks.ctx, .{ .assistant_rendered = try text_utils.dupeTerminalSafeText(arena, normalized) });
             try hooks.push_text(hooks.ctx, .{ .saved_reply = "\n\n" });
         }
         try hooks.push_text(hooks.ctx, .{ .saved_reply = blocker });
         try hooks.push_text(hooks.ctx, .{ .saved_reply = "\n" });
     } else {
-        try hooks.push_text(hooks.ctx, .{ .saved_reply = "\n" });
+        if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) {
+            try hooks.push_text(hooks.ctx, .{ .saved_reply = "\n" });
+            stream_ctx.last_byte_was_newline = true;
+        }
         try hooks.push_text(hooks.ctx, .{ .saved_reply = blocker });
         try hooks.push_text(hooks.ctx, .{ .saved_reply = "\n" });
     }
@@ -1221,6 +1229,35 @@ test "completed presentation preserves fenced code while ordinary text stays nor
         "Hello",
         textForCompletedPresentation(" **Hello** ", "Hello"),
     );
+}
+
+test "a cut reply that streamed no text shows the escapes it holds as text, as streamed text does" {
+    // A reply cut at its output limit that streamed nothing goes to the screen
+    // here and not through `MarkdownProcessor`, so an escape the model wrote,
+    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md R4.6).
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    const hooks = capture.hooks();
+    const content = "Plain **bold** `code` \x1b[38;5;196mred\x1b[49m, \x1b[2J, \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ and \xc2\x9b31m end";
+    var stream_ctx = StreamChunkContext{ .hooks = &hooks, .turn_id = 1, .alloc = alloc };
+    defer stream_ctx.deinit();
+
+    const saved = try finishLengthLimitedToolCallCompletion(&hooks, arena_state.allocator(), .{ .content = content }, &stream_ctx, "", "The reply hit its limit.");
+
+    // The forms `MarkdownProcessor.handleModelLine` writes for streamed text.
+    try std.testing.expectEqualStrings(
+        "Plain bold code \\x1b[38;5;196mred\\x1b[49m, \\x1b[2J, \\x1b]8;;https://example.com\\x1b\\link\\x1b]8;;\\x1b\\ and \\u{009b}31m end",
+        capture.text_spans.items[0],
+    );
+    for (capture.text_spans.items) |span| {
+        try std.testing.expect(std.mem.findScalar(u8, span, 0x1b) == null);
+        try std.testing.expect(std.mem.find(u8, span, "\xc2\x9b") == null);
+    }
+    // The turn keeps the model's own text for its next request.
+    try std.testing.expect(std.mem.startsWith(u8, saved, "Plain bold code \x1b[38;5;196mred"));
 }
 
 fn isTrimmedAssistantPrefixByte(byte: u8) bool {
