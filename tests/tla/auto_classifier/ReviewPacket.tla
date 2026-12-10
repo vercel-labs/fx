@@ -7,9 +7,9 @@
 (* src/gateway/responses_permission_reviewer.zig for Codex and Grok, and   *)
 (* src/builtins/gateway/permission_reviewer.zig for the Gateway).          *)
 (*                                                                         *)
-(* The core composes the instruction, which carries the normalized action, *)
-(* then the user context and the pending assistant call, with the call's   *)
-(* provider replay, its reasoning, cleared. Each edge turns that into its  *)
+(* The core composes the static policy instruction, then the user message  *)
+(* carrying context and the normalized action, then the pending assistant  *)
+(* call, with the call's provider replay, its reasoning, cleared. Each     *)
 (* wire packet. A Chat Completions endpoint in DeepSeek's thinking mode    *)
 (* requires reasoning on every earlier assistant message of a request that *)
 (* carries tools: when one is missing it may restore the reasoning from    *)
@@ -72,7 +72,7 @@ EmptyReasoning(p) ==
 \* through vercel_protocol.zig pendingToolReviewContext): the pending call and
 \* its placeholder result stay out of the request, so no assistant message and
 \* no tool-call ID reach the endpoint. The exact action and its call ID still
-\* travel as text in the instruction.
+\* travel as text in the user message.
 WithoutCall(p) == SelectSeq(p, LAMBDA m : m.role \notin {"assistant", "tool"})
 
 \* The packet each edge sends.
@@ -87,8 +87,8 @@ TodayPacket == <<Instruction, UserContext, PendingCall("none"), Placeholder>>
 
 \* What one message puts in the reviewer's model context.
 Holds(m) ==
-    CASE m.role = "system" -> {"action"}
-      [] m.role = "user" -> {"root"}
+    CASE m.role = "system" -> {}
+      [] m.role = "user" -> {"action", "root"}
       [] m.role = "assistant" -> {"call_id"} \cup (IF m.reasoning = "real" THEN {"reasoning"} ELSE {})
       [] m.role = "tool" -> {"placeholder"}
 

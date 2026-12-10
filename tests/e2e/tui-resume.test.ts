@@ -56,7 +56,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
-import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 
 const TIMEOUT = 30_000;
@@ -16386,10 +16386,10 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "SIGINT during normal /exit shutdown stays ignored and exits 0 with normal mode",
+  "SIGINT during normal /exit shutdown cuts the exit: it exits 130 with normal mode and the resume line",
   async () => {
-    const fixture = resumeFixture("fx-shutdown-int-guard-");
-    const { gateway } = holdingGateway("Unused.");
+    const fixture = resumeFixture("fx-shutdown-int-cut-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered before the exit.")]);
     const heldPath = join(fixture.root, "shutdown.held");
     const releasePath = join(fixture.root, "shutdown.release");
     let active: TmuxSession | null = null;
@@ -16401,14 +16401,22 @@ test.skipIf(!tmuxAvailable())(
         },
       });
       active = run.session;
+      await active.sendText("Answer before the exit.");
+      await active.waitForText("Answered before the exit.", TIMEOUT);
+      const sessionId = sessionIdFromHome(fixture.home);
       await active.sendText("/exit");
+      // The exit holds while it gives the terminal back; the SIGINT then
+      // cuts it, so the closer gives the terminal back and ends fx by it.
       await waitForMarkerFile(heldPath, TIMEOUT);
       process.kill(singleWrapperChildPid(active), "SIGINT");
-      writeFileSync(releasePath, "go");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
-      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(0);
+      writeFileSync(releasePath, "go");
+      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(130);
       expect(enabledTtyFlags(readFileSync(run.ttyAfterPath, "utf8"))).toEqual(NORMAL_TTY_FLAGS);
       expect(alternateScreenOn(active)).toBe(false);
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();
@@ -16979,7 +16987,7 @@ const RESTORE_SINGULAR_NOTICE =
 const RESTORE_PLURAL_NOTICE =
   "2 prompts you sent before fx stopped were not delivered. They are back in the composer.";
 const SWITCH_SINGULAR_NOTICE =
-  "1 queued prompt was not sent. It comes back when you reopen this session.";
+  "1 queued prompt was not sent. It comes back when you reopen the session you left.";
 
 function hasQueuedRow(pane: string, marker: string): boolean {
   return pane
@@ -18025,6 +18033,80 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     expectPacedFill(result.frames, 6000);
   }, TIMEOUT * 4);
 });
+
+/// The skill whose row the `$s1` list shows. Only that row holds its name,
+/// since the composer holds only `$s1`.
+const RESTORE_SKILL = "s1r-skill";
+
+/// Saves a one-turn session, adds `prompt` to its log as a prompt fx
+/// accepted and never delivered, and resumes it with `RESTORE_SKILL`
+/// installed, so the resume puts `prompt` back in the empty composer.
+async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "fx-resume-restore-skill-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(skillDir, "SKILL.md"), `---\nname: ${RESTORE_SKILL}\ndescription: A test skill named ${RESTORE_SKILL}.\n---\n\n# ${RESTORE_SKILL}\n`);
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SEED_DONE"));
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  const stderrPath = join(root, "resume.stderr");
+  let terminal: TmuxSession | undefined;
+  let passed = false;
+  try {
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
+    expect(code).toBe(0);
+    const sessionId = JSON.parse(out).session_id;
+    // The prompt was accepted and never delivered, as when fx stops right
+    // after Enter.
+    const lineCount = endedLogLines(home, sessionId).filter((line) => line.kind !== "snapshot").length;
+    let index = 0;
+    rebuildLog(home, sessionId, (line) => {
+      index++;
+      if (index !== lineCount) return line;
+      // `rebuildLog` numbers `seq` in place; the header keys keep their order.
+      const accepted = { v: 1, seq: 0, ts: line.ts, kind: "input_accepted", id: 1000, text: prompt };
+      return line.kind === "closed" ? [accepted, line] : [line, accepted];
+    });
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      width: 100, height: 40, startupWaitMs: 0, stderrPath,
+    });
+    await drive(terminal);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    if (!passed) console.error(`restore skill list evidence kept: ${root}`);
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// A `$` draft typed before the restore is not tested here: the restore waits
+// only for the resume's first frame, not for the history written after it,
+// so no key can land in that window on purpose. The unit test "restored
+// prompts that join a $ draft leave the $ list on the text at the cursor"
+// covers it.
+test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens that word's list in the empty composer", async () => {
+  await resumeWithUndeliveredPrompt("run $s1", async (terminal) => {
+    const pane = await terminal.waitForPane((text) => composerText(text) === "run $s1" && text.includes(RESTORE_SKILL), TIMEOUT);
+    expect(pane).toContain("s1r-skill");
+    expect(await terminal.captureFullScrollback()).toContain(RESTORE_SINGULAR_NOTICE);
+  });
+}, TIMEOUT * 3);
 
 /// What `fx` and `fx -c` would call an unfinished turn in `home`'s root
 /// sessions: one still open, or one a crash or a closed window ended.

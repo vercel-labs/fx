@@ -67,9 +67,11 @@ pub const agent_stream_provider = stream_provider.Provider{
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Gemini.
     for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-flash", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
@@ -1754,6 +1756,7 @@ test "Google Gemini wipes an error body that quotes the key, its parse, and its 
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // A short body fits the refusal parse, which copies its message out.
     for ([_]usize{ 64, 16 * 1024, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
         defer std.testing.allocator.free(body);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1980,6 +1983,7 @@ test "Google Gemini routeForCredential maps only valid Google sources and fails 
         .grok_subscription,
         .configured,
     }) |source| {
+        errdefer std.debug.print("failed case: {s}\n", .{if (source) |s| @tagName(s) else "null"});
         try std.testing.expectEqual(@as(?Route, null), routeForCredential(source));
     }
 }
@@ -1987,6 +1991,7 @@ test "Google Gemini routeForCredential maps only valid Google sources and fails 
 test "Google Gemini unknown credential source fails closed before admission in stream and streamPrepared" {
     var state: TestRequestState = .{};
     for ([_]types.CredentialSource{ .grok_subscription, .ai_gateway_api_key, .fx_login, .configured }) |source| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(source)});
         const request = state.request("secret-token", source);
         try std.testing.expectError(error.GeminiCredentialRequired, agent_stream_provider.stream(std.testing.allocator, request));
         try std.testing.expectError(error.GeminiCredentialRequired, streamPrepared(std.testing.allocator, request, "{}"));
@@ -2039,6 +2044,7 @@ test "after the plan's monthly allowance 429, every request fx sends on its own 
 
     const Purpose = @FieldType(stream_provider.ModelRequest, "purpose");
     for ([_]Purpose{ .agent, .title, .compaction, .permission_review, .vision, .auxiliary }) |purpose| {
+        errdefer std.debug.print("failed case: {t}\n", .{purpose});
         for ([_]?stream_provider.AgentTrace{ null, .{ .kind = .main }, .{ .kind = .subagent } }) |agent_trace| {
             errdefer std.debug.print("failed purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
             var state: TestRequestState = .{};

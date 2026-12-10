@@ -79,6 +79,9 @@ pub const OmissionReason = enum {
     /// The caller's instruction filter left the file out. Last, so the backing
     /// integers of the earlier reasons stay as they are.
     hook_denied,
+    /// The permission policy does not allow reading the file outside the
+    /// workspace without asking (`InstructionReadPolicy`).
+    read_not_allowed,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -92,6 +95,7 @@ pub const OmissionReason = enum {
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
             .hook_denied => "a hook left it out",
+            .read_not_allowed => "the permission policy does not allow reading it",
         };
     }
 };
@@ -241,6 +245,14 @@ pub const InstructionFilter = struct {
     allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
 };
 
+/// Asks whether the permission policy lets fx read an instruction file
+/// outside the workspace, as it would judge a `read_file` of it with no
+/// prompt and no review. Without one, no file outside the workspace loads.
+pub const InstructionReadPolicy = struct {
+    context: *anyopaque,
+    allows: *const fn (context: *anyopaque, path: []const u8) bool,
+};
+
 /// The context of a session's instructions. It names no file a turn attaches,
 /// since those would change the instructions the provider cached: a turn's
 /// attachments reach the model as a note, through `LaterContextInput`
@@ -273,6 +285,8 @@ pub const LaterContextInput = struct {
     instruction_files: InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The

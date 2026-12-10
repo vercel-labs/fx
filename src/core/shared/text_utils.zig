@@ -3330,9 +3330,19 @@ fn wordValueSpan(text: []const u8, value_start: usize, kind: []const u8) ?Secret
         return .{ .prefix_end = content_start, .value_len = end - content_start, .kind = kind, .quote = first };
     }
     var end = value_start;
-    while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'' and
-        lineBreakLen(text, end) == 0 and !std.mem.startsWith(u8, text[end..], "\\r") and !escapedQuoteAt(text, end)) : (end += 1)
-    {}
+    while (end < text.len) : (end += 1) {
+        if (text[end] == '\\') {
+            // Read a run of backslashes once. A quote after it is escaped,
+            // and the value ends before the run; otherwise only the run's
+            // last backslash can end it, as the start of a `\n` or `\r`.
+            var run_end = end;
+            while (run_end < text.len and text[run_end] == '\\') run_end += 1;
+            if (run_end < text.len and (text[run_end] == '"' or text[run_end] == '\'')) break;
+            end = run_end - 1;
+        }
+        if (std.ascii.isWhitespace(text[end]) or text[end] == '"' or text[end] == '\'' or
+            lineBreakLen(text, end) != 0 or std.mem.startsWith(u8, text[end..], "\\r")) break;
+    }
     if (end == value_start) return null;
     return .{ .prefix_end = value_start, .value_len = end - value_start, .kind = kind };
 }
@@ -4060,6 +4070,32 @@ test "the password and cookie rules read at most max_field_line_bytes of a line"
     try std.testing.expectEqual(@as(?usize, 4), lineStartWithin(two_lines, 5));
     try std.testing.expectEqual(@as(?usize, 7), lineStartWithin(two_lines, 8));
     try std.testing.expectEqual(@as(?usize, 2), lineEndWithin(two_lines, 0));
+}
+
+test "maskSecrets masks a password flag's 1 MiB backslash run in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    const run = try arena.alloc(u8, 1024 * 1024);
+    @memset(run, '\\');
+    const backslashes = try std.mem.concat(arena, u8, &.{ "psql --password ", run, "x -h db" });
+    @memset(run, 'a');
+    const letters = try std.mem.concat(arena, u8, &.{ "psql --password ", run, "x -h db" });
+
+    const t0 = std.Io.Clock.awake.now(io);
+    const plain_masked = try maskSecrets(arena, letters);
+    const t1 = std.Io.Clock.awake.now(io);
+    const run_masked = try maskSecrets(arena, backslashes);
+    const t2 = std.Io.Clock.awake.now(io);
+    // Plain checks, so a failure does not print the 1 MiB value.
+    try std.testing.expect(std.mem.eql(u8, "psql --password [redacted] -h db", plain_masked));
+    try std.testing.expect(std.mem.eql(u8, "psql --password [redacted] -h db", run_masked));
+    // A run read again at each of its bytes costs about a million times the
+    // letters' time; a run read once costs about the same.
+    const letters_ms = t0.durationTo(t1).toMilliseconds();
+    const run_ms = t1.durationTo(t2).toMilliseconds();
+    try std.testing.expect(run_ms <= 10 * letters_ms + 200);
 }
 
 test "maskSecrets masks a long line of password and cookie words in one pass" {

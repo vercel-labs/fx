@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
+import { readTapeFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -132,26 +132,6 @@ function summary(values: readonly number[]) {
   };
 }
 
-// fx writes a tape frame's header and its payload in two writes
-// (`src/core/workspace/record_tape.zig`), so a live reader can find the last
-// frame half-written, for as long as fx is kept off the CPU between them.
-// Every live read here waits, within its own limit, until each frame on the
-// tape is whole. A frame is then counted where it starts: a count taken before
-// an action holds every frame that began before it, so a frame written before
-// the action can never pass for the action's own input or paint.
-async function readWholeTape(path: string, timeoutMs = TIMEOUT): Promise<TapeFrame[]> {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    try {
-      return readTapeFrames(path);
-    } catch (error) {
-      const halfWritten = error instanceof Error && error.message.startsWith("truncated tape frame");
-      if (!halfWritten || Date.now() >= deadline) throw error;
-    }
-    await Bun.sleep(1);
-  }
-}
-
 function stripTerminalEscapes(text: string): string {
   return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 }
@@ -204,10 +184,11 @@ async function measureAction(
   // pane can show a frame before the tape has it. The tape is read again until
   // it holds the action's frames: a marked action's marker, or an unmarked
   // action's first paint after its input. A frame that never lands still fails
-  // at this bound.
+  // at this bound, and the read before the action waits for a whole tape
+  // within it too.
   tapeWaitMs = TIMEOUT,
 ): Promise<{ firstPaint: number; contentReady: number }> {
-  const fromIndex = (await readWholeTape(tapePath)).length;
+  const fromIndex = (await readWholeTape(tapePath, tapeWaitMs)).length;
   action();
   await waitReady();
   const deadline = Date.now() + tapeWaitMs;
@@ -1354,18 +1335,24 @@ describe("tape helpers", () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
     const tapePath = join(dir, "tape.fxtape");
     // fx writes one frame at a time: it ends the earlier paint at 20 ms, and
-    // the action's key and paint follow at 40 ms.
+    // the action's key and paint follow 20 ms after the action.
     let earlierEnd: ReturnType<typeof setTimeout> | undefined;
     let actionFrames: ReturnType<typeof setTimeout> | undefined;
     try {
       const earlier = tapeFrameBytes(1, 1, "earlier paint");
       writeFileSync(tapePath, Buffer.concat([tapeHeader(), earlier.subarray(0, 12)]));
       earlierEnd = setTimeout(() => appendFileSync(tapePath, earlier.subarray(12)), 20);
-      actionFrames = setTimeout(() => {
-        appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
-        appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General"));
-      }, 40);
-      const latency = await measureAction(tapePath, () => {}, async () => {}, "[All]  General");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          actionFrames = setTimeout(() => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+            appendFileSync(tapePath, tapeFrameBytes(1, 3, "[All]  General"));
+          }, 20);
+        },
+        async () => {},
+        "[All]  General",
+      );
       expect(latency).toEqual({ firstPaint: 3, contentReady: 3 });
     } finally {
       clearTimeout(earlierEnd);
@@ -1379,7 +1366,7 @@ describe("tape helpers", () => {
     const tapePath = join(dir, "tape.fxtape");
     // An earlier key is half-written when the count starts. fx ends it at
     // 20 ms with its own paint, which holds the same marker, and writes the
-    // action's key and paint, 7 ms after the key, at 40 ms.
+    // action's key and paint, 7 ms after the key, 20 ms after the action.
     let earlierEnd: ReturnType<typeof setTimeout> | undefined;
     let actionFrames: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1389,11 +1376,17 @@ describe("tape helpers", () => {
         appendFileSync(tapePath, earlierKey.subarray(9));
         appendFileSync(tapePath, tapeFrameBytes(1, 4, "[All]  General"));
       }, 20);
-      actionFrames = setTimeout(() => {
-        appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
-        appendFileSync(tapePath, tapeFrameBytes(1, 7, "[All]  General"));
-      }, 40);
-      const latency = await measureAction(tapePath, () => {}, async () => {}, "[All]  General");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          actionFrames = setTimeout(() => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+            appendFileSync(tapePath, tapeFrameBytes(1, 7, "[All]  General"));
+          }, 20);
+        },
+        async () => {},
+        "[All]  General",
+      );
       expect(latency).toEqual({ firstPaint: 7, contentReady: 7 });
     } finally {
       clearTimeout(earlierEnd);

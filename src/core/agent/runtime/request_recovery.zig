@@ -298,14 +298,15 @@ pub const RequestRecovery = struct {
     /// the next launch resumes them without counting a death
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrash). Main, its
     /// subagents and other instances can each have a request in flight.
-    /// Waits at most `io_mod.close_wait_ms` for each lock. Returns how many records
+    /// Waits at most `io_mod.close_wait_ms` for each lock, or what is left of
+    /// the end's deadline (`close_latch.waitWithin`). Returns how many records
     /// were written. It sets the close latch first: from then on every
     /// agent's turn holds at its next request, hook, record, or tool start
     /// (`close_latch`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
         close_latch.close();
-        if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
         }
@@ -363,7 +364,7 @@ pub const RequestRecovery = struct {
     /// record was written.
     fn close(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             // Its record stays as it was, so the next launch counts a death.
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
@@ -401,7 +402,7 @@ pub const RequestRecovery = struct {
     /// turn ends with the process. Called on the request's own thread.
     pub fn closeForYield(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
         }
@@ -1616,6 +1617,10 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var cancel_flag = std.atomic.Value(bool).init(false);
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    // An error before the timed close below still ends the ticker, which
+    // holds `request` (R3.9).
+    var closed = false;
+    defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);
 
     cancel_flag.store(true, .seq_cst);
@@ -1623,6 +1628,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     // The turn ends with the send still out: `deinit` alone ends the ticker.
     const closed_from_ms = io_mod.awakeMilliTimestamp();
     request.deinit();
+    closed = true;
     try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
     try std.testing.expect(request.ticker == null);
 }
