@@ -319,10 +319,11 @@ fn wrappedStaticActivityLabel(
             }
             try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, row.len - remaining.len);
             remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
-            if (remaining.len > 0 and display_width.visibleWidthIgnoringAnsi(remaining) == 0) {
+            if (remaining.len > 0 and link_rows.rowFirstCell(remaining, 0, remaining.len) == remaining.len) {
                 // What the label holds after the break draws no cell, so it
                 // starts no row: the styles it ends end on this row, and a
-                // link it closes closes here.
+                // link it closes closes here. The check stops at the first
+                // cell, so a long label is not read again on each row.
                 const through = row[0 .. row.len - remaining.len];
                 try transcript_blocks.appendStyleEnds(alloc, &out, through, remaining);
                 if (transcript_blocks.linkOpenAfter(out.items) and !transcript_blocks.linkOpenAfter(row)) {
