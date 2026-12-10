@@ -929,17 +929,18 @@ pub const Runtime = struct {
         /// makes a first connect attempt again. Nothing else starts it again: a sign-in, a sign-out, a refused new
         /// login, and a login another fx dropped keep it (`replaceFlags`).
         first_connect: FirstConnect = .not_started,
-        /// What the attempts since fx loaded the server's config did. A reload keeps it as `first_connect` is
-        /// kept.
+        /// What the attempts since fx loaded the server's config did. Kept as `first_connect` is.
         attempts: Attempts = .{},
     };
 
-    /// Puts `flags` in place of server `i`'s, keeping the record of its first connect attempt. A sign-in ends after
-    /// the connect it made, and a logout or a dropped login often lands once the server is ready or waits to retry,
-    /// so a record that started again here would count a later reconnect as a first attempt.
+    /// Puts `flags` in place of server `i`'s, keeping what its connect attempts since fx loaded its config did. A
+    /// sign-in ends after the connect it made, and a logout or a dropped login often lands once the server is ready
+    /// or waits to retry, so a record that started again here would count a later reconnect as a first attempt, or
+    /// a failure after the server was ready as one that keeps failing.
     fn replaceFlags(r: *Runtime, i: usize, flags: Flags) void {
         var next = flags;
         next.first_connect = r.flags[i].first_connect;
+        next.attempts = r.flags[i].attempts;
         r.flags[i] = next;
     }
 
@@ -3813,6 +3814,17 @@ test "a server first seen ready, waiting to retry, or failed has had its first a
     var idle: FirstConnect = .not_started;
     try std.testing.expect(!noteFirstConnect(&idle, .idle));
     try std.testing.expectEqual(FirstConnect.not_started, idle);
+
+    // The status line's other note reads the same publishes. A server first seen ready only reconnects after a
+    // failure; one first seen waiting to retry has a failed attempt and none that made it ready, until one does.
+    var seen_ready: Attempts = .{};
+    try std.testing.expect(!noteKeepsFailing(&seen_ready, .ready));
+    try std.testing.expect(!noteKeepsFailing(&seen_ready, .backoff));
+    try std.testing.expect(!noteKeepsFailing(&seen_ready, .connecting));
+    var seen_waiting: Attempts = .{};
+    try std.testing.expect(noteKeepsFailing(&seen_waiting, .backoff));
+    try std.testing.expect(noteKeepsFailing(&seen_waiting, .connecting));
+    try std.testing.expect(!noteKeepsFailing(&seen_waiting, .ready));
 }
 
 /// Test only: runs the owner's steps until server `i`'s phase is `phase`, then publishes.
@@ -3855,11 +3867,15 @@ test "a sign-in that ends after its server's connect settled keeps the first att
     };
     try r.concludeSignIn(0, .accepted);
     try testing.expect(r.flags[0].signed_in);
+    // It keeps what the attempts did too: the server was ready, so a failure after it only reconnects, and the
+    // status line never says it keeps failing.
+    try testing.expect(r.flags[0].attempts.ready);
 
     // Then the server drops, and fx connects it again before the next publish.
     try r.reconnectOf("fake");
     try ownerStepsUntil(&r, 0, .connecting);
     try testing.expect(!r.snapshot[0].first_connect);
+    try testing.expect(!r.snapshot[0].keeps_failing);
     try ownerStepsUntil(&r, 0, .ready);
 }
 
