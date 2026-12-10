@@ -15,9 +15,9 @@ parenthesis, also over several lines, without comments and without the text
 of strings and regex literals, and it wants a `timeout:` that gives a
 deadline: not a number literal that is zero in any form (0, 0_000, 0x0, 0.0),
 also with a sign or in parentheses (-0, + 0, (0)), and not `undefined`,
-`null` or `void 0`, with which Node runs the call with no deadline. A name or
-another expression counts as a deadline. A call that is only in a comment is
-no call. It does not see a command in a variable, or an options object in a
+`null`, `NaN`, `Infinity` or `void 0`, with which Node or Bun.spawnSync runs
+the call with no deadline. A name or another expression counts as a deadline.
+A call that is only in a comment is no call. It does not see a command in a variable, or an options object in a
 variable. A file that names none of the calls is not masked, the masking
 pass jumps from one quote, comment or `/` to the next, and the call patterns
 are tried only where a call name ends in `Sync(`, so the scan of the whole
@@ -47,7 +47,16 @@ SHELL_START = re.compile(
 # The tool's name as a word of a shell command.
 SHELL_TOOL = re.compile(r"(?:^|[\s|;&(`])(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\s;|&)`]|$)")
 TIMEOUT_KEY = re.compile(r"\btimeout\s*:\s*")
-NUMBER = re.compile(r"(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)n?")
+# A number literal. A radix literal has a digit right after its prefix, so
+# `0x_` is no number, and an exponent may hold `_`, as in `0e0_0`.
+NUMBER = re.compile(
+    r"(?:0[xX][0-9a-fA-F][0-9a-fA-F_]*|0[oO][0-7][0-7_]*|0[bB][01][01_]*"
+    r"|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|\.\d[\d_]*(?:[eE][+-]?\d[\d_]*)?)n?"
+)
+# Values that Bun.spawnSync runs with no deadline whatever their sign:
+# -Number.NEGATIVE_INFINITY is +Infinity, and the scan takes signs off.
+# Node refuses each of them with ERR_OUT_OF_RANGE.
+NO_DEADLINE_NAMES = ("undefined", "null", "NaN", "Infinity", "Number.NaN", "Number.POSITIVE_INFINITY", "Number.NEGATIVE_INFINITY")
 # A `/` after one of these starts a regex literal, not a division.
 REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
 
@@ -177,16 +186,10 @@ def masks(text: str) -> tuple[str, str]:
     return "".join(code_parts), "".join(bare_parts)
 
 
-def masked(text: str, strings: bool) -> str:
-    """masks(text): the first without comments, the second also without the
-    text of strings, when `strings`."""
-    return masks(text)[1 if strings else 0]
-
-
 def call_text(code: str, start: int) -> str:
     """The code of the call that opens at `code[start]`, up to its closing
-    parenthesis. `code` is masked(text, strings=True), so a parenthesis or a
-    `timeout:` in a string or a comment is not there."""
+    parenthesis. `code` is masks(text)[1], so a parenthesis or a `timeout:`
+    in a string or a comment is not there."""
     depth = 0
     for index in range(start, len(code)):
         if code[index] == "(":
@@ -269,13 +272,15 @@ def has_top_level_choice(value: str) -> bool:
 
 def gives_no_deadline(value: str) -> bool:
     """Whether `value`, a timeout's value, leaves the call with no deadline,
-    as Node then runs it: nothing, a number literal that is zero in any form
-    (0, 0_000, 0x0, 0.0), also with a sign or in parentheses (-0, + 0, (0)),
-    `undefined`, `null`, or `void` with one operand. A name or another
-    expression, such as -LIMIT, nullTimeout or `void 0 || 500`, counts as a
-    deadline: the scan does not work out what it holds."""
+    as Node or Bun then runs it: nothing, a number literal that is zero in
+    any form (0, 0_000, 0x0, 0.0, 0e0_0), also with a sign or in parentheses
+    (-0, + 0, (0)), `undefined`, `null`, `NaN`, `Infinity` and their
+    `Number` names in any sign, or `void` with one operand. A name or
+    another expression, such as -LIMIT, nullTimeout or `void 0 || 500`,
+    counts as a deadline: the scan does not work out what it holds. A text
+    that is no number literal, such as `0x_`, is such an expression."""
     value = unwrapped(value)
-    if value in ("", "undefined", "null"):
+    if value == "" or value in NO_DEADLINE_NAMES:
         return True
     if re.match(r"void\b", value):
         return not has_top_level_choice(value[4:])
@@ -492,16 +497,48 @@ class PsDeadlineTests(unittest.TestCase):
         # The #5132 gate: -0, +0, undefined and null passed as a deadline, and
         # Node then runs the call with none.
         for value in ("-0", "+0", "- 0", "+ 0", "(0)", "-(0)", "( - 0 )", "((0))", "-0x0", "+0.0", "-0_000",
-                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0"):
+                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0",
+                      # The deep review of #5163: Bun.spawnSync runs these with no
+                      # deadline, and Node refuses each of them.
+                      "NaN", "-NaN", "+NaN", "(NaN)", "Infinity", "+Infinity", "(Infinity)", "-Infinity", "-(Infinity)",
+                      "Number.NaN", "Number.POSITIVE_INFINITY", "-Number.NEGATIVE_INFINITY", "0e0_0", "-0E0_0", "0.0e1_0"):
             with self.subTest(value=value, form="one line"):
                 self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
             with self.subTest(value=value, form="lines of their own"):
                 self.assertEqual(1, len(ps_calls_without_a_deadline(f'spawnSync("pgrep", ["-f", x], {{\n  encoding: "utf8",\n  timeout: {value},\n}});\n')))
         # Look-alikes that hold a deadline, or a value the scan does not work out.
         for value in ("-LIMIT", "+LIMIT", "(LIMIT)", "nullTimeout", "undefinedish", "voidish", "void0", "0.5", "-1", "(0) + LIMIT",
-                      "f(0)", "options.timeout", "ms ?? 10_000", "10_000"):
+                      "f(0)", "options.timeout", "ms ?? 10_000", "10_000", "NaNish", "InfinityMs", "Number.MAX_SAFE_INTEGER",
+                      "Number.NaN_LIMIT", "1e0_3"):
             with self.subTest(value=value):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_a_value_that_is_no_number_never_ends_the_scan(self) -> None:
+        # The deep review of #5163: NUMBER took a radix prefix with only
+        # underscores, so int("0x", 0) raised ValueError and ended the scan.
+        # Such a text is no number literal; it counts as an expression.
+        for value in ("0x_", "-0x_", "0b_", "0o_", "(0b_)", "0X__", "0x_n", "+(0o_)", "0e_", "0b1__0"):
+            with self.subTest(value=value):
+                self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+        import random
+
+        # Values built from a number's parts, so the odd forms come up often.
+        chooser = random.Random(5163)
+        for _ in range(20_000):
+            body = "".join(chooser.choice("01_eE+-.n") for _ in range(chooser.randint(0, 5)))
+            value = chooser.choice(("", "-", "+", "(", "- (")) + chooser.choice(("0x", "0X", "0o", "0b", "0", "1", ".", "")) + body
+            with self.subTest(value=value):
+                gives_no_deadline(value)
+
+    def test_every_helper_in_the_scan_has_a_caller(self) -> None:
+        # The deep review of #5163: masked() was left with no caller after
+        # the scan began to call masks() itself.
+        import ast
+
+        tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
+        helpers = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        called = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertEqual(set(), helpers - called)
 
     def test_deep_parentheses_take_one_pass(self) -> None:
         # The #5163 gate: each `(` taken off read the whole value again, so
