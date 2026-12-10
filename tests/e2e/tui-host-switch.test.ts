@@ -1350,7 +1350,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("/exit");
           await until("the exit's hold", () => existsSync(heldPath));
           if (cut.signal) {
-            const fxPid = Number(execFileSync("pgrep", ["-P", String(session.processPid())], { encoding: "utf8" }).trim());
+            const fxPid = Number(execFileSync("pgrep", ["-P", String(session.processPid())], { encoding: "utf8", timeout: 10_000 }).trim());
             process.kill(fxPid, cut.signal);
           }
           // With no signal, the hold outlasts the cut time, and the closer cuts
