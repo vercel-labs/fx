@@ -74,10 +74,12 @@ def check_profile_use_stderr(stderr: str) -> None:
             emit_progress(f"profile use: {line.strip()}")
 from scripts.pgso.ir_cold_pre_minsize import (
     check_profile_summary_equal,
+    compute_cold_reachable,
     compute_keep_cone,
     expand_hash_warning_cone,
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
+    nearest_cold_callers,
     require_zero_hash_warnings,
 )
 from scripts.pgso.toolchain import (
@@ -2019,6 +2021,7 @@ def _refine_cold_pre_minsize(
         )
         base_hot = set(base_info["hot"])
         base_opt = set(base_info["optsize"])
+        base_min = set(base_info["minsize"])
 
         baseline_symbols = _defined_external_symbols(
             toolchain,
@@ -2061,7 +2064,8 @@ def _refine_cold_pre_minsize(
         )
         k_roots = base_hot | base_opt | protected
         keep_cone = compute_keep_cone(k_roots, prep_callees, prep_insns)
-        cold_mark = all_defined - keep_cone
+        cold_reachable = compute_cold_reachable(base_min, prep_callees)
+        cold_mark = (cold_reachable & all_defined) - keep_cone
         if not cold_mark:
             summary_record = {
                 "attempts": 0,
@@ -2216,8 +2220,10 @@ def _refine_cold_pre_minsize(
                     stage_dir / "cand-inspect.json",
                     "cold-pre-minsize-cand-inspect.json",
                 )
-                extra_hot_round = sorted(set(cand_info["hot"]) - base_hot)
-                if extra_hot_round and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
+                cand_hot_round = set(cand_info["hot"])
+                missing_hot_round = sorted(base_hot - cand_hot_round)
+                extra_hot_round = sorted(cand_hot_round - base_hot)
+                if (missing_hot_round or extra_hot_round) and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
                     cand_callers_of: dict[str, set[str]] = {}
                     for caller, callees in cand_info["callees"].items():
                         for callee in callees:
@@ -2227,18 +2233,32 @@ def _refine_cold_pre_minsize(
                         for fn in extra_hot_round
                         if cand_callers_of.get(fn, set()) & hot_or_startup
                     ]
-                    unmark_callers: set[str] = set()
-                    for fn in hot_called_extra_round:
-                        unmark_callers |= (
-                            cand_callers_of.get(fn, set())
-                            | prep_callers_of.get(fn, set())
-                            | {fn}
+                    unmark_targets: set[str] = set()
+                    callee_hops = min(attempt + 1, 4)
+                    for fn in (*hot_called_extra_round, *missing_hot_round):
+                        unmark_targets |= (
+                            cand_callers_of.get(fn, set()) | {fn}
                         ) & cold_mark
-                    if unmark_callers:
-                        pinned_unmarked |= unmark_callers
-                        for caller in unmark_callers:
+                        unmark_targets |= nearest_cold_callers(
+                            fn,
+                            prep_callers_of,
+                            cold_mark,
+                            max_hops=6,
+                        )
+                        unmark_targets |= (
+                            expand_hash_warning_cone(
+                                fn,
+                                prep_callees,
+                                prep_insns,
+                                hops=callee_hops,
+                            )
+                            & cold_mark
+                        )
+                    if unmark_targets:
+                        pinned_unmarked |= unmark_targets
+                        for target in unmark_targets:
                             cold_mark -= expand_hash_warning_cone(
-                                caller,
+                                target,
                                 prep_callees,
                                 prep_insns,
                                 hops=1,

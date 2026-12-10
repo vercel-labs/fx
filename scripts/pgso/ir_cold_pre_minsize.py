@@ -189,6 +189,48 @@ def expand_hash_warning_cone(
     return compute_keep_cone(reached, callees, insns, max_small_insns=max_small_insns)
 
 
+def compute_cold_reachable(
+    base_minsize: Iterable[str],
+    callees: Mapping[str, Iterable[str]],
+) -> set[str]:
+    """Return every function reachable from `base_minsize` along `callees`."""
+    seen = set(base_minsize)
+    stack = list(seen)
+    while stack:
+        cur = stack.pop()
+        for callee in callees.get(cur, ()):
+            if callee not in seen:
+                seen.add(callee)
+                stack.append(callee)
+    return seen
+
+
+def nearest_cold_callers(
+    fn: str,
+    callers: Mapping[str, Iterable[str]],
+    cold_mark: set[str],
+    *,
+    max_hops: int = 6,
+) -> set[str]:
+    """Return the shallowest callers of `fn` (within `max_hops`) present in `cold_mark`."""
+    seen = {fn}
+    frontier = {fn}
+    for _ in range(max_hops):
+        nxt: set[str] = set()
+        for cur in frontier:
+            for caller in callers.get(cur, ()):
+                if caller not in seen:
+                    nxt.add(caller)
+        if not nxt:
+            break
+        hits = nxt & cold_mark
+        if hits:
+            return hits
+        seen |= nxt
+        frontier = nxt
+    return set()
+
+
 def _load_libllvm(path: str) -> C.CDLL:
     lib = C.CDLL(path)
     lib.LLVMContextCreate.restype = C.c_void_p
