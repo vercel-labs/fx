@@ -12007,16 +12007,13 @@ fn fillFrameNotBusy(
     }
 }
 
-/// A terminal that takes only part of the next frame write, as a busy
-/// terminal does, then takes every later write whole, or with
-/// `block_cleanup` none of the cleanup write after it. What it owes then goes
-/// to `owed`, the shell's, which fx's own sink writes first on the next frame.
 /// A terminal that takes only part of a frame. Its writes go through fx's
 /// own writer (`transcript_io.writeFrameBytes`), so every byte fx still owes
 /// goes out before any byte of the frame, as on a real terminal; only how
 /// many bytes of the frame the terminal takes is the sink's. It keeps no
 /// frame tail (`owe_frame_bytes` is null), so a cut frame recovers by its
-/// cleanup, the path fx takes when it cannot keep the tail.
+/// cleanup, the path fx takes when it cannot keep the tail. With
+/// `block_cleanup` it takes none of the cleanup write after the cut.
 const PartialFrameSink = struct {
     file: std.Io.File,
     /// The most bytes of the frame it takes, after the owed bytes.
