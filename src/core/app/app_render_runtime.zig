@@ -570,13 +570,11 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .named => |name| {
                     shared_theme.setSource(name, .none);
-                    if (was_pinned) watchTerminalMode(app);
-                    return redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
+                    return redrawLeavingPin(app, if (was_pinned) watchTerminalMode(app) else null, rgb, prior_source);
                 },
                 .fx => {
                     shared_theme.setSource(null, .none);
-                    if (was_pinned) watchTerminalMode(app);
-                    _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
+                    _ = try redrawLeavingPin(app, if (was_pinned) watchTerminalMode(app) else null, rgb, prior_source);
                     return false;
                 },
             }
@@ -593,21 +591,45 @@ pub fn Runtime(comptime App: type) type {
         /// startup does when the theme is not pinned, without its probe that
         /// waits: the switch draws in the applied theme's mode, and the
         /// terminal's background (OSC 11) and its color-scheme report redraw
-        /// the theme when they differ (`applyThemeUpdate`). When fx never
-        /// learned the mode and the terminal answers neither, `COLORFGBG`
-        /// settles it, as startup takes it when its probe gets no answer
-        /// (`ui_render.environmentTerminalMode`). It waits for that answer, so
-        /// a stale `COLORFGBG`, as a tmux or ssh session started from a
-        /// terminal of the other mode keeps, draws no theme the terminal's
-        /// reply then changes. With nothing to read, it applies at once.
-        fn watchTerminalMode(app: *App) void {
+        /// the theme when they differ (`applyThemeUpdate`). The background
+        /// query goes out now, before the switch's frame can give the
+        /// terminal a theme's own background, so the terminal answers with
+        /// its own (`tests/tla/theme/TerminalColors.tla` ReadOnSwitch). When
+        /// fx never learned the mode and the terminal answers neither,
+        /// `COLORFGBG` settles it, as startup takes it when its probe gets no
+        /// answer (`ui_render.environmentTerminalMode`). It waits for that
+        /// answer, so a stale `COLORFGBG`, as a tmux or ssh session started
+        /// from a terminal of the other mode keeps, draws no theme the
+        /// terminal's reply then changes. With nothing to read, returns the
+        /// mode to apply at once, which the caller notes once its redraw
+        /// holds.
+        fn watchTerminalMode(app: *App) ?bool {
             const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
-            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) {
-                if (unanswered) |light| ui_render.noteTerminalMode(light);
-                return;
+            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const now_ms = io_mod.milliTimestamp();
+            // As the loop asks nothing during a paste or the native clear
+            // probe (`main.zig` `collectThemeFacts`).
+            var may_ask = true;
+            if (comptime @hasField(App, "input_runtime")) may_ask = !app.input_runtime.paste.active();
+            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                const probe = &app.terminal_input_runtime.native_clear_probe;
+                if (probe.active() or probe.awaitingLateResponse()) may_ask = false;
             }
-            if (!app.terminal_input_runtime.terminal_theme_monitor.readBackground(unanswered)) {
-                if (unanswered) |light| ui_render.noteTerminalMode(light);
+            // A frame since the loop last looked can hold fx's background,
+            // and a query after it would read fx's color.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
+            var settled: ?bool = null;
+            switch (monitor.startBackgroundRead(unanswered, may_ask, now_ms)) {
+                .not_started => settled = unanswered,
+                .waiting => {},
+                .write_query => {
+                    debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
+                    app.terminal.requestThemeBackground() catch |err| {
+                        debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                        monitor.failQuery(now_ms);
+                    };
+                },
             }
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
@@ -615,6 +637,19 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestThemeColorScheme() catch |err| {
                 debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
             };
+            return settled;
+        }
+
+        /// Redraws after a switch out of a pin in `settled`, the mode that
+        /// settled at once, or the one fx has, and notes `settled` as the
+        /// terminal's only once the redraw holds, since a failed one puts the
+        /// pin back with the theme it leaves on screen.
+        fn redrawLeavingPin(app: *App, settled: ?bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source) !bool {
+            const shown = try redrawInThemeFrom(app, settled orelse terminalLight(), rgb, prior_source, true);
+            if (settled) |light| {
+                if (!shared_theme.variantPinned()) ui_render.noteTerminalMode(light);
+            }
+            return shown;
         }
 
         /// Frees the themes the session kept. The theme on screen can point
@@ -3423,6 +3458,7 @@ test "freeing the kept themes leaves a static theme on screen as it is" {
 const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
+    background_queries: u8 = 0,
 
     pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
         self.notification_enables += 1;
@@ -3430,6 +3466,10 @@ const ThemeQueryTerminal = struct {
 
     pub fn requestThemeColorScheme(self: *ThemeQueryTerminal) !void {
         self.scheme_queries += 1;
+    }
+
+    pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
+        self.background_queries += 1;
     }
 };
 
@@ -3450,20 +3490,22 @@ const RetintRecordingShell = struct {
     pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
 };
 
-/// Answers the background read a switch out of a pinned theme starts, at
-/// `now_ms`: the fence, then `replies` (the background reply, a report, or
-/// none) with the second fence, then the query's deadline. Applies what
-/// settles, as the app does (`main.zig` `collectThemeFacts`). Test helper.
+/// Answers the background read a switch out of a pinned theme wrote:
+/// `replies` (the background reply, a report, or none) with the fence, then
+/// the query's deadline. Applies what settles, as the app does (`main.zig`
+/// `collectThemeFacts`). Test helper.
 fn finishPinExitRead(app: *PinExitTestApp, replies: []const u8) !void {
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     const fence = "\x1b[?1;2c";
-    try std.testing.expect((monitor.takeQueryRequest(0) orelse return error.TestUnexpectedResult) == .response_fence);
-    for (fence) |byte| _ = monitor.feed(byte, 1);
-    try std.testing.expect((monitor.takeQueryRequest(2) orelse return error.TestUnexpectedResult) == .background);
-    for (replies) |byte| _ = monitor.feed(byte, 3);
-    for (fence) |byte| _ = monitor.feed(byte, 3);
+    // The switch timed its read on the clock.
+    const now = io_mod.milliTimestamp();
+    // The switch wrote the query itself, so the loop asks nothing more.
+    try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+    try std.testing.expect(monitor.takeQueryRequest(now) == null);
+    for (replies) |byte| _ = monitor.feed(byte, now);
+    for (fence) |byte| _ = monitor.feed(byte, now);
     // Well past the query's deadline.
-    monitor.poll(10_000);
+    monitor.poll(now + 10_000);
     if (monitor.takeSettledUpdate()) |update| try Runtime(PinExitTestApp).applyThemeUpdate(app, update.light, update.rgb);
 }
 
@@ -3477,6 +3519,13 @@ const PinExitTestApp = struct {
     applied_themes: shared_theme.AppliedThemes = .{},
     terminal: ThemeQueryTerminal = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
+    /// Whether the committed frames gave the terminal fx's background.
+    shadow_background: bool = false,
+
+    /// Notes the shadow for the monitor, as `main.zig` does.
+    pub fn noteOwnBackground(self: *PinExitTestApp) void {
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(self.shadow_background);
+    }
 
     /// Starts pinned to `pin` with the terminal's mode `learned`, or none,
     /// in `env`, as a launch with the theme pinned does.
@@ -3585,6 +3634,38 @@ test "a switch out of a pinned theme in a dark terminal with a light COLORFGBG d
     }
 }
 
+test "a switch out of a pinned theme looks at what the terminal shows before it writes its background query" {
+    // The pin's frame has not given the terminal its background back, and
+    // the loop has not looked since: a query now would read fx's color.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |shadow_background| {
+        errdefer std.debug.print("shadow background {}\n", .{shadow_background});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        app.shadow_background = shadow_background;
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        const queries: u8 = if (shadow_background) 0 else 1;
+        try std.testing.expectEqual(queries, app.terminal.background_queries);
+        // The report still answers, so the mode is the terminal's.
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        const now = io_mod.milliTimestamp();
+        for ("\x1b[?997;2n") |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now);
+        // Well past the read's deadline.
+        app.terminal_input_runtime.terminal_theme_monitor.poll(now + 10_000);
+        const update = app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(update.light);
+    }
+}
+
 test "a switch out of a pinned theme follows the terminal's background reply, whatever COLORFGBG says" {
     // A light terminal that answers OSC 11 but sends no color-scheme report.
     const alloc = std.testing.allocator;
@@ -3610,6 +3691,141 @@ test "a switch out of a pinned theme follows the terminal's background reply, wh
         // The pinned theme's mode first, then the reply's.
         try std.testing.expectEqual(@as(usize, 2), app.shell.retint_count);
         try std.testing.expect(app.shell.retints[1].to_light);
+    }
+}
+
+test "a switch out of a pinned theme into a pair with its own background reads the terminal's background, not fx's" {
+    // From #5298's deep review: the switch only marked the read, the frame
+    // gave the terminal holly's own background, and the next tick then
+    // asked nothing and took COLORFGBG at once. A dark terminal with a
+    // stale light COLORFGBG swapped to holly-light, a light terminal stayed
+    // on holly-dark, and a late dark report drew dark, light, then dark.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\",\"colors\":{\"hint\":\"#11aa11\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\",\"colors\":{\"hint\":\"#aa1111\"}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+
+    // Counts each query fx writes, so the terminal answers only those.
+    const Terminal = struct {
+        background_queries: u8 = 0,
+        fence_queries: u8 = 0,
+        scheme_queries: u8 = 0,
+        pub fn enableThemeNotifications(_: *@This()) !void {}
+        pub fn requestThemeColorScheme(self: *@This()) !void {
+            self.scheme_queries += 1;
+        }
+        pub fn requestThemeBackground(self: *@This()) !void {
+            self.background_queries += 1;
+        }
+        pub fn requestThemeResponseFence(self: *@This()) !void {
+            self.fence_queries += 1;
+        }
+    };
+    const TestApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        shell: RetintRecordingShell = .{},
+        pacer: RetintFailsApp.Pacer = .{},
+        metrics: u8 = 0,
+        applied_themes: shared_theme.AppliedThemes = .{},
+        terminal: Terminal = .{},
+        terminal_input_runtime: ui_input.Runtime = .{},
+        answered_background: u8 = 0,
+        answered_fences: u8 = 0,
+
+        /// One pass of the loop's theme facts (`main.zig` `collectThemeFacts`):
+        /// the shadow holds the shown theme's background once its frame is
+        /// out, a settled update redraws, and a query the monitor asks for
+        /// is written.
+        fn tick(self: *@This(), now_ms: i64) !void {
+            const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+            monitor.noteOwnBackground(shared_theme.current().background != null);
+            monitor.poll(now_ms);
+            if (monitor.takeSettledUpdate()) |update| try Runtime(@This()).applyThemeUpdate(self, update.light, update.rgb);
+            if (monitor.takeQueryRequest(now_ms)) |request| switch (request) {
+                .response_fence => try self.terminal.requestThemeResponseFence(),
+                .background => try self.terminal.requestThemeBackground(),
+            };
+        }
+
+        /// The terminal answers each query fx wrote, in order: its own
+        /// background when `background` says one, and the fence.
+        fn answer(self: *@This(), background: ?[]const u8, now_ms: i64) void {
+            const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+            const fence = "\x1b[?1;2c";
+            while (self.answered_fences < self.terminal.fence_queries) : (self.answered_fences += 1) {
+                for (fence) |byte| _ = monitor.feed(byte, now_ms);
+            }
+            while (self.answered_background < self.terminal.background_queries) : (self.answered_background += 1) {
+                if (background) |reply| {
+                    for (reply) |byte| _ = monitor.feed(byte, now_ms);
+                }
+                for (fence) |byte| _ = monitor.feed(byte, now_ms);
+            }
+        }
+    };
+
+    const dark_reply = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+    const Case = struct { name: []const u8, colorfgbg: ?[]const u8, background: ?[]const u8, report: ?[]const u8, light: bool };
+    for ([_]Case{
+        .{ .name = "dark terminal, stale light COLORFGBG", .colorfgbg = "0;15", .background = dark_reply, .report = null, .light = false },
+        .{ .name = "light terminal, no COLORFGBG", .colorfgbg = null, .background = light_reply, .report = null, .light = true },
+        .{ .name = "dark report 30 ms late, no background reply, stale light COLORFGBG", .colorfgbg = "0;15", .background = null, .report = "\x1b[?997;1n", .light = false },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (case.colorfgbg) |value| try env.put("COLORFGBG", value);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        ui_render.resetTerminalModeForTest();
+        defer ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        defer shared_theme.setSource(null, .none);
+        var app: TestApp = .{};
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        defer {
+            Runtime(TestApp).releaseAppliedThemes(&app);
+            app.terminal_input_runtime.deinit(app.alloc);
+        }
+
+        try std.testing.expect(try Runtime(TestApp).applyThemeSetting(&app, "holly-dark"));
+        // The switch timed its read on the clock. The frame with holly's
+        // background is out; then the terminal's replies come, a report 30
+        // ms after the switch, and the deadline.
+        const now = io_mod.milliTimestamp();
+        try app.tick(now + 1);
+        app.answer(case.background, now + 2);
+        try app.tick(now + 3);
+        if (case.report) |report| {
+            for (report) |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now + 30);
+        }
+        try app.tick(now + 31);
+        try app.tick(now + 10_000);
+        try app.tick(now + 10_001);
+        app.answer(case.background, now + 10_002);
+        try app.tick(now + 10_003);
+        try app.tick(now + 20_000);
+        // The read ended: nothing waits.
+        try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.due(now + 30_000));
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now + 30_000) == null);
+
+        try std.testing.expectEqual(case.light, shared_theme.current().light);
+        try std.testing.expect(shared_theme.current().background != null);
+        // A dark terminal never drew the light variant on the way.
+        if (!case.light) {
+            for (app.shell.retints[0..@min(app.shell.retint_count, app.shell.retints.len)]) |retint| {
+                try std.testing.expect(!retint.to_light);
+            }
+        }
     }
 }
 

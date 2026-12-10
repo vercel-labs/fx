@@ -15,9 +15,9 @@ parenthesis, also over several lines, without comments and without the text
 of strings and regex literals, and it wants a `timeout:` that gives a
 deadline: not a number literal that is zero in any form (0, 0_000, 0x0, 0.0),
 also with a sign or in parentheses (-0, + 0, (0)), and not `undefined`,
-`null` or `void 0`, with which Node runs the call with no deadline. A name or
-another expression counts as a deadline. A call that is only in a comment is
-no call. It does not see a command in a variable, or an options object in a
+`null`, `NaN`, `Infinity` or `void 0`, with which Node or Bun.spawnSync runs
+the call with no deadline. A name or another expression counts as a deadline.
+A call that is only in a comment is no call. It does not see a command in a variable, or an options object in a
 variable. A file that names none of the calls is not masked, the masking
 pass jumps from one quote, comment or `/` to the next, and the call patterns
 are tried only where a call name ends in `Sync(`, so the scan of the whole
@@ -46,8 +46,19 @@ SHELL_START = re.compile(
 )
 # The tool's name as a word of a shell command.
 SHELL_TOOL = re.compile(r"(?:^|[\s|;&(`])(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\s;|&)`]|$)")
+# The same, at the start of a command (SHELL_TOOL's `^`).
+SHELL_TOOL_FIRST = re.compile(r"(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\s;|&)`]|$)")
 TIMEOUT_KEY = re.compile(r"\btimeout\s*:\s*")
-NUMBER = re.compile(r"(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d+)?|\.\d[\d_]*(?:[eE][+-]?\d+)?)n?")
+# A number literal. A radix literal has a digit right after its prefix, so
+# `0x_` is no number, and an exponent may hold `_`, as in `0e0_0`.
+NUMBER = re.compile(
+    r"(?:0[xX][0-9a-fA-F][0-9a-fA-F_]*|0[oO][0-7][0-7_]*|0[bB][01][01_]*"
+    r"|\d[\d_]*(?:\.[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|\.\d[\d_]*(?:[eE][+-]?\d[\d_]*)?)n?"
+)
+# Values that Bun.spawnSync runs with no deadline whatever their sign:
+# -Number.NEGATIVE_INFINITY is +Infinity, and the scan takes signs off.
+# Node refuses each of them with ERR_OUT_OF_RANGE.
+NO_DEADLINE_NAMES = ("undefined", "null", "NaN", "Infinity", "Number.NaN", "Number.POSITIVE_INFINITY", "Number.NEGATIVE_INFINITY")
 # A `/` after one of these starts a regex literal, not a division.
 REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
 
@@ -68,125 +79,176 @@ TEMPLATE_STOP = re.compile(r"\\[\s\S]?|`|\$\{")
 NOT_NEWLINE = re.compile(r"[^\n]")
 
 
-def masks(text: str) -> tuple[str, str]:
-    """`text` with each // and /* */ comment turned to spaces, and the same
-    with the text inside each quoted string, template string and regex
-    literal also turned to spaces; the quotes stay, and so does the code in a
-    template's `${ }`. Newlines stay, so both line up with `text`. One pass
-    gives both, and it jumps from one place that matters to the next
-    (CODE_STOP), so plain code is not read one character at a time."""
-    size = len(text)
-    code_parts: list[str] = []
-    bare_parts: list[str] = []
+# The two kinds of frame on _Lexer's stack: code, as at the top level or
+# inside a template's `${ }`, and a template string.
+_CODE = 0
+_TEMPLATE = 1
 
-    def keep(start: int, end: int) -> None:
-        part = text[start:end]
-        code_parts.append(part)
-        bare_parts.append(part)
 
-    def comment(start: int, end: int) -> None:
-        blank = NOT_NEWLINE.sub(" ", text[start:end])
-        code_parts.append(blank)
-        bare_parts.append(blank)
+class _Lexer:
+    """The one reader of JavaScript text here: comments, quoted strings,
+    template strings with their `${ }` code, and regex literals. It builds
+    both masks (see masks) and notes where the text of each string ends
+    (`ends`), so the shell check reads a command string by the same rules.
+    It jumps from one place that matters to the next (CODE_STOP), so plain
+    code is not read one character at a time. A template inside a `${ }`
+    takes a frame on a stack, not a Python call, so any depth of nesting
+    reads in one pass and cannot raise RecursionError."""
 
-    def literal(start: int, end: int) -> None:
-        part = text[start:end]
-        code_parts.append(part)
-        bare_parts.append(NOT_NEWLINE.sub(" ", part))
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.size = len(text)
+        self.code_parts: list[str] = []
+        self.bare_parts: list[str] = []
+        # For the quote or backtick that opens a string at i, ends[i] is the
+        # index where its text ends: its closing quote or backtick, or where
+        # a string that is not closed stops.
+        self.ends: dict[int, int] = {}
 
-    def code(index: int, nested: bool) -> int:
-        # Reads code from `index`; inside a template's `${`, up to its `}`.
-        stops = NESTED_CODE_STOP if nested else CODE_STOP
-        depth = 0
-        last = ""
-        while True:
-            stop = stops.search(text, index)
+    def keep(self, start: int, end: int) -> None:
+        part = self.text[start:end]
+        self.code_parts.append(part)
+        self.bare_parts.append(part)
+
+    def comment(self, start: int, end: int) -> None:
+        blank = NOT_NEWLINE.sub(" ", self.text[start:end])
+        self.code_parts.append(blank)
+        self.bare_parts.append(blank)
+
+    def literal(self, start: int, end: int) -> None:
+        part = self.text[start:end]
+        self.code_parts.append(part)
+        self.bare_parts.append(NOT_NEWLINE.sub(" ", part))
+
+    def quoted(self, at: int) -> int:
+        """Reads the ' or " string whose quote is at `at`; returns the index after it."""
+        end = STRING_BODY[self.text[at]].match(self.text, at + 1).end()
+        self.keep(at, at + 1)
+        self.literal(at + 1, end)
+        self.keep(end, end + 1)
+        self.ends[at] = end
+        return end + 1
+
+    def string(self, at: int) -> int:
+        """Reads the string whose quote is at `at`; returns the index after it."""
+        if self.text[at] != "`":
+            return self.quoted(at)
+        self.keep(at, at + 1)
+        return self.read([[_TEMPLATE, at, at + 1]], at + 1)
+
+    def code(self) -> None:
+        """Reads the whole text as code."""
+        self.read([[_CODE, False, 0, ""]], 0)
+
+    def read(self, stack: list[list], index: int) -> int:
+        """Reads from `index` until `stack` is empty; returns where it ended.
+        A code frame is [_CODE, nested, depth, last]: in a template's `${`
+        (nested) it ends at the `}` that closes it, `depth` counts the `{`
+        open inside it, and `last` is the last character read, which tells a
+        regex literal from a division. A template frame is [_TEMPLATE, at,
+        start]: the index of its backtick, and where its text not yet kept
+        starts (None while a `${ }` in it is read)."""
+        text, size = self.text, self.size
+        while stack:
+            frame = stack[-1]
+            if frame[0] == _TEMPLATE:
+                at = frame[1]
+                start = index if frame[2] is None else frame[2]
+                frame[2] = start
+                stop = TEMPLATE_STOP.search(text, index)
+                if stop is None:
+                    self.literal(start, size)
+                    self.ends[at] = size
+                    stack.pop()
+                    index = size
+                    continue
+                where, token = stop.start(), stop.group()
+                if token == "`":
+                    self.literal(start, where)
+                    self.keep(where, where + 1)
+                    self.ends[at] = where
+                    stack.pop()
+                    index = where + 1
+                elif token == "${":
+                    self.literal(start, where)
+                    self.keep(where, where + 2)
+                    frame[2] = None
+                    stack.append([_CODE, True, 0, ""])
+                    index = where + 2
+                else:
+                    index = stop.end()
+                continue
+            nested, depth, last = frame[1], frame[2], frame[3]
+            stop = (NESTED_CODE_STOP if nested else CODE_STOP).search(text, index)
             if stop is None:
-                keep(index, size)
-                return size
+                self.keep(index, size)
+                stack.pop()
+                index = size
+                continue
             at, token = stop.start(), stop.group()
             plain = text[index:at].rstrip()
             if plain:
                 last = plain[-1]
-            keep(index, at)
+            self.keep(index, at)
             if token == "//":
                 end = text.find("\n", at)
-                end = size if end < 0 else end
-                comment(at, end)
-                index = end
+                index = size if end < 0 else end
+                self.comment(at, index)
             elif token == "/*":
                 end = text.find("*/", at + 2)
-                end = size if end < 0 else end + 2
-                comment(at, end)
-                index = end
+                index = size if end < 0 else end + 2
+                self.comment(at, index)
             elif token in "'\"":
-                end = STRING_BODY[token].match(text, at + 1).end()
-                keep(at, at + 1)
-                literal(at + 1, end)
-                keep(end, end + 1)
-                index = end + 1
+                index = self.quoted(at)
                 last = token
             elif token == "`":
-                keep(at, at + 1)
-                index = template(at + 1)
-                last = token
+                frame[2], frame[3] = depth, token
+                self.keep(at, at + 1)
+                stack.append([_TEMPLATE, at, at + 1])
+                index = at + 1
+                continue
             elif token == "/":
-                keep(at, at + 1)
+                self.keep(at, at + 1)
                 if last == "" or last in REGEX_BEFORE:
                     end = REGEX_BODY.match(text, at + 1).end()
-                    literal(at + 1, end)
-                    keep(end, end + 1)
+                    self.literal(at + 1, end)
+                    self.keep(end, end + 1)
                     index = end + 1
                 else:
                     index = at + 1
                 last = "/"
             elif token == "{":
-                keep(at, at + 1)
+                self.keep(at, at + 1)
                 depth += 1
                 last = token
                 index = at + 1
             else:
-                keep(at, at + 1)
+                self.keep(at, at + 1)
+                index = at + 1
                 if depth == 0:
-                    return at + 1
+                    stack.pop()
+                    continue
                 depth -= 1
                 last = token
-                index = at + 1
-
-    def template(index: int) -> int:
-        start = index
-        while True:
-            stop = TEMPLATE_STOP.search(text, index)
-            if stop is None:
-                literal(start, size)
-                return size
-            at, token = stop.start(), stop.group()
-            if token == "`":
-                literal(start, at)
-                keep(at, at + 1)
-                return at + 1
-            if token == "${":
-                literal(start, at)
-                keep(at, at + 2)
-                index = code(at + 2, True)
-                start = index
-            else:
-                index = stop.end()
-
-    code(0, False)
-    return "".join(code_parts), "".join(bare_parts)
+            frame[2], frame[3] = depth, last
+        return index
 
 
-def masked(text: str, strings: bool) -> str:
-    """masks(text): the first without comments, the second also without the
-    text of strings, when `strings`."""
-    return masks(text)[1 if strings else 0]
+def masks(text: str) -> tuple[str, str, dict[int, int]]:
+    """`text` with each // and /* */ comment turned to spaces, and the same
+    with the text inside each quoted string, template string and regex
+    literal also turned to spaces; the quotes stay, and so does the code in a
+    template's `${ }`. Newlines stay, so both line up with `text`. Also the
+    end of each string's text, by the index of its opening quote (_Lexer)."""
+    lexer = _Lexer(text)
+    lexer.code()
+    return "".join(lexer.code_parts), "".join(lexer.bare_parts), lexer.ends
 
 
 def call_text(code: str, start: int) -> str:
     """The code of the call that opens at `code[start]`, up to its closing
-    parenthesis. `code` is masked(text, strings=True), so a parenthesis or a
-    `timeout:` in a string or a comment is not there."""
+    parenthesis. `code` is masks(text)[1], so a parenthesis or a `timeout:`
+    in a string or a comment is not there."""
     depth = 0
     for index in range(start, len(code)):
         if code[index] == "(":
@@ -253,29 +315,39 @@ def unwrapped(value: str) -> str:
             return value[low:high]
 
 
+# Optional chaining, `a?.b` or `f?.()`: a `?.` that a digit does not follow,
+# since `a ? .5 : 0` is a choice.
+OPTIONAL_CHAIN = re.compile(r"\?\.(?!\d)")
+
+
 def has_top_level_choice(value: str) -> bool:
-    """Whether `value` holds `||`, `??`, `&&` or `?` outside parentheses:
-    then `void 0 || 500` is `500`, not `void`'s undefined."""
+    """Whether `value`, the operand of `void`, holds `||`, `??` or `?`
+    outside parentheses: then `void 0 || 500` is `500`, not `void`'s
+    undefined. The `?.` of optional chaining is no choice: `void
+    opts?.timeout` is undefined. Nor is `&&`: `void` binds tighter, so
+    `void 0 && 500` is `undefined && 500`, which is undefined."""
     depth = 0
     for index, char in enumerate(value):
         if char in "([{":
             depth += 1
         elif char in ")]}":
             depth -= 1
-        elif depth == 0 and (char == "?" or value.startswith(("||", "&&"), index)):
+        elif depth == 0 and (value.startswith(("||", "??"), index) or (char == "?" and not OPTIONAL_CHAIN.match(value, index))):
             return True
     return False
 
 
 def gives_no_deadline(value: str) -> bool:
     """Whether `value`, a timeout's value, leaves the call with no deadline,
-    as Node then runs it: nothing, a number literal that is zero in any form
-    (0, 0_000, 0x0, 0.0), also with a sign or in parentheses (-0, + 0, (0)),
-    `undefined`, `null`, or `void` with one operand. A name or another
-    expression, such as -LIMIT, nullTimeout or `void 0 || 500`, counts as a
-    deadline: the scan does not work out what it holds."""
+    as Node or Bun then runs it: nothing, a number literal that is zero in
+    any form (0, 0_000, 0x0, 0.0, 0e0_0), also with a sign or in parentheses
+    (-0, + 0, (0)), `undefined`, `null`, `NaN`, `Infinity` and their
+    `Number` names in any sign, or `void` with one operand. A name or
+    another expression, such as -LIMIT, nullTimeout or `void 0 || 500`,
+    counts as a deadline: the scan does not work out what it holds. A text
+    that is no number literal, such as `0x_`, is such an expression."""
     value = unwrapped(value)
-    if value in ("", "undefined", "null"):
+    if value == "" or value in NO_DEADLINE_NAMES:
         return True
     if re.match(r"void\b", value):
         return not has_top_level_choice(value[4:])
@@ -291,44 +363,46 @@ def has_deadline(call: str) -> bool:
     return any(not gives_no_deadline(value) for value in timeout_values(call))
 
 
-def string_end(text: str, start: int) -> int:
-    """The index just after the string that opens at `text[start]`. In a
-    template, each `${...}` is read through its matching `}`, with any
-    string or template inside it, so a nested backtick does not end it."""
-    quote = text[start]
-    index = start + 1
-    while index < len(text):
-        char = text[index]
-        if char == "\\":
-            index += 2
-        elif char == quote:
-            return index + 1
-        elif char == "\n" and quote != "`":
-            return index
-        elif quote == "`" and text.startswith("${", index):
-            index += 2
-            depth = 1
-            while index < len(text) and depth:
-                inner = text[index]
-                if inner in "\"'`":
-                    index = string_end(text, index)
-                    continue
-                if inner == "{":
-                    depth += 1
-                elif inner == "}":
-                    depth -= 1
-                index += 1
-        else:
-            index += 1
-    return index
+def string_end(text: str, start: int, ends: dict[int, int]) -> int:
+    """Where the text of the string that opens at `text[start]` ends, with
+    the code of any `${...}` in a template, as `ends` (masks) says. A quote
+    that masks read as text, such as one in another string, is read from
+    there by the same lexer. Where a string ends depends only on where it
+    starts, so the ends that read finds go into `ends` too: the next quote
+    in the same string is then found there, and a string with many such
+    quotes is read once, not once for each."""
+    end = ends.get(start)
+    if end is None:
+        lexer = _Lexer(text)
+        lexer.string(start)
+        for at, found in lexer.ends.items():
+            ends.setdefault(at, found)
+        end = lexer.ends[start]
+    return end
 
 
-def shell_command(text: str, start: int) -> str:
-    """The text of the string that opens at `text[start]`, with the text of
-    any `${...}` in a template."""
-    end = string_end(text, start)
-    closed = end > start + 1 and text[end - 1] == text[start]
-    return text[start + 1 : end - 1 if closed else end]
+def shells_naming_a_tool(text: str, opens: list[int], ends: dict[int, int]) -> list[bool]:
+    """For each shell command string that opens at an index in `opens`,
+    whether SHELL_TOOL finds a process tool in its text (string_end). The
+    strings that end at the same place are searched together, once: in a
+    deep nest of templates that are not closed, each text runs to the end of
+    the file, and a search of each took time that grew with the square of
+    the depth. A tool in the text that starts at `a` is a SHELL_TOOL match
+    whose boundary character is at `a` or after it, which a search of the
+    widest of these texts finds, since no path or name holds such a
+    character; or one at `a` itself, which only that text's `^` takes."""
+    spans = [(start + 1, string_end(text, start, ends)) for start in opens]
+    by_end: dict[int, list[int]] = {}
+    for number, (_, end) in enumerate(spans):
+        by_end.setdefault(end, []).append(number)
+    named = [False] * len(opens)
+    for end, numbers in by_end.items():
+        widest = min(spans[number][0] for number in numbers)
+        last = max((match.start() + widest for match in SHELL_TOOL.finditer(text[widest:end])), default=-1)
+        for number in numbers:
+            begin = spans[number][0]
+            named[number] = last >= begin or SHELL_TOOL_FIRST.match(text, begin, end) is not None
+    return named
 
 
 # How far before its "Sync(" each call name starts: Bun.spawnSync,
@@ -361,10 +435,11 @@ def ps_calls_without_a_deadline(text: str) -> list[str]:
     # holds no call, and it is not masked.
     if not any(name in text for name in CALL_NAMES):
         return []
-    code, bare = masks(text)
+    code, bare, ends = masks(text)
     starts = [match.start() for match in matches_at_calls(CALL_START, code)]
-    for match in matches_at_calls(SHELL_START, code):
-        if SHELL_TOOL.search(shell_command(code, match.end())):
+    shells = matches_at_calls(SHELL_START, code)
+    for match, named in zip(shells, shells_naming_a_tool(code, [match.end() for match in shells], ends)):
+        if named:
             starts.append(match.start())
     missing = []
     for start in sorted(set(starts)):
@@ -492,16 +567,129 @@ class PsDeadlineTests(unittest.TestCase):
         # The #5132 gate: -0, +0, undefined and null passed as a deadline, and
         # Node then runs the call with none.
         for value in ("-0", "+0", "- 0", "+ 0", "(0)", "-(0)", "( - 0 )", "((0))", "-0x0", "+0.0", "-0_000",
-                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0"):
+                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0",
+                      # The deep review of #5163: Bun.spawnSync runs these with no
+                      # deadline, and Node refuses each of them.
+                      "NaN", "-NaN", "+NaN", "(NaN)", "Infinity", "+Infinity", "(Infinity)", "-Infinity", "-(Infinity)",
+                      "Number.NaN", "Number.POSITIVE_INFINITY", "-Number.NEGATIVE_INFINITY", "0e0_0", "-0E0_0", "0.0e1_0"):
             with self.subTest(value=value, form="one line"):
                 self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
             with self.subTest(value=value, form="lines of their own"):
                 self.assertEqual(1, len(ps_calls_without_a_deadline(f'spawnSync("pgrep", ["-f", x], {{\n  encoding: "utf8",\n  timeout: {value},\n}});\n')))
         # Look-alikes that hold a deadline, or a value the scan does not work out.
         for value in ("-LIMIT", "+LIMIT", "(LIMIT)", "nullTimeout", "undefinedish", "voidish", "void0", "0.5", "-1", "(0) + LIMIT",
-                      "f(0)", "options.timeout", "ms ?? 10_000", "10_000"):
+                      "f(0)", "options.timeout", "ms ?? 10_000", "10_000", "NaNish", "InfinityMs", "Number.MAX_SAFE_INTEGER",
+                      "Number.NaN_LIMIT", "1e0_3"):
             with self.subTest(value=value):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_optional_chaining_after_void_is_no_choice(self) -> None:
+        # The deep review of #5181, BLOCKING 3: the `?` of `?.` was read as a
+        # choice, so `void opts?.timeout` passed as a deadline. Node and Bun
+        # run each of the first four with none, and each of the last three
+        # with a deadline of 500 ms.
+        for value in ("void opts?.timeout", "void fn?.()", "void opts?.a?.b", "void (opts?.timeout ?? 500)"):
+            with self.subTest(value=value):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
+        for value in ("void x ?.5 : 500", "void x ? .5 : 500", "void opts?.timeout ?? 500"):
+            with self.subTest(value=value):
+                self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_a_regex_in_a_shell_template_does_not_end_it(self) -> None:
+        # The deep review of #5181, BLOCKING 4: the shell check read the
+        # template with a second reader that knew no regex literals, so the
+        # `}` of /}/ ended the `${`, and the backtick after it the template.
+        # It now reads where masks() says each string ends.
+        for text in (
+            'spawnSync("sh", ["-c", `echo ${x.replace(/}/g, `a`)} | lsof -ti tcp:80`]);',
+            'spawnSync("sh", ["-c", `echo ${x.match(/`/)} | ps -p 1`]);',
+            'execSync(`echo ${a.split(/["\']/).join(`-`)} && pgrep -f fx`);',
+            'spawnSync("sh", ["-c", `echo ${/* } ` */ x} | lsof -ti tcp:80`]);',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(text + "\n")))
+        self.assertEqual([], ps_calls_without_a_deadline('spawnSync("sh", ["-c", `echo ${x.replace(/}/g, `a`)} | lsof -ti tcp:80`], { timeout: 10_000 });\n'))
+        # A regex in the template after the tool does not hide it either.
+        self.assertEqual(1, len(ps_calls_without_a_deadline('execSync(`ps -p ${pid.replace(/`/g, "")}`);\n')))
+
+    def test_a_value_that_is_no_number_never_ends_the_scan(self) -> None:
+        # The deep review of #5163: NUMBER took a radix prefix with only
+        # underscores, so int("0x", 0) raised ValueError and ended the scan.
+        # Such a text is no number literal; it counts as an expression.
+        for value in ("0x_", "-0x_", "0b_", "0o_", "(0b_)", "0X__", "0x_n", "+(0o_)", "0e_", "0b1__0"):
+            with self.subTest(value=value):
+                self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+        import random
+
+        # Values built from a number's parts, so the odd forms come up often.
+        chooser = random.Random(5163)
+        for _ in range(20_000):
+            body = "".join(chooser.choice("01_eE+-.n") for _ in range(chooser.randint(0, 5)))
+            value = chooser.choice(("", "-", "+", "(", "- (")) + chooser.choice(("0x", "0X", "0o", "0b", "0", "1", ".", "")) + body
+            with self.subTest(value=value):
+                gives_no_deadline(value)
+
+    def test_file_text_never_ends_the_scan(self) -> None:
+        # The #5309 gate: a string that the file ends in, after a final
+        # backslash, made the old string_end step past the end, and shell_command
+        # raised IndexError.
+        for text in ('spawnSync("sh","-c","\\', 'execSync(`\\', 'spawnSync("sh", ["-c", `${"\\', "execSync('\\", 'spawnSync("sh","-c",`a ${`b\\'):
+            with self.subTest(text=text):
+                ps_calls_without_a_deadline(text)
+        # Hostile file text built from the scan's own tokens.
+        import random
+
+        parts = ("spawnSync(", "execSync(", "Bun.spawnSync([", '"sh"', '"-c"', '"ps"', "`", "${", "}", '"', "'", "\\", "/", "/*", "*/", "//", "\n", ",", "(", ")", "[", "]", "{", "timeout:", "0", "ps -p 1", " ")
+        chooser = random.Random(5309)
+        for _ in range(20_000):
+            text = "".join(chooser.choice(parts) for _ in range(chooser.randint(1, 12)))
+            with self.subTest(text=text):
+                ps_calls_without_a_deadline(text)
+
+    def test_every_helper_in_the_scan_has_a_caller(self) -> None:
+        # The deep review of #5163: masked() was left with no caller after
+        # the scan began to call masks() itself.
+        import ast
+
+        tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
+        helpers = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        called = {node.func.id for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+        self.assertEqual(set(), helpers - called)
+
+    def test_and_after_void_is_no_choice(self) -> None:
+        # The deep review of #5319, FOLLOW-UP 1: `void` binds tighter than
+        # `&&`, so `void 0 && 500` is undefined, and Node and Bun run the
+        # call with no deadline; it passed as a choice. With `||` or `??`
+        # after it, the value can be a deadline (1000 and 500 ms in both).
+        for value in ("void 0 && 500", "void opts?.x && 500", "void arr?.[0]", "void a && b && 500"):
+            with self.subTest(value=value):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
+        for value in ("void 0 && 500 || 1000", "void 0 ?? 500", "void 0 || 500", "void 0 && 500 ? 1 : 500"):
+            with self.subTest(value=value):
+                self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_deep_nesting_reads_in_one_pass(self) -> None:
+        # The deep review of #5319, FOLLOW-UP 4: each template nested in a
+        # `${ }` took three Python calls, so about 800 levels raised
+        # RecursionError, and a string holding many shell calls was read once
+        # for each of them, in time that grew with the square of their count.
+        import time
+
+        for name, text in (
+            ("templates as code", "execSync(`${ " * 20_000 + "\n"),
+            ("shell calls in a string", 'const s = "' + "execSync(`${ " * 20_000 + '";\n'),
+            ("closed templates as code", "execSync(" + "`${" * 20_000 + "1" + "}`" * 20_000 + ");\n"),
+        ):
+            with self.subTest(case=name):
+                started = time.perf_counter()
+                self.assertEqual([], ps_calls_without_a_deadline(text))
+                self.assertLess(time.perf_counter() - started, 1.0)
+        # The tool at the end of a deep shell template is still found.
+        deep = 'execSync(`' + "${`" * 3_000 + "x" + "`}" * 3_000 + ' | ps -p 1`);\n'
+        self.assertEqual(1, len(ps_calls_without_a_deadline(deep)))
+        code, bare, ends = masks(deep)
+        self.assertEqual((len(deep), len(deep)), (len(code), len(bare)))
+        self.assertEqual(3_001, len(ends))
 
     def test_deep_parentheses_take_one_pass(self) -> None:
         # The #5163 gate: each `(` taken off read the whole value again, so

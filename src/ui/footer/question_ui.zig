@@ -700,17 +700,21 @@ fn questionOptionLabelWidths(
     };
 }
 
-/// Where the cursor's reverse cell ends in a line that ends at `end`: after
-/// the unit at the cursor, and after any unit with no width, such as a pasted
-/// control drawn as nothing, up to the next one with width, so the cursor
-/// shows on the cell it stands before.
-fn cursorCellEnd(buffer: []const u8, cursor: usize, end: usize) usize {
+/// The cursor's reverse cell in a line that ends at `end`: the unit at the
+/// cursor, and any unit with no width, such as a pasted control drawn as
+/// nothing, up to and with the next one that has width, so the cursor shows
+/// on the cell it stands before. It reads each unit once.
+const CursorCell = struct { end: usize, has_width: bool };
+
+fn cursorCell(buffer: []const u8, cursor: usize, end: usize) CursorCell {
+    const line = buffer[0..end];
     var cell_end = cursor;
     while (cell_end < end) {
-        cell_end = @min(cell_end + @max(display_width.displayUnitAt(buffer, cell_end).byte_len, 1), end);
-        if (display_width.visibleWidth(buffer[cursor..cell_end]) > 0) break;
+        const unit = display_width.displayUnitAt(line, cell_end);
+        cell_end = @min(cell_end + @max(unit.byte_len, 1), end);
+        if (unit.cell_width > 0) return .{ .end = cell_end, .has_width = true };
     }
-    return cell_end;
+    return .{ .end = cell_end, .has_width = false };
 }
 
 fn writeSelectedFreeformOptionLines(
@@ -760,9 +764,10 @@ fn writeSelectedFreeformOptionLines(
             try text_utils.writeWithoutControls(writer, buffer[start..cursor]);
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll(reverse);
-            const cursor_end = cursorCellEnd(buffer, cursor, end);
+            const cell = cursorCell(buffer, cursor, end);
+            const cursor_end = cell.end;
             try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
-            if (display_width.visibleWidth(buffer[cursor..cursor_end]) == 0 and last_width < content_width) {
+            if (!cell.has_width and last_width < content_width) {
                 try writer.writeByte(' ');
             }
             try writer.writeAll(ui_render.reset_style);
@@ -1997,6 +2002,57 @@ test "the answer cursor shows on a control the answer starts or ends with" {
         defer std.testing.allocator.free(text);
         try std.testing.expect(std.mem.find(u8, text, case.drawn) != null);
     }
+}
+
+fn composeAnswerPanelForTest(answer: []const u8, left_moves: usize, row_budget: u16) ![]u8 {
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    const options = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = "go ahead" },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Should we proceed?", .options = &options },
+    };
+    try prompt.syncFrom(std.testing.allocator, &entries);
+    prompt.moveChoice(-1);
+    _ = try prompt.insertFreeformSlice(std.testing.allocator, answer, 8192);
+    for (0..left_moves) |_| prompt.freeformCursorLeft();
+    return composeQuestionPanelText(std.testing.allocator, prompt.projection().?, row_budget, unbounded_rows);
+}
+
+test "the answer cursor shows on a control right after a full row" {
+    // Option 3 starts after a 7 column prefix, so 40 columns leave 33 for the answer.
+    const full_row = text_utils.repeat("a", 33);
+    const Case = struct { answer: []const u8, left_moves: usize, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .answer = full_row ++ "\u{9b}", .left_moves = 1, .drawn = reverse_style ++ " " },
+        .{ .answer = full_row ++ "\u{85}hello", .left_moves = 6, .drawn = reverse_style ++ "h" },
+        .{ .answer = full_row ++ "\u{85}\nsecond", .left_moves = 8, .drawn = reverse_style ++ " " },
+    };
+    for (cases) |case| {
+        const text = try composeAnswerPanelForTest(case.answer, case.left_moves, 40);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.find(u8, text, case.drawn) != null);
+    }
+}
+
+test "the answer after a full row of many combining marks reads each unit about once" {
+    const answer = text_utils.repeat("a", 33) ++ text_utils.repeat("\u{301}", 2000) ++ "Z";
+    const reads_before = display_width.unitReadsForTest();
+    const text = try composeAnswerPanelForTest(answer, 0, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Z") != null);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 100 * answer.len);
+}
+
+test "the answer cursor on a long run of controls reads each unit about once" {
+    const answer = text_utils.repeat("\u{85}", 2045) ++ "hello";
+    const reads_before = display_width.unitReadsForTest();
+    const text = try composeAnswerPanelForTest(answer, 2050, 60);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, reverse_style ++ "h") != null);
+    try std.testing.expect(display_width.unitReadsForTest() - reads_before < 100 * answer.len);
 }
 
 test "compose question panel hides placeholder when freeform slot is selected" {
