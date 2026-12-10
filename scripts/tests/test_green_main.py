@@ -216,8 +216,8 @@ class CommandTests(unittest.TestCase):
         self.green_runs(self.topic, self.base, self.green)
         result = self.command("newest")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), self.green)
-        self.assertIn(f"sha={self.green}\n", self.outputs())
+        self.assertEqual(result.stdout, f"{self.green}\n")
+        self.assertEqual(self.outputs(), "")
 
     def test_newest_prints_nothing_when_no_commit_passed(self) -> None:
         self.green_runs(self.topic)
@@ -225,7 +225,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("passed CI on push", result.stderr)
-        self.assertIn("sha=\n", self.outputs())
+        self.assertEqual(self.outputs(), "")
 
     def test_a_failed_lookup_fails_the_command(self) -> None:
         for command in (["newest"], ["pick", "--gate-result", "failure", "--head", "x" * 40]):

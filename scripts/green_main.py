@@ -3,7 +3,8 @@
 `newest` walks main's first-parent history, newest first, and prints the
 first commit whose `ci.yml` run for a push to main concluded `success`. A
 push run on main runs every job of CI, so such a commit passed all of them.
-It prints nothing when no commit in the walk has one.
+It prints nothing when no commit in the walk has one, and fails when it
+cannot read the history or the runs.
 
 `pick` decides which commit Dev Release builds once its dev gate ends: main's
 head when the gate passed on it, as before, and otherwise the newest green
@@ -175,7 +176,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"no commit in {display(args.branch)}'s newest {FIRST_PARENT_LIMIT} passed CI on push", file=sys.stderr)
             else:
                 print(green)
-            write_outputs({"sha": green or ""})
             return 0
         sha, why = pick(
             gate_result=args.gate_result,
