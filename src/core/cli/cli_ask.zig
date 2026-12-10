@@ -11721,7 +11721,7 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
         } },
         .terminal_outcome = .completed,
     });
-    try json_deps.push_event(json_deps.ctx, .{ .finish_prompt = finished });
+    try json_deps.push_event(json_deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     try std.testing.expectEqualStrings(source_output, json_ctx.assistant_output.items);
     try std.testing.expectEqualStrings("final answer", json_ctx.final_output.items);
@@ -11903,7 +11903,7 @@ test "CLI final output admits only completed assistant finish prompts" {
 
     for (cases) |source| {
         const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
-        try deps.push_event(deps.ctx, .{ .finish_prompt = owned });
+        try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
         try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
         try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
     }
@@ -11937,7 +11937,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
         } },
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = finished });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -11953,7 +11953,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
         .presentation_text = "Earlier candidate.\n\n" ++ draft,
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = displayed });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, displayed) });
     try std.testing.expectEqualStrings(draft, ctx.final_source.items);
     try std.testing.expect(std.mem.startsWith(u8, ctx.final_output.items, "Earlier candidate."));
 }

@@ -140,6 +140,24 @@ fn revealSteps(
     return revealPlan(backlog, rate_steps_per_s, tick_elapsed_ns, finish_remaining_ns, 0).steps;
 }
 
+/// Whether `bytes` shows anything other than blanks and line breaks,
+/// skipping escape sequences.
+fn holdsVisibleText(bytes: []const u8) bool {
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(bytes, index);
+            index = if (end > index) end else index + 1;
+            continue;
+        }
+        switch (bytes[index]) {
+            ' ', '\t', '\r', '\n' => index += 1,
+            else => return true,
+        }
+    }
+    return false;
+}
+
 /// An SGR parameter's value, as a terminal reads it: no digits read as 0,
 /// and a value too large for a parameter read as the largest, which no code
 /// uses. A parameter with colon subparameters reads whole
@@ -831,6 +849,27 @@ pub const AssistantPacer = struct {
 
     pub fn hasPending(self: *const AssistantPacer) bool {
         return self.pending.items.len > 0 or self.tail_slots.items.len > 0 or self.deferred_presentation != null or self.held_calls.items.len > 0;
+    }
+
+    /// Whether a boundary, such as a tool row, waits for the reveal. It waits
+    /// only while the newest step arrived less than one reveal window ago;
+    /// older steps may all show at once (`tests/tla/assistant_stream/StreamTail.tla`
+    /// `SmoothReveal`, `BoundedStall`). Text after the newest step has no
+    /// arrival time of its own, so a word in it is waited for; a line break
+    /// or a style change has nothing to reveal.
+    pub fn boundaryWaits(self: *const AssistantPacer, now_ns: i128) bool {
+        const newest = if (self.tail_slots.items.len > 0)
+            self.tail_slots.items[self.tail_slots.items.len - 1]
+        else
+            return self.pending.items.len > 0;
+        if (holdsVisibleText(self.textAfterNewestStep(newest))) return true;
+        const arrived_ns = newest.arrived_ns orelse return true;
+        return now_ns - arrived_ns < reveal_drain_window_ns;
+    }
+
+    fn textAfterNewestStep(self: *const AssistantPacer, newest: TailSlot) []const u8 {
+        const after_bytes: usize = @intCast(self.enqueued_bytes -| newest.released_target);
+        return self.pending.items[self.pending.items.len -| after_bytes..];
     }
 
     /// Holds a call's Ctrl+O line while the text before it is still pending,
@@ -1634,6 +1673,28 @@ test "presentation boundary emits the queued block before continuing" {
     try pacer.flushPresentationAtBoundary(alloc, 0, cap.callbacks());
     try std.testing.expectEqualStrings(paragraph, cap.emitted.items);
     try std.testing.expect(!pacer.hasPending());
+}
+
+test "a boundary waits only for a step that arrived within the reveal window" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    const now_ns: i128 = 10 * std.time.ns_per_s;
+
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.enqueue(alloc, "text with no step ");
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
+
+    try pacer.setTailAt(alloc, 1, now_ns - reveal_drain_window_ns);
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.enqueue(alloc, "\x1b[0m\n\n");
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.enqueue(alloc, "text after the step ");
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
+    try pacer.setTailAt(alloc, 2, now_ns - reveal_drain_window_ns);
+    try std.testing.expect(!pacer.boundaryWaits(now_ns));
+    try pacer.setTailAt(alloc, 3, now_ns - reveal_drain_window_ns + 1);
+    try std.testing.expect(pacer.boundaryWaits(now_ns));
 }
 
 test "tick emits a complete UTF-8 block" {

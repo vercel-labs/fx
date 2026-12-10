@@ -581,9 +581,9 @@ pub fn Bindings(comptime App: type) type {
             errdefer if (worker_team) |team| alloc.free(team);
             const worker_team_label = if (refreshed.team_slug) |slug| try alloc.dupe(u8, slug) else null;
             errdefer if (worker_team_label) |label| alloc.free(label);
-            try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{
-                .credential_refreshed = refreshed,
-            });
+            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed);
+            errdefer std.heap.c_allocator.destroy(boxed);
+            try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{ .credential_refreshed = boxed });
             owns_refreshed = false;
             return .{
                 .token = worker_token,
@@ -1020,7 +1020,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentSettleLaunchEffort(ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             agent.worker.settleLaunchEffort(settled.effort);
-            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = settled }) catch |err|
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = &settled }) catch |err|
                 debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
         }
 
@@ -1406,9 +1406,10 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            var owned_event = event;
+            const owned_event = event;
             if (event == .finish_prompt) {
-                var finished = event.finish_prompt;
+                // push_event hands the event over, so its box is ours to change.
+                const finished: *types.FinishedPrompt = @constCast(event.finish_prompt);
                 // The turn's end capture runs here, on the agent's worker,
                 // before the finished prompt reaches the UI that commits it,
                 // and the prompt carries the turn's token so that commit
@@ -1420,7 +1421,6 @@ pub fn Bindings(comptime App: type) type {
                     finished.snapshot_file_ownership =
                         try agent.worker.handoffActivePromptSnapshots(std.heap.c_allocator);
                 }
-                owned_event = .{ .finish_prompt = finished };
             }
             defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
@@ -1558,7 +1558,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = status });
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = &status });
         }
 
         fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {
@@ -1788,7 +1788,7 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, queued_ns: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
@@ -1797,20 +1797,17 @@ pub fn Bindings(comptime App: type) type {
                 return;
             }
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, io_mod.nanoTimestamp());
+            try app.pacer.setTailAt(app.alloc, id, queued_ns);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (!pacerPausedByPrompt(app, agent) and app.pacer.hasPending()) {
+            const now_ns = io_mod.nanoTimestamp();
+            if (!pacerPausedByPrompt(app, agent) and app.pacer.boundaryWaits(now_ns)) {
                 return .blocked;
             }
-            try app.pacer.flushPresentationAtBoundary(
-                app.alloc,
-                io_mod.nanoTimestamp(),
-                app.pacerCallbacks(),
-            );
+            try app.pacer.flushPresentationAtBoundary(app.alloc, now_ns, app.pacerCallbacks());
             return .drained;
         }
 
@@ -2063,9 +2060,9 @@ const FakeWorker = struct {
     }
 
     pub fn pushTurnFinished(self: *FakeWorker, alloc: std.mem.Allocator, event: types.TurnFinished) !void {
-        try self.events.append(alloc, .{ .tool_lifecycle = .{
-            .turn_finished = event,
-        } });
+        const lifecycle = try worker_runtime.box(alloc, types.ToolLifecycleEvent{ .turn_finished = event });
+        errdefer alloc.destroy(lifecycle);
+        try self.events.append(alloc, .{ .tool_lifecycle = lifecycle });
     }
 
     pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: HistoryTurn, max_history_turns: usize) !void {
@@ -2135,6 +2132,10 @@ const FakePacer = struct {
     tail_id: ?u64 = null,
 
     pub fn hasPending(self: *const FakePacer) bool {
+        return self.block_drain;
+    }
+
+    pub fn boundaryWaits(self: *const FakePacer, _: i128) bool {
         return self.block_drain;
     }
 
@@ -2759,7 +2760,7 @@ test "agent deps forward app callbacks through core types" {
             .compaction_count = 1,
         },
     } });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = finished });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     try std.testing.expectEqual(@as(usize, 3), app.agent().worker.events.items.len);
     try std.testing.expectEqualStrings("hello", app.agent().worker.events.items[0].assistant_presentation.text);
@@ -3207,7 +3208,7 @@ test "web progress callback keeps typed lifecycle facts during cancellation" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
     const lifecycle = app.agent().worker.events.items[0].tool_lifecycle;
-    try std.testing.expect(lifecycle == .progress);
+    try std.testing.expect(lifecycle.* == .progress);
     try std.testing.expectEqual(@as(u64, 41), lifecycle.progress.id.turn_id);
     try std.testing.expectEqualStrings("search_call", lifecycle.progress.id.call_id);
     try std.testing.expect(std.mem.find(
@@ -3235,7 +3236,7 @@ test "MCP progress callback publishes the owning tool lifecycle" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
     const lifecycle = app.agent().worker.events.items[0].tool_lifecycle;
-    try std.testing.expect(lifecycle == .progress);
+    try std.testing.expect(lifecycle.* == .progress);
     try std.testing.expectEqual(@as(u64, 42), lifecycle.progress.id.turn_id);
     try std.testing.expectEqualStrings("mcp-progress", lifecycle.progress.id.call_id);
     try std.testing.expect(std.mem.find(
@@ -3845,7 +3846,7 @@ const CommitSplitTestApp = struct {
         self.commit_attempts += 1;
         if (self.commit_attempts == 1) {
             if (self.second_turn) |turn| {
-                try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn } });
+                try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn } });
             }
         }
         return app_session_runtime.Runtime(@This()).appendFinishedPromptDeferringNotice(self, self.agent(), finished);
@@ -3979,7 +3980,7 @@ test "finish drained while text is pending commits to session and clears gate im
         .token_progress = .{ .input_tokens = 12, .output_tokens = 34 },
     };
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("one two three") } });
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = summary,
         .terminal_outcome = .completed,
@@ -4040,7 +4041,7 @@ test "clearPacer after a committed deferred finish drops only presentation and t
         .assistant = @constCast("pending answer"),
     } };
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("pending answer") } });
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = .{ .token_progress = .{ .output_tokens = 9 } },
         .terminal_outcome = .completed,
@@ -4088,7 +4089,7 @@ test "drain commit failure is attempted once, acknowledges gate once, and preser
         .user = .{ .text = @constCast("first") },
         .assistant = @constCast("failing first"),
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = first_turn } });
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = first_turn } });
     try std.testing.expectEqual(@as(u32, 1), agent.worker.unacknowledged_finishes);
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -4127,7 +4128,7 @@ test "immediate presentation failure after drain commit traces, keeps turn commi
         .user = .{ .text = @constCast("immediate") },
         .assistant = @constCast("saved reply"),
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = .{ .token_progress = .{ .output_tokens = 7 } },
         .terminal_outcome = .completed,
@@ -4178,11 +4179,11 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     const agent = app.agent();
     const empty_events = try std.heap.c_allocator.alloc(assistant_presentation.Event, 0);
     try agent.worker.pushEvent(std.heap.c_allocator, .{
-        .assistant_presentation = .{ .assistant_tail = empty_events },
+        .assistant_presentation = .{ .assistant_tail = .{ .events = empty_events, .queued_ns = io_mod.nanoTimestamp() } },
     });
     const call_id = try std.heap.c_allocator.dupe(u8, "approval-cancel-resize");
     const tool_name = try std.heap.c_allocator.dupe(u8, "shell");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = .{ .provisional = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 2, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -4197,6 +4198,82 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     try std.testing.expect(!app.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
     try std.testing.expectEqual(@as(usize, 1), app.shell.notebook.entries.items.len);
+}
+
+test "word steps the worker queued a reveal window ago show at once, so the tool row after them does not wait" {
+    const alloc = std.testing.allocator;
+    var app = CommitSplitTestApp{
+        .alloc = alloc,
+        .workspace_root = "/tmp/workspace",
+    };
+    defer {
+        app.agent().session.deinit(alloc);
+        app.agent().worker.deinit(std.heap.c_allocator);
+        app.agent().change_tracker.deinit(alloc);
+        app.input_runtime.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+    }
+    const agent = app.agent();
+    const worker_alloc = std.heap.c_allocator;
+    const word_steps = 20;
+    const queued_ns = io_mod.nanoTimestamp() - 3 * std.time.ns_per_s;
+    var tail_text = "open line".*;
+    var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
+    for (0..word_steps) |_| {
+        try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
+        try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
+            .events = &tail,
+            .queued_ns = queued_ns,
+        } } });
+    }
+    try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
+        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+
+    try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
+
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
+}
+
+test "word steps the worker queued within the reveal window keep the tool row after them waiting" {
+    const alloc = std.testing.allocator;
+    var app = CommitSplitTestApp{
+        .alloc = alloc,
+        .workspace_root = "/tmp/workspace",
+    };
+    defer {
+        app.agent().session.deinit(alloc);
+        app.agent().worker.deinit(std.heap.c_allocator);
+        app.agent().change_tracker.deinit(alloc);
+        app.input_runtime.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+    }
+    const agent = app.agent();
+    const worker_alloc = std.heap.c_allocator;
+    var tail_text = "open line".*;
+    var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
+    // Queued a minute ahead, so the step stays inside the window however
+    // slowly the test reaches the drain.
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
+        .events = &tail,
+        .queued_ns = io_mod.nanoTimestamp() + 60 * std.time.ns_per_s,
+    } } });
+    try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
+        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+
+    try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
+
+    try std.testing.expect(app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 1), agent.worker.worker_events.pending().len);
 }
 
 test "save failure during pending paced reply defers save-failure notice until reply finishes" {
@@ -4224,7 +4301,7 @@ test "save failure during pending paced reply defers save-failure notice until r
         .assistant = @constCast("LONG_UNSAVED_START unsaved LONG_UNSAVED_END\n"),
         .execution = .{ .files = evidence[0..] },
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 500 },
     } });
@@ -4288,7 +4365,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
 
     // 1. clearPacer emits the dropped save-failure notice once.
     try app.pacer.enqueue(alloc, "pending text\n");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 200 },
     } });
@@ -4308,7 +4385,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
 
     // 2. Superseding an older deferred finish emits its save-failure notice once.
     try app.pacer.enqueue(alloc, "more pending text\n");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 200 },
     } });
@@ -4320,7 +4397,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expect(app.pacer.deferred_presentation != null);
 
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = clean,
         .summary = .{ .turn_duration_ms = 100 },
     } });

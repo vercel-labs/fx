@@ -4014,7 +4014,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     try std.testing.expect(app.agent().session.agent.requested_compaction != null);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
@@ -4146,7 +4146,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // Without the repair the window finds nothing to compact.
     if (events.items.len == 0) if (worker.failure) |err| return err;
     try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
