@@ -14,7 +14,11 @@
 # stream-holds.cfg must pass with every edge case on: results that lost their
 # stamp, compaction, recovery from a checkpoint, and faults. stream-before-
 # safe.cfg must pass for fx before results kept their stamps, and
-# stream-before-reparses.cfg shows that design reparsed streamed pieces. Each
+# stream-before-reparses.cfg shows that design reparsed streamed pieces. A
+# stream save compares only the last piece the open turn holds, and every
+# piece only when that one differs; stream-witness-stale-middle.cfg shows the
+# open turn may then hold a changed piece's older content until the commit.
+# Each
 # stream-mutant-*.cfg plants one bug that its property must catch, and each
 # stream-witness-*.cfg must be violated. stream-simulate*.cfg run random
 # behaviors with more calls and rebuilds. stream-continue.cfg must pass with
@@ -127,6 +131,7 @@ TurnStream stream-mutant-prefix-only CommitIsFinal
 TurnStream stream-mutant-cut-view LogKeepsCutResults
 TurnStream stream-mutant-copy-whole CopyHoldsView
 TurnStream stream-mutant-continue-stale StaleTurnNeverContinues
+TurnStream stream-mutant-skip-fallback OpenHoldsLastBuild
 TurnStream stream-witness-supersede NeverSuperseded
 TurnStream stream-witness-commit NeverCommittedWhole
 TurnStream stream-witness-compaction NeverCommittedAfterCut
@@ -134,6 +139,7 @@ TurnStream stream-witness-recovery NeverCommittedAfterRecovery
 TurnStream stream-witness-missed-path MissedPathsNeverParse
 TurnStream stream-witness-failed-commit NeverCommittedAfterFailure
 TurnStream stream-witness-cut-copy NeverCopiedAfterCut
+TurnStream stream-witness-stale-middle OpenContentIsLastBuild
 TurnStream stream-simulate simulate $sim
 TurnStream stream-simulate-before simulate $sim
 TurnStream stream-continue -

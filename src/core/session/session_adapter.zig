@@ -2321,6 +2321,8 @@ pub const Session = struct {
     mutex: std.Io.Mutex = .init,
     /// Encodings of the open turn's pieces already appended, in order.
     streamed: std.ArrayList([]u8) = .empty,
+    /// How a test build compares a stream save (`progressStart`).
+    test_stream: if (builtin.is_test) TestStream else void = if (builtin.is_test) .{} else {},
     /// Result files the open turn's stream wrote, by call id; both owned.
     stored_results: collections.StringArrayMap([]u8) = .empty,
     /// Ids of the open turn's calls already saved as running (D28), owned.
@@ -3327,11 +3329,12 @@ pub const Session = struct {
         const cut_pieces = if (view.cut) try self.progressPieces(a, user, execution) else whole_pieces;
         var pieces = if (view.keepsCut()) cut_pieces else whole_pieces;
         var skip = try self.continuedSkip(pieces.events);
-        var start = try self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
+        var start = try self.progressStart(a, pieces);
         const copies_cut = view.copiesCut(self);
         if (copies_cut) {
             self.traceCutCopy("stream", whole, execution);
             pieces = cut_pieces;
+            try self.encodeRange(a, pieces, 0, pieces.events.len);
             skip = try self.continuedSkip(pieces.events);
             start = 0;
         }
@@ -3355,11 +3358,14 @@ pub const Session = struct {
         try self.saveRunning(a, running);
     }
 
-    /// A turn's pieces as the log writes them, and their bytes.
+    /// A turn's pieces as the log writes them, and their bytes. A stream
+    /// save encodes only the pieces it compares or writes (`progressStart`),
+    /// so the bytes of the others stay empty.
     const EncodedPieces = struct { events: []Event, encoded: [][]u8 };
 
     /// The turn so far as pieces: `user`, then `execution`'s, each result
     /// with the side file the commit would give it (`withResultFiles`).
+    /// None is encoded yet.
     fn progressPieces(self: *Session, a: Allocator, user: types.UserTurn, execution: types.ExecutionMemory) !EncodedPieces {
         var events: std.ArrayList(Event) = .empty;
         try events.append(a, .{ .user = .{ .text = user.text, .images = user.images, .work_id = user.work_id, .input_id = user.input_id } });
@@ -3368,7 +3374,58 @@ pub const Session = struct {
             error.ConversationArtifactRequired => {},
             else => return err,
         };
-        return self.encodePieces(a, events.items);
+        const encoded = try a.alloc([]u8, events.items.len);
+        @memset(encoded, &.{});
+        return .{ .events = events.items, .encoded = encoded };
+    }
+
+    /// How many of `pieces` the open turn already holds, for a stream save;
+    /// `pieces` comes in with no bytes, and goes out with the bytes of every
+    /// piece the save compares or writes. A save compares only the turn's
+    /// head and the last piece the turn holds, so its work does not grow
+    /// with the turn: the head is where a rebuild changes a piece on purpose
+    /// (D106), and a piece the rebuild lost shifts the rest, so the last held
+    /// one differs. When either differs, the save encodes the whole turn and
+    /// compares every piece, as `streamedPrefix` does, so the turn stands or
+    /// is superseded, never mixed (`tests/tla/session/TurnStream.tla`
+    /// OpenHoldsLastBuild). The commit compares every piece, so it also
+    /// catches a piece between them whose content changed. A test build
+    /// compares every piece on every save unless the test asks otherwise.
+    fn progressStart(self: *Session, a: Allocator, pieces: EncodedPieces) !usize {
+        const streamed = self.streamed.items;
+        const held = streamed.len;
+        const quick = self.turn_open and !self.turn_stale and !self.comparesWholeStream() and held <= pieces.events.len;
+        if (!quick) {
+            try self.encodeRange(a, pieces, 0, pieces.events.len);
+            return self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
+        }
+        const head = @min(headLength(pieces.events), held);
+        const last = @max(head, held -| 1);
+        try self.encodeRange(a, pieces, 0, head);
+        try self.encodeRange(a, pieces, last, pieces.events.len);
+        const head_parsed = reparsedPrefix(self.alloc, streamed[0..head], pieces.encoded[0..head]);
+        const last_parsed = reparsedPrefix(self.alloc, streamed[last..], pieces.encoded[last..]);
+        if (head_parsed != null and last_parsed != null) {
+            debug_trace.logf("session", "event=sessions_v2_stream session={s} phase=stream held={d} kept={d} results={d} reparsed={d}", .{
+                self.id(), held, held, countResults(pieces.events), head_parsed.? + last_parsed.?,
+            });
+            return held;
+        }
+        debug_trace.logf("session", "event=sessions_v2_stream_recheck session={s} held={d} head={d} final={d} compared=whole_turn", .{ self.id(), held, head, pieces.events.len });
+        try self.encodeRange(a, pieces, head, last);
+        return self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
+    }
+
+    fn comparesWholeStream(self: *const Session) bool {
+        return if (builtin.is_test) !self.test_stream.boundary_only else false;
+    }
+
+    /// Encodes `pieces` from `from` up to `to`.
+    fn encodeRange(self: *Session, a: Allocator, pieces: EncodedPieces, from: usize, to: usize) !void {
+        for (pieces.events[from..to], pieces.encoded[from..to]) |event, *bytes| {
+            bytes.* = try self.encodeEvent(a, event);
+            if (builtin.is_test) self.test_stream.encoded_bytes += bytes.len;
+        }
     }
 
     /// A finished turn's pieces, its end last, as a commit writes them.
@@ -3380,9 +3437,9 @@ pub const Session = struct {
     }
 
     fn encodePieces(self: *Session, a: Allocator, events: []Event) !EncodedPieces {
-        const encoded = try a.alloc([]u8, events.len);
-        for (events, encoded) |event, *bytes| bytes.* = try self.encodeEvent(a, event);
-        return .{ .events = events, .encoded = encoded };
+        const pieces: EncodedPieces = .{ .events = events, .encoded = try a.alloc([]u8, events.len) };
+        try self.encodeRange(a, pieces, 0, events.len);
+        return pieces;
     }
 
     /// Which view of a turn a write puts in the log. The log saves the
@@ -8635,6 +8692,24 @@ fn countResults(events: []const Event) usize {
     for (events) |event| count += @intFromBool(event == .tool_result);
     return count;
 }
+
+/// How many pieces open the turn before its first step: the user message
+/// and the records every save puts right after it (D94, D103, D106).
+fn headLength(events: []const Event) usize {
+    for (events, 0..) |event, index| switch (event) {
+        .user, .turn_effort, .toolbox_menu, .toolbox_noted, .runtime_context => {},
+        else => return index,
+    };
+    return events.len;
+}
+
+/// How a test build compares a stream save (`Session.progressStart`).
+const TestStream = struct {
+    /// Compare only the head and the last held piece, as other builds do.
+    boundary_only: bool = false,
+    /// Bytes `Session.encodeRange` encoded so far.
+    encoded_bytes: usize = 0,
+};
 
 /// How many of the open turn's pieces `samePiece` had to parse because the
 /// rebuild changed their bytes, or null when one of them no longer stands.
@@ -19015,6 +19090,132 @@ test "a streamed turn that differs from its commit is superseded, never mixed" {
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("final", restored.history[0].assistant.user.text);
+}
+
+test "a stream save encodes the same few pieces however long the turn grows, and the turn commits as streamed" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    s.test_stream.boundary_only = true;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const steps = try stepsUpTo(arena.allocator(), 1000);
+    var most: usize = 0;
+    for (1..steps.len + 1) |count| {
+        const before = s.test_stream.encoded_bytes;
+        try s.appendProgress(user, .{ .tool_steps = steps[0..count] }, .{});
+        most = @max(most, s.test_stream.encoded_bytes - before);
+    }
+    // The user piece, the last result the turn held, and the new step's
+    // call and result.
+    try testing.expect(most < 2048);
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    const saved = restored.history[0].assistant.execution.tool_steps;
+    try testing.expectEqual(steps.len, saved.len);
+    for (steps, saved) |step, got| try testing.expectEqualStrings(step.tool_calls[0].id, got.tool_calls[0].id);
+}
+
+test "a save that compares only the last held piece supersedes the turn when that piece was rebuilt with other content" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    s.test_stream.boundary_only = true;
+    const user: types.UserTurn = .{ .text = @constCast("read it") };
+    var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read_file", .arguments_json = "{}" }};
+    var results = [_]types.PersistedToolResult{readResult("call-1", "contents", 100)};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
+    try s.appendProgress(user, execution, .{});
+    results[0].status = .failure;
+    results[0].created_at_ms = 200;
+    try s.appendProgress(user, execution, .{});
+    const written = for (s.streamed.items) |bytes| {
+        if (std.mem.find(u8, bytes, "\"artifact_ref\"") != null) break bytes;
+    } else return error.TestExpectedStreamedResult;
+    try testing.expect(std.mem.find(u8, written, "\"created_at_ms\":200") != null);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+}
+
+test "a save that compares only the head and the last held piece supersedes the turn when its effort changed (D106)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    s.test_stream.boundary_only = true;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const steps = try stepsUpTo(arena.allocator(), 3);
+    const low = types.ReasoningEffort.literal("low");
+    const high = types.ReasoningEffort.literal("high");
+    try s.appendProgress(user, .{ .tool_steps = steps[0..2], .turn_effort = low, .effort_update = low }, .{});
+    try s.appendProgress(user, .{ .tool_steps = steps[0..3], .turn_effort = high, .effort_update = high }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, "turn_effort"));
+}
+
+test "a piece between the head and the last held one that a rebuild changed is left to the commit, which supersedes the turn" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    s.test_stream.boundary_only = true;
+    const user: types.UserTurn = .{ .text = @constCast("read them") };
+    var calls = [_]types.ToolCall{
+        .{ .id = "call-1", .name = "read_file", .arguments_json = "{}" },
+        .{ .id = "call-2", .name = "read_file", .arguments_json = "{}" },
+        .{ .id = "call-3", .name = "read_file", .arguments_json = "{}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        readResult("call-1", "one", 100),
+        readResult("call-2", "two", 101),
+        readResult("call-3", "three", 102),
+    };
+    // Each stored already, so the commit needs no prepared turn.
+    for (&results, [_][]const u8{ "handle_1", "handle_2", "handle_3" }) |*result, handle| result.output_handle = @constCast(handle);
+    var steps = [_]types.ToolExecutionStep{
+        .{ .tool_calls = calls[0..1], .tool_results = results[0..1] },
+        .{ .tool_calls = calls[1..2], .tool_results = results[1..2] },
+        .{ .tool_calls = calls[2..3], .tool_results = results[2..3] },
+    };
+    try s.appendProgress(user, .{ .tool_steps = steps[0..2] }, .{});
+    results[0].status = .failure;
+    try s.appendProgress(user, .{ .tool_steps = steps[0..3] }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = &steps } } }, types.ConversationLanguage.default());
+    s.close();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].assistant.execution.tool_steps;
+    try testing.expectEqual(@as(usize, 3), saved.len);
+    try testing.expectEqual(types.PersistedToolStatus.failure, saved[0].tool_results[0].status);
 }
 
 test "a turn ended by a close or a crash comes back interrupted" {

@@ -7,10 +7,13 @@
 (* `src/core/agent/execution_memory.zig`, `src/core/session/session.zig`). *)
 (*                                                                         *)
 (* After every model step the agent rebuilds the whole turn from its       *)
-(* messages, and the adapter encodes it again. The pieces the open turn    *)
-(* already holds must still match the rebuild: a match writes only the new *)
-(* pieces, and a mismatch closes the turn as superseded and writes the     *)
-(* rebuild afresh, never a mix of the two. A tool result's message carries *)
+(* messages. The pieces the open turn already holds must still match the   *)
+(* rebuild: a match writes only the new pieces, and a mismatch closes the  *)
+(* turn as superseded and writes the rebuild afresh, never a mix of the    *)
+(* two. So that a save's work does not grow with the turn, a stream save   *)
+(* encodes and compares only the last piece the open turn holds, and every *)
+(* piece only when that one differs; a commit compares every piece         *)
+(* (`progressStart`, `Kept`). A tool result's message carries              *)
 (* the time the turn took it, its birth, and each rebuild gives the result *)
 (* that stamp, so an unchanged rebuild encodes the same bytes. A result    *)
 (* whose message lost its stamp is stamped by each rebuild, as before, and *)
@@ -60,7 +63,7 @@ CONSTANTS Calls, MaxBuilds, MissedPaths, Compactions, Recovery, Faults,
           FailedCommits, Continues, Mutant
 
 Mutants == {"none", "restamp", "cut_view", "copy_whole", "lose_on_recover", "share_stamp",
-            "bytes_only", "loose_compare", "mix_on_mismatch", "prefix_only",
+            "bytes_only", "loose_compare", "mix_on_mismatch", "prefix_only", "skip_fallback",
             "continue_stale", "continue_copies", "reader_drops_yielded",
             "reader_drops_crashed", "reader_keeps_given_up"}
 
@@ -96,13 +99,14 @@ VARIABLES
   copyView,   \* the open or committed turn is a copy written after a supersede
               \* once a compaction cut it (`open_cut_copy`)
   continuing, \* a continuation of a stopped turn is open and has not ended
-  stopped     \* while continuing: the stopped turn's pieces, as base held them,
+  stopped,    \* while continuing: the stopped turn's pieces, as base held them,
               \* and the agent's results and cut when the continuation began
+  wrote       \* the pieces the last stream or continuation decided to hold
 
 vars == <<done, cut, changed, dropped, builds, streamed, open, log, committed,
           final, birthOf, stampedAt, recovered, supersedes,
           unexplained, reparsed, anyParsed, last, stale, failedAt, base, yielded,
-          copyView, continuing, stopped>>
+          copyView, continuing, stopped, wrote>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 
@@ -166,6 +170,27 @@ Stands(b) ==
   /\ Mutant = "prefix_only" \/ Len(streamed) <= Len(b)
   /\ \A i \in 1..Len(streamed) : i <= Len(b) => SamePiece(streamed[i], b[i])
 
+(* `progressStart`: a stream save encodes and compares only the last piece *)
+(* the open turn holds. A piece the rebuild lost shifts the rest, so that  *)
+(* piece differs, and the save then compares every piece, as Stands does.  *)
+(* The model's pieces are results, so the turn's head, which the save also *)
+(* compares, is not in it. The planted "skip_fallback" save checks only     *)
+(* that the rebuild is long enough.                                        *)
+Boundary(b) ==
+  /\ Len(streamed) <= Len(b)
+  /\ Mutant = "skip_fallback" \/ Len(streamed) = 0
+       \/ SamePiece(streamed[Len(streamed)], b[Len(streamed)])
+
+(* Whether the open turn's pieces stand for a write in phase: a stream     *)
+(* that finds the last piece the same keeps them, and otherwise, as a      *)
+(* commit always does, compares them all.                                  *)
+Kept(b, phase) == IF phase = "stream" /\ Boundary(b) THEN TRUE ELSE Stands(b)
+
+(* The pieces a write in phase compared. *)
+Compared(phase) ==
+  IF phase = "commit" \/ Len(streamed) = 0 THEN 1..Len(streamed)
+  ELSE {Len(streamed)}
+
 Mixes == Mutant = "mix_on_mismatch"
 
 (* Whether the next write continues the open turn: a stale one is closed   *)
@@ -176,41 +201,41 @@ Closing == open /\ ~Live
 After(b) == SubSeq(b, Len(streamed) + 1, Len(b))
 NewPieces(b) == IF Len(streamed) <= Len(b) THEN After(b) ELSE <<>>
 
-Held(b) ==
+Held(b, phase) ==
   IF ~Live THEN b
-  ELSE IF Stands(b) \/ Mixes THEN streamed \o NewPieces(b)
+  ELSE IF Kept(b, phase) \/ Mixes THEN streamed \o NewPieces(b)
   ELSE b
 
-Lines(b) ==
+Lines(b, phase) ==
   IF Closing THEN <<Superseded>> \o AsLines(b)
   ELSE IF ~open THEN AsLines(b)
-  ELSE IF Stands(b) \/ Mixes THEN AsLines(NewPieces(b))
+  ELSE IF Kept(b, phase) \/ Mixes THEN AsLines(NewPieces(b))
   ELSE <<Superseded>> \o AsLines(b)
 
 (* Whether a write that decided on b closes the open turn as superseded. *)
-Supersedes(b) == Closing \/ (Live /\ ~Stands(b) /\ ~Mixes)
+Supersedes(b, phase) == Closing \/ (Live /\ ~Kept(b, phase) /\ ~Mixes)
 
 (* `TurnView`: what write n decides on. A copy of a turn with a cut keeps   *)
 (* to the agent's view.                                                    *)
 First(n) == IF copyView /\ Cuts /\ KeepsView THEN FreshOf(View, n) ELSE Fresh(n)
 
 (* Whether the write that decided on b starts a copy of a turn with a cut. *)
-CopiesCut(b) == Cuts /\ Supersedes(b)
+CopiesCut(b, phase) == Cuts /\ Supersedes(b, phase)
 
 (* What write n puts in the log after deciding on b: a copy of a turn with *)
 (* a cut holds the agent's view.                                           *)
-Written(b, n) == IF CopiesCut(b) /\ KeepsView THEN FreshOf(View, n) ELSE b
+Written(b, n, phase) == IF CopiesCut(b, phase) /\ KeepsView THEN FreshOf(View, n) ELSE b
 
 (* The log lines and the open turn's pieces after a write that decided on  *)
 (* b and wrote w. The copy that replaces a superseded continuation is a    *)
 (* continuation too, in the copy format, so it carries a plain marker      *)
 (* (`supersedeOpenTurn`).                                                  *)
 Carry == IF continuing THEN <<Line("continued", NoPiece)>> ELSE <<>>
-WriteLines(b, w) == IF Supersedes(b) THEN <<Superseded>> \o Carry \o AsLines(w) ELSE Lines(b)
-HeldAfter(b, w) == IF Supersedes(b) THEN w ELSE Held(b)
-CopyAfter(b) ==
-  IF CopiesCut(b) THEN TRUE
-  ELSE IF ~open \/ Supersedes(b) THEN FALSE
+WriteLines(b, w, phase) == IF Supersedes(b, phase) THEN <<Superseded>> \o Carry \o AsLines(w) ELSE Lines(b, phase)
+HeldAfter(b, w, phase) == IF Supersedes(b, phase) THEN w ELSE Held(b, phase)
+CopyAfter(b, phase) ==
+  IF CopiesCut(b, phase) THEN TRUE
+  ELSE IF ~open \/ Supersedes(b, phase) THEN FALSE
   ELSE copyView
 
 (* A line that ends a turn, unless the next line is an extends marker. The   *)
@@ -254,20 +279,20 @@ Faultless == changed \cup dropped = {}
 
 (* The streamed pieces whose bytes the rebuild changed but samePiece let   *)
 (* stand, and those of them that answer a result with a stamp.             *)
-Parsed(b) ==
-  {i \in 1..Len(streamed) : i <= Len(b) /\ ~SameBytes(streamed[i], b[i])}
-StampedParsed(b) ==
-  {i \in Parsed(b) : \E r \in Range(done) : r.call = b[i].call /\ r.stamped}
+Parsed(b, phase) ==
+  {i \in Compared(phase) : i <= Len(b) /\ ~SameBytes(streamed[i], b[i])}
+StampedParsed(b, phase) ==
+  {i \in Parsed(b, phase) : \E r \in Range(done) : r.call = b[i].call /\ r.stamped}
 
 (* A stale turn's supersede is explained by its failed commit, so it is    *)
 (* counted apart from a stream that differed. A copy that keeps to the     *)
 (* agent's view differs from it after each later cut, which the copy      *)
 (* explains.                                                               *)
 Decide(b, phase) ==
-  LET stands     == ~Live \/ Stands(b)
+  LET stands     == ~Live \/ Kept(b, phase)
       supersede  == ~stands /\ ~Mixes
-      count      == IF Live /\ Stands(b) THEN Cardinality(Parsed(b)) ELSE 0
-      stampedOne == IF Live /\ Stands(b) THEN Cardinality(StampedParsed(b)) ELSE 0
+      count      == IF Live /\ Kept(b, phase) THEN Cardinality(Parsed(b, phase)) ELSE 0
+      stampedOne == IF Live /\ Kept(b, phase) THEN Cardinality(StampedParsed(b, phase)) ELSE 0
   IN /\ supersedes' = supersedes + (IF supersede THEN 1 ELSE 0)
      /\ unexplained' = unexplained + (IF supersede /\ Faultless /\ ~copyView THEN 1 ELSE 0)
      /\ reparsed' = reparsed + stampedOne
@@ -300,6 +325,7 @@ Init ==
   /\ copyView = FALSE
   /\ continuing = FALSE
   /\ stopped = NoStop
+  /\ wrote = <<>>
 
 (* `tool_batch.zig`: a call finishes and its result enters the turn, with  *)
 (* the time it was made, or, on a missed path, without one.                *)
@@ -317,7 +343,7 @@ RunTool(c, stamped) ==
   /\ stampedAt' = IF stamped THEN stampedAt \cup {c} ELSE stampedAt
   /\ UNCHANGED <<cut, changed, dropped, builds, streamed, open, log, committed,
                  final, recovered, supersedes, unexplained, reparsed,
-                 anyParsed, last, stale, failedAt, base, yielded, copyView, continuing, stopped>>
+                 anyParsed, last, stale, failedAt, base, yielded, copyView, continuing, stopped, wrote>>
 
 (* Compaction takes the first k results of the view out of it. *)
 Compact(k) ==
@@ -328,7 +354,7 @@ Compact(k) ==
   /\ UNCHANGED <<done, changed, dropped, builds, streamed, open, log, committed,
                  final, birthOf, stampedAt, recovered, supersedes, unexplained,
                  reparsed, anyParsed, last, stale, failedAt, base, yielded,
-                 copyView, continuing, stopped>>
+                 copyView, continuing, stopped, wrote>>
 
 (* fx stops mid-turn and resumes from the recovery checkpoint, which holds *)
 (* the last rebuild; `appendExecutionMemoryChatMessages` gives each result *)
@@ -356,7 +382,7 @@ Recover ==
   /\ stopped' = NoStop
   /\ UNCHANGED <<changed, builds, committed, final, birthOf, stampedAt,
                  supersedes, unexplained, reparsed, anyParsed, last, failedAt,
-                 base, yielded>>
+                 base, yielded, wrote>>
 
 (* A later rebuild gives a streamed result other content. *)
 Change(c) ==
@@ -368,7 +394,7 @@ Change(c) ==
   /\ UNCHANGED <<done, cut, dropped, builds, streamed, open, log, committed,
                  final, birthOf, stampedAt, recovered, supersedes,
                  unexplained, reparsed, anyParsed, last, stale, failedAt,
-                 base, yielded, copyView, continuing, stopped>>
+                 base, yielded, copyView, continuing, stopped, wrote>>
 
 (* A later rebuild no longer has a streamed result, so the rest shift. *)
 Drop(c) ==
@@ -380,7 +406,7 @@ Drop(c) ==
   /\ UNCHANGED <<done, cut, changed, builds, streamed, open, log, committed,
                  final, birthOf, stampedAt, recovered, supersedes,
                  unexplained, reparsed, anyParsed, last, stale, failedAt,
-                 base, yielded, copyView, continuing, stopped>>
+                 base, yielded, copyView, continuing, stopped, wrote>>
 
 (* `appendProgress`: the turn so far, before the next model request. *)
 Stream ==
@@ -389,11 +415,12 @@ Stream ==
   /\ builds < MaxBuilds
   /\ builds' = builds + 1
   /\ LET b == First(builds + 1)
-         w == Written(b, builds + 1)
-     IN /\ log' = log \o WriteLines(b, w)
-        /\ streamed' = HeldAfter(b, w)
+         w == Written(b, builds + 1, "stream")
+     IN /\ log' = log \o WriteLines(b, w, "stream")
+        /\ streamed' = HeldAfter(b, w, "stream")
+        /\ wrote' = w
         /\ Decide(b, "stream")
-        /\ copyView' = CopyAfter(b)
+        /\ copyView' = CopyAfter(b, "stream")
   /\ open' = TRUE
   /\ stale' = (Mutant = "continue_stale" /\ stale)
   /\ UNCHANGED <<done, cut, changed, dropped, committed, final, birthOf,
@@ -406,19 +433,19 @@ Commit ==
   /\ builds < MaxBuilds
   /\ builds' = builds + 1
   /\ LET b == First(builds + 1)
-         w == Written(b, builds + 1)
-     IN /\ log' = log \o WriteLines(b, w) \o <<End>>
+         w == Written(b, builds + 1, "commit")
+     IN /\ log' = log \o WriteLines(b, w, "commit") \o <<End>>
         /\ Decide(b, "commit")
         /\ final' = w
         \* Kept past the end, so the properties know the turn is a copy.
-        /\ copyView' = CopyAfter(b)
+        /\ copyView' = CopyAfter(b, "commit")
   /\ streamed' = <<>>
   /\ committed' = TRUE
   /\ open' = FALSE
   /\ stale' = FALSE
   /\ continuing' = FALSE
   /\ stopped' = NoStop
-  /\ UNCHANGED <<done, cut, changed, dropped, birthOf, stampedAt, recovered, failedAt, base, yielded>>
+  /\ UNCHANGED <<done, cut, changed, dropped, birthOf, stampedAt, recovered, failedAt, base, yielded, wrote>>
 
 (* A commit fails before its batch reaches the log, and the host goes on:  *)
 (* `beginCaptureTurn` drops the failed turn's captures and, since the open *)
@@ -435,7 +462,7 @@ FailCommit ==
   /\ UNCHANGED <<done, cut, changed, dropped, builds, streamed, open, log,
                  committed, final, birthOf, stampedAt, recovered,
                  supersedes, unexplained, reparsed, anyParsed, last, base, yielded,
-                 copyView, continuing, stopped>>
+                 copyView, continuing, stopped, wrote>>
 
 (* Ctrl+G stops the open turn at a boundary (`markYielded`): its log gets the *)
 (* yield marker and an interruption, and nothing more is streamed.           *)
@@ -454,7 +481,7 @@ Yield ==
   /\ stopped' = NoStop
   /\ UNCHANGED <<done, cut, changed, dropped, builds, committed, final, birthOf,
                  stampedAt, recovered, supersedes, unexplained, reparsed,
-                 anyParsed, last, stale, failedAt>>
+                 anyParsed, last, stale, failedAt, wrote>>
 
 (* fx dies or its window closes at a boundary (`src/core/session_manager/`   *)
 (* ends the open turn `crash` or `closed`): its log gets only an             *)
@@ -474,7 +501,7 @@ Crash ==
   /\ stopped' = NoStop
   /\ UNCHANGED <<done, cut, changed, dropped, builds, committed, final, birthOf,
                  stampedAt, recovered, supersedes, unexplained, reparsed,
-                 anyParsed, last, stale, failedAt>>
+                 anyParsed, last, stale, failedAt, wrote>>
 
 (* The continuing turn opens with one rebuild. When the stopped pieces still  *)
 (* stand as its prefix, the log gets an extends marker and only the pieces    *)
@@ -503,6 +530,7 @@ Continue ==
   /\ copyView' = FALSE
   /\ continuing' = TRUE
   /\ stopped' = [turn |-> base, done |-> done, cut |-> cut]
+  /\ wrote' = Fresh(builds + 1)
   /\ UNCHANGED <<done, cut, changed, dropped, committed, final, birthOf, stampedAt,
                  recovered, supersedes, unexplained, reparsed, anyParsed,
                  last, failedAt>>
@@ -533,7 +561,7 @@ GiveUp ==
   /\ stopped' = NoStop
   /\ UNCHANGED <<changed, dropped, builds, committed, final, birthOf, stampedAt,
                  recovered, supersedes, unexplained, reparsed, anyParsed, last,
-                 failedAt>>
+                 failedAt, wrote>>
 
 Next ==
   \/ \E c \in Calls, stamped \in BOOLEAN : RunTool(c, stamped)
@@ -596,6 +624,7 @@ TypeOK ==
   /\ stopped.done \in Seq(Results)
   /\ stopped.cut \in 0..Cardinality(Calls)
   /\ ~continuing => stopped = NoStop
+  /\ wrote \in Seq(Pieces)
   /\ continuing => ~yielded
 
 (* The committed turn holds the final rebuild's calls and content, and     *)
@@ -659,6 +688,19 @@ ReadCalls == {LiveTurn[i].call : i \in 1..Len(LiveTurn)}
 ReadsNoneLost ==
   /\ open => \A p \in Range(streamed) : p.call \in ReadCalls
   /\ committed => \A p \in Range(final) : p.call \in ReadCalls
+
+CallsOf(s) == [i \in 1..Len(s) |-> s[i].call]
+
+(* The open turn holds the calls of the last rebuild a write decided on, in *)
+(* order: a stream save that compares only the last held piece never joins *)
+(* a rebuild to pieces it no longer has.                                   *)
+OpenHoldsLastBuild == open => CallsOf(streamed) = CallsOf(wrote)
+
+(* Witness: a stream save that compares only the last held piece leaves a  *)
+(* rebuild that changed a piece before it to the commit, which compares    *)
+(* every piece (CommitIsFinal), so the open turn may hold the older        *)
+(* content of that piece until then.                                       *)
+OpenContentIsLastBuild == open => Content(streamed) = Content(wrote)
 
 (* A stopped turn reads back as it stopped, the pieces the next           *)
 (* continuation starts from, also after fx gave up a continuation of it.  *)
