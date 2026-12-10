@@ -523,6 +523,11 @@ pub const ModelRequest = struct {
     observer: ?*observation.Observer = null,
     parent_call_id: ?[]const u8 = null,
     purpose: observation.ModelPurpose = .agent,
+    /// The first step of a main turn the person started: its request, its
+    /// resends, and a compaction that makes room for it. False for every
+    /// request fx sends on its own, such as a later step, a subagent's, a
+    /// title, or a review.
+    starts_user_turn: bool = false,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
     /// Null when the sending agent is unknown.
@@ -636,6 +641,10 @@ pub const Failure = struct {
     interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
+    /// The provider's own waits before each resend of this failure, in
+    /// order, in place of fx's backoff; their count caps the resends. Static
+    /// data, never freed. Null keeps fx's backoff.
+    resend_waits_ms: ?[]const u32 = null,
     /// The response's own status, so messages name the code it sent.
     http_status: ?std.http.Status = null,
     /// The connection gets a new credential on its next send (a custom
@@ -746,7 +755,7 @@ pub const Result = union(enum) {
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
-                if (failure.interactive_detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| secret.zeroAndFree(alloc, detail);
                 // A schema copies names from the provider's error body.
                 if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
@@ -833,6 +842,19 @@ test "an owned failure wipes its schema diagnostic before it frees it" {
         .ownership = .owned,
     } };
     result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned failure wipes its interactive detail before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .interactive_detail = try alloc.dupe(u8, "refused SECRET_MARK"),
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
     try scan.expectWiped();
 }
 
