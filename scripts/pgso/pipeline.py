@@ -1881,8 +1881,7 @@ def collect_cold_rodata_exclude_functions(
             base_env=base_env,
         )
         for tag, argv in _COLD_RODATA_POPULATED_CLI_PROBES:
-            for stale in probe_dir.glob(f"{tag}-*.profraw"):
-                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            _remove_stale_probe_profiles(probe_dir, tag)
             pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
             run_checked(
                 (str(instrumented_binary), *argv),
