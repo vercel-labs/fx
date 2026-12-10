@@ -279,7 +279,7 @@ fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLease) !
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| .{
-            .authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes}),
+            .authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes}),
             .account_id = direct.account_id,
             .include_subscription_headers = true,
         },
@@ -393,7 +393,7 @@ pub fn completeFromStream(
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
     var events = request.events;
-    const completion = try consumeSse(
+    var completion = try consumeSse(
         alloc,
         reader,
         &events,
@@ -413,6 +413,8 @@ pub fn completeFromStream(
         } };
         owned.deinit(alloc);
     }
+    // An error event can quote the token this request sent, as an error body can.
+    try chat_completions_protocol.redactCompletionFailureDetail(alloc, &completion, request.credential.secret());
     return .{ .completed = .{
         .completion = completion,
         .ownership = .owned,
@@ -943,6 +945,16 @@ fn ignoreTestChunk(_: *anyopaque, _: []const u8) void {}
 fn ignoreTestEvent(_: *anyopaque, _: stream_provider.Event) void {}
 fn admitTestRequest(_: *anyopaque) !void {}
 
+test "Grok request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription, .account_id = "acct_grok_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
+}
+
 test "host-managed Grok request auth omits bearer and subscription headers" {
     var headers = try requestAuthHeaders(std.testing.allocator, .host_managed);
     defer headers.deinit(std.testing.allocator);
@@ -1017,6 +1029,41 @@ test "xAI Grok wipes the error body it reads and parses, one past the bound and 
         // The detail is the caller's, past this adapter, so it goes back
         // around the scan.
         result.deinit(std.testing.allocator);
+        try scan.expectWiped();
+    }
+}
+
+test "xAI Grok masks the token that a reply's error event quotes" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    for (responses_protocol.test_quoting_failures) |event| {
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        // The scan looks for the unmasked detail, not the bare token, whose
+        // Bearer header is built elsewhere.
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "refused SECRET_MARK" };
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(scan.allocator(), testModelRequest("SECRET_MARK", .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
         try scan.expectWiped();
     }
 }

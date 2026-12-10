@@ -45,6 +45,9 @@ pub const Failure = struct {
     http_status: u16 = 0,
     /// The server's Retry-After, for `rate_limited` and `server`.
     retry_after_ms: ?u32 = null,
+    /// The provider's own waits before each send again, which also cap the
+    /// sends (`recovery.Failure.resend_waits_ms`). Static data.
+    resend_waits_ms: ?[]const u32 = null,
 
     pub const Kind = enum {
         /// No path to the server; nothing was sent.
@@ -100,6 +103,7 @@ pub const Failure = struct {
             failure.kind = .rejected;
             failure.retry_after_ms = null;
         }
+        if (failure.temporary()) failure.resend_waits_ms = failed.resend_waits_ms;
         failure.error_name = @tagName(failed.kind);
         return failure;
     }
@@ -200,6 +204,7 @@ pub const Retry = struct {
         const plan = recovery.step(&self.state, .{ .failed = .{
             .kind = kind,
             .retry_after_ms = failure.retry_after_ms,
+            .resend_waits_ms = failure.resend_waits_ms,
             .cause_text = review_cause,
         } }, now_ms);
         // A temporary failure either waits or, past the budget, finishes.
@@ -366,6 +371,21 @@ test "a provider's failed answer is sent again only when waiting can help" {
     try testing.expectEqual(@as(?u32, 4_000), Failure.ofProvider(cases[0].failed).retry_after_ms);
     try testing.expectEqual(@as(?u32, null), Failure.ofProvider(cases[4].failed).retry_after_ms);
     try testing.expectEqualStrings("unavailable", Failure.ofProvider(cases[1].failed).error_name);
+}
+
+test "a review whose provider names its own waits sends again after exactly those, then stops" {
+    const waits = [_]u32{ 2_000, 4_000 };
+    const failure = Failure.ofProvider(.{ .kind = .unavailable, .http_status = .service_unavailable, .retry_after_seconds = 30, .resend_waits_ms = &waits });
+    try testing.expectEqual(@as(?[]const u32, &waits), failure.resend_waits_ms);
+    // A failure that never goes again carries no waits.
+    try testing.expectEqual(@as(?[]const u32, null), Failure.ofProvider(.{ .kind = .quota_exhausted, .daily_limit = true, .resend_waits_ms = &waits }).resend_waits_ms);
+
+    var retry: Retry = .{};
+    try testing.expectEqual(Retry.Next.wait, retry.failed(failure, 1_000));
+    try testing.expectEqual(@as(u64, 3_000), waitEnds(&retry, 1_000));
+    try testing.expectEqual(Retry.Next.wait, retry.failed(failure, 3_000));
+    try testing.expectEqual(@as(u64, 7_000), waitEnds(&retry, 3_000));
+    try testing.expectEqual(Retry.Next.stop, retry.failed(failure, 7_000));
 }
 
 test "the retry budget reads only test values up to two minutes" {

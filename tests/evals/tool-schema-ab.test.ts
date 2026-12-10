@@ -590,12 +590,19 @@ describe("monitor probes", () => {
   test("an adopt probe passes only for a valid monitor start", () => {
     const check = probe("adopt-ci").check;
     expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci", until: "merged" } }]).pass).toBe(true);
     expect(check([{ name: "shell", input: { action: "run", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start" } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start", command: "  " } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start", command: "tail -f x", interval: 10 } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "list" } }]).pass).toBe(false);
     expect(check([]).pass).toBe(false);
+  });
+  test("an until probe passes only for a valid monitor start with a non-empty until", () => {
+    const check = probe("until-merge").check;
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "MERGED" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "  " } }]).pass).toBe(false);
   });
   test("a route probe fails for any monitor call and passes for the shell tool", () => {
     const check = probe("route-build").check;
@@ -608,5 +615,6 @@ describe("monitor probes", () => {
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids.filter((id) => id.startsWith("adopt-")).length).toBe(6);
     expect(ids.filter((id) => id.startsWith("route-")).length).toBe(8);
+    expect(ids.filter((id) => id.startsWith("until-")).length).toBe(3);
   });
 });

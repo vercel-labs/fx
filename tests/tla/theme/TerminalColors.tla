@@ -29,6 +29,11 @@
 (*                (terminal_diff.zig colorAfterReset).                     *)
 (*   FxRead       ui/terminal/theme_monitor.zig: a color-scheme report     *)
 (*                (DEC 2031) and the OSC 11 reply to fx's query.           *)
+(*   ReadOnSwitch core/app/app_render_runtime.zig watchTerminalMode: a     *)
+(*                switch out of a pin looks at the shadow and writes its   *)
+(*                background query before its frame, and COLORFGBG's       *)
+(*                guess waits for the answer (theme_monitor.zig            *)
+(*                startBackgroundRead; FxGuessDeadline).                   *)
 (*   FxGiveUp     theme_monitor.zig poll and failQuery: a query the        *)
 (*                terminal never answered, as tmux does when it does not   *)
 (*                know the outer terminal's background, ends at its        *)
@@ -78,6 +83,8 @@ CONSTANTS
                      \* the pane's background, which fx's OSC 11 changes
     Faults,          \* allow kill -9, suspend, fx's own RIS, and a query the terminal
                      \* never answers
+    SwitchRead,      \* "now": a switch out of a pin writes its background query before
+                     \* its frame; "deferred": the loop asks after the frame
     MaxSwitches, MaxFlips, MaxRearms
 
 Colors == {"c1", "c2"}
@@ -114,12 +121,19 @@ VARIABLES
     notif,       \* a color-scheme report waiting for its OSC 11 reply: "none", or its mode
     lost,        \* 0; 1 once the terminal read an OSC 11 query it never answers;
                  \* 2 once that query's deadline passed
+    guess,       \* COLORFGBG's mode, waiting for the read a switch out of a pin
+                 \* started: "none", "dark", or "light"
+    read_due,    \* a "deferred" switch left its read to the loop
+    early,       \* a guess settled while the terminal could still answer
     switches, flips, rearms, faults
 
 vars == <<kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light, toTerm, toFx,
-          noted_known, noted_light, noted_bg, notif, lost, switches, flips, rearms, faults>>
+          noted_known, noted_light, noted_bg, notif, lost, guess, read_due, early, switches, flips,
+          rearms, faults>>
 
 Owned == shadow # "none"
+
+Query == Msg("query", "none", Owned)
 
 \* The mode a report gives: tmux reads the pane's background, fx's color
 \* included; the app reports its own appearance.
@@ -142,6 +156,7 @@ TypeOK ==
     /\ notif \in {"none", "dark", "light"}
     /\ lost \in 0..2
     /\ kind \in {"app", "tmux"} /\ was_owned \in BOOLEAN /\ notif_echo \in BOOLEAN
+    /\ guess \in {"none", "dark", "light"} /\ read_due \in BOOLEAN /\ early \in BOOLEAN
 
 Init ==
     /\ kind \in Kinds
@@ -161,18 +176,41 @@ Init ==
     /\ toTerm = <<>> /\ toFx = <<>>
     /\ notif = "none"
     /\ lost = 0
+    /\ guess = "none" /\ read_due = FALSE /\ early = FALSE
     /\ switches = 0 /\ flips = 0 /\ rearms = 0 /\ faults = 0
 
 ---------------------------------------------------------------------------
 \* fx
+
+\* A pin ("light", "dark", or "off") sets no background, so it is "plain"
+\* here, and a launch with one never learns the terminal's mode.
+LeavesPin == name = "plain" /\ ~noted_known
+
+\* A switch out of a pin reads the terminal's mode, and COLORFGBG's guess, of
+\* either mode, waits for its answer (theme_monitor.zig startBackgroundRead).
+\* "now": fx looks at the shadow and writes the query at once, before the
+\* switch's frame can give the terminal a theme's background, so the reply
+\* is the terminal's own; while the shadow holds fx's background it asks
+\* nothing. "deferred": the loop asks later (FxAskDeferred).
+ReadOnSwitch ==
+    /\ guess' \in {"dark", "light"}
+    /\ IF SwitchRead = "now"
+         THEN /\ was_owned' = Owned
+              /\ read_due' = FALSE
+              /\ toTerm' = (IF Owned THEN toTerm ELSE Append(toTerm, Query))
+                               \o <<Msg("scheme_query", "none", FALSE)>>
+         ELSE /\ was_owned' = was_owned
+              /\ read_due' = TRUE
+              /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
 
 Switch(n) ==
     /\ fx = "running" /\ switches < MaxSwitches
     /\ name' = n
     /\ want' = Resolve(n, GuessLight)
     /\ switches' = switches + 1
-    /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, shadow, term_bg, term_light, toTerm, toFx,
-                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults>>
+    /\ IF LeavesPin THEN ReadOnSwitch ELSE UNCHANGED <<was_owned, toTerm, guess, read_due>>
+    /\ UNCHANGED <<lost, kind, notif_echo, fx, shadow, term_bg, term_light, toFx,
+                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults, early>>
 
 \* A frame gives the terminal what the theme wants when the shadow says it
 \* has another. A frame cut before the color is the same as no frame: the
@@ -184,7 +222,7 @@ Frame ==
          ELSE toTerm' = Append(toTerm, Msg("set", want, FALSE))
     /\ shadow' = want
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
 
 \* fx looks at the shadow before it asks the terminal anything
 \* (main.zig collectThemeFacts). When its background is gone, it reads the
@@ -194,7 +232,7 @@ Observe ==
     /\ was_owned' = Owned
     /\ toTerm' = IF was_owned /\ ReadOnRelease THEN Append(toTerm, Msg("query", "none", FALSE)) ELSE toTerm
     /\ UNCHANGED <<lost, kind, notif_echo, fx, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
 
 \* fx learned the terminal's mode: the shown theme follows it.
 Settle(light, bg) ==
@@ -204,8 +242,7 @@ Settle(light, bg) ==
     /\ want' = Resolve(name, light)
     /\ notif' = "none"
     /\ notif_echo' = FALSE
-
-Query == Msg("query", "none", Owned)
+    /\ guess' = "none"
 
 \* fx decides on a report right after it looked at the shadow (Observe).
 FxReadScheme ==
@@ -218,27 +255,27 @@ FxReadScheme ==
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
                                noted_known, noted_light, noted_bg, switches, flips, rearms,
-                               faults>>
+                               faults, guess, read_due, early>>
            [] DropsReports ->
                 \* tmux read fx's own color for this report, so it changes nothing.
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                term_light, noted_known, noted_light, noted_bg, notif, switches,
-                               flips, rearms, faults>>
+                               flips, rearms, faults, guess, read_due, early>>
            [] Owned /\ ~QueryWhileOwned ->
                 \* The terminal would answer with fx's own color, so fx takes
                 \* the report's mode and asks nothing.
                 /\ Settle(r.light, IF r.v \in Colors THEN r.v ELSE noted_bg)
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, switches,
-                               flips, rearms, faults>>
+                               flips, rearms, faults, read_due, early>>
            [] OTHER ->
                 /\ notif' = IF r.light THEN "light" ELSE "dark"
                 /\ notif_echo' = (r.v \in Colors)
                 /\ toTerm' = Append(toTerm, Query)
                 /\ UNCHANGED <<lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
                                noted_known, noted_light, noted_bg, switches, flips, rearms,
-                               faults>>
+                               faults, guess, read_due, early>>
 
 Echo(r) ==
     CASE TagAt = "send" -> r.owned
@@ -253,14 +290,14 @@ FxReadBackground ==
            THEN IF notif = "none"
                   THEN UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                    term_light, toTerm, noted_known, noted_light, noted_bg, notif,
-                                   switches, flips, rearms, faults>>
+                                   switches, flips, rearms, faults, guess, read_due, early>>
                   \* A color stands for "read from fx's own background".
                   ELSE /\ Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
                        /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light,
-                                      toTerm, switches, flips, rearms, faults>>
+                                      toTerm, switches, flips, rearms, faults, read_due, early>>
            ELSE /\ Settle(r.light, r.v)
                 /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm,
-                               switches, flips, rearms, faults>>
+                               switches, flips, rearms, faults, read_due, early>>
 
 \* A query the terminal never answers reaches its deadline once no bytes
 \* wait unread (app_input_runtime.zig pollThemeMonitor), and the waiting
@@ -272,9 +309,39 @@ FxGiveUp ==
     /\ lost' = 2
     /\ IF notif = "none" \/ (DropsReports /\ ~EchoWaits)
          THEN /\ notif' = "none" /\ notif_echo' = FALSE
-              /\ UNCHANGED <<noted_known, noted_light, noted_bg, want>>
+              /\ UNCHANGED <<noted_known, noted_light, noted_bg, want, guess>>
          ELSE Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
     /\ UNCHANGED <<kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm, toFx,
+                   switches, flips, rearms, faults, read_due, early>>
+
+\* COLORFGBG's guess settles at its read's deadline, once the terminal has
+\* nothing left to answer (theme_monitor.zig settleNotificationFallback).
+FxGuessDeadline ==
+    /\ fx = "running" /\ was_owned = Owned /\ guess # "none" /\ ~read_due /\ notif = "none"
+    /\ toTerm = <<>> /\ toFx = <<>>
+    /\ Settle(guess = "light", noted_bg)
+    /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm, toFx,
+                   switches, flips, rearms, faults, read_due, early>>
+
+\* The loop asks for the read a "deferred" switch left it, right after it
+\* looked at the shadow (main.zig collectThemeFacts). By then the switch's
+\* frame may have given the terminal fx's background, so fx asks nothing and
+\* the guess settles at once, while the terminal may still answer.
+FxAskDeferred ==
+    /\ fx = "running" /\ read_due /\ was_owned = Owned
+    /\ read_due' = FALSE
+    /\ CASE ~Owned ->
+              /\ toTerm' = Append(toTerm, Query)
+              /\ UNCHANGED <<noted_known, noted_light, noted_bg, want, notif, notif_echo, guess,
+                             early>>
+         [] guess # "none" ->
+              /\ Settle(guess = "light", noted_bg)
+              /\ early' = (toTerm # <<>> \/ toFx # <<>>)
+              /\ toTerm' = toTerm
+         [] OTHER ->
+              UNCHANGED <<toTerm, noted_known, noted_light, noted_bg, want, notif, notif_echo, guess,
+                          early>>
+    /\ UNCHANGED <<lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toFx,
                    switches, flips, rearms, faults>>
 
 \* fx turns the color-scheme report on again and asks for it (CSI ?996n).
@@ -283,21 +350,21 @@ Rearm ==
     /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
     /\ rearms' = rearms + 1
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
-                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults>>
+                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults, guess, read_due, early>>
 
 Exit ==
     /\ fx = "running"
     /\ fx' = "exited"
     /\ toTerm' = IF ResetOnExit THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
 
 Kill ==
     /\ Faults /\ fx \in {"running", "suspended"}
     /\ fx' = "killed"
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toTerm,
                    toFx, noted_known, noted_light, noted_bg, notif, switches, flips, rearms,
-                   faults>>
+                   faults, guess, read_due, early>>
 
 Suspend ==
     /\ Faults /\ fx = "running" /\ faults < 1
@@ -306,7 +373,7 @@ Suspend ==
     /\ shadow' = IF ForgetOnSuspend THEN "none" ELSE shadow
     /\ faults' = faults + 1
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
 
 \* Resume asks for the color scheme again, since the suspend turned the
 \* report off and the terminal may have flipped meanwhile.
@@ -315,7 +382,7 @@ Resume ==
     /\ fx' = "running"
     /\ toTerm' = IF DropsReports THEN toTerm ELSE Append(toTerm, Msg("scheme_query", "none", FALSE))
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
 
 \* fx's own RIS (ESC c) starts a frame, which then sets the theme's
 \* background again in the same write, or gives back the one fx set
@@ -331,7 +398,7 @@ Ris ==
     /\ shadow' = want
     /\ faults' = faults + 1
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
 
 ---------------------------------------------------------------------------
 \* The terminal
@@ -371,7 +438,7 @@ TermRead ==
                 /\ toFx' = IF fx \in {"exited", "killed"} THEN toFx ELSE Append(toFx, Report(term_bg))
                 /\ faults' = faults /\ lost' = lost
     /\ UNCHANGED <<kind, was_owned, notif_echo, fx, name, want, shadow, term_light, noted_known,
-                   noted_light, noted_bg, notif, switches, flips, rearms>>
+                   noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
 
 \* The person flips the terminal between light and dark. While fx runs, the
 \* report tells it; tmux tells only when the pane shows its own background.
@@ -382,11 +449,12 @@ TermFlip ==
                  THEN Append(toFx, Reply("scheme", "own", ~term_light, FALSE)) ELSE toFx
     /\ flips' = flips + 1
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, toTerm,
-                   noted_known, noted_light, noted_bg, notif, switches, rearms, faults>>
+                   noted_known, noted_light, noted_bg, notif, switches, rearms, faults, guess, read_due, early>>
 
 Next ==
     \/ \E n \in Names : Switch(n)
     \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ FxGiveUp \/ Rearm
+    \/ FxGuessDeadline \/ FxAskDeferred
     \/ Exit \/ Kill \/ Suspend \/ Resume \/ Ris
     \/ TermRead \/ TermFlip
 
@@ -438,5 +506,9 @@ Follows ==
         /\ was_owned = Owned /\ (kind = "app" \/ ~Owned))
         => noted_light = term_light
 
-Invariants == TypeOK /\ GivesBack /\ NoOwnEcho /\ OneMode /\ Shows /\ Follows
+\* COLORFGBG's guess settles only once the terminal has nothing left to
+\* answer, so a reply or a report never redraws the theme the guess drew.
+GuessLast == ~early
+
+Invariants == TypeOK /\ GivesBack /\ NoOwnEcho /\ OneMode /\ Shows /\ Follows /\ GuessLast
 =============================================================================

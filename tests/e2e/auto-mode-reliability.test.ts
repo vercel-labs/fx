@@ -3587,9 +3587,30 @@ describe("lean auto mode reliability", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+      // The person stopped fx's own work, an action under review, so the
+      // turn's end asks what fx can do differently, live and after a resume.
+      const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
+      await activeSession.waitForText("▪ Cancelled", TIMEOUT);
+      // A tool row whose end comes after the cancel can add a second
+      // "Cancelled" line; each one asks.
+      const live = cancelRows(await activeSession.captureFullScrollback());
+      expect(live.length).toBeGreaterThan(0);
+      for (const row of live) expect(row).toBe("▪ Cancelled · What can fx do differently?");
 
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForText("▪ Cancelled", TIMEOUT);
+      expect(cancelRows(await activeSession.captureFullScrollback())).toEqual(["▪ Cancelled · What can fx do differently?"]);
       await activeSession.kill();
       activeSession = null;
     },

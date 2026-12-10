@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -253,7 +253,7 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
     const child = spawn(
       "/bin/sh",
       ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--json", "--auto", ...args],
-      { cwd: fixture.workspace, env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string> },
+      { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
     );
     let stdout = "";
     let stderr = "";
@@ -4155,7 +4155,7 @@ class AcpRpc {
     // With `limitBlocks`, under a file-size limit as `askWithSizeLimit` sets.
     const options = {
       cwd: fixture.workspace,
-      env: fxChildEnv({ ...env(fixture, gateway), ...extraEnv }) as Record<string, string>,
+      env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string>,
       stdio: ["pipe", "pipe", "pipe"],
     } satisfies SpawnOptions;
     this.proc = limitBlocks === undefined
@@ -6917,8 +6917,16 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
   for (const { edit, kept } of cases) {
     const fixture = createFixture("fx-v2-spawn-bytes-");
     let round: 1 | 2 = 1;
-    const gateway = startDynamicFakeGateway((body) => {
-      if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+    // Each child answers only once the parent has saved the turn that sent its
+    // message, so its report never joins that turn: joined, it would make the
+    // parent's next request a report turn, and the writer would get no message.
+    const hold = holdChildAnswer(fixture.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) {
+        const refused = await hold.wait();
+        if (refused) return refused;
+        return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+      }
       if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
       // Each round sends the reviewer, then the writer, a message.
       const word = round === 1 ? "one" : "two";
@@ -6927,7 +6935,9 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
       return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
     }, { classifierDecision: "clear" });
     try {
+      hold.mark();
       const first = await ask(fixture, gateway, ["First agent review."]);
+      hold.check();
       expect(first.code).toBe(0);
       const id = JSON.parse(first.stdout).session_id;
       let reviewerId = "";
@@ -6938,7 +6948,9 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
       });
       expect(reviewerId).not.toBe("");
       round = 2;
+      hold.mark();
       const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      hold.check();
       expect(resumed.signal).toBeNull();
       expect(resumed.code).toBe(0);
       // The writer's line was never touched, so it keeps its conversation.
@@ -7009,8 +7021,16 @@ test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn'
 test("an open that leaves out more subagents than its notice lines names the first ones and counts the rest in one line", async () => {
   const fixture = createFixture("fx-v2-many-left-out-");
   let round: 1 | 2 = 1;
-  const gateway = startDynamicFakeGateway((body) => {
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+  // Each child answers only once the parent has saved the turn that sent its
+  // message, so its report never joins that turn: joined, it would make the
+  // parent's next request a report turn, and the writer would get no message.
+  const hold = holdChildAnswer(fixture.home);
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body)) {
+      const refused = await hold.wait();
+      if (refused) return refused;
+      return fakeGatewayFinalText(body.includes("round two.") ? "AGENT_WORK_TWO" : "AGENT_WORK_ONE");
+    }
     if (isReportTurn(body)) return fakeGatewayFinalText(round === 1 ? "AGENT_REPORT_ONE" : "AGENT_REPORT_TWO");
     const word = round === 1 ? "one" : "two";
     if (body.includes(`agent-${word}-w`)) return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
@@ -7018,7 +7038,9 @@ test("an open that leaves out more subagents than its notice lines names the fir
     return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
   }, { classifierDecision: "clear" });
   try {
+    hold.mark();
     const first = await ask(fixture, gateway, ["First agent review."]);
+    hold.check();
     expect(first.code).toBe(0);
     const id = JSON.parse(first.stdout).session_id;
     // The reviewer's spawn line gets a mode fx never writes, and six more
@@ -7038,7 +7060,9 @@ test("an open that leaves out more subagents than its notice lines names the fir
     });
     expect(reviewerId).not.toBe("");
     round = 2;
+    hold.mark();
     const resumed = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+    hold.check();
     expect(resumed.signal).toBeNull();
     expect(resumed.code).toBe(0);
     // Seven children are left out, and the user hears of them in five lines:
@@ -7066,8 +7090,16 @@ test("a subagent left out does not count toward the 256 open subagents, before o
     const fixture = createFixture("fx-v2-left-out-limit-");
     let round: 1 | 2 | 3 = 1;
     const words = { 1: "one", 2: "two", 3: "three" } as const;
-    const gateway = startDynamicFakeGateway((body) => {
-      if (isChildRequest(body)) return fakeGatewayFinalText(`AGENT_WORK_${words[round].toUpperCase()}`);
+    // Each child answers only once the parent has saved the turn that sent its
+    // message, so its report never joins that turn: joined, it would make the
+    // parent's next request a report turn, and the writer would get no message.
+    const hold = holdChildAnswer(fixture.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isChildRequest(body)) {
+        const refused = await hold.wait();
+        if (refused) return refused;
+        return fakeGatewayFinalText(`AGENT_WORK_${words[round].toUpperCase()}`);
+      }
       if (isReportTurn(body)) return fakeGatewayFinalText(`AGENT_REPORT_${words[round].toUpperCase()}`);
       const word = words[round];
       if (body.includes(`agent-${word}-w`)) return fakeGatewayFinalText(`AGENT_SENT_${word.toUpperCase()}`);
@@ -7075,7 +7107,9 @@ test("a subagent left out does not count toward the 256 open subagents, before o
       return fakeGatewayToolCall(`agent-${word}`, "subagent", { request: { action: "message", agent: "reviewer", message: `Review round ${word}.` } });
     }, { classifierDecision: "clear" });
     try {
+      hold.mark();
       const first = await ask(fixture, gateway, ["First agent review."]);
+      hold.check();
       expect(first.code).toBe(0);
       const id = JSON.parse(first.stdout).session_id;
       // The reviewer's spawn line gets a mode fx never writes. Copies of the
@@ -7111,7 +7145,9 @@ test("a subagent left out does not count toward the 256 open subagents, before o
       expect(reviewerId).not.toBe("");
       expect(writerId).not.toBe("");
       round = 2;
+      hold.mark();
       const second = await ask(fixture, gateway, ["--resume", id, "Second agent review."]);
+      hold.check();
       expect(second.signal).toBeNull();
       expect(second.code).toBe(0);
       expect(second.stderr).toContain(`fx can't read what this session's log saved for its subagent reviewer (${reviewerId}), so it left that subagent out.`);
@@ -7123,7 +7159,9 @@ test("a subagent left out does not count toward the 256 open subagents, before o
       // A new reviewer took the place, so 256 are listed. The next open still
       // works, and that reviewer goes on with its conversation.
       round = 3;
+      hold.mark();
       const third = await ask(fixture, gateway, ["--resume", id, "Third agent review."]);
+      hold.check();
       expect(third.signal).toBeNull();
       expect(third.code).toBe(0);
       const reviewing = gateway.requests.filter((request: any) => isChildRequest(request.body) && request.body.includes("Review round three."));
