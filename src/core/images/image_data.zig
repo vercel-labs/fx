@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const still_image = @import("still_image.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_encoded_image_bytes: usize = 5 * 1024 * 1024;
@@ -141,6 +142,19 @@ pub fn detectMediaTypeFromBytes(bytes: []const u8) ?[]const u8 {
         .jpeg => "image/jpeg",
         .gif => "image/gif",
         .webp => "image/webp",
+    };
+}
+
+pub const Still = still_image.Still;
+
+/// The first frame of an animated GIF, PNG, or WebP, so that every image fx
+/// sends is a still image. JPEG has no animation.
+pub fn stillImage(alloc: Allocator, bytes: []const u8) Allocator.Error!Still {
+    return switch (detectFormat(bytes) orelse return .already_still) {
+        .gif => still_image.gifFirstFrame(alloc, bytes),
+        .png => still_image.pngFirstFrame(alloc, bytes),
+        .webp => still_image.webpFirstFrame(alloc, bytes),
+        .jpeg => .already_still,
     };
 }
 

@@ -25,6 +25,8 @@ const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
+const terminal_contracts = @import("../terminal/contracts.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -240,6 +242,12 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
+/// A launch in a terminal larger than fx's grids hold (`ui_terminal.layoutFromSize`).
+const terminal_too_large_message = std.fmt.comptimePrint(
+    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows.\n",
+    .{ terminal_contracts.max_render_cells, ui_terminal.max_side },
+);
+
 /// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
     // This thread is the main loop's: the only one besides agents' workers
@@ -257,6 +265,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         },
         error.TerminalTooSmall => {
             writeStderr(deps, "fx needs at least 5 terminal rows.\n");
+            return .returned;
+        },
+        error.TerminalTooLarge => {
+            writeStderr(deps, terminal_too_large_message);
             return .returned;
         },
         error.RecordingStartFailed,
@@ -473,6 +485,8 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeSessionFolderRelaunch()
     else
         null;
+    // Frees the restart's launch prompt and flags on every return: a restart
+    // that starts replaces the process and never returns.
     defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
     const relaunches = relaunch_request != null or folder_relaunch != null;
     // A quit the user chose removes the terminal's resume record. A relaunch
@@ -680,6 +694,7 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
@@ -692,17 +707,32 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     writeFolderRelaunchFailure(deps, err, relaunch);
 }
 
+/// The launch's first prompt was for another session than the one the
+/// restart opens (D112), so the restart does not send it. It goes to stderr,
+/// which stays in the terminal's scrollback, so it is not lost (R3.8).
+fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    const prompt = relaunch.unsent_prompt orelse return;
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart prompt_bytes={d}", .{prompt.len});
+    const message = alloc.print(
+        "fx: the first prompt of the launch was for another session, so it was not sent:\n{f}\n",
+        .{text_utils.terminalSafe(prompt)},
+    ) catch return writeStderr(deps, "fx: the first prompt of the launch was for another session, so it was not sent.\n");
+    defer alloc.free(message);
+    writeStderr(deps, message);
+}
+
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
     debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
     var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
     var words: [128]u8 = undefined;
     const message = std.mem.print(
         &buffer,
-        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n",
+        "fx: couldn't start again in {f}: {s}\nResume the session from that folder with:\nfx --resume {s}\n{s}",
         .{
             text_utils.terminalSafe(relaunch.folder()),
             types.plainErrorText(@errorName(err), &words),
             relaunch.sessionId(),
+            if (relaunch.launch_prompt != null) "The launch's first prompt was not sent.\n" else "",
         },
     ) catch "fx: couldn't start again in the session's folder; run `fx --resume` there.\n";
     writeStderr(deps, message);
@@ -840,7 +870,8 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
 fn terminalWriteMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
-        // of a full redraw, such as a resize's or a theme change's.
+        // of a full redraw, such as a resize's or a theme change's, and fx
+        // could not keep the redraw's unsent tail owed.
         error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
         // `terminal_diff.recoverPartialFrame`: fx could not follow what a
         // busy terminal took of a frame.
@@ -2009,6 +2040,28 @@ test "app entry reports an error that ends startup in plain words, not its name"
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+}
+
+test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { err: anyerror, stderr: []const u8 }{
+        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
+        .{
+            .err = error.TerminalTooLarge,
+            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows.\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.init_error = case.err;
+        // A saved report would add its own line to stderr.
+        capture.crash_report_path = "/tmp/example-crash.jsonl";
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
 }
 
 test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the error" {

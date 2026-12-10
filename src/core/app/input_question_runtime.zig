@@ -71,7 +71,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             if (!route_recovery) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
                 if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                    agent.worker.requestInteractiveCancel();
+                    agent.worker.requestInteractiveCancel(interrupt.cancelQuestion(app));
                 } else {
                     agent.worker.requestCancel();
                 }

@@ -64,5 +64,11 @@
     "old": "    /\\ ~quit /\\ Stale # {}\n",
     "new": "    /\\ ~quit /\\ Stale # {} /\\ FALSE\n",
     "property": "ApprovedServersSettle"
+  },
+  {
+    "description": "The status line says nothing while servers make their first connect attempt (the launch count left on an activity row)",
+    "old": "    ELSE IF Connecting(h) # {}\n    THEN [k |-> \"conn\", who |-> \"\", why |-> \"\", r |-> Cardinality(Connecting(h)), e |-> 0]\n    ELSE NoLine",
+    "new": "    ELSE NoLine",
+    "invariant": "RefreshCountsConnecting"
   }
 ]

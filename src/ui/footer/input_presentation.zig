@@ -1157,11 +1157,11 @@ fn appendLayoutUnitContent(
     switch (unit.kind) {
         .text => {
             if (unit.cell_width == 0) {
-                if (!omitted_positive_unit.*) try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                if (!omitted_positive_unit.*) try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 return;
             }
             if (unit.cell_width <= remaining_cells.*) {
-                try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 remaining_cells.* -= unit.cell_width;
                 omitted_positive_unit.* = false;
             } else {
@@ -1326,6 +1326,49 @@ test "composer skill token shows only its name" {
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "review") != null);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "workspace .codex") == null);
+}
+
+test "composer rows draw no control codepoint from the draft" {
+    const alloc = std.testing.allocator;
+    const source = visual_layout.Source{
+        .input = "pre\u{85}post\u{9b}31m o\u{80}k \xff!",
+        .cursor = 0,
+        .terminal_cols = 60,
+    };
+    const summary = visual_layout.summarize(source, null);
+    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
+    var composed = try composeVisibleInputRows(alloc, source, window);
+    defer composed.deinit(alloc);
+    const row = composed.rows.items[0].items;
+    for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}", "\xff" }) |unsafe| {
+        try std.testing.expect(std.mem.find(u8, row, unsafe) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row, "prepost31m ok \u{fffd}!") != null);
+}
+
+test "composer rows cut at a narrow width or painted as a selection draw no control codepoint" {
+    const alloc = std.testing.allocator;
+    const input = "ab\u{85}漢\u{9b}漢\u{80}c d";
+    for ([_]u16{ 4, 5, 7, 40 }) |cols| {
+        for ([_]?visual_layout.RawRange{ null, .{ .start = 1, .end = input.len - 1 } }) |selection| {
+            const source = visual_layout.Source{
+                .input = input,
+                .cursor = 0,
+                .terminal_cols = cols,
+                .selection = selection,
+            };
+            const summary = visual_layout.summarize(source, null);
+            const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, summary.total_rows);
+            var composed = try composeVisibleInputRows(alloc, source, window);
+            defer composed.deinit(alloc);
+            for (composed.rows.items) |row| {
+                for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
+                    try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+                }
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= cols);
+            }
+        }
+    }
 }
 
 test "composeVisibleInputRows avoids clear-to-eol after full-width input" {

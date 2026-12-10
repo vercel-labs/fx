@@ -9,6 +9,7 @@ import { waitForRootTurnCommitted } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
   startDynamicFakeGateway,
@@ -887,6 +888,32 @@ describe("fx ask with hooks", () => {
     const out = askJson(result.stdout);
     expect(out.final_output).toContain("first answer");
     expect(out.final_output.endsWith("second answer")).toBe(true);
+    // The reply the hook asked for starts its own paragraph in the output.
+    expect(out.output).toContain("first answer\n\nsecond answer");
+  });
+
+  test("a Stop hook's next reply after a reply that ran a provider tool starts its own paragraph", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const countFile = join(root.workspace, "stop-count");
+    writeProjectHooks(root, stopOnceHooks(countFile));
+
+    // The provider runs the code itself, then the reply's text ends the step.
+    const { result, bodies } = await ask(root, "Run 1+1, then say hi.", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "provider_code_1", toolName: "code_execution", input: { code: "1+1" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "provider_code_1", result: { stdout: "2" } },
+        { type: "text-start", id: "answer" },
+        { type: "text-delta", id: "answer", delta: "first answer" },
+        { type: "text-end", id: "answer" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]),
+      fakeGatewayFinalText("second answer"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toContain(STOP_REASON);
+    expect(askJson(result.stdout).output).toContain("first answer\n\nsecond answer");
   });
 
   test("a PostToolUse hook adds context after a tool", async () => {
