@@ -255,7 +255,7 @@ function attackedBytes(root: Root): Record<string, string> {
 
 // After an unclean exit the line under the question says fx could not tell who made the change; the person may keep it
 // or not now.
-const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it.";
+const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it, so fx uses only what both versions allow";
 const ASKED = /Keep the change to /;
 const ACTION_PROMPT = /Would you like to (allow this action|run the following command)\?/;
 
