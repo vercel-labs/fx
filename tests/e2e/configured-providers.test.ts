@@ -3367,7 +3367,7 @@ describe("a custom connection as a run's choice", () => {
   // Two providers that name the same model, each counting input tokens its
   // own way: by default `local` many more than fx estimates. Each reply names
   // the question it answers, and a summary request gets a summary.
-  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean } = {}) {
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number } = {}) {
     const inflates = options.inflates ?? ((provider: string) => provider === "local");
     const f = fixture((body) => {
       const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
@@ -3377,7 +3377,7 @@ describe("a custom connection as a run's choice", () => {
       return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
     });
     for (const name of ["local", "remote"] as const) {
-      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 16384, max_output_tokens: 1024, supports_tool_use: true } };
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: options.contextWindow ?? 16384, max_output_tokens: 1024, supports_tool_use: true } };
     }
     f.settings.models = { local: "shared-model", remote: "shared-model" };
     f.save();
@@ -3480,6 +3480,66 @@ describe("a custom connection as a run's choice", () => {
       f.close();
     }
   }, 90_000);
+
+  // `/compact` runs outside a turn, so it takes the calibration the history
+  // saved for its provider and model itself, as a turn's first request does:
+  // after a resume, and after a switch back from another provider.
+  test.skipIf(!tmuxAvailable())("a /compact after a resume or a switch back scales its room by the provider's own token count", async () => {
+    // A window large enough that `local`'s count never makes a turn due.
+    const f = twoCountingProviders({ contextWindow: 262144 });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string) => {
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args}`,
+          cwd: f.workspace,
+          env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          width: 160,
+          height: 40,
+        });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      const askAll = async (session: TmuxSession, questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      // The token count the compaction scaled its room by.
+      const measuredBy = async (session: TmuxSession) => {
+        const trace = await traceDuring(tracePath, async () => {
+          const before = commits();
+          await session.sendText("/compact");
+          expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+          await session.waitForComposer(15000);
+        });
+        return /room after compaction .*?measured_tokens=(\S+)/.exec(trace)?.[1];
+      };
+
+      tui = await launch("--provider local");
+      await askAll(tui, [1, 2, 3]);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      tui = await launch("--resume last");
+      expect(await measuredBy(tui)).toBe("15000");
+
+      await askAll(tui, [4, 5, 6]);
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await askAll(tui, [7]);
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      expect(await measuredBy(tui)).toBe("15000");
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 120_000);
 
   // Turns a provider's compaction block kept right after it keep their
   // reasoning only for the provider and model that wrote the block: another
