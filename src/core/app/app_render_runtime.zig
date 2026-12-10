@@ -3591,10 +3591,10 @@ test "pending prompt at an occupied band bottom preserves the summary through ad
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-paste.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 168, .rows = 75, .content_bottom = 71, .divider_top_row = 72, .input_row = 73, .divider_bottom_row = 74, .hint_row = 75 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3717,10 +3717,10 @@ test "pending prompt on a full screen is visible before adoption and keeps its r
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-full-screen.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3817,10 +3817,10 @@ fn expectPendingCardFramesAfter(
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-card-gap.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -3983,10 +3983,10 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     var file = try tmp.dir.createFile(std.testing.io, "held-prompts.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 24;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4032,10 +4032,10 @@ test "a long list of held prompts shows its newest few and a count, so the card 
     var file = try tmp.dir.createFile(std.testing.io, "tall-held-prompts.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 40;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4089,10 +4089,10 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-steering-reset.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4132,10 +4132,10 @@ fn sentMessageScreenAfter(alloc: std.mem.Allocator, comptime change: fn (*Coordi
     var file = try tmp.dir.createFile(std.testing.io, "sent-message.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = 12;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4329,10 +4329,10 @@ test "pending steering on a full screen paints below the summary and leaves no f
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-steering-full-screen.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -4390,10 +4390,10 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "pending-banner-paste.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -5399,6 +5399,11 @@ const CoordinatorTestTerminalClient = struct {
 const CoordinatorTestApp = struct {
     alloc: std.mem.Allocator,
     terminal: shell_runtime.TerminalState = .{},
+    /// The pipe whose read end `init` makes the terminal's stdin, so no test
+    /// reads the test process's own: at end of file it always reads as input
+    /// waiting, and a frame stopped before it drew (FXC-3654). No end is
+    /// written, so the terminal stays idle; `deinit` closes both.
+    idle_input: [2]std.posix.fd_t = .{ -1, -1 },
     shell: transcript_runtime.TranscriptRuntime,
     metrics: types.Metrics = .{},
     input_runtime: core_input_runtime.Runtime = .{},
@@ -5445,7 +5450,23 @@ const CoordinatorTestApp = struct {
         return coordinator_test_slash_registry;
     }
 
+    /// `app` with an idle stdin of its own (`idle_input`). Every test builds
+    /// its app here; `deinit` checks that.
+    fn init(app: CoordinatorTestApp) !CoordinatorTestApp {
+        var opened = app;
+        if (comptime @import("builtin").target.os.tag == .wasi) return opened;
+        opened.idle_input = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        opened.terminal.stdin_fd = opened.idle_input[0];
+        return opened;
+    }
+
     fn deinit(self: *CoordinatorTestApp) void {
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            std.debug.assert(self.idle_input[0] >= 0 and self.terminal.stdin_fd == self.idle_input[0]);
+        }
+        for (self.idle_input) |fd| {
+            if (fd >= 0) _ = std.c.close(fd);
+        }
         if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
         self.agent().submission.freeHeld(self.alloc);
         self.shell.deinit(self.alloc);
@@ -5785,7 +5806,7 @@ fn initCoordinatorProjectionTestApp(
     alloc: std.mem.Allocator,
     file: std.Io.File,
 ) !CoordinatorTestApp {
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -5804,7 +5825,7 @@ fn initCoordinatorProjectionTestApp(
         .terminal_client = .{
             .source_running = true,
         },
-    };
+    });
     errdefer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -5867,7 +5888,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
         .output_tokens = 20_000,
     };
     const started_ms = io_mod.milliTimestamp() - 12_000;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .pacer = .{
@@ -5875,7 +5896,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
             .completed_token_progress = progress,
             .completed_turn_started_ms = started_ms,
         },
-    };
+    });
     defer app.deinit();
 
     var upgrade_status_buf: [64]u8 = undefined;
@@ -5932,11 +5953,11 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
 
 test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .pacer = .{ .real = .{} },
-    };
+    });
     defer app.deinit();
 
     const pacer = &app.pacer.real.?;
@@ -6023,11 +6044,11 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
 
 test "core.app_render_runtime hides loading after active tool cancellation" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
     app.agent().worker.cancel_requested = true;
     _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
@@ -6064,11 +6085,11 @@ test "core.app_render_runtime hides loading after active tool cancellation" {
 
 test "core.app_render_runtime keeps loading while cancellation continues the turn" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
     app.agent().worker.cancel_requested = true;
     app.agent().worker.cancel_continues_turn = true;
@@ -6091,13 +6112,13 @@ test "core.app_render_runtime keeps loading while cancellation continues the tur
 
 test "core.app_render_runtime keeps configured controls visible while model capabilities load" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .model_cache_loading = true,
         .fast_mode = true,
         .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6135,13 +6156,13 @@ test "core.app_render_runtime keeps configured controls visible while model capa
 
 test "core.app_render_runtime hides an effort a listed model does not offer while its catalog reloads" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .model_cache_loading = true,
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .main_agent = .{ .effort = types.ReasoningEffort.literal("xhigh") },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6165,11 +6186,11 @@ test "core.app_render_runtime hides an effort a listed model does not offer whil
 
 test "core.app_render_runtime footer fast indicator follows the agent in context, not the screen's fast mode" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     app.fast_mode = false;
@@ -6194,11 +6215,11 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
 
 test "core.app_render_runtime reads the active model's capabilities once for the footer" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
 
@@ -6221,12 +6242,12 @@ test "core.app_render_runtime reads the active model's capabilities once for the
 test "core.app_render_runtime reads the visible model's capabilities once for the effort picker" {
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 ");
@@ -6249,12 +6270,12 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 test "core.app_render_runtime reads the visible model's capabilities once for the speed picker" {
     const alloc = std.testing.allocator;
     const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .reasoning_efforts = .fromSlice(&levels), .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model anthropic/claude-opus-4.8 high ");
@@ -6276,12 +6297,12 @@ test "core.app_render_runtime reads the visible model's capabilities once for th
 
 test "core.app_render_runtime keeps the screen model's fast support in the settings menu during a pick for another model" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .gateway_metadata_model = "anthropic/claude-opus-4.8",
         .gateway_metadata = .{ .supports_fast_mode = true },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
     try app.input_runtime.textReplacementState().replace(alloc, "/model zai/glm-5.3 ");
@@ -6318,7 +6339,7 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
 
     for (cases) |case| {
         for ([_]bool{ true, false }) |catalog_loading| {
-            var app = CoordinatorTestApp{
+            var app = try CoordinatorTestApp.init(.{
                 .alloc = std.testing.allocator,
                 .shell = .{},
                 .model_cache_loading = catalog_loading,
@@ -6326,7 +6347,7 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
                 .intrinsic_fast_model = if (case.intrinsic_fast) case.model else null,
                 .gateway_metadata_model = if (catalog_loading) null else case.model,
                 .gateway_metadata = .{ .supports_fast_mode = case.supports_fast_mode },
-            };
+            });
             defer app.deinit();
             try app.selected_model.appendSlice(std.testing.allocator, case.model);
 
@@ -6349,12 +6370,12 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
 }
 
 test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = std.testing.allocator,
         .shell = .{},
         .fast_mode = true,
         .gateway_metadata_model = "anthropic/claude-fable-5",
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(std.testing.allocator, "anthropic/claude-fable-5");
 
@@ -6376,10 +6397,10 @@ test "core.app_render_runtime keeps a bound fast preference stable after catalog
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
-    };
+    });
     defer app.deinit();
     app.shell.layout.cols = 80;
     const skills = [_]skill_runtime.Skill{.{
@@ -6411,10 +6432,10 @@ test "core.app_render_runtime projects only the visible inline completion suffix
 
 test "core.app_render_runtime projects an inline slash completion suffix after text" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
-    };
+    });
     defer app.deinit();
     app.shell.layout.cols = 80;
     try app.input_runtime.textReplacementState().replace(alloc, "explain /he");
@@ -6439,12 +6460,12 @@ test "core.app_render_runtime projects an inline slash completion suffix after t
 
 test "core.app_render_runtime projects Opus 4.8 one million token context to footer" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
         .main_agent = .{ .total_input_tokens = 43_000 },
-    };
+    });
     defer app.deinit();
 
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
@@ -6473,14 +6494,14 @@ test "core.app_render_runtime projects Opus 4.8 one million token context to foo
 
 test "core.app_render_runtime uses Gateway context window from resolved capabilities" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
         .gateway_metadata_model = "provider/new-long-context",
         .gateway_metadata = .{ .context_window = 750_000 },
         .main_agent = .{ .total_input_tokens = 12_000 },
-    };
+    });
     defer app.deinit();
 
     const statusline = Runtime(CoordinatorTestApp).buildStatuslineItems(
@@ -6494,11 +6515,11 @@ test "core.app_render_runtime uses Gateway context window from resolved capabili
 
 test "core.app_render_runtime request owner authorizes explicit frame causes" {
     const alloc = std.testing.allocator;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{},
         .main_agent = .{ .stream = .{ .active = true } },
-    };
+    });
     defer app.deinit();
 
     app.shell.shimmer_active = true;
@@ -6529,7 +6550,7 @@ test "core.app_render_runtime requested-frame flush commits and acknowledges one
     var file = try tmp.dir.createFile(std.testing.io, "requested-frame.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -6545,7 +6566,7 @@ test "core.app_render_runtime requested-frame flush commits and acknowledges one
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -6763,10 +6784,10 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "cancel-publication.log", .{ .read = true });
     defer file.close(std.testing.io);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .cols = 100, .rows = 30, .content_bottom = 26, .divider_top_row = 27, .input_row = 28, .divider_bottom_row = 29, .hint_row = 30 } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -6864,10 +6885,10 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
     var file = try tmp.dir.createFile(std.testing.io, "rewrite-publication.log", .{ .read = true });
     defer file.close(std.testing.io);
     const rows: u16 = if (retry.utf8) 18 else 16;
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{ .stdout_file = file, .layout = .{ .rows = rows, .cols = 80, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -7528,7 +7549,7 @@ test "core.app_render_runtime first requested startup frame commits through the 
         .divider_bottom_row = 11,
         .hint_row = 12,
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7536,7 +7557,7 @@ test "core.app_render_runtime first requested startup frame commits through the 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -7570,7 +7591,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
         .path = "/skills/pure-core/SKILL.md",
         .source = .global_fx,
     }};
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7586,7 +7607,7 @@ test "core.app_render_runtime main skill menu origins share the inline footer" {
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
@@ -7699,7 +7720,7 @@ test "core.app_render_runtime settings help and resume menus share the inline fo
     var file = try tmp.dir.createFile(std.testing.io, "inline-catalog-menus.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7715,7 +7736,7 @@ test "core.app_render_runtime settings help and resume menus share the inline fo
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -7772,7 +7793,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
             .history_len = 1,
         };
     }
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7788,7 +7809,7 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.agent().session_persistence.session_picker.active = true;
@@ -7832,7 +7853,7 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
     for ([_]u16{ 120, 28 }) |cols| {
         var file = try tmp.dir.createFile(std.testing.io, "compaction-row-vt.log", .{ .read = true });
         defer file.close(io_mod.getIo());
-        var app = CoordinatorTestApp{
+        var app = try CoordinatorTestApp.init(.{
             .alloc = alloc,
             .shell = .{
                 .stdout_file = file,
@@ -7848,7 +7869,7 @@ test "core.app_render_runtime compaction row shows its count and its own clock i
                 .owned_top_row = 1,
                 .viewport_top_row = 1,
             },
-        };
+        });
         defer app.deinit();
         try app.selected_model.appendSlice(alloc, "test-model");
         try app.shell.initBacking(alloc);
@@ -7914,7 +7935,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
         };
     }
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -7930,7 +7951,7 @@ test "core.app_render_runtime inline menus survive the VT size and resize matrix
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.skills.items = @constCast(&skills);
@@ -8040,7 +8061,7 @@ test "core.app_render_runtime active setup hub stays on the inline transcript su
     var file = try tmp.dir.createFile(std.testing.io, "setup-inline.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8056,7 +8077,7 @@ test "core.app_render_runtime active setup hub stays on the inline transcript su
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     app.auth.openPicker(alloc);
@@ -8091,7 +8112,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
     var file = try tmp.dir.createFile(std.testing.io, "models-screen.log", .{ .read = true });
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8107,7 +8128,7 @@ test "core.app_render_runtime inline model catalog survives modal preemption and
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "current/model");
     app.model_cache.menu.active = true;
@@ -8186,7 +8207,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8202,7 +8223,7 @@ test "core.app_render_runtime file approval returns to the preserved inline skil
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.input_runtime.edit_state.input.appendSlice(alloc, "$pure");
@@ -8286,7 +8307,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     };
     var review = try diff_mod.FileReview.init(alloc, "before\n", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8302,7 +8323,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8417,7 +8438,7 @@ test "core.app_render_runtime restores file review before rendering a generic ap
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8433,7 +8454,7 @@ test "core.app_render_runtime restores file review before rendering a generic ap
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8482,7 +8503,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8498,7 +8519,7 @@ test "core.app_render_runtime generic approval exits the full transcript screen 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8544,7 +8565,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8560,7 +8581,7 @@ test "core.app_render_runtime question prompt exits the full transcript screen b
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8633,7 +8654,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     };
     var review = try diff_mod.FileReview.init(alloc, "", "after\n");
     defer review.deinit(alloc);
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8649,7 +8670,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8698,7 +8719,7 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8714,7 +8735,7 @@ test "core.app_render_runtime lifecycle rewrite recovers normal buffer after fil
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8813,7 +8834,7 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8829,7 +8850,7 @@ test "core.app_render_runtime full transcript defers repaint until its page is r
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8879,7 +8900,7 @@ test "core.app_render_runtime full transcript resize defers history reset until 
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8895,7 +8916,7 @@ test "core.app_render_runtime full transcript resize defers history reset until 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -8976,7 +8997,7 @@ test "core.app_render_runtime exits terminal-only full transcript state before n
     );
     defer file.close(io_mod.getIo());
 
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -8992,7 +9013,7 @@ test "core.app_render_runtime exits terminal-only full transcript state before n
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9056,7 +9077,7 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
             .scope = .workspace_files,
         },
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9072,7 +9093,7 @@ test "core.app_render_runtime approval screen failure denies after leaving alter
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9123,7 +9144,7 @@ fn openLargeApprovalRequest(app: *CoordinatorTestApp, alloc: std.mem.Allocator, 
 /// An app on a 240x72 terminal with a file approval request for
 /// `large_approval_file`, whose screen paints over 16 KiB.
 fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, file: std.Io.File, review: *const diff_mod.FileReview) !void {
-    app.* = CoordinatorTestApp{
+    app.* = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9131,7 +9152,7 @@ fn initLargeApprovalTestApp(app: *CoordinatorTestApp, alloc: std.mem.Allocator, 
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     errdefer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9331,7 +9352,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "busy-rows.log", .{ .read = true });
     defer file.close(io_mod.getIo());
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9339,7 +9360,7 @@ fn busyTerminalRows(alloc: std.mem.Allocator, lead: usize, rows: usize, kind: Bu
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
@@ -9425,7 +9446,7 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "idle-drain.log", .{ .read = true });
     defer file.close(io_mod.getIo());
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9433,7 +9454,7 @@ test "owed bytes go out once the terminal reads, with no frame to draw" {
             .owned_top_row = 1,
             .viewport_top_row = 1,
         },
-    };
+    });
     defer app.deinit();
     var tty = transcript_io.TestTty{ .file = file, .budget = 0 };
     app.shell.test_tty = &tty;
@@ -9512,7 +9533,7 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
         .divider_bottom_row = 11,
         .hint_row = 12,
     };
-    var app = CoordinatorTestApp{
+    var app = try CoordinatorTestApp.init(.{
         .alloc = alloc,
         .shell = .{
             .stdout_file = file,
@@ -9520,7 +9541,7 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
             .owned_top_row = 8,
             .viewport_top_row = 8,
         },
-    };
+    });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "test-model");
     try app.shell.initBacking(alloc);
