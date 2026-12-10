@@ -364,18 +364,23 @@ pub const Agent = struct {
         self.request_token_calibration = state;
     }
 
-    /// Restores the calibration a resumed conversation saved, when this
-    /// process has none in memory. Walks `history` oldest to newest: a turn
-    /// request to `route` that reported its input tokens sets it, and a
-    /// compaction clears it, as the request loop does when it installs one.
-    /// A request made before that compaction sets nothing, even in a turn
-    /// the compaction kept or in the turn it ran in.
+    /// Restores the calibration the conversation saved for `route`, when
+    /// this process has none in memory for it: on a resume, and when the
+    /// conversation comes back to a provider and model it left. One for
+    /// another route says nothing about this one, so it goes. Walks `history`
+    /// oldest to newest: a turn request to `route` that reported its input
+    /// tokens sets it, and a compaction clears it, as the request loop does
+    /// when it installs one. A request made before that compaction sets
+    /// nothing, even in a turn the compaction kept or in the turn it ran in.
     pub fn restoreRequestTokenCalibration(
         self: *Agent,
         history: []const types.HistoryTurn,
         route: []const u8,
     ) void {
-        if (self.request_token_calibration != null) return;
+        if (self.request_token_calibration) |*calibration| {
+            if (std.mem.eql(u8, calibration.routeSlice(), route)) return;
+        }
+        self.request_token_calibration = null;
         var compactions: usize = 0;
         // Turns the newest summary kept from before it, still to pass.
         var kept_left: usize = 0;
@@ -514,7 +519,7 @@ pub const RequestedCompaction = struct {
     }
 };
 
-pub const RequestFixedTokensState = struct {
+const RequestFixedTokensState = struct {
     route: [model_provider.max_route_key_bytes]u8 = undefined,
     route_len: usize = 0,
     tokens: usize = 0,
@@ -568,6 +573,22 @@ test "request calibration and size limit keep a route of 300 and 1024 bytes and 
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
     agent.lowerRequestByteLimit(too_long_route, 4000);
     try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long_route));
+}
+
+test "the fixed request size keeps a route of the longest length and an empty or longer route forgets it" {
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    const longest_model = text_utils.repeat("m", model_provider.max_route_key_bytes - "gateway\x00".len);
+    const longest_route = "gateway\x00" ++ longest_model;
+    agent.storeRequestFixedTokens(longest_route, 1200);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.requestFixedTokens("gateway", longest_model));
+
+    // An empty route, and one past the longest, forget what was kept.
+    agent.storeRequestFixedTokens("", 900);
+    try std.testing.expectEqual(@as(?RequestFixedTokensState, null), agent.request_fixed_tokens);
+    agent.storeRequestFixedTokens(longest_route, 1200);
+    agent.storeRequestFixedTokens(longest_route ++ "m", 900);
+    try std.testing.expectEqual(@as(?RequestFixedTokensState, null), agent.request_fixed_tokens);
 }
 
 test "Agent request token calibration survives startTurn and dies with cleared history" {
@@ -644,6 +665,17 @@ test "a resumed Agent takes its calibration from the last saved turn request for
     var elsewhere: Agent = .{};
     defer elsewhere.deinit(alloc);
     elsewhere.restoreRequestTokenCalibration(&history, "codex\x00fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), elsewhere.request_token_calibration);
+
+    // Back on the first provider after another one measured its own, the
+    // conversation takes the first's calibration from its history again.
+    elsewhere.storeRequestTokenCalibration("codex\x00fixture/model", .{ .request = other, .exact_input_tokens = 7 });
+    elsewhere.restoreRequestTokenCalibration(&history, fixture_route);
+    const back = elsewhere.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqualStrings(fixture_route, back.routeSlice());
+    try std.testing.expectEqual(@as(usize, 90), back.cost.exact_input_tokens);
+    // And a route with no saved call of its own has none.
+    elsewhere.restoreRequestTokenCalibration(&history, "gateway\x00third/model");
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), elsewhere.request_token_calibration);
 }
 

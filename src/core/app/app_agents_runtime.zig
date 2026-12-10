@@ -925,18 +925,14 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
 
 /// Waits until the main loop ends the run `completion` belongs to. A run
 /// always ends: its turn finishes, or shutdown ends it after joining the
-/// child's worker. The end wakes this at once. While `cancel` is set, each
-/// wake also cancels the turn on `worker` again: a worker clears its cancel
-/// flag when a turn begins, the same worker code main's Esc uses, so a
-/// cancel that lands before then would otherwise be lost.
-pub fn waitForCompletion(
-    completion: *agents.ChildRunCompletion,
-    cancel: *std.atomic.Value(bool),
-    worker: *worker_runtime.WorkerRuntime,
-) agents.ChildRunCompletion.Outcome {
+/// child's worker. The end wakes this at once. It cancels nothing: the
+/// child's agent runs other turns beside the run's, and the work's stop
+/// already reached the run's own turn, running or from its take
+/// (`managed_owner.stopHostedTurn`, `tests/tla/subagent/TurnStop.tla`
+/// StopOnlyItsTurn).
+pub fn waitForCompletion(completion: *agents.ChildRunCompletion) agents.ChildRunCompletion.Outcome {
     while (true) {
         if (completion.result()) |outcome| return outcome;
-        if (cancel.load(.seq_cst)) worker.requestTurnCancel();
         completion.done.waitTimeout(io_mod.getIo(), wake_check) catch {};
     }
 }
@@ -1863,7 +1859,7 @@ pub fn Runtime(comptime App: type) type {
         /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteUserStop(app, agent);
-            agent.worker.requestInteractiveCancel(input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
+            _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
 
@@ -4702,14 +4698,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The user stops a turn on its screen (Esc, cancelling its approval
-        /// or question, or a subagent card's cancel): the turn's own log
-        /// keeps the cancel, main's or a subagent's (D108). For a subagent's
+        /// or question, or a subagent card's cancel); the caller's cancel of
+        /// that turn keeps the cancel in its own log, main's or a subagent's
+        /// (D108, `WorkerRuntime.cancelRunningTurn`). For a subagent's
         /// turn while it works for its parent, the other agents' messages
         /// waiting in its queue are dropped, and its parent's host drops
         /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
         /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -4733,7 +4729,11 @@ pub fn Runtime(comptime App: type) type {
                 else => return,
             };
             const host = hostOf(app, child) orelse return;
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            // The turn that began, so the parent's stop names it. The worker
+            // begins no next turn before the loop saves this one's end, so the
+            // turn that runs now is this one, or none once it ended.
+            const turn_id = child.agent.worker.activeTurnId();
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Records how a child's turn ended. The finished turn can still be
@@ -5175,54 +5175,53 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// The two sides of a run whose turn asks a question: the asker, and the
+/// slot thread that waits for the run (`waitForCompletion`).
+const RunQuestionSide = struct {
+    fn ask(
+        runtime: *worker_runtime.WorkerRuntime,
+        batch: []const types.QuestionBatchEntry,
+        answered: *std.atomic.Value(bool),
+        returned: *std.Io.Event,
+    ) void {
+        defer returned.set(io_mod.getIo());
+        const answers = (runtime.requestQuestionBatchAnswerBlocking(std.testing.allocator, batch) catch return) orelse return;
+        for (answers) |answer| std.testing.allocator.free(answer);
+        std.testing.allocator.free(answers);
+        answered.store(true, .release);
+    }
+
+    fn wait(done: *agents.ChildRunCompletion, outcome: *agents.ChildRunCompletion.Outcome) void {
+        outcome.* = waitForCompletion(done);
+    }
+
+    /// Whether the question opens within a bounded time. Nothing signals it, so
+    /// it is polled; the end of the wait is waited for on an event.
+    fn questionOpens(runtime: *worker_runtime.WorkerRuntime) bool {
+        for (0..2000) |_| {
+            var snapshot = runtime.snapshotPendingQuestionBatch(std.testing.allocator) catch return false;
+            if (snapshot) |*batch| {
+                batch.deinit(std.testing.allocator);
+                return true;
+            }
+            io_mod.sleep(1 * std.time.ns_per_ms);
+        }
+        return false;
+    }
+};
+
+/// Runs a question beside the stop of the run whose turn asks it; `starter`
 /// starts the asker and the waiter.
 fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
+    // The run's own turn asks the question.
+    try std.testing.expect(worker.beginDirectProcessing(11));
+    defer worker.finishProcessing();
     var completion: agents.ChildRunCompletion = .{};
-    var cancel = std.atomic.Value(bool).init(false);
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
-
-    const Side = struct {
-        fn ask(
-            runtime: *worker_runtime.WorkerRuntime,
-            batch: []const types.QuestionBatchEntry,
-            answered: *std.atomic.Value(bool),
-            returned: *std.Io.Event,
-        ) void {
-            defer returned.set(io_mod.getIo());
-            const answers = (runtime.requestQuestionBatchAnswerBlocking(std.testing.allocator, batch) catch return) orelse return;
-            for (answers) |answer| std.testing.allocator.free(answer);
-            std.testing.allocator.free(answers);
-            answered.store(true, .release);
-        }
-
-        fn wait(
-            done: *agents.ChildRunCompletion,
-            flag: *std.atomic.Value(bool),
-            runtime: *worker_runtime.WorkerRuntime,
-            outcome: *agents.ChildRunCompletion.Outcome,
-        ) void {
-            outcome.* = waitForCompletion(done, flag, runtime);
-        }
-
-        /// Whether the question opens within a bounded time. Nothing signals it, so
-        /// it is polled; the end of the wait is waited for on an event.
-        fn questionOpens(runtime: *worker_runtime.WorkerRuntime) bool {
-            for (0..2000) |_| {
-                var snapshot = runtime.snapshotPendingQuestionBatch(std.testing.allocator) catch return false;
-                if (snapshot) |*batch| {
-                    batch.deinit(std.testing.allocator);
-                    return true;
-                }
-                io_mod.sleep(1 * std.time.ns_per_ms);
-            }
-            return false;
-        }
-    };
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
@@ -5232,15 +5231,16 @@ fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     // Both threads join once when this block ends, so a failing assertion below
     // cannot join one twice.
     {
-        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
+        const asker = try starter.spawn(RunQuestionSide.ask, .{ &worker, &entries, &answered, &returned });
         defer asker.join();
         // The asker waits until an answer or a stop, so a failed waiter start
         // must stop it before its join.
         errdefer worker.requestStop();
-        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
         defer waiter.join();
-        opened = Side.questionOpens(&worker);
-        cancel.store(true, .seq_cst);
+        opened = RunQuestionSide.questionOpens(&worker);
+        // The work's stop names the run's turn (`managed_owner.stopHostedTurn`).
+        _ = worker.stopTurn(11, .kept_in_log);
         ended = opened and testing_event.setInTime(&returned);
         // A question that stayed open is released, so the test fails instead of hanging.
         if (!ended) worker.requestStop();
@@ -5252,7 +5252,43 @@ fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+test "a stopped run's wait leaves alone the question of a turn the run does not own (R2.4)" {
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: the person's own turn
+    // runs on the child's agent and asks a question, while the stopped run's
+    // prompt waits behind it.
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try std.testing.expect(worker.beginDirectProcessing(10));
+    var completion: agents.ChildRunCompletion = .{};
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
+    var answered = std.atomic.Value(bool).init(false);
+    var returned: std.Io.Event = .unset;
+    var outcome: agents.ChildRunCompletion.Outcome = .completed;
+    var opened = false;
+    var ended = false;
+    {
+        var starter: testing_threads.Starter = .{};
+        const asker = try starter.spawn(RunQuestionSide.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        errdefer worker.requestStop();
+        opened = RunQuestionSide.questionOpens(&worker);
+        // The parent stops the run, whose turn 11 has not begun.
+        try std.testing.expectEqual(worker_runtime.TurnStop.before_start, worker.stopTurn(11, .kept_in_log));
+        const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
+        defer waiter.join();
+        // A wait that cancels the turn ends the question at once.
+        ended = testing_event.setWithin(&returned, 200);
+        completion.finish(.cancelled);
+        if (!ended) worker.requestStop();
+    }
+    worker.finishProcessing();
+    try std.testing.expect(opened);
+    try std.testing.expect(!ended);
+}
+
+test "the stop of a run's turn ends the question that turn waits on" {
     var starter: testing_threads.Starter = .{};
     try cancelBesideQuestion(&starter);
 }

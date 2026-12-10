@@ -14,7 +14,7 @@ import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition } from "./fixtures/shared-helpers";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
   composerContains,
@@ -682,7 +682,7 @@ test.skipIf(!tmuxAvailable())(
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07link"), TIMEOUT);
-      const wire = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const wire = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
       expect(wire).toContain("converted without terminal/bad\\x1b[31m");
       expect(wire).not.toContain("bad\x1b[31m");
       expect(wire).not.toContain("\x1b]999;owned");

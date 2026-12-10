@@ -719,10 +719,12 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
           node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
 
       - name: Test durable sessions on Wasm
         run: |
