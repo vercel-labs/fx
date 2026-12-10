@@ -2668,12 +2668,16 @@ test "every slot a shipped theme sets has its own bytes in either color depth" {
                 const theme = try parse(alloc, named.bytes(light), .{ .truecolor = truecolor });
                 for (0..style_slot_count) |index| {
                     const slot = styleSlot(theme, index);
-                    // Slots the file leaves to the builtin keep its bytes.
-                    if (slot.len == 0 or std.mem.eql(u8, slot, styleSlot(builtin(light), index))) continue;
+                    if (slot.len == 0) continue;
+                    // Slots the file leaves to the builtin keep its bytes, so
+                    // they share them only as the builtin's own slots do
+                    // (FXC-3677).
+                    const inherited = std.mem.eql(u8, slot, styleSlot(builtin(light), index));
                     for (0..style_slot_count) |other| {
-                        if (other == index) continue;
+                        if (other == index or !std.mem.eql(u8, styleSlot(theme, other), slot)) continue;
                         errdefer std.debug.print("{s} light={} truecolor={}: slots {d} and {d} share {f}\n", .{ named.name, light, truecolor, index, other, std.ascii.hexEscape(slot, .lower) });
-                        try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, other), slot));
+                        try std.testing.expect(inherited);
+                        try std.testing.expectEqualStrings(slot, styleSlot(builtin(light), other));
                     }
                 }
             }
