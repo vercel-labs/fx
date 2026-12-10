@@ -7398,6 +7398,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
             }
+            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+                if (v2.saved()) app.flushMonitorRecordForSession(agent, v2.id());
+            }
             disableSubagentHost(app, agent);
             v2.close();
             agent.session_persistence.v2 = null;
