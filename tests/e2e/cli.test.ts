@@ -8098,8 +8098,9 @@ describe("cli: setup", () => {
   // kernel sets PENDIN when ICANON comes back on and clears it at the next
   // read (`ttsetattr` in `bsd/kern/tty.c`), so only that bit is left out
   // there. Cases that type after the prompt wait for its text.
-  // `sigterm_stalled` never starts the output again: the terminal reads
-  // nothing, as a stalled window does. fx leads its own session with the
+  // `sigterm_stalled` does not start the output again, as a stalled window
+  // does not read; on darwin and the BSDs it does once fx has put the mode
+  // back, since fx cannot end there before the output drains. fx leads its own session with the
   // slave as its controlling terminal, and when it ends darwin and the BSDs
   // revoke every slave fd (`proc_exit` calls `VNOP_REVOKE` in
   // `bsd/kern/kern_exit.c`), so there the helper reads and sets the mode
@@ -8157,6 +8158,14 @@ describe("cli: setup", () => {
     "def reaped_within(seconds):",
     "    try: return proc.wait(timeout=seconds)",
     "    except subprocess.TimeoutExpired: return None",
+    "restored_while_stalled_ms = output_on_after_ms = output_on = None",
+    "if bsd_pty and case == 'sigterm_stalled':",
+    "    while restored_while_stalled_ms is None and time.monotonic() - acted < 2.0:",
+    "        if not mode_diff(found, term_call('tcgetattr', termios.tcgetattr)): restored_while_stalled_ms = ms_since(acted)",
+    "        else: time.sleep(0.01)",
+    "    term_call('tcflow', termios.tcflow, termios.TCOON)",
+    "    output_on = time.monotonic()",
+    "    output_on_after_ms = ms_since(acted)",
     "screen = bytearray()",
     "deadline = time.monotonic() + (4.0 if case == 'sigterm_stalled' else 8.0)",
     "after_prompt = {'esc': b'\\x1b', 'arrows': b'\\x1b[A' + key + b'\\x1bOB\\x1b[1;5C\\r', 'control_byte': key[:8] + b'\\x1a' + key[8:] + b'\\r'}.get(case)",
@@ -8173,6 +8182,7 @@ describe("cli: setup", () => {
     "    elif proc.poll() is not None: break",
     "status = reaped_within(max(0.0, deadline - time.monotonic()))",
     "ended_after_ms = ms_since(acted) if status is not None else None",
+    "ended_after_output_on_ms = ms_since(output_on) if status is not None and output_on is not None else None",
     "kill = None",
     "if status is None:",
     "    proc.kill()",
@@ -8182,13 +8192,16 @@ describe("cli: setup", () => {
     "diff = mode_diff(found, term_call('tcgetattr', termios.tcgetattr))",
     "term_call('tcflow', termios.tcflow, termios.TCOON)",
     "if kill is not None and kill['reaped_after_ms'] is None and reaped_within(1.0) is not None: kill['reaped_after_output_on_ms'] = ms_since(acted)",
-    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'kill': kill, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
+    "print(json.dumps({'mode_before_prompt': mode, 'status': status, 'ended_after_ms': ended_after_ms, 'restored_while_stalled_ms': restored_while_stalled_ms, 'output_on_after_ms': output_on_after_ms, 'ended_after_output_on_ms': ended_after_output_on_ms, 'kill': kill, 'mode_diff': diff, 'screen': screen.decode('utf-8', 'replace')}))",
   ].join("\n");
 
   type KeyPromptRun = {
     mode_before_prompt: { echo: boolean; line_input: boolean; signal_keys: boolean } | null;
     status: number | null;
     ended_after_ms: number | null;
+    restored_while_stalled_ms: number | null;
+    output_on_after_ms: number | null;
+    ended_after_output_on_ms: number | null;
     kill: { sent_after_ms: number; reaped_after_ms: number | null; reaped_after_output_on_ms: number | null } | null;
     mode_diff: string[];
     screen: string;
@@ -8272,22 +8285,46 @@ describe("cli: setup", () => {
     }
   }
 
+  // On darwin and the BSDs a session leader's exit drains its controlling
+  // terminal before it revokes it, with no time limit (`proc_exit` calls
+  // `ttywait` in `bsd/kern/kern_exit.c`, which sleeps while `t_outq` holds
+  // bytes in `bsd/kern/tty.c`). A master read takes no bytes while the output
+  // is stopped (`ptcread` in `bsd/kern/tty_dev.c`), and an exiting process
+  // takes no signal, not even SIGKILL (`psignal_internal` drops it for
+  // `P_LEXIT` in `bsd/kern/kern_sig.c`). So there fx cannot end while the
+  // terminal reads nothing, and the output it queued stays in order, as
+  // `setTerminalMode` in `src/core/shared/io.zig` keeps it.
+  // The case checks instead that fx puts the mode back while the output is
+  // still stopped, then starts the output again, reads the screen, and checks
+  // that fx ends by the signal within 2 s. Linux does not drain at that exit,
+  // so there fx ends at once while the terminal reads nothing.
+  const BSD_PTY = platform() === "darwin" || platform().includes("bsd");
+
   for (const { provider, key } of KEY_PROMPT_CASES) {
     test(
       `fx login ${provider} --api-key puts the terminal back and ends at once when SIGTERM comes while the terminal reads nothing`,
       async () => {
         const run = await driveKeyPrompt(provider, "sigterm_stalled", key);
-        if (run.status !== 143 || run.ended_after_ms === null || run.ended_after_ms >= 2_000) {
+        const ended = BSD_PTY ? run.ended_after_output_on_ms : run.ended_after_ms;
+        if (run.status !== 143 || ended === null || ended >= 2_000 || (BSD_PTY && run.restored_while_stalled_ms === null)) {
           console.error(
             `fx login ${provider} --api-key, SIGTERM while the terminal reads nothing: fx's own status ${run.status}, ` +
-              `ended ${run.ended_after_ms} ms after the signal, kill ${JSON.stringify(run.kill)}`,
+              `ended ${run.ended_after_ms} ms after the signal, mode back after ${run.restored_while_stalled_ms} ms, ` +
+              `output on after ${run.output_on_after_ms} ms, ended ${run.ended_after_output_on_ms} ms after the output came on, ` +
+              `kill ${JSON.stringify(run.kill)}, mode diff ${JSON.stringify(run.mode_diff)}`,
           );
         }
         expect(run.status).toBe(143);
-        // A restore that waited for the stalled output would hold fx until the
-        // helper's 4 s deadline.
-        expect(run.ended_after_ms).not.toBeNull();
-        expect(run.ended_after_ms!).toBeLessThan(2_000);
+        if (BSD_PTY) {
+          expect(run.restored_while_stalled_ms).not.toBeNull();
+          expect(run.ended_after_output_on_ms).not.toBeNull();
+          expect(run.ended_after_output_on_ms!).toBeLessThan(2_000);
+        } else {
+          // A restore that waited for the stalled output would hold fx until
+          // the helper's 4 s deadline.
+          expect(run.ended_after_ms).not.toBeNull();
+          expect(run.ended_after_ms!).toBeLessThan(2_000);
+        }
         expect(run.saved).toBeNull();
         expect(run.mode_diff).toEqual([]);
       },
