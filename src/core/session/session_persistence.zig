@@ -37,6 +37,31 @@ pub const BackgroundSessionPolicy = enum {
 };
 
 /// A save-failure notice in the transcript: its entry and the save's error.
+/// The id of the session whose log holds a switch's recorded input ids, kept
+/// without an allocation, so it is known whenever the ids are: a session id
+/// has at most 255 bytes (`session_layout.validateSessionId`).
+pub const SwitchInputsSession = struct {
+    bytes: [255]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps `id` when no session is kept yet; a longer one is not kept.
+    pub fn keep(self: *SwitchInputsSession, id: []const u8) void {
+        if (self.len != 0 or id.len == 0 or id.len > self.bytes.len) return;
+        @memcpy(self.bytes[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+
+    /// Whether a session is kept.
+    pub fn kept(self: *const SwitchInputsSession) bool {
+        return self.len != 0;
+    }
+
+    /// Whether the kept session is `id`.
+    pub fn is(self: *const SwitchInputsSession, id: []const u8) bool {
+        return self.len != 0 and std.mem.eql(u8, self.bytes[0..self.len], id);
+    }
+};
+
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
@@ -2169,6 +2194,9 @@ pub const Persistence = struct {
     /// counts, from `std.heap.c_allocator`, so a switch that fails after it
     /// cleared the queue withdraws them and they do not come back later.
     switch_recorded_input_ids: std.ArrayList(u64) = .empty,
+    /// The session whose log holds those ids: a withdrawal is written there
+    /// only while the person is still in it.
+    switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2225,7 +2253,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 54) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2261,6 +2289,7 @@ pub const Persistence = struct {
         storage.switch_kept_queued_prompts = 0;
         storage.switch_unsaved_queued_prompts = 0;
         storage.switch_recorded_input_ids = .empty;
+        storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;

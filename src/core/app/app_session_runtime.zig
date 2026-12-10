@@ -663,6 +663,10 @@ const PromptsNotice = struct {
     /// The root agent's queued prompts that the session log keeps: a switch leaves them in the session it left,
     /// which gives them back when it is reopened.
     back: usize = 0,
+    /// The root agent's queued prompts that the session the person is still in keeps pending, after a
+    /// switch that failed before it left that session and could not withdraw them: they come back when
+    /// this session is reopened.
+    here: usize = 0,
     /// The root agent's queued prompts that will not come back: after a switch that failed, the ones it withdrew
     /// from the session log and the ones the log never kept.
     gone: usize = 0,
@@ -688,7 +692,8 @@ fn writeQueuedSentence(w: *std.Io.Writer, count: usize, more: bool, kind: []cons
 }
 
 /// The one notice for `notice`, written into `buf`, in this order: the prompts that had not started, then the root
-/// agent's queued prompts that come back, that will not, that were not saved, a closed agent's, then the subagents'.
+/// agent's queued prompts that come back with the session the person left, that come back with this session, that
+/// will not, that were not saved, a closed agent's, then the subagents'.
 /// Each group of queued prompts after the first says "more", so it reads as another group. Empty when nothing was
 /// dropped. Fails only when `buf` is too small.
 fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]const u8 {
@@ -701,6 +706,10 @@ fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]
     var groups: usize = 0;
     if (notice.back > 0) {
         try writeQueuedSentence(&w, notice.back, groups > 0, "", ". It comes back when you reopen the session you left.", ". They come back when you reopen the session you left.");
+        groups += 1;
+    }
+    if (notice.here > 0) {
+        try writeQueuedSentence(&w, notice.here, groups > 0, "", ". It comes back when you reopen this session.", ". They come back when you reopen this session.");
         groups += 1;
     }
     if (notice.gone > 0) {
@@ -720,7 +729,7 @@ fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]
 }
 
 /// Room for the longest notice, with the largest count in each sentence.
-const prompts_notice_max_bytes = 640;
+const prompts_notice_max_bytes = 768;
 
 test "the dropped prompts notice says each group once, in order, with the second root group as more" {
     var buf: [prompts_notice_max_bytes]u8 = undefined;
@@ -731,6 +740,8 @@ test "the dropped prompts notice says each group once, in order, with the second
         .{ .notice = .{ .unsent = 3 }, .text = "Your last 3 prompts had not started, so they were not sent." },
         .{ .notice = .{ .back = 1 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left." },
         .{ .notice = .{ .back = 2 }, .text = "2 queued prompts were not sent. They come back when you reopen the session you left." },
+        .{ .notice = .{ .here = 1 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session." },
+        .{ .notice = .{ .here = 2 }, .text = "2 queued prompts were not sent. They come back when you reopen this session." },
         .{ .notice = .{ .gone = 1 }, .text = "1 queued prompt was not sent, and it will not come back." },
         .{ .notice = .{ .gone = 2 }, .text = "2 queued prompts were not sent, and they will not come back." },
         .{ .notice = .{ .unsaved = 1 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back." },
@@ -741,10 +752,16 @@ test "the dropped prompts notice says each group once, in order, with the second
         .{ .notice = .{ .subagent = 2 }, .text = "2 queued subagent prompts were not sent." },
         // Each pair.
         .{ .notice = .{ .unsent = 1, .back = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left." },
+        .{ .notice = .{ .unsent = 1, .here = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen this session." },
         .{ .notice = .{ .unsent = 1, .gone = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent, and they will not come back." },
         .{ .notice = .{ .unsent = 1, .unsaved = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They were not saved, so they cannot come back." },
         .{ .notice = .{ .unsent = 1, .dropped = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent." },
         .{ .notice = .{ .unsent = 1, .subagent = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .back = 1, .here = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They come back when you reopen this session." },
+        .{ .notice = .{ .here = 1, .gone = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent, and they will not come back." },
+        .{ .notice = .{ .here = 1, .unsaved = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .here = 1, .dropped = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent." },
+        .{ .notice = .{ .here = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 queued subagent prompts were not sent." },
         .{ .notice = .{ .back = 1, .gone = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent, and they will not come back." },
         .{ .notice = .{ .back = 1, .unsaved = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They were not saved, so they cannot come back." },
         .{ .notice = .{ .back = 1, .dropped = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent." },
@@ -757,13 +774,13 @@ test "the dropped prompts notice says each group once, in order, with the second
         .{ .notice = .{ .dropped = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. 2 queued subagent prompts were not sent." },
         // All of them.
         .{
-            .notice = .{ .unsent = 2, .back = 1, .gone = 1, .unsaved = 3, .dropped = 1, .subagent = 1 },
-            .text = "Your last 2 prompts had not started, so they were not sent. 1 queued prompt was not sent. It comes back when you reopen the session you left. 1 more queued prompt was not sent, and it will not come back. 3 more queued prompts were not sent. They were not saved, so they cannot come back. 1 more queued prompt was not sent. 1 queued subagent prompt was not sent.",
+            .notice = .{ .unsent = 2, .back = 1, .here = 2, .gone = 1, .unsaved = 3, .dropped = 1, .subagent = 1 },
+            .text = "Your last 2 prompts had not started, so they were not sent. 1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They come back when you reopen this session. 1 more queued prompt was not sent, and it will not come back. 3 more queued prompts were not sent. They were not saved, so they cannot come back. 1 more queued prompt was not sent. 1 queued subagent prompt was not sent.",
         },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.text, try droppedPromptsNotice(&buf, case.notice));
     const max = std.math.maxInt(usize);
-    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .back = max, .gone = max, .unsaved = max, .dropped = max, .subagent = max });
+    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .back = max, .here = max, .gone = max, .unsaved = max, .dropped = max, .subagent = max });
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -1601,24 +1618,38 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             agent.session_persistence.switch_recorded_input_ids.clearAndFree(std.heap.c_allocator);
+            agent.session_persistence.switch_recorded_session = .{};
         }
 
-        /// Withdraws from the session log the root agent's queued prompts that a switch counted and then failed,
-        /// so the session it stays in does not give them back on a later reopen, and forgets their ids. Returns
-        /// how many it withdrew; the rest stay in the log, as when the switch had closed the session already.
-        fn withdrawSwitchInputs(agent: *AppAgent) usize {
+        /// Where a switch that failed left the person, relative to the session whose log holds the recorded
+        /// prompts it cleared from the queue, and how many of them it withdrew there.
+        const FailedSwitchInputs = struct {
+            /// The person is still in that session. Otherwise the switch closed it, and its log keeps the
+            /// prompts pending, so a reopen gives them back.
+            stayed: bool,
+            withdrawn: usize = 0,
+        };
+
+        /// Withdraws the root agent's queued prompts that a failed switch counted from the session log that
+        /// holds their ids, so a later reopen does not give them back, but only while the person is still in
+        /// that session: a switch that closed it, or opened another, leaves them pending there and writes
+        /// nothing into another session's log. Forgets the ids either way.
+        fn settleFailedSwitchInputs(agent: *AppAgent) FailedSwitchInputs {
             if (comptime !runtime_profile.allows(App, .durable_sessions) or
                 !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids") or
                 !@hasField(@TypeOf(agent.session_persistence), "v2"))
             {
-                return 0;
+                return .{ .stayed = true };
             }
             const persistence = &agent.session_persistence;
-            defer persistence.switch_recorded_input_ids.clearAndFree(std.heap.c_allocator);
+            defer forgetSwitchInputIds(agent);
+            // No recorded prompt, so nothing to withdraw and no log that keeps one.
+            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = true };
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = persistence.v2 orelse return 0;
+            const v2 = persistence.v2 orelse return .{ .stayed = false };
+            if (!persistence.switch_recorded_session.is(v2.id())) return .{ .stayed = false };
             var withdrawn: usize = 0;
             for (persistence.switch_recorded_input_ids.items) |id| {
                 v2.recordInputWithdrawn(id) catch |err| {
@@ -1627,7 +1658,7 @@ pub fn Runtime(comptime App: type) type {
                 };
                 withdrawn += 1;
             }
-            return withdrawn;
+            return .{ .stayed = true, .withdrawn = withdrawn };
         }
 
         /// The root agent's queued prompts that the switch counted before it cleared the queue, which it then
@@ -1649,16 +1680,25 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says how many prompts that had not started were not sent, how many queued prompts the switch's
-        /// subagents had, and how many the root agent had queued, in the session the switch kept when it failed.
-        /// The worker never had the first, so no session log keeps them. The switch had cleared the root's queue,
-        /// so it withdraws the recorded ones from the log, and with the unrecorded ones they will not come back;
-        /// a recorded one it cannot withdraw stays in the log and comes back (R3.8).
+        /// subagents had, and what became of the root agent's queued prompts, which the switch had cleared from
+        /// the queue before it failed. The worker never had the first, so no session log keeps them. Each
+        /// sentence follows from where the root's prompts are kept, relative to the session the person is in
+        /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
+        /// withdrawal was not written comes back when this session is reopened; where the switch had closed
+        /// the session, its log keeps them all, and they come back when it is reopened. The unrecorded ones
+        /// never come back (R3.8).
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
             const root = takeSwitchRootQueued(agent);
-            const withdrawn = @min(withdrawSwitchInputs(agent), root.recorded);
-            notice.back = root.recorded - withdrawn;
-            notice.gone = withdrawn + root.unrecorded;
+            const settled = settleFailedSwitchInputs(agent);
+            if (settled.stayed) {
+                const withdrawn = @min(settled.withdrawn, root.recorded);
+                notice.here = root.recorded - withdrawn;
+                notice.gone = withdrawn + root.unrecorded;
+            } else {
+                notice.back = root.recorded;
+                notice.unsaved = root.unrecorded;
+            }
             writePromptsNotice(app, notice);
         }
 
@@ -1811,9 +1851,12 @@ pub fn Runtime(comptime App: type) type {
                 {
                     agent.session_persistence.switch_kept_queued_prompts += queued.recorded;
                     agent.session_persistence.switch_unsaved_queued_prompts += queued.unrecorded;
-                    // Their ids, for the withdrawal a switch that fails needs. Without them such a prompt stays
-                    // in the log, and the notice says it comes back.
+                    // Their ids, and the session whose log holds them, for the withdrawal a switch that fails
+                    // needs. Without the ids such a prompt stays in the log, and the notice says it comes back.
                     if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids")) {
+                        if (queued.recorded > 0) {
+                            if (agent.session_persistence.v2) |v2| agent.session_persistence.switch_recorded_session.keep(v2.id());
+                        }
                         agent.worker.appendPendingRecordedInputIds(std.heap.c_allocator, &agent.session_persistence.switch_recorded_input_ids) catch |err| {
                             debug_trace.logf("session", "event=switch_input_ids_unkept err={s}", .{@errorName(err)});
                         };
@@ -18785,4 +18828,123 @@ test "a switch that opens a session leaves the recorded prompts pending in the l
         if (std.mem.find(u8, notice, "2 queued prompts were not sent. They come back when you reopen the session you left.") != null) said += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), said);
+}
+
+/// How many of `id`'s queued prompts its log still holds pending, after a reopen.
+fn pendingAfterReopen(app: *TestApp, workspace: []const u8, id: []const u8) !usize {
+    const reopened = try session_adapter.Session.resumeSession(std.testing.allocator, app.agent().session_persistence.v2_store.?, .{ .id = id }, workspace, .app);
+    defer reopened.close();
+    var pending = try reopened.pendingAcceptedInputs(std.testing.allocator);
+    defer pending.deinit(std.testing.allocator);
+    return pending.ids.len;
+}
+
+/// How many input withdrawals `id`'s log holds.
+fn withdrawalsInLog(app: *TestApp, id: []const u8) !usize {
+    const alloc = std.testing.allocator;
+    const path = try std.Io.Dir.path.join(alloc, &.{ app.agent().session_persistence.v2_store.?.manager.root_path, id, "log.jsonl" });
+    defer alloc.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    return std.mem.count(u8, bytes, "input_withdrawn");
+}
+
+/// How many notices say `text`.
+fn noticesSaying(app: *TestApp, text: []const u8) usize {
+    var said: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, text) != null) said += 1;
+    }
+    return said;
+}
+
+test "a /new that fails after its new session opened leaves the prompts pending in the session it left, and writes nothing into the new one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const old = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const old_id = try alloc.dupe(u8, old.id());
+    defer alloc.free(old_id);
+    // As /new does before a failure in keepRunPair, finishLiveSessionTransition, or noteStoppedSubagentTasks:
+    // the old session closes and beginFresh opens the new one; then the errdefer says what was lost.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    const fresh = app.agent().session_persistence.v2.?;
+    try fresh.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("fresh turn") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const fresh_id = try alloc.dupe(u8, fresh.id());
+    defer alloc.free(fresh_id);
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen the session you left."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
+    try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, fresh_id));
+    try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, old_id));
+}
+
+test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const old = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const old_id = try alloc.dupe(u8, old.id());
+    defer alloc.free(old_id);
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen the session you left."));
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
+}
+
+test "a switch that fails before it left the session and cannot withdraw the prompts says they come back with this session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const v2 = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    // As when appendPendingRecordedInputIds fails: its catch keeps no ids, so no withdrawal can be written.
+    app.agent().session_persistence.switch_recorded_input_ids.clearAndFree(std.heap.c_allocator);
+    // The switch fails in stopSubagentsForSwitch, before it closed this session: the person stays here.
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+    try std.testing.expectEqualStrings(sid, app.agent().session_persistence.v2.?.id());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen this session."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "the session you left"));
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, sid));
 }
