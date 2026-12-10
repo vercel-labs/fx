@@ -30,6 +30,7 @@ FRONT_DOORS = {
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),
+    "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),

@@ -27,7 +27,7 @@ pub fn Runtime(comptime App: type) type {
         /// Writes the request, unless one is still outstanding.
         pub fn request(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
-            reader.begin(io_mod.milliTimestamp(), image_attachments.max_image_bytes) catch {
+            reader.begin(io_mod.milliTimestamp(), image_attachments.max_source_image_bytes) catch {
                 debug_trace.logf("clipboard", "clipboard request skipped reason=request_pending", .{});
                 try app.writeDomainNotice(.{
                     .topic = "images",
@@ -277,7 +277,7 @@ pub fn Runtime(comptime App: type) type {
 
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             if (mime == .png) {
-                reader.beginPasteImage(now_ms, image_attachments.max_image_bytes) catch {
+                reader.beginPasteImage(now_ms, image_attachments.max_source_image_bytes) catch {
                     debug_trace.logf("clipboard", "paste event read skipped reason=request_pending", .{});
                     try writeClipboardBusyNotice(app);
                     return;

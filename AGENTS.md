@@ -104,6 +104,8 @@ Key rules:
 
 * `src/core/regex/` owns fx's linear-time regular expression compiler and matcher (`regex.zig`). Its front door imports only `std`, allocates nothing per match, performs no I/O, and keeps no global state.
 
+* `src/core/images/image_fit/` makes a copy of a PNG that a model takes: it decodes the PNG one row at a time through a box filter and writes a baseline JPEG within a pixel and byte limit. Image capture calls it when an attached PNG is larger than a model takes. Outside code imports only its front door, `image_fit.zig`, and the module imports only `std` and its own files. `scripts/check-image-fit-boundary.sh` enforces this in CI.
+
 * `src/hooks/` is the hooks engine. It parses hook files, matches hooks to fx events, runs them through its host, and merges their answers into one outcome. Its files import only `std`, each other, and the `std`-only regex front door (`src/core/regex/regex.zig`), the host passes in every service through `src/hooks/host.zig`, and outside code imports only its front door, `hooks.zig`. `scripts/check-hooks-boundary.sh` enforces this in CI.
 
 * `src/tools/` owns built-in tool implementations. Generic tool contracts and dispatch live in `src/core/tooling/`. Default tool specs are centralized in `src/core/tooling/tool_specs.zig` or `src/builtins/tools.zig`, not in individual tool files.

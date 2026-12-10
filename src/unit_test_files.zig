@@ -289,6 +289,9 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
+    _ = @import("core/images/image_fit/image_fit.zig");
+    _ = @import("core/images/image_fit/jpeg_encode.zig");
+    _ = @import("core/images/image_fit/rgb_image.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/images/still_image.zig");
     _ = @import("core/indexer/bounded_read.zig");

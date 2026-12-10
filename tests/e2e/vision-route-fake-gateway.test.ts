@@ -20,7 +20,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
-import { jpegHeader, paddedPng, solidPng } from "./fixtures/image-encoding";
+import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
 import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 
@@ -684,14 +684,14 @@ describe("Vision route fake Gateway", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "oversized images are rejected once before Gateway startup and the TUI stays alive",
+    "an image over 20 MiB that fx cannot shrink is refused once before Gateway startup, the notice says why, and the TUI stays alive",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startImageGateway([]);
-      const oversizedPath = join(root.workspace, "oversized.png");
-      writeFileSync(oversizedPath, Buffer.from("\x89PNG\r\n\x1a\n"));
+      const oversizedPath = join(root.workspace, "oversized.jpg");
+      writeFileSync(oversizedPath, jpegHeader(640, 480));
       truncateSync(oversizedPath, 20 * 1024 * 1024 + 1);
-      const notice = "image exceeds the 20 MiB limit";
+      const notice = "is 20.0 MiB, more than the 20 MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images), so fx did not attach it. Attach a smaller copy.";
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       let session: TmuxSession | null = null;
@@ -706,7 +706,7 @@ describe("Vision route fake Gateway", () => {
         );
         expect(cliResult.code).toBe(1);
         expect(cliResult.stdout).toBe("");
-        expect(cliResult.stderr).toContain(notice);
+        expect(cliResult.stderr).toContain(`oversized.jpg ${notice}`);
         expect(cliResult.stderr.split(notice)).toHaveLength(2);
         expect(gateway.catalogRequests).toBe(0);
         expect(gateway.chatRequests).toHaveLength(0);
@@ -725,11 +725,12 @@ describe("Vision route fake Gateway", () => {
         });
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText(`/image ${oversizedPath}`);
-        await session.waitForText(notice, TIMEOUT);
+        await session.waitForText("Attach a smaller copy.", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         const scrollback = await session.captureFullScrollback();
-        expect(scrollback.split(notice)).toHaveLength(2);
-        expect(scrollback).not.toContain("attached image: oversized.png");
+        const flat = scrollback.replace(/\s+/g, " ");
+        expect(flat.split(`Image #1 (oversized.jpg) ${notice}`)).toHaveLength(2);
+        expect(scrollback).not.toContain("attached image: oversized.jpg");
         expect(gateway.catalogRequests).toBe(1);
         expect(gateway.chatRequests).toHaveLength(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -740,6 +741,65 @@ describe("Vision route fake Gateway", () => {
       }
     },
     30_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a pasted screenshot path over 20 MiB attaches as a JPEG copy a model takes, and the message sends",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startImageGateway([sseText("Large screenshot answer")]);
+      const shotPath = join(root.workspace, "CleanShot 2026-12-10 at 11.47.56@2x.png");
+      const screenshot = storedScreenshotPng(3024, 1964);
+      expect(screenshot.length).toBeGreaterThan(20 * 1024 * 1024);
+      writeFileSync(shotPath, screenshot);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+          },
+          stderrPath,
+          width: 160,
+          height: 50,
+        });
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+        // A terminal pastes a copied screenshot's file path with its spaces escaped.
+        await session.pasteText(shotPath.replaceAll(" ", "\\ "));
+        await session.waitForText("JPEG copy of", TIMEOUT);
+        const draft = await session.captureFullScrollback();
+        expect(draft).toContain("[Image 1]");
+        expect(draft.replace(/\s+/g, " ")).toContain(
+          "Image #1 (CleanShot 2026-12-10 at 11.47.56@2x.png) is a 3024×1964 PNG of 22.7 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 2000×1299 JPEG copy of",
+        );
+        expect(draft).not.toContain("exceeds the 20 MiB limit");
+
+        await session.sendText(" What is on this screen?");
+        await session.waitForText("Large screenshot answer", TIMEOUT);
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+        expect(gateway.chatRequests).toHaveLength(1);
+        const parts = nativeFileParts(gateway.chatRequests[0]!.body);
+        expect(parts).toHaveLength(1);
+        expect(parts[0]!.mediaType).toBe("image/jpeg");
+        expect(parts[0]!.data.data.length).toBeLessThanOrEqual(5 * 1024 * 1024);
+        expect(jpegPixelSize(Buffer.from(parts[0]!.data.data, "base64"))).toEqual({ width: 2000, height: 1299 });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(
@@ -1372,42 +1432,46 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
-    "fx ask withholds byte-oversized native images instead of normalizing or rejecting",
+    "fx ask sends a JPEG copy of a byte-oversized PNG, and withholds a byte-oversized JPEG with a note",
     async () => {
       const root = createIsolatedRoot();
-      const oversizedPath = join(root.workspace, "encoded-oversized.png");
-      copyFileSync(IMAGE_PATH, oversizedPath);
-      truncateSync(oversizedPath, (5 * 1024 * 1024 * 3) / 4 + 1);
-      const gateway = startImageGateway([sseText("Byte-oversized native image answer")]);
+      const largestFittingRawImage = (5 * 1024 * 1024 * 3) / 4;
+      const pngPath = join(root.workspace, "encoded-oversized.png");
+      copyFileSync(IMAGE_PATH, pngPath);
+      truncateSync(pngPath, largestFittingRawImage + 1);
+      const jpegPath = join(root.workspace, "encoded-oversized.jpg");
+      writeFileSync(jpegPath, jpegHeader(640, 480));
+      truncateSync(jpegPath, largestFittingRawImage + 1);
+      const gateway = startImageGateway([sseText("Byte-oversized PNG answer"), sseText("Byte-oversized JPEG answer")]);
       try {
-        const result = await runFx(
-          [
-            "ask",
-            "--json",
-            "--no-save",
-            "--no-color",
-            "--image",
-            oversizedPath,
-            "Describe the attached image.",
-          ],
-          {
-            cwd: root.workspace,
-            env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
-            timeoutMs: TIMEOUT,
-          },
-        );
+        for (const [path, answer] of [[pngPath, "Byte-oversized PNG answer"], [jpegPath, "Byte-oversized JPEG answer"]] as const) {
+          const result = await runFx(
+            ["ask", "--json", "--no-save", "--no-color", "--image", path, "Describe the attached image."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(json.exit_code).toBe(0);
+          expect(json.output).toContain(answer);
+          expect(json.tool_calls).toHaveLength(0);
+          expect(result.stderr).toBe("");
+        }
+        expect(gateway.chatRequests).toHaveLength(2);
 
-        const json = parseFxJson(result);
-        expect(json.exit_code).toBe(0);
-        expect(json.output).toContain("Byte-oversized native image answer");
-        expect(json.tool_calls).toHaveLength(0);
-        expect(gateway.chatRequests).toHaveLength(1);
-        const body = gateway.chatRequests[0]!.body;
-        expect(nativeFileParts(body)).toHaveLength(0);
-        expect(body).toContain("This request permits at most 8000 per side and 5 MiB encoded per image.");
-        expect(body).toContain("The original is saved at ");
-        expect(body).toContain("then read_file the copy.");
-        expect(result.stderr).toBe("");
+        const pngParts = nativeFileParts(gateway.chatRequests[0]!.body);
+        expect(pngParts).toHaveLength(1);
+        expect(pngParts[0]!.mediaType).toBe("image/jpeg");
+        expect(pngParts[0]!.data.data.length).toBeLessThanOrEqual(5 * 1024 * 1024);
+        expect(gateway.chatRequests[0]!.body).not.toContain("then read_file the copy.");
+
+        const jpegBody = gateway.chatRequests[1]!.body;
+        expect(nativeFileParts(jpegBody)).toHaveLength(0);
+        expect(jpegBody).toContain("This request permits at most 8000 per side and 5 MiB encoded per image.");
+        expect(jpegBody).toContain("The original is saved at ");
+        expect(jpegBody).toContain("then read_file the copy.");
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
