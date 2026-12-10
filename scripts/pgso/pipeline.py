@@ -80,6 +80,7 @@ from scripts.pgso.ir_cold_pre_minsize import (
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
     nearest_cold_callers,
+    profiled_function_names,
     require_zero_hash_warnings,
 )
 from scripts.pgso.toolchain import (
@@ -2114,6 +2115,42 @@ def _refine_cold_pre_minsize(
             profile,
             "cold-pre-minsize-summary-orig.json",
         )
+        profiled_names = profiled_function_names(
+            read_text(orig_proftext, "merged text profile")
+        )
+
+        def _classify_unprofiled_bench_inlined(
+            missing_set: set[str],
+            extra_set: set[str],
+            info: dict[str, Any],
+        ) -> tuple[set[str], set[str]]:
+            if paths.selector == "fx" or not missing_set:
+                return set(), set()
+            cand_min = set(info["minsize"])
+            cand_all = set(info["all_defined"])
+            allowed_missing = {
+                fn
+                for fn in missing_set
+                if fn not in profiled_names
+                and fn not in protected
+                and fn not in cand_all
+                and not (set(prep_callees.get(fn, ())) & cand_min)
+            }
+            if not allowed_missing:
+                return set(), set()
+            inlined_callees = {
+                callee
+                for fn in allowed_missing
+                for callee in prep_callees.get(fn, ())
+            }
+            allowed_extra = {
+                fn
+                for fn in extra_set
+                if fn not in profiled_names
+                and fn not in protected
+                and fn in inlined_callees
+            }
+            return allowed_missing, allowed_extra
 
         prep_callers_of: dict[str, set[str]] = {}
         for caller, callees in prep_callees.items():
@@ -2231,8 +2268,17 @@ def _refine_cold_pre_minsize(
                     "cold-pre-minsize-cand-inspect.json",
                 )
                 cand_hot_round = set(cand_info["hot"])
-                missing_hot_round = sorted(base_hot - cand_hot_round)
-                extra_hot_round = sorted(cand_hot_round - base_hot)
+                raw_missing_round = base_hot - cand_hot_round
+                raw_extra_round = cand_hot_round - base_hot
+                allowed_missing_round, allowed_extra_round = (
+                    _classify_unprofiled_bench_inlined(
+                        raw_missing_round,
+                        raw_extra_round,
+                        cand_info,
+                    )
+                )
+                missing_hot_round = sorted(raw_missing_round - allowed_missing_round)
+                extra_hot_round = sorted(raw_extra_round - allowed_extra_round)
                 if (missing_hot_round or extra_hot_round) and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
                     cand_callers_of: dict[str, set[str]] = {}
                     for caller, callees in cand_info["callees"].items():
@@ -2268,19 +2314,35 @@ def _refine_cold_pre_minsize(
                         )
                     if not unmark_targets:
                         for fn in (*hot_called_extra_round, *missing_hot_round):
-                            for caller in (
+                            ancestors: set[str] = set()
+                            frontier = (
                                 cand_callers_of.get(fn, set())
                                 | prep_callers_of.get(fn, set())
-                            ):
-                                unmark_targets |= (
-                                    expand_hash_warning_cone(
-                                        caller,
-                                        prep_callees,
-                                        prep_insns,
-                                        hops=1,
+                            )
+                            for _ in range(3):
+                                nxt = frontier - ancestors
+                                if not nxt:
+                                    break
+                                ancestors |= nxt
+                                next_frontier: set[str] = set()
+                                fn_targets: set[str] = set()
+                                for anc in nxt:
+                                    fn_targets |= (
+                                        expand_hash_warning_cone(
+                                            anc,
+                                            prep_callees,
+                                            prep_insns,
+                                            hops=1,
+                                        )
+                                        & unmarkable_cold
                                     )
-                                    & unmarkable_cold
-                                )
+                                    next_frontier |= prep_callers_of.get(
+                                        anc, set()
+                                    )
+                                if fn_targets:
+                                    unmark_targets |= fn_targets
+                                    break
+                                frontier = next_frontier
                     if unmark_targets:
                         pinned_unmarked |= unmark_targets
                         for target in unmark_targets:
@@ -2355,7 +2417,14 @@ def _refine_cold_pre_minsize(
             )
         cand_hot = set(cand_info["hot"])
         cand_opt = set(cand_info["optsize"])
-        missing_hot = sorted(base_hot - cand_hot)
+        raw_missing_hot = base_hot - cand_hot
+        raw_extra_hot = cand_hot - base_hot
+        allowed_missing_hot, allowed_extra_hot = _classify_unprofiled_bench_inlined(
+            raw_missing_hot,
+            raw_extra_hot,
+            cand_info,
+        )
+        missing_hot = sorted(raw_missing_hot - allowed_missing_hot)
         if missing_hot:
             raise PgsoError(
                 f"cold pre-minsize lost {len(missing_hot)} hot -O2 function(s): "
@@ -2369,7 +2438,8 @@ def _refine_cold_pre_minsize(
                 f"missing={missing_opt[:10]}, extra={added_opt[:10]}"
             )
 
-        extra_hot = sorted(cand_hot - base_hot)
+        expected_hot = (base_hot - allowed_missing_hot) | allowed_extra_hot
+        extra_hot = sorted(raw_extra_hot - allowed_extra_hot)
         if extra_hot:
             callers_of: dict[str, set[str]] = {}
             for caller, callees in cand_info["callees"].items():
@@ -2412,7 +2482,7 @@ def _refine_cold_pre_minsize(
                 stage_dir / "final-inspect.json",
                 "cold-pre-minsize-final-inspect.json",
             )
-            if set(final_info["hot"]) != base_hot:
+            if set(final_info["hot"]) != expected_hot:
                 raise PgsoError(
                     "cold pre-minsize hot -O2 set still differs after marking cold-only survivors"
                 )
@@ -2436,17 +2506,19 @@ def _refine_cold_pre_minsize(
         summary_record = {
             "attempts": attempts_used,
             "marked_cold": len(cold_mark),
-            "hot_functions": sorted(base_hot),
+            "hot_functions": sorted(expected_hot),
             "optsize_functions": sorted(base_opt),
             "hash_warnings": 0,
             "cold_only_survivors": len(extra_hot),
+            "inlined_unprofiled_bench_hot": sorted(allowed_missing_hot),
+            "kept_unprofiled_bench_hot": sorted(allowed_extra_hot),
         }
         write_text(
             paths.logs / "cold-pre-minsize.json",
             json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
             "cold pre-minsize summary",
         )
-        return tuple(sorted(base_hot))
+        return tuple(sorted(expected_hot))
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 

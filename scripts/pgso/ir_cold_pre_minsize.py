@@ -146,6 +146,30 @@ def rename_profile_text(proftext: str, drop_functions: Iterable[str]) -> tuple[s
     return result, {"kept": kept, "renamed": renamed}
 
 
+def profiled_function_names(proftext: str) -> set[str]:
+    """Return the set of function names present in an LLVM text profile."""
+    names: set[str] = set()
+    lines = proftext.splitlines()
+    total = len(lines)
+    idx = 0
+    while idx < total:
+        stripped = lines[idx].strip()
+        if (
+            stripped
+            and not stripped.startswith("#")
+            and idx + 1 < total
+            and lines[idx + 1].startswith("# Func Hash:")
+        ):
+            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
+            if ":" in fn_name:
+                fn_name = fn_name.split(":", 1)[-1]
+            names.add(fn_name)
+            idx += 2
+        else:
+            idx += 1
+    return names
+
+
 def compute_keep_cone(
     k_roots: Iterable[str],
     callees: Mapping[str, Iterable[str]],
