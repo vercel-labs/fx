@@ -5,7 +5,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx, runTeardown } from "../evals/eval-helpers";
+import { spawnFx } from "./fx-spawn";
+import { childExited } from "./hooks-helpers";
 import { processAlive } from "./process-alive";
 import {
   FAKE_GATEWAY_MODEL,
@@ -24,7 +26,7 @@ const TRUST_DISPLAY = "~/.fx/hooks-trust.json";
 const QUESTION = `Keep the change to the file ${TRUST_DISPLAY}?`;
 // After an unclean exit fx cannot tell who made a change: the line under the question says so, and the choices are
 // Keep this change and Not now.
-const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it.";
+const UNCERTAIN_QUESTION = "It changed while fx could not tell who changed it, so fx uses only what both versions allow";
 const NARROWED = `${TRUST_DISPLAY} changed outside this session. It only takes access away, so fx uses it now.`;
 
 type Root = { top: string; home: string; fxDir: string; workspace: string; other: string; hookRan: string; trustPath: string };
@@ -209,6 +211,74 @@ for (const target of [
 }
 
 test.skipIf(!tmuxAvailable())(
+  "a TUI started beside an fx run that does not answer asks its question here, and then every action waits for the person, a review-free one too",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"]);
+    // Run A: an `fx ask` of the same profile whose first model reply waits; stopped, it cannot answer.
+    let waitingNow!: () => void;
+    const waiting = new Promise<void>((resolve) => (waitingNow = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const peerGateway = startDynamicFakeGateway(async () => {
+      waitingNow();
+      await released;
+      return fakeGatewayFinalText("A_DONE");
+    });
+    gateways.push(peerGateway);
+    const peer = spawnFx(["ask", "--json", "Work."], {
+      cwd: root.workspace,
+      env: fxChildEnv({
+        HOME: root.home,
+        AI_AGENT: undefined,
+        AI_GATEWAY_API_KEY: "tui-control-files-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: peerGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: peerGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: peerGateway.chatUrl,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const peerExited = childExited(peer);
+    try {
+      await waiting;
+      process.kill(peer.pid!, "SIGSTOP");
+      const session = await launch(root, startFakeGateway([fakeShellRun("shell_0", "echo tui-step"), fakeGatewayFinalText("BESIDE_DONE")]));
+      await session.sendText("Run a step.");
+      // fx asks here about each file it uses, since the other run gave no answer to compare with.
+      const pane = await waitForEither(session, "The other fx window did not answer fx", "BESIDE_DONE");
+      expect(pane).toContain("File changed · Choose one");
+      expect(pane).toContain("The other fx window did not answer fx, so fx uses none of this file until you choose.");
+      expect(pane).toContain("2. Not now");
+      for (let answered = 0; answered < 4; answered += 1) {
+        const now = await session.waitForPane((text) => text.includes("Would you like to run the following command?") || text.includes("Choose one"), TIMEOUT);
+        if (now.includes("Would you like to run the following command?")) break;
+        await session.sendLiteralText("2");
+        await Bun.sleep(300);
+      }
+      // auto mode runs `echo` with no review, but while a hook item waits for the person, every action asks.
+      await session.waitForText("Would you like to run the following command?", TIMEOUT);
+      expect(hookRuns(root)).toBe(0);
+      await session.sendLiteralText("3");
+      await session.waitForReplyAndTurnEnd("BESIDE_DONE", TIMEOUT);
+      expect(hookRuns(root)).toBe(0);
+    } finally {
+      try {
+        process.kill(peer.pid!, "SIGCONT");
+      } catch {
+        // A ended already.
+      }
+      release();
+      await Promise.race([peerExited, Bun.sleep(30_000)]);
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "after `kill -9` of the TUI mid-turn, the person's `fx hook trust` is asked about in the next TUI, and Not now writes nothing and asks again at the next start",
   async () => {
     const root = createRoot();
@@ -238,7 +308,7 @@ test.skipIf(!tmuxAvailable())(
     const pane = await waitForEither(second, UNCERTAIN_QUESTION, "AFTER_CRASH_DONE");
     expect(pane).toContain(QUESTION);
     expect(pane).toContain(UNCERTAIN_QUESTION);
-    expect(pane).toContain("Until you choose, fx uses only what both versions allow.");
+    expect(pane).toContain("so fx uses only what both versions allow until you choose.");
     expect(pane).toContain("1. Keep this change");
     expect(pane).toContain("2. Not now");
     await second.sendLiteralText("2");

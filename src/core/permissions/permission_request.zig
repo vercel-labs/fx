@@ -10,6 +10,11 @@ pub const max_external_scope_tail_bytes =
     file_mutation_contract.max_external_scope_tail_bytes;
 pub const max_tool_arguments_preview_bytes = diff_mod.max_encoded_label_bytes;
 const max_explanation_bytes: usize = 256;
+
+test "a control-file question's detail always fits the prompt's explanation" {
+    const control_files = @import("../control_files/control_files.zig");
+    try std.testing.expect(control_files.max_question_detail_bytes <= max_explanation_bytes);
+}
 const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.

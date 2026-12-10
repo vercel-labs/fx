@@ -1630,8 +1630,8 @@ const Collector = struct {
     fn unsureCause(self: *Collector, guard: *Guard) !?[]const u8 {
         _ = self;
         const unsure = guard.unsure_peer orelse return null;
-        if (unsure.pid == 0) return "fx could not check whether another fx window is open";
-        return "another fx window is open and did not answer when fx asked what you allowed";
+        if (unsure.pid == 0) return "fx could not check for another fx window";
+        return "the other fx window did not answer fx";
     }
 
     /// What a start's hold on requests means, for the notice or question about `item` that caused it, or "".
@@ -1644,7 +1644,7 @@ const Collector = struct {
     fn addUncertain(self: *Collector, guard: *Guard, item: Item, changed_keys: []const []const u8) !void {
         const subject_text = try self.subject(guard, item, changed_keys);
         const text = if (try self.unsureCause(guard)) |cause|
-            try self.arena.print("{s}: {s}, so fx cannot tell what changed and uses none of what this file allows until you choose.{s} The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause, requestsWords(guard, item) })
+            try self.arena.print("{s}: {s}, so fx uses none of this file until you choose.{s} The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, cause, requestsWords(guard, item) })
         else
             try self.arena.print("{s} changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose.{s} The file stays as it is. Run fx in a terminal to choose.", .{ subject_text, requestsWords(guard, item) });
         try self.append(guard, .ignored, item, changed_keys, null, text);
@@ -1755,23 +1755,53 @@ const Collector = struct {
             try self.arena.print("Keep the change to {f} in {f}?", .{ text_utils.terminalSafe(try std.mem.join(self.arena, ", ", changed_keys)), file })
         else
             try self.arena.print("Keep the change to {s}{f}?", .{ if (folder) "" else "the file ", file });
-        const uncertain = guard.slots[@backingInt(item)].uncertain != null;
-        const not_now = "Not now: fx goes on that way for this run and asks again at the next start; the file stays as it is.";
-        const unsure = if (uncertain) try self.unsureCause(guard) else null;
-        const detail = if (unsure) |cause|
-            try self.arena.print("fx cannot tell whether this file changed: {s}. Until you choose, fx uses none of what it allows.{s}\n" ++ not_now, .{ cause, requestsWords(guard, item) })
-        else if (uncertain)
-            try self.arena.print("It changed while fx could not tell who changed it. Until you choose, fx uses only what both versions allow.{s}\n" ++ not_now, .{requestsWords(guard, item)})
-        else if (item == .mods)
-            "It changed outside this session.\nPut back leaves the changed mods unloaded: fx cannot put their files back."
-        else if (item == .agents and (observe.rootIsLink(guard.slots[@backingInt(item)].accepted.?.entries) or
-            (if (guard.slots[@backingInt(item)].pending) |pending| observe.rootIsLink(pending.entries) else false)))
-            "It changed outside this session.\nPut back leaves the change unloaded: this folder is a link, and fx does not write through it."
+        const slot = &guard.slots[@backingInt(item)];
+        const uncertain = slot.uncertain != null;
+        const form: DetailForm = if (uncertain) (if (guard.unsure_peer) |peer| (if (peer.pid == 0) .no_peer_check else .peer_silent) else .unclean) else if (item == .mods)
+            .mods
+        else if (item == .agents and (observe.rootIsLink(slot.accepted.?.entries) or (if (slot.pending) |pending| observe.rootIsLink(pending.entries) else false)))
+            .linked_agents
         else
-            "It changed outside this session.\nPut back returns it to the version fx accepted and keeps a copy of the change.";
+            .outside;
+        const detail = questionDetail(form, slot.holds_requests);
         try self.questions.append(self.arena, .{ .id = id, .item = item, .label = label, .detail = detail, .uncertain = uncertain });
     }
 };
+
+/// The longest question detail a host's prompt takes (`permission_request.max_explanation_bytes`): a longer one is
+/// refused, and the question never shows.
+pub const max_question_detail_bytes: usize = 256;
+
+const DetailForm = enum { peer_silent, no_peer_check, unclean, mods, linked_agents, outside };
+
+/// A question's two lines: where the change came from, and what the second choice does. Each form fits
+/// `max_question_detail_bytes`, with the request hold too (test "every question detail fits the host's prompt").
+fn questionDetail(form: DetailForm, holds_requests: bool) []const u8 {
+    const not_now = "\nNot now: fx goes on like this for this run and asks again at the next start. The file stays as it is.";
+    const no_prompt = " fx sends no prompt in this run.";
+    return switch (form) {
+        inline .peer_silent, .no_peer_check, .unclean => |known| blk: {
+            const why = switch (known) {
+                .peer_silent => "The other fx window did not answer fx, so fx uses none of this file until you choose.",
+                .no_peer_check => "fx could not check for another fx window, so it uses none of this file until you choose.",
+                .unclean => "It changed while fx could not tell who changed it, so fx uses only what both versions allow until you choose.",
+                else => unreachable,
+            };
+            break :blk if (holds_requests) why ++ no_prompt ++ not_now else why ++ not_now;
+        },
+        .mods => "It changed outside this session.\nPut back leaves the changed mods unloaded: fx cannot put their files back.",
+        .linked_agents => "It changed outside this session.\nPut back leaves the change unloaded: this folder is a link, and fx does not write through it.",
+        .outside => "It changed outside this session.\nPut back returns it to the version fx accepted and keeps a copy of the change.",
+    };
+}
+
+test "every question detail fits the host's prompt, with the request hold too" {
+    for (std.enums.values(DetailForm)) |form| for ([_]bool{ false, true }) |holds| {
+        const detail = questionDetail(form, holds);
+        try std.testing.expect(detail.len <= max_question_detail_bytes);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, detail, "\n"));
+    };
+}
 
 test "a run with no agent step that ends while a file is not as it accepted leaves its marker and record" {
     const alloc = std.testing.allocator;

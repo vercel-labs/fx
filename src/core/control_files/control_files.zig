@@ -27,6 +27,8 @@ pub const Surface = plan.Surface;
 pub const Notice = guard_mod.Notice;
 pub const NoticeAction = guard_mod.NoticeAction;
 pub const Question = guard_mod.Question;
+/// No question's detail is longer: a host's prompt refuses a longer one (`permission_request.max_explanation_bytes`).
+pub const max_question_detail_bytes = guard_mod.max_question_detail_bytes;
 pub const Outcome = guard_mod.Outcome;
 pub const AcceptedBytes = guard_mod.AcceptedBytes;
 pub const Written = guard_mod.Written;
