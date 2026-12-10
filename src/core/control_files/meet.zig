@@ -34,7 +34,13 @@ pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
         // Losing a hook drops a guard; gaining one runs a command: neither side's alone is taken.
         .hooks_trust, .hooks, .claude_settings => return .{ .entries = &.{}, .blocks = true },
         // Settings go key by key, so the hook switch and the rules never come from one side alone.
-        .settings => return (try keysNarrower(arena, item, a, b)) orelse .{ .entries = &.{}, .blocks = true },
+        // No settings at all: fx's defaults, whose place to send prompts, the Gateway, a side fx cannot read may not
+        // allow. Then no request goes out either, unless both sides plainly name none.
+        .settings => return (try keysNarrower(arena, item, a, b)) orelse .{
+            .entries = &.{},
+            .blocks = true,
+            .holds_requests = try mayNameDestination(arena, item, a) or try mayNameDestination(arena, item, b),
+        },
         else => {},
     }
     const toward_b = try compare.change(arena, item, a, b);
@@ -110,6 +116,19 @@ const destination_keys = [_][]const u8{ "provider", "providers", "review_model" 
 
 fn isDestinationKey(key: []const u8) bool {
     for (destination_keys) |name| if (std.mem.eql(u8, key, name)) return true;
+    return false;
+}
+
+/// Whether a settings state names a place to send prompts, at the top level or in a workspace, or fx cannot read it
+/// well enough to tell.
+fn mayNameDestination(arena: std.mem.Allocator, item: items.Item, entries: []const Entry) std.mem.Allocator.Error!bool {
+    const bytes = single(entries) orelse return true;
+    const found = switch (try keys.extract(arena, item, bytes)) {
+        .entries => |found| found,
+        .absent => return false,
+        .unreadable => return true,
+    };
+    for (found) |entry| if (isDestinationKey(entry.key)) return true;
     return false;
 }
 
@@ -285,6 +304,21 @@ test "two settings files that send prompts to different places hold every reques
     const themed = file("{\"theme\":\"light\",\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
     try testing.expect(!(try narrower(arena, .settings, &local, &themed)).holds_requests);
     try testing.expect(!(try narrower(arena, .settings, &local, &local)).holds_requests);
+}
+
+test "settings fx cannot read on one side hold every request, since fx's default may not be where the person sends prompts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const broken = file("{\"provider\":\"local\",");
+    const local = file("{\"provider\":\"local\",\"providers\":{\"local\":{\"base_url\":\"http://127.0.0.1:1/v1\"}}}");
+    const plain = file("{\"theme\":\"dark\"}");
+    for ([_][2][]const Entry{ .{ &broken, &local }, .{ &local, &broken }, .{ &broken, &plain } }) |pair| {
+        const result = try narrower(arena, .settings, pair[0], pair[1]);
+        try testing.expectEqual(@as(usize, 0), result.entries.len);
+        try testing.expect(result.blocks);
+        try testing.expect(result.holds_requests);
+    }
 }
 
 test "rejected MCP servers of either side stay rejected, so approving every project server never brings one back" {
