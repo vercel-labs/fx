@@ -60,7 +60,7 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -1415,11 +1415,11 @@ function assertThinkingFramesShowSubmittedPrompt(
   expect(thinkingFrameCount).toBeGreaterThan(0);
 }
 
-function assertFirstPostEnterOutputShowsSubmittedPrompt(
+async function assertFirstPostEnterOutputShowsSubmittedPrompt(
   tapePath: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
 
   const firstOutput = frames
@@ -1489,12 +1489,12 @@ async function waitForTapeOutputAfterEnter(
   return frames;
 }
 
-function assertSubmittedPromptRowStaysStableAfterEnter(
+async function assertSubmittedPromptRowStaysStableAfterEnter(
   tapePath: string,
   framesRoot: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
   const firstOutput = frames.slice(enterIndex + 1).find((frame) => frame.kind === 1);
   expect(firstOutput).toBeDefined();
@@ -5971,7 +5971,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendLiteral(draft);
       const pane = await session.waitForText(draft, TIMEOUT);
 
-      const draftFrames = stdoutFrames(tapePath).filter((frame) =>
+      const draftFrames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).filter((frame) =>
         frame.payload.includes(Buffer.from(draft)),
       );
       const cursorVisibility = draftFrames.flatMap((frame) =>
@@ -6070,8 +6070,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,
@@ -6158,8 +6158,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,

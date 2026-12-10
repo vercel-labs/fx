@@ -21,7 +21,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../e
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { closeStatusPanel, panelAuth, panelSession, readStatusPanel, waitForStatusPanel } from "./info-panel";
 import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
-import { readTapeFrames } from "./render-lab/tape";
+import { readWholeTape } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
@@ -11240,7 +11240,7 @@ tmuxTest(
     );
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
 
-    const frames = readTapeFrames(tapePath);
+    const frames = await readWholeTape(tapePath, TIMEOUT);
     const promptInput = frames.findIndex((frame) => frame.kind === 2 && frame.payload.includes(prompt));
     expect(promptInput).toBeGreaterThanOrEqual(0);
     const enter = frames.findIndex((frame, index) =>
