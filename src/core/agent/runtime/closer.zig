@@ -22,6 +22,7 @@ const build_options = @import("build_options");
 const request_recovery = @import("request_recovery.zig");
 const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
+const signal_disposition = @import("../../shared/signal_disposition.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
@@ -192,9 +193,9 @@ pub const Installed = struct {
 };
 
 /// Starts the closer with `finish` and hands it SIGTERM, SIGHUP, and
-/// SIGINT. A signal that starts ignored stays ignored: a parent that starts
-/// fx with it ignored, as `nohup` does SIGHUP, expects fx not to take it.
-/// Without the closer, `finish` takes the signals itself.
+/// SIGINT. A signal that starts ignored stays ignored
+/// (`signal_disposition.zig`). Without the closer, `finish` takes the
+/// signals itself.
 pub fn installAll(finish: Finish) Installed {
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = if (start(finish)) handler else finish },
@@ -202,14 +203,7 @@ pub fn installAll(finish: Finish) Installed {
         .flags = 0,
     };
     var installed: Installed = .{};
-    for (all_close_signals, &installed.old) |sig, *old| {
-        var current: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, null, &current);
-        if (current.handler.handler == std.posix.SIG.IGN) continue;
-        var previous: std.posix.Sigaction = undefined;
-        std.posix.sigaction(sig, &action, &previous);
-        old.* = previous;
-    }
+    for (all_close_signals, &installed.old) |sig, *old| old.* = signal_disposition.installUnlessIgnored(sig, &action);
     return installed;
 }
 

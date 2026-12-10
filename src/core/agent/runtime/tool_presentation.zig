@@ -4155,6 +4155,16 @@ test "dynamic MCP failure flattens a multi-line detail into a terminal-safe summ
     try std.testing.expect(std.mem.findScalar(u8, terminal.outcome.summary, '\n') == null);
 }
 
+test "MCP failure text with an escaped tab before a password shows the cause masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const failure =
+        \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"bad config:\\n\\tpassword: hunter2"}]}}
+    ;
+    const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
+    try std.testing.expect(std.mem.find(u8, cause, "hunter2") == null);
+}
+
 test "dynamic MCP failure flattens a pretty-printed JSON error body" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

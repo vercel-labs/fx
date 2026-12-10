@@ -144,7 +144,9 @@ pub fn InterruptRuntime(comptime App: type) type {
             // it while this press still rewrites the transcript.
             const cancelled_turn_id: u64 = if (comptime @hasField(AppAgent, "cancel_notice")) agent.worker.activeTurnId() else 0;
             if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                agent.worker.requestInteractiveCancel();
+                // The turn's saved end keeps what this line asks, so a resume
+                // shows the same line.
+                agent.worker.requestInteractiveCancel(question);
             } else {
                 agent.worker.requestCancel();
             }
@@ -196,12 +198,12 @@ pub fn InterruptRuntime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// The cancel stops a request that failed when the status line shows
-        /// one; the resume reads the same from the turn's last model call
-        /// (`app_session_runtime.zig` `interruptedTurnCancelQuestion`).
-        fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
+        /// The one decision of what the turn's "Cancelled" line asks: nothing
+        /// when the cancel stops a request that failed, as the status line
+        /// shows it (`types.RouteRecoveryStatus.stopsFailedRequest`).
+        pub fn cancelQuestion(app: *App) shell_runtime.CancelQuestion {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return .ask;
-            return if (app.shell.worker_status_state().showsFailedRequest()) .none else .ask;
+            return app.shell.worker_status_state().cancelQuestion();
         }
 
         /// Whether the turn's session writes the cancel's durable mark, so
@@ -383,7 +385,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
     });
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!InterruptRuntime(FakeApp).turnCancelled((&app).agent()));
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(InterruptRuntime(FakeApp).turnCancelled((&app).agent()));
 }
 
@@ -421,7 +423,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     // A turn finished and was committed and acknowledged at drain, while the
     // pacer still shows the answer.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try agent.worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     var taken = agent.worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
@@ -440,7 +442,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     agent.worker.worker_processing = true;
     agent.worker.active_turn_id = 9;
     agent.worker.direct_steering_closed = true;
-    try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try agent.worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try agent.worker.postMail(alloc, .{
         .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),

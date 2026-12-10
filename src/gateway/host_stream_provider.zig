@@ -962,6 +962,20 @@ test "an error body read through the host is wiped as it grows, over the limit t
     }
 }
 
+test "a host stream reader wipes the chunk it read, which quotes the key, at deinit" {
+    const chunk = "data: {\"error\":{\"message\":\"refused SECRET_MARK\"}}\n\n";
+    var fake = ErrorBodyTransport{ .body = chunk };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var reader: HostStreamReader = undefined;
+    reader.init(fake.transport(), 1, &cancel_flag, null, null);
+    const read = try reader.interface.peek(chunk.len);
+    // The chunk landed in the reader's own buffer, so only deinit can wipe it.
+    try std.testing.expect(std.mem.find(u8, &reader.buffer, "SECRET_MARK") != null);
+    try std.testing.expectEqualStrings(chunk, read);
+    reader.deinit();
+    try std.testing.expect(std.mem.allEqual(u8, &reader.buffer, 0));
+}
+
 /// A host that answers one GET as a test scripts it.
 const ScriptedGet = struct {
     pending_statuses: usize = 0,

@@ -49,7 +49,7 @@ pub const Event = union(enum) {
     attempt_restart: []u8,
     /// The unfinished tail of the answer, shown until the text it follows is
     /// committed. It replaces the tail sent before it.
-    assistant_tail: []Event,
+    assistant_tail: AssistantTail,
 
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
         return switch (self) {
@@ -60,7 +60,10 @@ pub const Event = union(enum) {
             .attempt_start => .attempt_start,
             .operational_text_shown => .operational_text_shown,
             .attempt_restart => |text| .{ .attempt_restart = try alloc.dupe(u8, text) },
-            .assistant_tail => |events| .{ .assistant_tail = try cloneEventSlice(alloc, events) },
+            .assistant_tail => |tail| .{ .assistant_tail = .{
+                .events = try cloneEventSlice(alloc, tail.events),
+                .queued_ns = tail.queued_ns,
+            } },
         };
     }
 
@@ -85,9 +88,9 @@ pub const Event = union(enum) {
             .code_block => |block| block.language.len +| block.code.len,
             .thematic_rule, .attempt_start, .operational_text_shown => 1,
             .attempt_restart => |text| text.len,
-            .assistant_tail => |events| blk: {
+            .assistant_tail => |tail| blk: {
                 var total: usize = 0;
-                for (events) |event| total +|= event.retainedByteCount();
+                for (tail.events) |event| total +|= event.retainedByteCount();
                 break :blk total;
             },
         };
@@ -100,10 +103,18 @@ pub const Event = union(enum) {
             .code_block => |*block| block.deinit(alloc),
             .thematic_rule, .attempt_start, .operational_text_shown => {},
             .attempt_restart => |text| alloc.free(text),
-            .assistant_tail => |events| freeEventSlice(alloc, events),
+            .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
         }
         self.* = undefined;
     }
+};
+
+pub const AssistantTail = struct {
+    events: []Event,
+    /// When fx's worker queued the tail for the screen. The TUI's reveal
+    /// counts its window from here, so a screen that falls behind catches up
+    /// (`tests/tla/assistant_stream/StreamTail.tla` `BoundedStall`).
+    queued_ns: i128,
 };
 
 fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Event {

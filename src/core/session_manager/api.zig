@@ -44,6 +44,7 @@ const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
+pub const ReportsStart = session_mod.ReportsStart;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
@@ -655,6 +656,25 @@ pub const Session = struct {
         return s.inner.stateCopy(gpa);
     }
 
+    /// Whether the session names any child, and where a read of its report
+    /// lines may start (D115).
+    pub fn reportsStart(s: Session) ReportsStart {
+        return s.inner.reportsStart();
+    }
+
+    /// Keeps `from`, a line of this log before which no work the host
+    /// started is open and no report is owed, as where a read of the report
+    /// lines may start, in a snapshot (D115).
+    pub fn keepReportsFrom(s: Session, from: Cursor) AppendError!void {
+        return s.inner.keepReportsFrom(from);
+    }
+
+    /// Forgets `place`, the kept place a read of the report lines found
+    /// starts no line, so the next place kept replaces it (D115).
+    pub fn forgetReportsFrom(s: Session, place: Cursor) void {
+        s.inner.forgetReportsFrom(place);
+    }
+
     /// The workspace line 1 names: where the session was made (D113). It
     /// never changes, and the handle owns it.
     pub fn createdIn(s: Session) []const u8 {
@@ -736,6 +756,9 @@ pub fn testRecounts() u64 {
 
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
+
+/// Test builds: a log whose newest snapshot another program edited.
+pub const testLogWithNewestSnapshotEdited = session_mod.testLogWithNewestSnapshotEdited;
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses. Kept
