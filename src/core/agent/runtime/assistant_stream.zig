@@ -505,11 +505,25 @@ pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_
     }
 }
 
+/// Text after a tool starts a new answer. A provider-run tool sends no start
+/// of its own before the reply ends, so this is the only place a host learns
+/// of it.
+fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
+    if (!stream_ctx.saw_visible_text) return;
+    stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .answer_break) catch |err| {
+        debug_trace.logf("agent", "dropped the answer break after a tool start: {s}", .{@errorName(err)});
+    };
+}
+
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
     recordStreamToolStart(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+        // A tool with no row of its own, such as a provider's code
+        // execution, still ends the answer before it.
+        flushAssistantStream(stream_ctx) catch {};
+        startAnswerAfterTool(stream_ctx);
         publishTurnPhase(stream_ctx, .running);
         return;
     };
@@ -519,6 +533,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = "\n" }) catch {};
         stream_ctx.recordTextOutput("\n");
     }
+    startAnswerAfterTool(stream_ctx);
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
         stream_ctx.turn_id != 0 and
