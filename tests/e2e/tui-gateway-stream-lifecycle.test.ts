@@ -12128,3 +12128,61 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
   expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
   expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);
+
+// A reply is refused whole when any call in it breaks admission, here a
+// call whose id is not a string. A valid provider-run search after it in
+// the same reply must not end early: its row would read as done, and its
+// large result would be stored, before fx refuses the reply (FXC-3544).
+test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the same reply never ends early", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-refused-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Refused search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "tool-call", toolCallId: 123, toolName: "exa_search", input: { query: "REFUSED_FIRST" }, providerExecuted: true }));
+        const id = "valid_second", input = { query: "VALID_SECOND_QUERY" };
+        controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+        controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+        controller.enqueue(frame({ type: "tool-input-end", id }));
+        controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+        controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: "big", text: "r".repeat(70 * 1024) }] } }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_REFUSED_SEARCH\n" }));
+        await released;
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("search twice");
+    await session.waitForText("HELD_AFTER_REFUSED_SEARCH", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  } finally {
+    release();
+  }
+  await session.waitForText("Request failed", TIMEOUT);
+  expect(await session.captureFullScrollback()).not.toContain("Searched the web");
+  const sessionsRoot = join(home, ".fx", "sessions", "v2");
+  const stored = existsSync(sessionsRoot)
+    ? readdirSync(sessionsRoot, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile() && entry.parentPath.endsWith("blobs"))
+    : [];
+  expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("r".repeat(1024)))).toEqual([]);
+}, 60_000);
