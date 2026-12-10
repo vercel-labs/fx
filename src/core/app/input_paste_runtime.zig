@@ -731,10 +731,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                         token,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return err,
-                        error.ImageTooLarge => blk: {
-                            try reportImageTooLarge(app);
-                            break :blk null;
-                        },
                         else => null,
                     };
                     if (maybe_img) |img| {
@@ -884,15 +880,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 structured_start + stage.replacement.items.len,
             );
             if (image_count > 0) app.input_runtime.picker.resetFilePickerIndex();
-        }
-
-        fn reportImageTooLarge(app: *App) !void {
-            if (comptime !@hasDecl(App, "writeDomainNotice")) return error.ImageTooLarge;
-            try app.writeDomainNotice(.{
-                .topic = "images",
-                .tone = .@"error",
-                .body = image_attachments.image_too_large_notice,
-            }, true);
         }
 
         fn maybeOpenPastedSkillMenu(app: *App, start: usize, end: usize) void {

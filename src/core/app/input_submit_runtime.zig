@@ -1114,7 +1114,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                     error.InvalidImageId, error.ImageIdOverflow => return err,
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    error.ImageTooLarge => try app.alloc.dupe(u8, image_attachments.image_too_large_notice),
                     else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(message);

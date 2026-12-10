@@ -158,6 +158,9 @@ jobs:
       - name: Check agents boundary
         run: ./scripts/check-agents-boundary.sh
 
+      - name: Check image fit boundary
+        run: ./scripts/check-image-fit-boundary.sh
+
       - name: Check recovery boundary
         run: ./scripts/check-recovery-boundary.sh
 
@@ -1792,6 +1795,7 @@ jobs:
             scripts/check-continuation-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
+            scripts/check-image-fit-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh

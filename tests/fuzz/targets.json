@@ -42,6 +42,7 @@
     {"name": "profile_parse", "module": "fx", "test": "profile parsing stays bounded on fuzzed settings and prompts", "iterations": 1000000},
     {"name": "subagent_started_with", "module": "fx", "test": "a saved profile block stays canonical for fuzzed spawn data", "iterations": 1000000},
     {"name": "image_dimensions", "module": "fx", "test": "image dimension parsing stays bounded on arbitrary bytes", "iterations": 5000000},
+    {"name": "image_fit_png", "module": "fx", "test": "a PNG fit stays bounded on arbitrary bytes and its copy decodes within the limits", "iterations": 300000},
     {"name": "still_image_first_frame", "module": "fx", "test": "a first-frame cut stays bounded on arbitrary bytes and its copy is still", "iterations": 2000000},
     {"name": "image_route", "module": "fx", "test": "the core keeps the model's laws on arbitrary event sequences", "iterations": 5000000},
     {"name": "clipboard_read", "module": "fx", "test": "clipboard reads keep one read at a time on fuzzed step sequences", "iterations": 50000},
