@@ -3317,6 +3317,52 @@ describe("a custom connection as a run's choice", () => {
     } finally { f.close(); }
   });
 
+  // A provider's input-token count calibrates fx's estimate for that provider
+  // and model only: another provider that names the same model counts its own
+  // way, so a resume on it starts uncalibrated, and a resume back on the first
+  // takes the first's calibration from its saved call.
+  test("a resume on another provider that names the same model takes no token calibration from the first", async () => {
+    // The first provider counts many more tokens than fx estimates, so its
+    // calibration makes the next request look due for compaction.
+    const inflatedTokens = 15_000;
+    const f = fixture((body) => {
+      const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
+      return completion(body.model, "ANSWER", provider === "local" ? inflatedTokens : 100);
+    });
+    for (const name of ["local", "remote"] as const) {
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 16384, max_output_tokens: 1024, supports_tool_use: true } };
+    }
+    f.settings.models = { local: "shared-model", remote: "shared-model" };
+    f.save();
+    try {
+      let run = 0;
+      // The compaction decisions of one run, read from its trace, and the
+      // providers its requests went to.
+      const ask = async (args: string[]) => {
+        run += 1;
+        const tracePath = join(f.home, `trace-${run}.log`);
+        const before = f.requests.length;
+        const result = await runFx(["ask", "--auto", ...args], {
+          cwd: f.workspace,
+          env: { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          timeoutMs: 30000,
+        });
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        const decisions = readFileSync(tracePath, "utf8").match(/decision=\w+/g) ?? [];
+        const providers = f.requests.slice(before).map((request) => (request.authorization === null ? "local" : "remote"));
+        return { decisions, providers: [...new Set(providers)] };
+      };
+      expect(await ask(["--provider", "local", "first question"])).toEqual({ decisions: ["decision=no_op"], providers: ["local"] });
+      // On the other provider, the request goes as fx estimates it: no compaction.
+      expect(await ask(["--resume", "last", "--provider", "remote", "--model", "shared-model", "second question"]))
+        .toEqual({ decisions: ["decision=no_op"], providers: ["remote"] });
+      // Back on the first provider, its own calibration makes the request due.
+      const back = await ask(["--resume", "last", "--provider", "local", "--model", "shared-model", "third question"]);
+      expect(back.decisions[0]).toBe("decision=compact");
+      expect(back.providers).toEqual(["local"]);
+    } finally { f.close(); }
+  }, 120_000);
+
   // What a conversation learned about an image on one provider says nothing
   // about another provider that names the same model: each counts tokens
   // and takes images its own way.
