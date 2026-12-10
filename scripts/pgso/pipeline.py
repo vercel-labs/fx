@@ -2123,6 +2123,7 @@ def _refine_cold_pre_minsize(
         candidate_bc = stage_dir / "candidate.bc"
         attempts_used = 0
         pinned_unmarked: set[str] = set()
+        force_cold_warned: set[str] = set()
         cand_info: dict[str, Any] | None = None
         hot_or_startup = base_hot | base_opt
         for attempt in range(1, COLD_PRE_MINSIZE_MAX_ROUNDS + 1):
@@ -2244,14 +2245,15 @@ def _refine_cold_pre_minsize(
                     ]
                     unmark_targets: set[str] = set()
                     callee_hops = min(attempt + 1, 4)
+                    unmarkable_cold = cold_mark - force_cold_warned
                     for fn in (*hot_called_extra_round, *missing_hot_round):
                         unmark_targets |= (
                             cand_callers_of.get(fn, set()) | {fn}
-                        ) & cold_mark
+                        ) & unmarkable_cold
                         unmark_targets |= nearest_cold_callers(
                             fn,
                             prep_callers_of,
-                            cold_mark,
+                            unmarkable_cold,
                             max_hops=6,
                         )
                         unmark_targets |= (
@@ -2261,16 +2263,19 @@ def _refine_cold_pre_minsize(
                                 prep_insns,
                                 hops=callee_hops,
                             )
-                            & cold_mark
+                            & unmarkable_cold
                         )
                     if unmark_targets:
                         pinned_unmarked |= unmark_targets
                         for target in unmark_targets:
-                            cold_mark -= expand_hash_warning_cone(
-                                target,
-                                prep_callees,
-                                prep_insns,
-                                hops=1,
+                            cold_mark -= (
+                                expand_hash_warning_cone(
+                                    target,
+                                    prep_callees,
+                                    prep_insns,
+                                    hops=1,
+                                )
+                                - force_cold_warned
                             )
                         cand_info = None
                         continue
@@ -2280,19 +2285,36 @@ def _refine_cold_pre_minsize(
                 check_profile_use_stderr(use_result.stderr)
                 break
             for fn in converge_targets:
-                if fn in (hot_or_startup | pinned_unmarked) or (
-                    fn in k_roots and attempt <= 2
-                ):
-                    cold_mark -= expand_hash_warning_cone(
-                        fn,
-                        prep_callees,
-                        prep_insns,
-                        hops=min(attempt, 4),
+                if fn in hot_or_startup or (fn in k_roots and attempt <= 2):
+                    cold_mark -= (
+                        expand_hash_warning_cone(
+                            fn,
+                            prep_callees,
+                            prep_insns,
+                            hops=min(attempt, 4),
+                        )
+                        - force_cold_warned
                     )
+                elif fn in pinned_unmarked:
+                    before = len(cold_mark)
+                    cold_mark -= (
+                        expand_hash_warning_cone(
+                            fn,
+                            prep_callees,
+                            prep_insns,
+                            hops=min(attempt, 4),
+                        )
+                        - force_cold_warned
+                    )
+                    if len(cold_mark) == before:
+                        pinned_unmarked.discard(fn)
+                        force_cold_warned.add(fn)
+                        cold_mark.add(fn)
                 else:
                     # A cold (non-hot, non-startup) function that still warned is
                     # marked cold+minsize and its profile record is renamed (since
                     # drop_prof == cold_mark strictly).
+                    force_cold_warned.add(fn)
                     cold_mark.add(fn)
 
         _require_bitcode_header(candidate_bc)
