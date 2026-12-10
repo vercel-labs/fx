@@ -687,13 +687,13 @@ fn fetchGatewayJsonAtUrlCore(
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     var cancel_watch_done: std.Io.Event = .unset;
-    const cancel_watcher = if (req.connection) |conn|
+    var cancel_watcher = if (req.connection) |conn|
         try spawn_gateway_cancel_watcher(&cancel_watch_done, cancel_flag, null, null, conn.stream_writer.stream)
     else
         null;
     defer {
         cancel_watch_done.set(io_mod.getIo());
-        if (cancel_watcher) |thread| thread.join();
+        if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
     }
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -2362,7 +2362,7 @@ fn streamGatewayCompletionCoreWithOptions(
 
         var cancel_watch_done: std.Io.Event = .unset;
         var connected_watch = ConnectedRequestWatch.init(core_options.response_head_timing);
-        const cancel_watcher = if (watch_connected_socket)
+        var cancel_watcher = if (watch_connected_socket)
             if (req.connection) |conn|
                 spawn_gateway_cancel_watcher(&cancel_watch_done, cancel_flag, null, &connected_watch, conn.stream_writer.stream) catch |err| {
                     debug_trace.eventf("gateway", "cancel_watcher_spawn_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
@@ -2378,7 +2378,7 @@ fn streamGatewayCompletionCoreWithOptions(
             null;
         defer {
             cancel_watch_done.set(io_mod.getIo());
-            if (cancel_watcher) |thread| thread.join();
+            if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
         }
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -2553,7 +2553,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 .clock = .awake,
                 .raw = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).raw.addDuration(.fromMilliseconds(pool_drain_budget_ms)),
             };
-            const drain_thread = if (req.connection) |conn|
+            var drain_watcher = if (req.connection) |conn|
                 spawn_gateway_cancel_watcher(&drain_watch_done, cancel_flag, drain_deadline, null, conn.stream_writer.stream) catch null
             else
                 null;
@@ -2565,7 +2565,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 break :blk false;
             };
             drain_watch_done.set(io_mod.getIo());
-            if (drain_thread) |thread| thread.join();
+            if (drain_watcher) |*watcher| watcher.await(io_mod.getIo());
             // The connection returns to the pool NOW, at stream end — the
             // TTL invariant requires last_activity to track the freshest
             // return, so stamp only on a clean return.
@@ -3145,7 +3145,7 @@ const GatewayCancelWatcher = struct {
                 .clock = .awake,
             } }) catch |err| switch (err) {
                 error.Timeout => {},
-                // No Io task owns this thread, so a cancel cannot target it; the loop re-checks every state on its next pass anyway.
+                // Its owner sets `done` and awaits it, never cancels it; the loop re-checks every state on its next pass anyway.
                 error.Canceled => {},
             };
         }
@@ -3437,7 +3437,7 @@ fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *cons
 /// to `failure`, and call `finish` after a complete response.
 pub const ConnectionWatch = struct {
     done: std.Io.Event = .unset,
-    thread: ?std.Thread = null,
+    watcher: ?std.Io.Future(void) = null,
     state: ConnectedRequestWatch,
 
     pub fn init(timing: ResponseHeadTiming) ConnectionWatch {
@@ -3457,7 +3457,7 @@ pub const ConnectionWatch = struct {
 
     pub fn start(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: std.Io.net.Stream) !void {
         self.done.reset();
-        self.thread = try spawn_gateway_cancel_watcher(&self.done, cancel, deadline, &self.state, connection);
+        self.watcher = try spawn_gateway_cancel_watcher(&self.done, cancel, deadline, &self.state, connection);
     }
 
     /// Starts the response-head wait. An error names the cause that already
@@ -3496,8 +3496,8 @@ pub const ConnectionWatch = struct {
 
     pub fn stop(self: *ConnectionWatch) void {
         self.done.set(io_mod.getIo());
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
+        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        self.watcher = null;
     }
 };
 
@@ -3623,13 +3623,13 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     var cancel = std.atomic.Value(bool).init(false);
     var watcher_waiting: std.Io.Event = .unset;
     test_cancel_watcher_waiting = &watcher_waiting;
-    const thread = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
-    // A plain test thread is never cancelled, and a timeout leaves the check
+    var watcher = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
+    // The test itself is never cancelled, and a timeout leaves the check
     // below to fail after the watcher is stopped.
     watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
-    thread.join();
+    watcher.await(zio);
     try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
@@ -3837,20 +3837,23 @@ test "a refused probe option is reported instead of failing the request" {
     try std.testing.expectEqual(std.posix.E.NOTSOCK, refusal.errno);
 }
 
+/// Starts the watch of one connected request as an Io task. Its owner sets
+/// `done` when the request ends and then awaits the task (R3.9), which reuses
+/// a worker of the process Io instead of starting a thread each request.
 fn spawn_gateway_cancel_watcher(
     done: *std.Io.Event,
     cancel_flag: *std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
-) !std.Thread {
+) !std.Io.Future(void) {
     if (builtin.is_test) {
         if (test_cancel_watcher_spawn_error) |err| return err;
     }
     if (enableDeadPeerProbes(stream.socket.handle)) |refusal| {
         debug_trace.logf("gateway", "event=dead_peer_probe_unavailable option={d} errno={d}", .{ refusal.name, @backingInt(refusal.errno) });
     }
-    return std.Thread.spawn(.{}, GatewayCancelWatcher.run, .{
+    return io_mod.getIo().concurrent(GatewayCancelWatcher.run, .{
         done,
         cancel_flag,
         deadline,

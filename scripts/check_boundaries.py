@@ -417,7 +417,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
-    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhenCloseComesFirst"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
@@ -477,7 +476,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/shared/testing_listener.zig", "start"),
     ("src/core/shared/testing_signal_storm.zig", "start"),
     ("src/core/shared/testing_threads.zig", "spawn"),
-    ("src/core/skills/skill_runtime.zig", "start"),
     ("src/core/subagent/approval_registry.zig", "expectChangeEndsWait"),
     ("src/core/subagent/managed_owner.zig", "startSlot"),
     ("src/core/subagent/managed_owner.zig", "testCancellationJoin"),
@@ -508,7 +506,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/gateway/client.zig", "expectDirectLoopbackCancellation"),
     ("src/gateway/client.zig", "expectWalkAwayStopsStalledTlsSetup"),
     ("src/gateway/client.zig", "readWatchedBody"),
-    ("src/gateway/client.zig", "spawn_gateway_cancel_watcher"),
     ("src/gateway/client.zig", "start"),
     ("src/gateway/configured_transport.zig", "start"),
     ("src/gateway/google_gemini.zig", "start"),
@@ -527,8 +524,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/tools/shell/shell.zig", "caseNamesForgottenTerminal"),
     ("src/tools/shell/shell.zig", "caseWideWindow"),
     ("src/tools/web/http_fetch.zig", "start"),
-    ("src/ui/transcript/full_transcript_worker.zig", "schedule"),
-    ("src/ui/transcript/full_transcript_worker.zig", "start"),
     ("src/usage/usage.zig", "maybeStartLocked"),
 )
 
