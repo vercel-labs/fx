@@ -3670,24 +3670,35 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
 }
 
 /// Where a value that `quote` opens ends: before the quote that closes it
-/// (`endsString`), or at its line's end or the segment's end. A backslash run
-/// and the quote after it that does not close it are part of the value.
+/// (`endsString`), also on a later line, since a shell's quote can span
+/// lines, as in a password with a line break in it. A closing quote is looked
+/// for at most `max_field_line_bytes` past the first line break, so text full
+/// of unclosed quotes costs linear time. With none there, as when a cut ends
+/// the text inside the value, it ends at its first line break, or at the
+/// segment's end. A backslash run and the quote after it that does not close
+/// it are part of the value.
 fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
     const string: OpenQuote = .{ .begin = quote.end, .char = quote.char, .escapes = quote.escapes };
+    // Past the first line break, every read stops at `view.end`.
+    var view = seg;
+    var first_break: ?usize = null;
     var i = quote.end;
-    while (i < seg.end) {
-        const unit = seg.unitAt(i);
-        if (unit.byte == '\n' or unit.byte == '\r') return i;
+    while (i < view.end) {
+        const unit = view.unitAt(i);
+        if ((unit.byte == '\n' or unit.byte == '\r') and first_break == null) {
+            first_break = i;
+            view.end = @min(seg.end, i + max_field_line_bytes);
+        }
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
-            if (quoteAt(seg, i)) |inner| {
+            if (quoteAt(view, i)) |inner| {
                 if (endsString(string, inner)) return i;
                 i = inner.end;
-            } else i = backslashRunEnd(seg, i);
+            } else i = backslashRunEnd(view, i);
             continue;
         }
         i += unit.len;
     }
-    return seg.end;
+    return first_break orelse seg.end;
 }
 
 /// In a JSON document, the value of an object member whose key names a
@@ -4859,6 +4870,21 @@ test "a backslash-escaped operator or space stays inside a password flag's value
     try expectMaskedEverywhere(arena, "sh -c \"mysql -p\"S3c\\;retVal db", "sh -c \"mysql -p\"[redacted] db");
     // An even run is escaped backslashes, so the operator after it ends the value.
     try expectMaskedEverywhere(arena, "mysql -pS3cretVal\\\\;echo after", "mysql -p[redacted];echo after");
+}
+
+test "a quoted password that spans lines is masked to its closing quote" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try expectMaskedEverywhere(arena, "mysql -p\"abc\ndefS3cret\" db", "mysql -p\"[redacted]\" db");
+    try expectMaskedEverywhere(arena, "psql --password 'line1\nline2S3cret' -h db", "psql --password '[redacted]' -h db");
+    try expectMaskedEverywhere(
+        arena,
+        "{\"command\":\"mysql -p\\\"abc\\ndefS3cret\\\" db\"}",
+        "{\"command\":\"mysql -p\\\"[redacted]\\\" db\"}",
+    );
+    // With no closing quote, as when a cut ends the value, it ends with its line.
+    try expectMaskedEverywhere(arena, "mysql -p\"abcS3cret\nnext line", "mysql -p\"[redacted]\nnext line");
 }
 
 test "secretSafeSuffixStart skips a cookie value that starts after an escaped line break" {
