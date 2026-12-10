@@ -4825,7 +4825,8 @@ test "SGR 9 and 29 apply and clear strikethrough" {
     try g.feed("\x1b[9mx\x1b[29my");
 
     try testing.expect(g.cellAt(1, 1).?.style.flags.strike);
-    try testing.expect(!g.cellAt(1, 2).?.style.flags.strike);
+    const y = g.cellAt(1, 2).?;
+    try testing.expect(y.codepoint == 'y' and y.style.eql(.{}));
 }
 
 test "presentation boundary resumes and steadies strikethrough" {
@@ -4851,7 +4852,8 @@ test "presentation boundary resumes and steadies strikethrough" {
 
     try resumed.feed(steady_writer.written());
     try resumed.feed("z");
-    try testing.expect(!resumed.cellAt(1, 2).?.style.flags.strike);
+    const z = resumed.cellAt(1, 2).?;
+    try testing.expect(z.codepoint == 'z' and z.style.eql(.{}));
 }
 
 test "presentation resume preserves OSC 8 parameters and close clears them" {
@@ -5049,7 +5051,7 @@ test "SGR reset preserves active OSC 8 hyperlink until explicit close" {
     const z = g.cellAt(1, 3).?;
     try testing.expect(x.style.hyperlink_id != 0);
     try testing.expectEqual(x.style.hyperlink_id, y.style.hyperlink_id);
-    try testing.expectEqual(@as(u32, 0), z.style.hyperlink_id);
+    try testing.expect(z.codepoint == 'z' and z.style.eql(.{}));
     try testing.expect(y.style.fg.eql(.default));
 }
 
