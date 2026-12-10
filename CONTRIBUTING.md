@@ -260,7 +260,7 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 - The driver code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`
 - The helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`
 
-The `TLA+ subagent and session-write models` job takes a few minutes and runs its checks when the change touches:
+The `TLA+ subagent and session-write models` and `TLA+ subagent and session-write drivers` jobs take a few minutes and run their checks when the change touches:
 
 - `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, or `src/core/agent/runtime/parallel_execution.zig`
 - The models in `tests/tla/subagent/`, the session-write and live sessions models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`
