@@ -199,6 +199,7 @@ const shell_runtime = @import("ui/shell_runtime.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
+const ui_terminal = @import("ui/terminal/terminal.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
@@ -4355,9 +4356,9 @@ const App = struct {
                 resize_debounce_ms,
                 !InputAppRuntime.terminalPasteActive(self) and !self.auth.apiKeyEntryActive(),
             ) catch |err| {
-                if (err != error.TerminalTooSmall and err != error.UnableToReadTerminalSize) {
-                    return err;
-                }
+                // A size fx cannot read or draw before the first frame keeps
+                // the launch layout; after it, `handleInvalidResize` holds frames.
+                if (!ui_terminal.isInvalidLayoutError(err)) return err;
             };
         }
         // Terminal width changed with the modal open, so the footer
