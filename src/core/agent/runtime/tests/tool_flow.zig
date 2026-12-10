@@ -1934,9 +1934,10 @@ test "a streamed provider result of a call fx refuses ends its row failed and st
         var config = fixture.config();
         config.tool_result_dir = result_dir;
 
-        // Each case fails the turn with its own admission error; the rows and
-        // the result folder below are what this test checks.
-        runFakePrompt(&gateway, &hooks, config, fixture.job()) catch {};
+        // Admission refuses the reply, so the turn fails.
+        if (runFakePrompt(&gateway, &hooks, config, fixture.job())) |_| {
+            return error.TestExpectedRefusedReply;
+        } else |_| {}
 
         // Admission refuses the reply, so the call's row never reads as
         // completed, as it would not without the streamed result.
@@ -1948,7 +1949,7 @@ test "a streamed provider result of a call fx refuses ends its row failed and st
             },
             else => {},
         };
-        try std.testing.expect(terminals <= 1);
+        try std.testing.expectEqual(@as(usize, 1), terminals);
         var walker = try tmp.dir.walk(alloc);
         defer walker.deinit();
         var stored: usize = 0;

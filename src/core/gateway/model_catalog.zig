@@ -573,9 +573,9 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "minimax/minimax", .count = 1 },
 };
 
-/// The Gemini models fx leads with, in the order every model list shows them:
-/// these ids on the Google route, and `google/<id>` on AI Gateway. The first is
-/// the Google route's default model.
+/// The Gemini models fx leads with, in the order model lists show them:
+/// `google/<id>` on AI Gateway, and these ids on the Google route after its
+/// default model (`google_gemini_models.default_model`).
 pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
 
 const gateway_google_prefix = "google/";

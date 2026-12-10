@@ -1093,6 +1093,7 @@ test "OpenAI Codex bounds every streamed argument representation and cleans stag
         prefix ++ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"four\"}}\n\n",
     };
     for (cases) |sse_text| {
+        errdefer std.debug.print("failed case: {s}\n", .{sse_text});
         try expectOpenAICodexSseError(
             error.OpenAICodexToolArgumentsTooLarge,
             sse_text,

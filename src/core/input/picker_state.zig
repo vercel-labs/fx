@@ -6,6 +6,7 @@ const editor_state = @import("editor_state.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
 const picker_columns = @import("picker_columns.zig");
 
 const Allocator = std.mem.Allocator;
@@ -188,6 +189,10 @@ pub const State = struct {
     /// so the field is its column. The auth runtime owns the field's bytes
     /// and their save; this holds until both end (`closeKeyColumn`).
     key_field_open: bool = false,
+    /// The provider whose method column asked for the team list that is
+    /// loading. The text can name another provider by the time the list
+    /// arrives, and the list applies only to this one.
+    team_list_provider: ?model_provider.ProviderId = null,
     provider_column_index: usize = 0,
     provider_column_window_start: usize = 0,
     method_column_index: usize = 0,
