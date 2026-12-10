@@ -345,7 +345,7 @@ describe("control files: a run that starts while another run lives", () => {
     const root = createRoot(AUTO_SETTINGS);
     const a = startRunA(root, "sleep 30");
     const childrenOf = (parents: number[]) =>
-      spawnSync("ps", ["-axo", "pid=,ppid=,args="], { encoding: "utf8" }).stdout.split("\n")
+      spawnSync("ps", ["-axo", "pid=,ppid=,args="], { encoding: "utf8", timeout: 5_000 }).stdout.split("\n")
         .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
         .filter((match): match is RegExpMatchArray => match !== null && parents.includes(Number(match[2])))
         .map((match) => ({ pid: Number(match[1]), args: match[3]! }));
