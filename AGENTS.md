@@ -483,6 +483,8 @@ because the required macOS arm64 check waits for the same few macOS runners.
 Each push to `main` measures all four release targets against the `main`
 commit before it, smoke-tests them, and caches that commit's binaries, so a
 pull request based on it restores its base binary instead of building it.
+The macOS binaries build on Linux, which gives the same bytes as a build on
+macOS, and a macOS runner of each architecture measures and smoke-tests them.
 Pull requests never save that cache. When the base commit does not build, such
 as on a broken `main`, the check warns and reports no delta instead of failing.
 
