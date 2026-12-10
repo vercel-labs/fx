@@ -1884,3 +1884,35 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
     }
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
 }
+
+/// Runs intake's validate-then-repair on one call of a real built-in tool.
+fn intakeRepair(arena: std.mem.Allocator, tool: ToolSpec, arguments_json: []const u8) !@import("../core/tool_repair/tool_repair.zig").Outcome {
+    return @import("../core/tooling/tool_input_repair.zig").validateThenRepair(arena, tool, .{ .allocator = arena }, arguments_json);
+}
+
+test "intake keeps every call a built-in tool accepts, even where its schema is stricter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // read_tool_result reads a bare string as one search; "[0]" and "null"
+    // are searches, not an array or a missing value.
+    for ([_][]const u8{ "{\"search\":\"[0]\"}", "{\"search\":\"null\"}", "{\"search\":\"none\"}" }) |arguments| {
+        try std.testing.expect(try intakeRepair(arena, read_tool_result, arguments) == .valid);
+    }
+}
+
+test "intake uses a repair only when the tool accepts the repaired call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Agents are names, so "[1]" is no list of them.
+    try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
+}
+
+test "intake unwraps a shell cwd written as a link to itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
+    try std.testing.expect(outcome == .repaired);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
+}

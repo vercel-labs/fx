@@ -102,7 +102,7 @@ pub const Query = struct {
 /// The built-in provider `word` names, ignoring case as Enter does, when it
 /// has sign-in methods to show in the next column. A connection has none.
 fn providerWithMethodsNamed(word: []const u8) ?model_provider.ProviderId {
-    for (provider_picker_catalog.offeredProviders()) |id| {
+    for (provider_picker_catalog.visible_providers) |id| {
         if (provider_picker_catalog.providerMethods(id).len == 0) continue;
         if (typedLabelMatches(word, provider_catalog.find(id).slug)) return id;
     }
@@ -665,8 +665,7 @@ pub fn Runtime(comptime App: type) type {
             if (!picker.key_field_open) return;
             if (app.auth.apiKeyInlineActive()) return;
             // Enter pops the entry stage before the save thread finishes; the
-            // column must outlive the save so the switch-to-gateway gate can
-            // still see where the key came from when the result lands.
+            // column stays to say "saving the key..." until the result lands.
             if (app.auth.apiKeySaveInFlight()) return;
             picker.key_field_open = false;
             // Text that replaced the breadcrumb while the key saved stays.
