@@ -1199,7 +1199,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress => {},
+            .tool_input_progress, .provider_tool_result => {},
         }
     }
 
@@ -1823,12 +1823,13 @@ test "gemini interactions consume_stream handles incomplete status" {
 
 test "gemini interactions consume_stream fails on error event or failed status without partial output" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
-        .{ .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "a gateway timeout", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
+        .{ .name = "a rate limit", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
+        .{ .name = "a missing model", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const wire = try test_wire(alloc, &.{ test_created, test_text_start, test_text_delta, case.event, test_done });
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1863,10 +1864,12 @@ test "gemini interactions consume_stream wipes the frame and parse of an error e
 test "gemini interactions reducer wipes the unmasked detail of an error that a late cancel drops" {
     // A cancel between the failing event and `finish` leaves the detail,
     // the event as sent, for `deinit` to give back.
-    for ([_][]const u8{
-        "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}",
-        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}",
-    }) |event| {
+    for ([_]struct { name: []const u8, event: []const u8 }{
+        .{ .name = "an error event", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}" },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const event = case.event;
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_created);

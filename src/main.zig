@@ -18,7 +18,7 @@ comptime {
     }
 }
 
-pub const version = "0.0.19";
+pub const version = @import("version.zig").version;
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
 /// default handler. Debug and test builds keep formatted safety-panic messages;
@@ -127,6 +127,7 @@ const mcp_host = @import("core/mcp_host/host.zig");
 const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
+const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
@@ -198,6 +199,7 @@ const shell_runtime = @import("ui/shell_runtime.zig");
 const cursor_probe = @import("ui/terminal/cursor_probe.zig");
 const ui_program_status = @import("ui/terminal/program_status.zig");
 const ui_program_resume = @import("ui/terminal/program_resume.zig");
+const ui_terminal = @import("ui/terminal/terminal.zig");
 const ui_terminal_progress = @import("ui/terminal/terminal_progress.zig");
 const rex_rule = @import("core/rex_rule/rex_rule.zig");
 const transcript_runtime = @import("ui/transcript/runtime.zig");
@@ -603,6 +605,7 @@ const App = struct {
     /// end: bytes the theme monitor or the native clear probe held as the
     /// start of a reply, such as a lone Esc, go back to input.
     fn endHeldTerminalReplies(self: *Self) !void {
+        self.noteOwnBackground();
         InputAppRuntime.pollThemeMonitor(self, io_mod.milliTimestamp());
         const probe = &self.terminal_input_runtime.native_clear_probe;
         if (probe.active() or probe.awaitingLateResponse()) try self.collectNativeClearProbeFacts();
@@ -818,6 +821,9 @@ const App = struct {
     folder_trust: app_folder_trust_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
+    /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
+    /// (app_trace_job_runtime.zig).
+    trace_job: app_trace_job_runtime.State = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
     mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
@@ -1008,7 +1014,6 @@ const App = struct {
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
             if (app.requested_resume != null) {
-                const picks = app.requested_resume.? == .pick;
                 const resumed = if (launch.upgrade_relaunch != null)
                     SessionAppRuntime.resumeRequestedSessionAfterUpgrade(
                         &app,
@@ -1020,14 +1025,17 @@ const App = struct {
                     )
                 else
                     SessionAppRuntime.resumeRequestedSession(&app, &app.main_agent);
-                resumed catch |err| {
+                const group_restore = resumed catch |err| {
                     // Why a v1 session could not be converted, for the exit message (D61).
                     launch.resume_refusal = SessionAppRuntime.conversionRefusal(&app.main_agent, alloc, err);
                     return err;
                 };
                 // Resuming brings the session's whole host back:
                 // with the startup instances, or once the picker has chosen.
-                if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
+                switch (group_restore) {
+                    .at_startup => app.instances.restore_pending = true,
+                    .on_pick => app.instances.restore_on_pick = true,
+                }
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
@@ -1072,7 +1080,7 @@ const App = struct {
         AgentsAppRuntime.shareRestartPhase(self, agent);
         // The pulse points at main's agent, so it waits for the final address too.
         self.installCooperativePulse(agent);
-        self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
+        self.auth.picker_opening = .{ .context = self, .run = closeComposerMenusForAuthPicker };
         // The bootstrap set the one tty writer on `init`'s local app. Left
         // there, every terminal query, mode, and title would change the
         // queue of a stack frame that is gone.
@@ -1414,11 +1422,39 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_wait` waits for it
+        // within the exit's deadline.
+        self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; `mcp_children_terminate` awaits it.
+        self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
+        // One deadline bounds the whole exit. Each wait below ends by its
+        // handover, and past it the closer cuts the exit: it saves and stops,
+        // and the turn this exit did not finish stays open for the next
+        // launch (`closer.beginExit`, `tests/tla/tui_close/TuiClose.tla`
+        // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
+        // thread that can wait past it, and nothing is freed: the process
+        // ends next.
+        app_lifecycle.beginExit();
+        // A cut from here on, also one while the terminal is given back,
+        // ends with this line.
+        keepCutResumeLine(main_agent);
+        // Counted now, so every end of the exit, a cut too, says how many
+        // prompts had not started (R3.8). No worker takes them from here on:
+        // only the event loop, which the exit ended, sends a waiting prompt.
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
+        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
+        const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
+        if (comptime !host_target.is_wasm) {
+            if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
+        }
         // Hand the terminal back first; nothing below renders. Keep close
-        // handlers installed until persistence finishes (`TuiClose.tla` CloseSavesRequest).
+        // handlers installed until the exit's own save and stop
+        // (`TuiClose.tla` CloseSavesRequest).
         self.releaseTerminalTraced(&shutdown_trace);
+        app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
 
         shutdown_trace.begin("background_stops");
@@ -1443,21 +1479,20 @@ const App = struct {
         // Kills an osascript still exporting the clipboard and joins its worker.
         self.clipboard_read.deinit(self.alloc);
         ControlAppRuntime.deinit(self);
-        shutdown_trace.mark("background_stops_requested");
         shutdown_trace.begin("terminals_end");
         // Terminals belong to this process and end with it, with no prompt.
         // Subagents share this client, so theirs end here too. Ending them
         // also releases a worker waiting on one.
         self.terminal_client.closeOwnedTerminals();
-        shutdown_trace.mark("terminals_ended");
         shutdown_trace.begin("children_stop");
-        // Main's worker can be waiting on a subagent call.
-        AgentsAppRuntime.stopChildren(self, .force);
+        // Main's worker can be waiting on a subagent call. A child or main's
+        // worker that does not end by the handover leaves its turn to the
+        // closer's save: nothing below may write the sessions they still use.
+        if (!AgentsAppRuntime.stopChildrenForExit(self, handover_ms)) return self.cutProcessExit(&shutdown_trace);
 
         shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
-        if (main_agent.worker_thread) |thread| thread.join();
-        shutdown_trace.mark("worker_thread_joined");
+        if (!main_agent.waitWorkerEnded(io_mod.getIo(), handover_ms)) return self.cutProcessExit(&shutdown_trace);
         shutdown_trace.begin("finished_prompts_settle");
         WorkerAppRuntime.settleFinishedPromptsForShutdown(self, main_agent) catch |err| {
             SessionAppRuntime.recordShutdownFailure(main_agent, err);
@@ -1468,8 +1503,6 @@ const App = struct {
         // The Token Pass check never renews a sign-in, so stopping it
         // returns at once.
         self.token_pass_check.deinit();
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
-            AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1492,41 +1525,42 @@ const App = struct {
         // Full-detail loads read saved results through the session store,
         // so their threads end before it closes.
         self.shell.stopBackgroundLoads();
-        shutdown_trace.mark("transcript_loads_stopped");
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
-        shutdown_trace.mark("persistence_finalized");
 
         shutdown_trace.begin("credentials_save");
-        // Waits for an in-flight API key or credential save to land.
-        self.auth.deinit(self.alloc);
-        shutdown_trace.mark("credentials_saved");
-        shutdown_trace.begin("mcp_children_terminate");
-        self.mcp.deinitForProcessExit();
-        if (comptime !build_options.libfx) {
-            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
-            // stop. Mod MCP servers stop in the MCP step above.
-            shutdown_trace.begin("mods_stop");
-            self.mods.deinit();
-            self.theme_source.deinit(self.alloc);
-        }
-        RenderAppRuntime.releaseAppliedThemes(self);
-        shutdown_trace.mark("mcp_children_terminated");
+        // An API key save and the sign-out revocations in flight get until
+        // the handover.
+        self.auth.waitForExit(self.alloc, handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime !host_target.is_wasm) {
-            // The check above holds the hook runtime, so the runtime ends after it. Its deinit stops the
-            // hook processes still running, such as a SessionEnd hook from /new (R3.9).
+            // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
+            // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
+            // running, such as a SessionEnd hook from /new (R3.9).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
         }
         self.hook_job.deinit();
-        shutdown_trace.mark("hook_job_joined");
-        shutdown_trace.begin("trust_and_command_auth_stop");
-        self.folder_trust.deinit();
-        if (comptime !build_options.libfx) command_auth.shutdown();
-        shutdown_trace.mark("complete");
+        // The `/trace` job that its cancel above did not end gets until the
+        // handover, then is left: its git and `ps` stop with every other
+        // child below, and the close latch holds its write.
+        shutdown_trace.begin("trace_job_wait");
+        self.trace_job.leaveForExit(handover_ms);
+        // No turn runs now, so nothing reads the named theme: the resume line
+        // the exit prints next takes fx's own dim style.
+        RenderAppRuntime.releaseAppliedThemes(self);
+        // The MCP host signals its servers and waits for none
+        // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). The save and stop
+        // below gives them a moment to end on their own, then kills any that
+        // is left (`closer.stopEveryChild`).
+        shutdown_trace.begin("mcp_servers_signal");
+        self.mcp.deinitForProcessExit();
+        // The `/mods` jobs' commands and every other child stop here by how
+        // each stops (`process_group.stopEvery`).
+        shutdown_trace.begin("save_and_stop");
+        _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .unsent_prompts = unsent_prompts };
     }
@@ -1544,6 +1578,10 @@ const App = struct {
         // screen, so quitting from a subagent's screen stops main.
         const main_agent = &self.main_agent;
         var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        // First, so a /trace job whose git ends during the stages below writes no file; `trace_job_join` awaits it.
+        self.trace_job.cancel();
+        // First too, so an MCP reload changes no host from here on; the MCP stop awaits it.
+        self.mcp.cancelReload();
         // Only real interactive sessions earn a shutdown report; failed
         // startups (no TTY, too small) reach deinit through errdefer and must
         // not write to the profile directory.
@@ -1553,7 +1591,6 @@ const App = struct {
         // Client.deinit releases the herdr pane (clear agent + label) when enabled.
         self.herdr.deinit();
         self.stopStream(main_agent);
-        shutdown_trace.mark("stop_stream");
 
         shutdown_trace.begin("background_stops");
         main_agent.worker.requestShutdown();
@@ -1567,7 +1604,6 @@ const App = struct {
         self.rex_rename.deinit();
         self.file_index.requestStop();
         WorkspaceAppRuntime.requestStop(self);
-        shutdown_trace.mark("background_stops_requested");
 
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminal();
@@ -1576,7 +1612,6 @@ const App = struct {
         AgentsAppRuntime.stopChildren(self, .cooperative);
         shutdown_trace.begin("worker_join");
         if (main_agent.worker_thread) |thread| thread.join();
-        shutdown_trace.mark("worker_thread_joined");
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
@@ -1606,7 +1641,6 @@ const App = struct {
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.begin("session_close");
         SessionAppRuntime.finalizePersistence(self, main_agent);
-        shutdown_trace.mark("persistence_finalized");
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
@@ -1646,7 +1680,8 @@ const App = struct {
         main_agent.diff_entries.deinit(std.heap.c_allocator);
         shutdown_trace.begin("hook_job_join");
         self.hook_job.deinit();
-        shutdown_trace.mark("hook_job_joined");
+        shutdown_trace.begin("trace_job_join");
+        self.trace_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -1659,7 +1694,6 @@ const App = struct {
             self.theme_source.deinit(self.alloc);
         }
         RenderAppRuntime.releaseAppliedThemes(self);
-        shutdown_trace.mark("mcp_deinit");
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
         self.skills.deinit(std.heap.c_allocator);
@@ -1682,14 +1716,17 @@ const App = struct {
         WorkspaceAppRuntime.deinit(self);
         self.workspace_identity.deinit(self.alloc);
         if (self.workspace_root.len > 0) self.alloc.free(self.workspace_root);
-        shutdown_trace.mark("complete");
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
     /// Ends fx as a closed window while any agent's turn runs: main's,
     /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
-    /// returns when no turn is running.
+    /// returns when no turn is running. A closed window writes no trace: the
+    /// `/trace` job stops before its write, and the shutdown awaits it. An
+    /// MCP reload stops too and changes no host.
     pub fn closeOnHangup(self: *App) void {
+        self.trace_job.cancel();
+        self.mcp.cancelReload();
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
@@ -1708,12 +1745,29 @@ const App = struct {
         );
     }
 
+    /// Keeps the resume line a cut of the exit writes: main's saved
+    /// session's, as its own close would name, in fx's own theme, as the exit
+    /// prints it once it released a named one (`releaseAppliedThemes`).
+    fn keepCutResumeLine(agent: *agents.Agent) void {
+        var buffer: [512]u8 = undefined;
+        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;
+        app_lifecycle.keepExitResumeLine(ui_render.formatOwnResumeHandoff(&buffer, id) catch return);
+    }
+
+    /// A wait of the exit ran out at its handover: the closer cuts the exit
+    /// now, as at its deadline, and ends fx (`closer.cutExit`).
+    fn cutProcessExit(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) app_session_runtime.ShutdownOutcome {
+        _ = self;
+        shutdown_trace.begin("exit_cut");
+        closer.cutExit();
+        return .{};
+    }
+
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
     /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
     fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
         self.releaseTerminalForProcessExit();
-        shutdown_trace.mark("terminal_released");
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
@@ -1920,7 +1974,7 @@ const App = struct {
         const session_picker = &self.screenAgent().session_persistence.session_picker;
         const session_loading = session_picker.isLoading() or
             (session_picker.active and session_picker.loading_more) or
-            self.screenAgent().session_persistence.session_picker_open.busy();
+            self.screenAgent().session_persistence.session_picker_open.working();
         return self.input_runtime.usage_menu.active or
             file_listing_in_flight or
             model_loading or
@@ -2541,8 +2595,14 @@ const App = struct {
         const work_id_copy: ?[]u8 = if (agent.prompt_work_id) |id| try std.heap.c_allocator.dupe(u8, id) else null;
         errdefer if (work_id_copy) |id| std.heap.c_allocator.free(id);
 
+        // Named here, not when the worker queues it, so the work it opens
+        // knows which turn its stop stops (`last_prompt_turn_id`).
+        const given_turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else turn_id;
+        const prompt_turn_id = if (given_turn_id != 0) given_turn_id else debug_trace.nextTurnId();
+        agent.last_prompt_turn_id = prompt_turn_id;
+        if (agent.prompt_turn_note) |note| note.note_fn(note.context, prompt_turn_id);
         return .{
-            .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else turn_id,
+            .turn_id = prompt_turn_id,
             .work_id = work_id_copy,
             .author = author,
             .prompt = prompt_copy,
@@ -2691,12 +2751,12 @@ const App = struct {
         self.shell.render_requests.request(.footer);
     }
 
-    pub fn mcpHostStatuses(self: *App, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
-        return self.mcp.hostStatuses(alloc);
-    }
-
     pub fn mcpHostStatusesNow(self: *App, alloc: Allocator) Allocator.Error!?[]mcp_host.Status {
         return self.mcp.hostStatusesNow(alloc);
+    }
+
+    pub fn mcpHostStatusesForReport(self: *App, alloc: Allocator) Allocator.Error!?app_mcp_runtime.ReportStatuses {
+        return self.mcp.hostStatusesForReport(alloc);
     }
 
     /// How this process's MCP sign-ins ended, for `/trace`.
@@ -2722,23 +2782,57 @@ const App = struct {
         if (changed) self.shell.render_requests.request(.footer);
     }
 
+    /// Each pass of the loop, and a waiting prompt's check: takes a reload
+    /// that ended off this thread, then starts the one a `/mcp` command
+    /// asked for, or the one more that a change during the last reload asked
+    /// for. A reload a prompt started changes the host only while no turn of
+    /// any agent runs, so each turn keeps the servers it started with.
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
+        self.mcp.gateReload(self.noTurnGoing());
+        if (self.mcp.takeReload()) {
+            self.refreshMcpHostStatus();
+            RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
+        }
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
+    }
+
+    /// Whether no agent's turn runs or is queued. A prompt that waits to
+    /// start does not count: it closes the reload's gate right before its
+    /// turn starts (`holdMcpReloadPastTurn`). Main loop only.
+    fn noTurnGoing(self: *App) bool {
+        return !AgentsAppRuntime.anyWorkGoing(self);
+    }
+
+    /// Before a waiting prompt's turn: takes a reload that ended and starts
+    /// the one more a change during it asked for, as each pass does, then
+    /// says whether one still loads, which the prompt waits for.
+    pub fn collectPendingMcpReload(self: *App) input_submit_runtime.PendingMcpReload {
+        self.applyMcpHostReload(self.screenAgent());
+        return if (self.mcp.reloadPending()) .pending else .current;
+    }
+
+    /// A waiting prompt stops waiting for the MCP reload: the reload changes
+    /// the host after its turn. False while the reload is changing it.
+    pub fn holdMcpReloadPastTurn(self: *App) bool {
+        return self.mcp.holdReloadPastTurn();
     }
 
     pub fn refreshMcpHostFromFiles(self: *App, agent: *agents.Agent) bool {
         return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .files);
     }
 
-    /// Before `agent`'s prompt: loads the MCP config again when it changed
-    /// outside this session, such as through `fx mcp add` in a shell or
-    /// another fx. Every agent uses the same servers, so a running or queued
-    /// turn of any of them keeps the servers it has; the next prompt after
-    /// it picks the change up. True when it loaded.
+    /// Before `agent`'s prompt: starts a reload of the MCP config when it
+    /// changed outside this session, such as through `fx mcp add` in a shell
+    /// or another fx. Every agent uses the same servers, so a running or
+    /// queued turn of any of them keeps the servers it has. The prompt waits
+    /// for the reload, with typing live, so its turn has the change; past
+    /// the limit it goes with the servers fx has, and the reload changes
+    /// them after its turn (`collectPendingMcpReload`). True when a reload
+    /// started.
     pub fn refreshMcpHostForPrompt(self: *App, agent: *agents.Agent) bool {
         if (AgentsAppRuntime.anyWorkGoing(self)) return false;
-        return self.refreshMcpHostFromFiles(agent);
+        return self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .prompt);
     }
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
@@ -2992,6 +3086,27 @@ const App = struct {
             .current => .current,
             .failed => error.SkillCatalogRefreshFailed,
         };
+    }
+
+    /// Starts the skill refresh that the prompt in the composer waits on
+    /// when it is sent (`skill_runtime.Runtime.draft_refresh_generation`),
+    /// so it scans while the person writes, not after Enter.
+    fn collectDraftSkillRefresh(self: *App) void {
+        const drafting = self.input_runtime.edit_state.input.items.len > 0;
+        if (!self.skills.draftRefreshWanted(drafting, self.anyAgentLoopActive())) return;
+        const generation = self.requestSkillsRefresh() catch |err| {
+            // Safe to skip: the prompt starts a refresh of its own when it is sent.
+            debug_trace.logf("skills", "draft refresh not started err={s}", .{@errorName(err)});
+            return;
+        };
+        self.skills.noteDraftRefresh(generation);
+    }
+
+    /// The draft refresh that a prompt installed now waits on, or null when
+    /// it needs one of its own.
+    pub fn takeDraftSkillRefresh(self: *App) ?u64 {
+        if (comptime host_target.is_wasm) return null;
+        return self.skills.takeDraftRefresh(self.anyAgentLoopActive());
     }
 
     fn pollSkillsRefresh(self: *App) !skill_runtime.RefreshCompletion {
@@ -3414,11 +3529,11 @@ const App = struct {
 
     pub fn isCurrentFileCompletion(
         self: *App,
-        query: []const u8,
+        indexed: bool,
         path: []const u8,
         kind: file_index_mod.CandidateKind,
     ) bool {
-        return WorkspaceAppRuntime.isCurrentFileCompletion(self, query, path, kind);
+        return WorkspaceAppRuntime.isCurrentFileCompletion(self, indexed, path, kind);
     }
 
     pub fn modelCompletions(self: *App, query: []const u8, out: [][]const u8) usize {
@@ -3692,18 +3807,6 @@ const App = struct {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
     }
 
-    pub fn appendDomainNotice(self: *App, notice: types.SemanticNotice) !u32 {
-        return self.shell.appendSemanticNotice(self.alloc, notice);
-    }
-
-    pub fn appendReplaceableDomainNotice(self: *App, notice: types.SemanticNotice) !u32 {
-        return self.shell.appendReplaceableSemanticNotice(self.alloc, notice);
-    }
-
-    pub fn replaceDomainNotice(self: *App, entry_id: u32, notice: types.SemanticNotice) !bool {
-        return self.shell.replaceSemanticNotice(self.alloc, entry_id, notice);
-    }
-
     pub fn writeCommandOutputChunk(self: *App, stream: command_output_content.Stream, text: []const u8, record: bool) !void {
         try self.shell.writeCommandOutputChunk(self.alloc, &self.metrics, RenderAppRuntime.shellStyles(), stream, text, record);
     }
@@ -3965,9 +4068,17 @@ const App = struct {
     fn replayNativeClearProbeInput(self: *App) !void {
         const retained = self.terminal_input_runtime.native_clear_probe.settle();
         defer self.terminal_input_runtime.native_clear_probe.clearSettledInput();
-        for (retained) |retained_byte| {
+        for (retained, 0..) |retained_byte, index| {
             try self.handleTerminalInputByte(retained_byte);
-            if (self.should_exit) return;
+            if (self.should_exit) {
+                const dropped = retained.len - index - 1;
+                if (dropped > 0) debug_trace.logf(
+                    "native_clear",
+                    "native_clear_probe held input dropped bytes={d} reason=exit_requested",
+                    .{dropped},
+                );
+                return;
+            }
         }
     }
 
@@ -4016,12 +4127,28 @@ const App = struct {
                     try self.handleTerminalInputByte(remaining);
                     if (self.should_exit) break;
                 }
+                if (self.should_exit) self.dropDeferredNativeClearProbeInput();
                 return false;
             }
             try self.terminal_input_runtime.native_clear_probe.retainBytes(self.alloc, &.{deferred});
             std.debug.assert(self.terminal_input_runtime.terminal_cursor_probe.consumeDeferredInputDispatch());
         }
         return true;
+    }
+
+    /// Once fx exits, the cursor probe's deferred bytes are never handled:
+    /// drops them and traces how many, never the bytes.
+    fn dropDeferredNativeClearProbeInput(self: *App) void {
+        var dropped: usize = 0;
+        while (self.terminal_input_runtime.terminal_cursor_probe.takeDeferredByte()) |_| {
+            std.debug.assert(self.terminal_input_runtime.terminal_cursor_probe.consumeDeferredInputDispatch());
+            dropped += 1;
+        }
+        if (dropped > 0) debug_trace.logf(
+            "input",
+            "cursor probe deferred input dropped bytes={d} reason=quit",
+            .{dropped},
+        );
     }
 
     fn beginNativeClearProbe(self: *App, byte: u8) !bool {
@@ -4083,10 +4210,7 @@ const App = struct {
                 if (try self.retainDeferredNativeClearProbeInput()) {
                     try self.finishNativeClearProbe(false);
                 }
-                for (forwarded.slice()) |forwarded_byte| {
-                    try self.handleTerminalInputByte(forwarded_byte);
-                    if (self.should_exit) return;
-                }
+                try self.handleForwardedProbeInput(forwarded.slice());
             },
         }
     }
@@ -4110,8 +4234,19 @@ const App = struct {
         }
     }
 
+    /// The theme monitor decides on a report, a deadline, or a query by
+    /// whether the terminal holds fx's background, so it reads the committed
+    /// shadow first (`tests/tla/theme/TerminalColors.tla` Observe), and so
+    /// does a switch that writes its query at once
+    /// (`app_render_runtime.zig` `watchTerminalMode`).
+    pub fn noteOwnBackground(self: *App) void {
+        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
+        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
+    }
+
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
+        self.noteOwnBackground();
         InputAppRuntime.pollThemeMonitor(self, now_ms);
         // A theme another surface chose, or an edit to the active theme's
         // file, pins included.
@@ -4141,8 +4276,6 @@ const App = struct {
         {
             return;
         }
-        const own_background = if (self.shell.shadow_vt) |shadow| shadow.default_background != null else false;
-        self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
         if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
             debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
             const query_result = switch (request) {
@@ -4192,6 +4325,7 @@ const App = struct {
                 .adopted, .failed => self.shell.render_requests.request(.footer),
             }
             try app_commands.Handlers(App).collectSkillsRefreshFacts(self, self.screenAgent());
+            self.collectDraftSkillRefresh();
         }
         if (comptime host_profile.native_auth) {
             // Settle a deferred launch credential before admitting prompts.
@@ -4254,6 +4388,7 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
+        try app_commands.Handlers(App).collectTraceFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
@@ -4293,9 +4428,9 @@ const App = struct {
                 resize_debounce_ms,
                 !InputAppRuntime.terminalPasteActive(self) and !self.auth.apiKeyEntryActive(),
             ) catch |err| {
-                if (err != error.TerminalTooSmall and err != error.UnableToReadTerminalSize) {
-                    return err;
-                }
+                // A size fx cannot read or draw before the first frame keeps
+                // the launch layout; after it, `handleInvalidResize` holds frames.
+                if (!ui_terminal.isInvalidLayoutError(err)) return err;
             };
         }
         // Terminal width changed with the modal open, so the footer
@@ -4486,8 +4621,8 @@ const App = struct {
 
     /// Opens the work for the turn `prepareSubagentOnScreen` admitted, once
     /// the user's text is queued.
-    pub fn openSubagentTurnWork(self: *App) void {
-        AgentsAppRuntime.openOwnTurnWork(self);
+    pub fn openSubagentTurnWork(self: *App, prompt_turn_id: ?u64) void {
+        AgentsAppRuntime.openOwnTurnWork(self, prompt_turn_id);
     }
 
     /// `/launch`: another instance on the host, shown.
@@ -4515,17 +4650,23 @@ const App = struct {
         try AgentsAppRuntime.openMenu(self);
     }
 
-    /// Closes the menus that search with `agent`'s composer, its session
-    /// picker and the open its row runs too (`closeQueryMenus`).
-    pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
-        _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
+    /// Closes the menus that hold `agent`'s composer and set its draft aside
+    /// in the input runtime, its session picker and the open its row runs
+    /// too (`app_commands.closeComposerMenusOf`).
+    pub fn closeComposerMenusOf(self: *App, agent: *agents.Agent, reason: []const u8) void {
+        app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
+    }
+
+    /// The `$` skill list follows the draft that came into the composer.
+    pub fn syncSkillListToDraft(self: *App) void {
+        InputAppRuntime.syncSkillListToDraft(self);
     }
 
     /// The auth picker takes the footer and Enter on the instance on screen,
     /// whichever request or command opened it.
-    fn closeQueryMenusForAuthPicker(context: *anyopaque) void {
+    fn closeComposerMenusForAuthPicker(context: *anyopaque) void {
         const self: *App = @ptrCast(@alignCast(context));
-        self.closeQueryMenus(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
+        self.closeComposerMenusOf(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
     }
 
     pub fn closeAgentsMenu(self: *App) void {
@@ -4555,8 +4696,14 @@ const App = struct {
     }
 
     /// Instance `agent`'s permission mode: its profile's own, else `parent`.
-    pub fn instanceProfileMode(_: *App, agent: *agents.Agent, parent: PermissionMode) PermissionMode {
-        return ProfileAppRuntime.profileMode(agent, "instance", parent);
+    /// A mode the launch named wins for the launch's own instances, as for
+    /// the first (`applyLaunchMode`), but not for a `/launch <name>`.
+    pub fn instanceProfileMode(self: *App, agent: *agents.Agent, parent: PermissionMode, starter: app_instances_runtime.Starter) PermissionMode {
+        const profile_mode = ProfileAppRuntime.profileMode(agent, "instance", parent);
+        return switch (starter) {
+            .startup => ProfileAppRuntime.launchModeOver(self, profile_mode),
+            .later_launch => profile_mode,
+        };
     }
 
     /// The footer's agent indicator, such as "fx 2/3 ↓".
@@ -4789,13 +4936,30 @@ const App = struct {
                     debug_trace.logf("resize", "cursor_measure_late_response_discarded", .{});
                 }
             },
-            .forward => |forwarded| {
-                for (forwarded.slice()) |forwarded_byte| {
-                    try self.handleTerminalInputByte(forwarded_byte);
-                    if (self.should_exit) return;
-                }
-            },
+            .forward => |forwarded| try self.handleForwardedProbeInput(forwarded.slice()),
         }
+    }
+
+    /// Handles the bytes a cursor probe forwards, and traces the rest once
+    /// one of them ends fx.
+    fn handleForwardedProbeInput(self: *App, batch: []const u8) !void {
+        for (batch, 0..) |byte, index| {
+            try self.handleTerminalInputByte(byte);
+            if (self.should_exit) {
+                traceForwardedDropAfterExit("cursor probe", batch.len - index - 1);
+                return;
+            }
+        }
+    }
+
+    /// Once a forwarded byte ends fx, the rest of its batch is never
+    /// handled: traces how many, never the bytes.
+    fn traceForwardedDropAfterExit(comptime reader: []const u8, dropped: usize) void {
+        if (dropped > 0) debug_trace.logf(
+            "input",
+            reader ++ " forwarded input dropped bytes={d} reason=quit",
+            .{dropped},
+        );
     }
 
     fn handleThemeMonitorByte(self: *App, byte: u8) !void {
@@ -4804,6 +4968,7 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
+        self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {},
             // The WebAssembly hosts never ask for the clipboard.
@@ -4814,9 +4979,13 @@ const App = struct {
                 self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
             },
             .forward => |forwarded| {
-                for (forwarded.slice()) |forwarded_byte| {
+                const batch = forwarded.slice();
+                for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
-                    if (self.should_exit) return;
+                    if (self.should_exit) {
+                        traceForwardedDropAfterExit("theme monitor", batch.len - index - 1);
+                        return;
+                    }
                 }
             },
         }
@@ -4886,6 +5055,13 @@ const App = struct {
     pub fn loopNextCollectedByte(ctx: *anyopaque) ?u8 {
         const self: *App = @ptrCast(@alignCast(ctx));
         return self.terminal_input_runtime.takeDeferredTerminalInputByte();
+    }
+
+    /// Whether the collected byte just handled was read at launch at the end
+    /// of a delivery, so the loop settles it, as after a read.
+    pub fn loopCollectedDeliveryEnded(ctx: *anyopaque) bool {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        return self.terminal_input_runtime.takeLaunchDeliveryEnd();
     }
 };
 
@@ -5667,6 +5843,31 @@ test "poll timeout stays active 8 ms while theme monitor buffers an escape byte"
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 
+test "inside tmux, a report read right after a frame set fx's background is dropped as fx's own echo" {
+    const alloc = std.testing.allocator;
+    var app = App{
+        .alloc = alloc,
+        .shell = .{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+    defer app.deinit();
+    try app.shell.enableShadowVt(alloc);
+    app.shell.shadow_vt.?.default_background = 0x0b3d0b;
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.report_follows_background = true;
+    for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
 test "poll timeout stays active 8 ms while session picker loads" {
     var app = App{ .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
@@ -5682,6 +5883,27 @@ test "poll timeout stays active 8 ms while session picker loads" {
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
     picker.loading_more = true;
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "poll timeout is idle 250 ms while the picker's folder question waits on the person, and active while an open is queued" {
+    const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    const persistence = &app.screenAgent().session_persistence;
+    persistence.session_picker.active = true;
+    persistence.session_picker.load_state = .ready;
+    const open = &persistence.session_picker_open;
+    defer open.cancel("test_done");
+    // The open owns its request and folder, which it frees with the C allocator.
+    open.question = .{
+        .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+        .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+    };
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+
+    // An open that waits for an abandoned one is work the loop polls for.
+    open.pending = try SessionPickerOpen.Request.init("1786460757753-queued", "/w");
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 
@@ -5842,6 +6064,8 @@ fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerr
     // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
+    // Every close asks the MCP servers to end before it kills them.
+    closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
     var close_signals = closer.installAll(hooks_host.exitBySignal);
     defer close_signals.restore();
     // Before the signals go back: a server that ends after fx took a close signal, even before the
@@ -5960,15 +6184,16 @@ fn shutdownTraceOf(alloc: Allocator, comptime run: fn (*App) void) ![]const u8 {
     };
 }
 
-/// Fails unless each stage's `stage_begin` line comes after the stage marked before it and before its own mark.
-fn expectEachStageBegins(trace: []const u8, stages: []const [2][]const u8) !void {
-    var previous_mark_at: usize = 0;
+/// Fails unless each step's `stage_begin` line comes after the step before it ended, and its own end, the `stage`
+/// line the next begin writes, comes after it.
+fn expectEachStageBegins(trace: []const u8, steps: []const []const u8) !void {
+    var previous_end_at: usize = 0;
     var line_buffer: [128]u8 = undefined;
-    for (stages) |stage| {
-        const begin_line = try std.mem.print(&line_buffer, "[shutdown] stage_begin name={s} ", .{stage[0]});
-        const begin_at = std.mem.findPos(u8, trace, previous_mark_at, begin_line) orelse return error.TestExpectedStageBegin;
-        const mark_line = try std.mem.print(&line_buffer, "[shutdown] stage name={s} ", .{stage[1]});
-        previous_mark_at = std.mem.findPos(u8, trace, begin_at, mark_line) orelse return error.TestExpectedStageMark;
+    for (steps) |step| {
+        const begin_line = try std.mem.print(&line_buffer, "[shutdown] stage_begin name={s} ", .{step});
+        const begin_at = std.mem.findPos(u8, trace, previous_end_at, begin_line) orelse return error.TestExpectedStageBegin;
+        const end_line = try std.mem.print(&line_buffer, "[shutdown] stage name={s} ", .{step});
+        previous_end_at = std.mem.findPos(u8, trace, begin_at, end_line) orelse return error.TestExpectedStageEnd;
     }
 }
 
@@ -5978,13 +6203,8 @@ test "app teardown names each step that can wait when it starts" {
     defer alloc.free(trace);
 
     try expectEachStageBegins(trace, &.{
-        .{ "stream_stop", "stop_stream" },
-        .{ "background_stops", "background_stops_requested" },
-        .{ "worker_join", "worker_thread_joined" },
-        .{ "session_close", "persistence_finalized" },
-        .{ "hook_job_join", "hook_job_joined" },
-        .{ "mcp_children_terminate", "mcp_deinit" },
-        .{ "credentials_save", "complete" },
+        "stream_stop",   "background_stops", "worker_join",            "session_close",
+        "hook_job_join", "trace_job_join",   "mcp_children_terminate", "credentials_save",
     });
     // Every begin, in the order the teardown runs its steps. A test app holds no terminal, so its release has
     // nothing to wait for and writes no begin; it holds no interactive session, so it writes no report.
@@ -5992,8 +6212,8 @@ test "app teardown names each step that can wait when it starts" {
         "stream_stop",        "background_stops",        "children_stop",           "worker_join",
         "cache_warmer_close", "finished_prompts_settle", "background_runtimes_end", "children_close",
         "session_close",      "transcript_loads_stop",   "persistence_finalize",    "hook_job_join",
-        "folder_trust_stop",  "mcp_children_terminate",  "mods_stop",               "file_index_join",
-        "hook_runtimes_stop", "credentials_save",        "workspace_stop",
+        "trace_job_join",     "folder_trust_stop",       "mcp_children_terminate",  "mods_stop",
+        "file_index_join",    "hook_runtimes_stop",      "credentials_save",        "workspace_stop",
     });
 }
 
@@ -6026,7 +6246,8 @@ test "process exit's terminal release writes no second begin once the terminal w
     defer alloc.free(trace);
 
     try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage_begin name=terminal_release") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_released ") != null);
+    // A step that never began never ends either: no step has a mark of its own.
+    try std.testing.expect(std.mem.find(u8, trace, "[shutdown] stage name=terminal_release") == null);
 }
 
 test "fresh session resize preflight keeps a pending draft until geometry settles" {
@@ -6219,6 +6440,213 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+}
+
+/// Fills the native clear probe with `/exit` and a tail, so the next byte
+/// overflows it while its cursor report is still outstanding.
+fn holdExitInFullNativeClearProbe(app: *App) !void {
+    const probe = &app.terminal_input_runtime.native_clear_probe;
+    try probe.begin(app.alloc, 23, '/');
+    try probe.retainBytes(app.alloc, "exit\r");
+    while (probe.canRetainBytes(1)) try probe.retainBytes(app.alloc, "f");
+    try app.terminal_input_runtime.terminal_cursor_probe.begin(.ansi_tagged, std.math.maxInt(i64));
+}
+
+fn nativeClearProbeExitTestApp(alloc: std.mem.Allocator, sink: std.Io.File) App {
+    return .{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 22,
+        } },
+    };
+}
+
+/// A test's own trace file for one trace scope. `read` stops the trace and
+/// returns what it wrote, owned by the caller.
+const ExitDropTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator, scope: []const u8) !ExitDropTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, scope);
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    fn read(self: *const ExitDropTrace, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 8192);
+    }
+
+    fn deinit(self: *ExitDropTrace, alloc: std.mem.Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+// The "held /exit" tests below pin, from each path that replays held input,
+// that `handleTerminalByteAcrossSessionTransition` in
+// `src/core/app/app_input_runtime.zig` handles no byte once fx exits, and
+// that each byte dropped then is traced by count, never by content.
+
+test "a replayed /exit traces how many held bytes it drops" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "native_clear");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    const held_after_exit = app.terminal_input_runtime.native_clear_probe.retainedInput().len - "/exit\r".len;
+
+    try app.finishNativeClearProbe(false);
+    try std.testing.expect(app.should_exit);
+
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    var expected_buf: [96]u8 = undefined;
+    var expected: std.Io.Writer = .fixed(&expected_buf);
+    try expected.print("native_clear_probe held input dropped bytes={d} reason=exit_requested", .{held_after_exit});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, expected.buffered()));
+    try std.testing.expect(std.mem.find(u8, trace, "ffff") == null);
+}
+
+test "a held /exit that a typed byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleNativeClearProbeInput('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The typed byte is the one dropped; the trace names a count, never the byte.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "terminal input dropped bytes=1 reason=quit"));
+}
+
+test "a held /exit that overflows handles none of the cursor probe's deferred bytes" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report: its first bytes go to input, and the Esc that may
+    // start the next report waits in the probe until it expires.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+
+    try app.handleNativeClearProbeInput(0x1b);
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expect(!app.terminal_input_runtime.terminal_action_decoder.hasPending());
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The first of the three forwarded bytes reaches the exit check; the two
+    // after it are dropped with it.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "cursor probe forwarded input dropped bytes=2 reason=quit"));
+}
+
+test "a held /exit that a deferred byte ends drops and traces the rest of the deferred bytes" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report that the probe defers when it expires.
+    for ("\x1b[12") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.expire(io_mod.milliTimestamp()));
+
+    try std.testing.expect(!try app.retainDeferredNativeClearProbeInput());
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.takeDeferredByte() == null);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The Esc overflows the probe and the `[` reaches the exit check; the two
+    // digits after them are dropped.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "cursor probe deferred input dropped bytes=2 reason=quit"));
+}
+
+test "a held /exit that a deferred byte overflows handles no byte after it" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+
+    try app.handleCursorDeferredInputByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "a held /exit that the theme monitor's forwarded Esc overflows traces the rest of its batch" {
+    const alloc = std.testing.allocator;
+    var trace_log = try ExitDropTrace.start(alloc, "input");
+    defer trace_log.deinit(alloc);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    try holdExitInFullNativeClearProbe(&app);
+    // A cut cursor report waits in the probe, so the next Esc forwards it.
+    for ("\x1b[1") |byte| {
+        try std.testing.expect(app.terminal_input_runtime.terminal_cursor_probe.feed(byte) == .pending);
+    }
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    // `\x1b[x` is no reply the monitor knows, so it forwards all three bytes
+    // at once, and the Esc first.
+    for ("\x1b[") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expect(!app.should_exit);
+
+    try app.handleThemeMonitorByte('x');
+
+    try std.testing.expect(app.should_exit);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    // The Esc overflows the probe and its held `/exit` ends fx; the `[` and
+    // the `x` after it are dropped.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "theme monitor forwarded input dropped bytes=2 reason=quit"));
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
@@ -6822,6 +7250,7 @@ test {
     _ = @import("core/app/app_workspace_runtime.zig");
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_hook_job_runtime.zig");
+    _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
@@ -6970,6 +7399,7 @@ test {
     _ = @import("core/images/clipboard_read.zig");
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
+    _ = @import("core/images/still_image.zig");
     _ = @import("core/shared/input_loop_guard.zig");
     _ = @import("core/shared/io.zig");
     _ = @import("core/shared/leased_lock.zig");
@@ -7400,6 +7830,10 @@ test "a run whose message reaches its child's worker tells its slot that the tur
     const start = try takeTestRunStart(std.testing.allocator, .no_restart);
     try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
     try std.testing.expect(start.taken);
+    // The slot learns the turn of the prompt the child's worker was given,
+    // so a stop of the work stops that turn and no other (R2.4).
+    try std.testing.expect(start.named_turn != null);
+    try std.testing.expectEqual(start.queued_turn, start.named_turn);
     try std.testing.expect(!start.fetch_started);
 }
 
@@ -7411,13 +7845,24 @@ test "a run whose message reaches its child's worker tells its slot that the tur
 fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart }) !struct {
     state: app_agents_runtime.Post.State,
     taken: bool,
+    /// The prompt turn the loop named to the slot.
+    named_turn: ?u64,
+    /// The turn of the prompt the child's worker holds.
+    queued_turn: ?u64,
     fetch_started: bool,
 } {
     const Slot = struct {
         taken: bool = false,
+        named_turn: ?u64 = null,
 
         fn begin(_: *anyopaque) bool {
             return true;
+        }
+
+        fn name(raw: *anyopaque, prompt_turn_id: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Named before the worker took it.
+            if (!self.taken) self.named_turn = prompt_turn_id;
         }
 
         fn take(raw: *anyopaque) void {
@@ -7450,6 +7895,7 @@ fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart 
     turn.child_purpose = null;
     turn.begin_context = &slot;
     turn.begin_fn = Slot.begin;
+    turn.named_fn = Slot.name;
     turn.taken_fn = Slot.take;
     var run = try testChildRun(alloc, &resolver, false, null);
     run.credential = .{ .token = try alloc.dupe(u8, "test-token"), .source = .ai_gateway_api_key };
@@ -7459,9 +7905,12 @@ fn takeTestRunStart(alloc: Allocator, restart: enum { restart_asked, no_restart 
     defer if (post.run) |*unsent| unsent.deinit(alloc);
     try app.child_handoffs.posts.append(std.heap.c_allocator, &post);
     App.AgentsAppRuntime.takePosts(&app);
+    const queued = child.agent.worker.queued_prompts.items;
     return .{
         .state = post.state.load(.acquire),
         .taken = slot.taken,
+        .named_turn = slot.named_turn,
+        .queued_turn = if (queued.len > 0) queued[0].turn_id else null,
         .fetch_started = app.model_cache.fetch_in_flight,
     };
 }
@@ -7865,9 +8314,11 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
 }
 
 /// Accepted-input hooks for a test worker: each prompt the worker takes is kept in the session log, as a real
-/// session's hooks do, so it counts as a queued prompt the person sent.
+/// session's hooks do, so it counts as a queued prompt the person sent. With `fails`, each write fails, as a full
+/// disk does, so the worker queues the prompt with no record.
 const TestAcceptedInput = struct {
     next_id: u64 = 100,
+    fails: bool = false,
 
     fn hooks(self: *TestAcceptedInput) worker_runtime.AcceptedInputHooks {
         return .{ .ctx = self, .record_accepted = recordAccepted, .record_withdrawn = recordWithdrawn };
@@ -7875,6 +8326,7 @@ const TestAcceptedInput = struct {
 
     fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
         const self: *TestAcceptedInput = @ptrCast(@alignCast(ctx));
+        if (self.fails) return null;
         self.next_id += 1;
         return self.next_id;
     }
@@ -8018,13 +8470,14 @@ fn joinedLines(alloc: Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log.
-fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
+/// Gives `agent`'s worker `count` prompts the person sent that wait behind its turn, each kept in the session log
+/// when `recorded`. An unsaved session, or a failed write of the accepted input, queues them with no record.
+fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !void {
     const alloc = std.heap.c_allocator;
     for (0..count) |index| {
         try agent.worker.admitInteractivePrompt(alloc, .{
             .turn_id = 10 + index,
-            .input_id = 10 + index,
+            .input_id = if (recorded) 10 + index else null,
             .author = .user,
             .prompt = try alloc.dupe(u8, "queued"),
             .images = &.{},
@@ -8037,6 +8490,79 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize) !void {
     }
 }
 
+test "closing an instance counts the queued prompts its session could not save" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    // An unsaved session queues the person's prompts with no record.
+    try giveTestQueuedPrompts(&second.agent, 2, false);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+}
+
+test "closing an instance counts the queued prompts whose accepted-input write failed" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.model_cache.deinit();
+    // A credential that serves every provider, so the hidden instance's passed check holds off screen.
+    app.auth.auth_mode = .host_managed;
+    // A catalog fetched just now for this access, so queuing the prompt starts no fetch: a unit test has no network.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const second = try addTestInstanceAgent(&app, "second");
+    var accepted: TestAcceptedInput = .{ .fails = true };
+    second.agent.worker.setAcceptedInputHooks(accepted.hooks());
+    try giveTestAdmittedPrompt(alloc, &second.agent, 1);
+    try second.agent.submission.held.append(alloc, .{ .turn_id = 2, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
+
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
+    try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
+    for (second.agent.worker.queued_prompts.items) |queued| try std.testing.expectEqual(@as(?u64, null), queued.input_id);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+}
+
+test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    try app.shell.enableShadowVt(alloc);
+    const subagent = try addTestChildAgent(&app, "alpha");
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
+    try giveTestUnsentPrompts(alloc, &app.main_agent, 0);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
+    try giveTestQueuedPrompts(&app.main_agent, 2, false);
+
+    try app.newSession(app.screenAgent());
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. " ++
+        "1 queued prompt was not sent. It comes back when you reopen the session you left. " ++
+        "2 more queued prompts were not sent. They were not saved, so they cannot come back. " ++
+        "1 queued subagent prompt was not sent.") != null);
+}
+
 test "closing an instance says in one notice how many of its prompts had not started and how many its worker had queued" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -8045,7 +8571,7 @@ test "closing an instance says in one notice how many of its prompts had not sta
     defer deinitClosingApp(&app);
     const second = try addTestInstanceAgent(&app, "second");
     try giveTestUnsentPrompts(alloc, &second.agent, 0);
-    try giveTestQueuedPrompts(&second.agent, 2);
+    try giveTestQueuedPrompts(&second.agent, 2, true);
 
     try App.AgentsAppRuntime.closeInstance(&app, second);
 
@@ -8066,7 +8592,7 @@ test "closing the first instance says how many prompts its worker had queued" {
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     _ = try addTestInstanceAgent(&app, "second");
-    try giveTestQueuedPrompts(&app.main_agent, 1);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
 
     try App.AgentsAppRuntime.closeFirstInstance(&app);
 
@@ -8085,7 +8611,7 @@ test "a batch close of subagents says once how many prompts the whole batch drop
     const beta = try addTestChildAgent(&app, "beta");
     try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
     try giveTestUnsentPrompts(alloc, &beta.agent, 1);
-    try giveTestQueuedPrompts(&alpha.agent, 1);
+    try giveTestQueuedPrompts(&alpha.agent, 1, true);
 
     // The parent's `close` of both, in one call, leaves both ids with its host. Only the fields that path reads
     // are set.
@@ -8122,7 +8648,7 @@ test "/new says in the new session how many prompts its subagents' workers had q
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
     const subagent = try addTestChildAgent(&app, "alpha");
-    try giveTestQueuedPrompts(&subagent.agent, 2);
+    try giveTestQueuedPrompts(&subagent.agent, 2, true);
 
     try app.newSession(app.screenAgent());
 
@@ -8141,17 +8667,17 @@ test "/new says in one notice the prompts that had not started, the root's queue
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
-    try giveTestQueuedPrompts(&app.main_agent, 2);
+    try giveTestQueuedPrompts(&app.main_agent, 2, true);
     const subagent = try addTestChildAgent(&app, "alpha");
     try giveTestUnsentPrompts(alloc, &subagent.agent, 0);
-    try giveTestQueuedPrompts(&subagent.agent, 1);
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
 
     try app.newSession(app.screenAgent());
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen this session. 1 queued subagent prompt was not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
 }
 
 test "/new with only the root's queued prompts says they come back" {
@@ -8161,14 +8687,14 @@ test "/new with only the root's queued prompts says they come back" {
     var app = closingAppForTest(alloc, sink);
     defer deinitClosingApp(&app);
     try app.shell.enableShadowVt(alloc);
-    try giveTestQueuedPrompts(&app.main_agent, 1);
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
 
     try app.newSession(app.screenAgent());
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen this session.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "subagent") == null);
 }
 
@@ -8209,7 +8735,7 @@ test "a batch close says the exact total of the prompts it dropped when an alloc
         const beta_id = try std.testing.allocator.dupe(u8, beta.id);
         defer std.testing.allocator.free(beta_id);
         try giveTestUnsentPrompts(alloc, &alpha.agent, 0);
-        try giveTestQueuedPrompts(&alpha.agent, 1);
+        try giveTestQueuedPrompts(&alpha.agent, 1, true);
         try giveTestUnsentPrompts(alloc, &beta.agent, 1);
         // An agent that a failure left open keeps its prompts, which the app's teardown frees as here.
         defer _ = App.AgentsAppRuntime.discardChildSubmissions(&app);
@@ -9322,7 +9848,7 @@ test "active approval prompt flushes pending reply text before draining queued t
 
     const call_id = try gpa.dupe(u8, "call-approval-flush");
     const tool_name = try gpa.dupe(u8, "shell");
-    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = .{ .provisional = .{
+    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 1, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -9365,7 +9891,7 @@ test "newly opened approval prompt flushes pending reply text and drains tool_li
 
     const call_id = try gpa.dupe(u8, "call-newly-opened-approval");
     const tool_name = try gpa.dupe(u8, "shell");
-    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = .{ .provisional = .{
+    try app.main_agent.worker.pushEvent(gpa, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 1, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -9478,7 +10004,7 @@ test "inline file approval flushes turn 1 pending text when begin_prompt boundar
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
 
     try app.main_agent.worker.pushEvent(gpa, .{
-        .begin_prompt = try types.dupeUserTurn(gpa, .{ .text = @constCast("next turn report"), .images = &.{} }),
+        .begin_prompt = &.{ .text = @constCast("next turn report"), .images = &.{} },
     });
 
     try App.tickAgentInContext({}, &app, &app.main_agent);
@@ -9615,6 +10141,129 @@ test "a picker list Esc hid stays with its own agent's draft, and another agent'
     try std.testing.expect(!input.picker.isInlinePickerHidden(&input.edit_state));
 }
 
+test "a $ skill list shows only for the draft of the agent on screen, through every kind of switch" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const runtime = App.AgentsAppRuntime;
+    const child = try addTestChildAgent(&app, "child-1");
+    const skills = [_]skill_runtime.Skill{.{
+        .name = "demo",
+        .description = "demo",
+        .path = "/tmp/demo/SKILL.md",
+        .source = .workspace_shared,
+    }};
+    app.skills.items = @constCast(&skills);
+    defer app.skills.items = &.{};
+    const menu = &app.skills.menu;
+    const Shown = struct {
+        active: bool,
+        start: ?usize,
+        fn of(m: *const skill_runtime.SkillMenu) @This() {
+            return .{ .active = m.active, .start = if (m.active) if (m.target) |t| t.start else null else null };
+        }
+    };
+
+    // Main's `$` word opens the list on it.
+    try sendTerminalBytes(&app, "use $de");
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+
+    // A switch, as the wait card's "Open <name>'s screen" makes, to a
+    // subagent whose draft is empty: no list. Its own `$` word opens its own.
+    try runtime.show(&app, child);
+    const child_empty = Shown.of(menu);
+    try sendTerminalBytes(&app, "$de");
+    const child_typed = Shown.of(menu);
+
+    // The agent list previews main and Enter keeps it: main's own list on
+    // its own word, which the subagent's list never replaced.
+    try app.openAgentsMenu();
+    _ = try runtime.moveMenu(&app, -1, 10);
+    const previewing_main = Shown.of(menu);
+    errdefer std.debug.print("child_empty={any} child_typed={any} previewing_main={any}\n", .{ child_empty, child_typed, previewing_main });
+    try std.testing.expect(runtime.closeMenu(&app));
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expectEqual(Shown{ .active = false, .start = null }, child_empty);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 0 }, child_typed);
+    try std.testing.expectEqual(Shown{ .active = false, .start = null }, previewing_main);
+    try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+
+    // Esc hides main's list. The subagent still shows its own, and main's
+    // stays hidden when main comes back, until main's next edit.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try std.testing.expect(!menu.active);
+    try runtime.show(&app, child);
+    const child_again = Shown.of(menu);
+    try runtime.show(&app, null);
+    try std.testing.expectEqual(Shown{ .active = true, .start = 0 }, child_again);
+    try std.testing.expect(!menu.active);
+    try sendTerminalBytes(&app, "m");
+    try std.testing.expectEqual(Shown{ .active = true, .start = 4 }, Shown.of(menu));
+}
+
+test "a $ skill list Esc or a recall hid stays hidden after the agent list gives the draft back" {
+    const alloc = std.testing.allocator;
+    const Hide = enum { escape, history_recall };
+    for (std.enums.values(Hide)) |hide| {
+        for ([_]bool{ false, true }) |preview| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const runtime = App.AgentsAppRuntime;
+            _ = try addTestChildAgent(&app, "child-1");
+            const skills = [_]skill_runtime.Skill{.{
+                .name = "demo",
+                .description = "demo",
+                .path = "/tmp/demo/SKILL.md",
+                .source = .workspace_shared,
+            }};
+            app.skills.items = @constCast(&skills);
+            defer app.skills.items = &.{};
+            const input = &app.input_runtime;
+            switch (hide) {
+                .escape => {
+                    try sendTerminalBytes(&app, "use $de");
+                    try std.testing.expect(app.skills.menu.active);
+                    try sendTerminalBytes(&app, "\x1b[27u");
+                },
+                .history_recall => {
+                    try input.textReplacementState().replace(alloc, "use $de");
+                    input.picker.resetInlinePickerForHistoryRecall(&input.edit_state);
+                },
+            }
+            try std.testing.expect(!app.skills.menu.active);
+
+            try app.openAgentsMenu();
+            if (preview) {
+                // The list shows the subagent, then main again.
+                try std.testing.expect(try runtime.moveMenu(&app, 1, 10));
+                try std.testing.expect(try runtime.moveMenu(&app, -1, 10));
+            }
+            try std.testing.expect(runtime.closeMenu(&app));
+
+            errdefer std.debug.print("hide={t} preview={}\n", .{ hide, preview });
+            try std.testing.expect(app.agent_on_screen == null);
+            try std.testing.expectEqualStrings("use $de", input.edit_state.input.items);
+            try std.testing.expect(!app.skills.menu.active);
+            // Main's next edit shows its list again.
+            try sendTerminalBytes(&app, "m");
+            try std.testing.expect(app.skills.menu.active);
+        }
+    }
+}
+
 test "the tick visits only the child agents with work waiting" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -9726,7 +10375,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn } });
     try worker.postMail(gpa, .{
         .author = .child,
         .prompt = try gpa.dupe(u8, "a report"),
@@ -9781,6 +10430,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
+    turn.named_fn = null;
     turn.taken_fn = null;
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
@@ -10066,6 +10716,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
         turn.child_name = null;
         turn.begin_context = null;
         turn.begin_fn = null;
+        turn.named_fn = null;
         turn.taken_fn = null;
     }
     var posts: [2]app_agents_runtime.Post = undefined;
@@ -10159,6 +10810,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
             turns[index].child_name = null;
             turns[index].begin_context = null;
             turns[index].begin_fn = null;
+            turns[index].named_fn = null;
             turns[index].taken_fn = null;
             posts[index] = .{ .turn = &turns[index], .run = try testChildRun(alloc, &resolver, false, null) };
             made += 1;
@@ -10219,6 +10871,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     turn.child_purpose = null;
     turn.begin_context = &marker;
     turn.begin_fn = Refused.begin;
+    turn.named_fn = null;
     turn.taken_fn = null;
     var post = app_agents_runtime.Post{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     defer if (post.run) |*unsent| unsent.deinit(alloc);
@@ -10722,7 +11375,6 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
 
 fn flushFrameForTest(app: *App) !void {
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = @import("ui/render_request.zig").max_consecutive_input_pending_aborts;
     try app.flushRequestedFrame();
 }
 
@@ -10731,8 +11383,15 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
+    // An idle stdin of the test's own, as `CoordinatorTestApp` has: the
+    // frame's input check reads it as fx does, whatever the test process's
+    // own stdin holds (FXC-3654).
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
     const rows = 14;
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = sink, .layout = .{
         .cols = 80,
         .rows = rows,
         .content_bottom = rows - 4,
@@ -10797,7 +11456,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const message = try subagent_reports.messageText(alloc, "astra", "astra", "Astra has a note.", 4096, null, &.{});
     defer alloc.free(message);
     try app.main_agent.worker.pushEvent(gpa, .{
-        .begin_prompt = try types.dupeUserTurn(gpa, .{ .text = message, .images = &.{}, .author = .child }),
+        .begin_prompt = &.{ .text = message, .images = &.{}, .author = .child },
     });
     try App.tickAgentInContext({}, &app, &app.main_agent);
     try flushFrameForTest(&app);
@@ -11556,7 +12215,7 @@ test "a subagent's record in /trace says failed or stopped as its row does" {
 
     var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
     defer rows.deinit(alloc);
-    try runtime.traceRows(app, alloc, &rows, false);
+    try runtime.traceRows(app, alloc, &rows);
     defer for (rows.items) |row| if (row.status.len > 0) alloc.free(row.status);
     try std.testing.expectEqual(@as(usize, 3), rows.items.len);
     // The record and the list say the same of each subagent.
@@ -11594,7 +12253,7 @@ test "a crash report's subagent rows say what the agent list says while each wor
 
     var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
     defer rows.deinit(alloc);
-    try runtime.traceRows(app, alloc, &rows, true);
+    try runtime.traceRows(app, alloc, &rows);
     defer for (rows.items) |row| if (row.status.len > 0) alloc.free(row.status);
     try std.testing.expectEqual(@as(usize, 4), rows.items.len);
     for (rows.items) |row| try std.testing.expectEqualStrings(try menuRowState(list, row.id), row.state);
@@ -11749,6 +12408,209 @@ test "a crash report does not wait on a busy subagent that is not on screen" {
 
 test "a crash report does not wait on a busy subagent on screen" {
     try expectCrashReportSkipsBusySubagent(true);
+}
+
+test "a /trace snapshot reads the MCP servers' statuses once, so its problems and its runtime context agree" {
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    trace_report.mcp_report_reads_for_test = 0;
+    var taken = try trace_report.snapshot(std.testing.allocator, &fixture.app);
+    defer taken.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), trace_report.mcp_report_reads_for_test);
+}
+
+/// Takes a `/trace` snapshot on a thread of its own, so a test can hold what
+/// the snapshot must not wait on (`BusySubagentCrash.hold`).
+const BusyTraceSnapshot = struct {
+    app: *App,
+    finished: std.Io.Event = .unset,
+    snapshot: ?trace_report.Snapshot = null,
+    failure: ?anyerror = null,
+
+    fn take(self: *BusyTraceSnapshot) void {
+        defer self.finished.set(io_mod.getIo());
+        self.snapshot = trace_report.snapshot(std.testing.allocator, self.app) catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+};
+
+/// Takes a `/trace` snapshot while subagent `busy-child`, on screen or not,
+/// and its host are busy, and checks that it does not wait for them and says
+/// what it could not read.
+fn expectTraceSnapshotSkipsBusySubagent(on_screen: bool) !void {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    const testing_event = @import("core/shared/testing_event.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const parent_host = try IdleSubagentHost.create(alloc, &parent);
+    defer parent_host.deinit();
+
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const child = try addTestChildAgent(app, "busy-child");
+    child.parent_host = parent_host;
+    if (on_screen) try App.AgentsAppRuntime.show(app, child);
+
+    var busy: BusySubagentCrash = .{ .app = app, .child = child, .host = parent_host };
+    var trace: BusyTraceSnapshot = .{ .app = app };
+    const holder = try std.Thread.spawn(.{}, BusySubagentCrash.hold, .{&busy});
+    const held = testing_event.setInTime(&busy.held);
+    const taker = try std.Thread.spawn(.{}, BusyTraceSnapshot.take, .{&trace});
+    const finished = testing_event.setInTime(&trace.finished);
+    busy.release.set(io_mod.getIo());
+    holder.join();
+    taker.join();
+    defer if (trace.snapshot) |*taken| taken.deinit(alloc);
+    try std.testing.expect(held);
+    if (!finished) return error.TraceWaitedOnBusySubagent;
+    if (trace.failure) |err| return err;
+
+    var worker_seen = false;
+    var registry_seen = false;
+    var row_seen = false;
+    var lines = std.mem.splitScalar(u8, trace.snapshot.?.bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        const record = parsed.value.object;
+        const kind = try crashReportText(record, "type");
+        if (std.mem.eql(u8, kind, "current_state")) {
+            const worker = (record.get("worker") orelse return error.TestExpectedWorker).object;
+            if (on_screen) {
+                try std.testing.expectEqualStrings("unavailable", try crashReportText(worker, "status"));
+            } else {
+                try std.testing.expect(worker.get("processing") != null);
+            }
+            worker_seen = true;
+        } else if (std.mem.eql(u8, kind, "subagents")) {
+            // `/trace` reads the host's registry only while its locks are free.
+            const registry = (record.get("registry") orelse return error.TestExpectedRegistry).object;
+            try std.testing.expectEqualStrings("unavailable", try crashReportText(registry, "status"));
+            try std.testing.expectEqualStrings("lock_busy", try crashReportText(registry, "reason"));
+            registry_seen = true;
+        } else if (std.mem.eql(u8, kind, "subagent") and std.mem.eql(u8, try crashReportText(record, "session_id"), "busy-child")) {
+            try std.testing.expectEqualStrings("unavailable", try crashReportText(record, "state"));
+            row_seen = true;
+        }
+    }
+    try std.testing.expect(worker_seen);
+    try std.testing.expect(registry_seen);
+    try std.testing.expect(row_seen);
+}
+
+test "a /trace snapshot does not wait on a busy subagent that is not on screen" {
+    try expectTraceSnapshotSkipsBusySubagent(false);
+}
+
+test "a /trace snapshot does not wait on a busy subagent on screen" {
+    try expectTraceSnapshotSkipsBusySubagent(true);
+}
+
+/// Trace steps that hold the job until the test lets it go, so a test can act
+/// while a `/trace` runs. They write no file.
+const HeldTraceSteps = struct {
+    release: std.atomic.Value(u32) = .init(0),
+
+    fn steps(self: *HeldTraceSteps) app_trace_job_runtime.Steps {
+        return .{ .context = self, .finish_fn = finish, .write_fn = write, .publish_fn = publish, .discard_fn = discard, .clipboard = host.unavailable_clipboard };
+    }
+
+    fn finish(context: ?*anyopaque, alloc: Allocator, _: *const trace_report.Snapshot, cancel: *std.atomic.Value(bool)) anyerror!trace_report.BuiltTrace {
+        const self: *HeldTraceSteps = @ptrCast(@alignCast(context.?));
+        while (self.release.load(.acquire) == 0 and !cancel.load(.acquire)) {
+            io_mod.getIo().futexWait(u32, &self.release.raw, 0) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+            };
+        }
+        return .{ .bytes = try alloc.dupe(u8, ""), .crash = null };
+    }
+
+    fn write(_: ?*anyopaque, _: Allocator, _: []const u8) anyerror!trace_report.WrittenTrace {
+        return error.TestWritesNoTrace;
+    }
+
+    fn publish(_: ?*anyopaque, _: *const trace_report.WrittenTrace) anyerror!void {
+        return error.TestWritesNoTrace;
+    }
+
+    fn discard(_: ?*anyopaque, _: *const trace_report.WrittenTrace) void {}
+
+    fn letGo(self: *HeldTraceSteps) void {
+        self.release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &self.release.raw, std.math.maxInt(u32));
+    }
+};
+
+test "app teardown stops a running /trace before its first stage, not only when it awaits it" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const trace = try shutdownTraceOf(std.testing.allocator, struct {
+        fn run(app: *App) void {
+            var held: HeldTraceSteps = .{};
+            app.trace_job.start(std.heap.c_allocator, trace_report.Snapshot.initForTest(std.heap.c_allocator, "") catch unreachable, held.steps()) catch unreachable;
+            app.deinit();
+        }
+    }.run);
+    defer std.testing.allocator.free(trace);
+    const cancel_at = std.mem.find(u8, trace, "[shutdown] event=trace_job_cancel") orelse return error.TestExpectedCancel;
+    const first_stage_at = std.mem.find(u8, trace, "[shutdown] stage_begin name=stream_stop ") orelse return error.TestExpectedStage;
+    try std.testing.expect(cancel_at < first_stage_at);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=trace_job_cancel"));
+}
+
+test "a window that closes while a /trace runs stops the trace before it writes the file" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    var held: HeldTraceSteps = .{};
+    try app.trace_job.start(alloc, try trace_report.snapshot(alloc, app), held.steps());
+    defer app.trace_job.deinit();
+
+    // No turn runs, so the close stops fx's children and returns, and the
+    // shutdown that awaits the job comes later.
+    app.closeOnHangup();
+    defer @import("core/shared/process_group.zig").resetStopForTest();
+    // The report is done after the close, as when the close ended the git it
+    // waited on; the job must not write it.
+    held.letGo();
+    const job = app.trace_job.job.?;
+    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
+    try std.testing.expectEqual(app_trace_job_runtime.Outcome.cancelled, app.trace_job.finished().?.outcome);
+}
+
+test "a second /trace while one runs says it is still running, and starts nothing" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    var held: HeldTraceSteps = .{};
+    try app.trace_job.start(alloc, try trace_report.snapshot(alloc, app), held.steps());
+    // Shutdown's deinit cancels the held job and awaits it.
+    defer app.trace_job.deinit();
+    const running = app.trace_job.job;
+
+    try app.handleCommand("/trace");
+
+    try std.testing.expect(testNoticeShown(app, "/trace is still running. Wait for it to finish."));
+    try std.testing.expect(app.trace_job.job == running);
 }
 
 /// Saves a crash report on a thread of its own, so a test can hold what the
@@ -11912,6 +12774,129 @@ test "a crash report lists the session approvals while the authority lock is fre
     try expectReportListsApproval(report);
 }
 
+/// Writes `data` at `path`, making its folder.
+fn writeTestProfileFile(path: []const u8, data: []const u8) !void {
+    if (std.Io.Dir.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = data });
+}
+
+/// The one record of `kind` in `report`, a trace's JSON Lines. Caller frees it.
+fn traceRecordOf(alloc: Allocator, report: []const u8, kind: []const u8) !std.json.Parsed(std.json.Value) {
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        const record_type = parsed.value.object.get("type") orelse {
+            parsed.deinit();
+            continue;
+        };
+        if (record_type == .string and std.mem.eql(u8, record_type.string, kind)) return parsed;
+        parsed.deinit();
+    }
+    return error.TestRecordMissing;
+}
+
+test "a /trace snapshot reads no file: the job reads the saved reports and settings as they are when it runs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.workspace_root = home;
+    const shutdown_path = try profile_paths.lastShutdownReportPath(alloc, home);
+    defer alloc.free(shutdown_path);
+    const crash_path = try profile_paths.lastCrashReportPath(alloc, home);
+    defer alloc.free(crash_path);
+    const settings_path = try profile_paths.settingsPath(alloc, home);
+    defer alloc.free(settings_path);
+    try writeTestProfileFile(shutdown_path, "{\"total_ms\":11,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
+
+    var taken = try trace_report.snapshot(alloc, app);
+    defer taken.deinit(alloc);
+    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (R2.1).
+    try writeTestProfileFile(shutdown_path, "{\"total_ms\":22,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
+    var crash_buf: [8192]u8 = undefined;
+    try writeTestProfileFile(crash_path, crash_panic.formatRecord(&crash_buf, "9.9.9", "abc1234", io_mod.milliTimestamp(), "panic", "boom"));
+    try writeTestProfileFile(settings_path, "{\"model\":\"openai/set-after-the-snapshot\"}");
+    var not_cancelled: std.atomic.Value(bool) = .init(false);
+    const finished = try trace_report.finish(alloc, &taken, &not_cancelled);
+    defer alloc.free(finished.bytes);
+
+    const shutdown = try traceRecordOf(alloc, finished.bytes, "last_shutdown");
+    defer shutdown.deinit();
+    try std.testing.expectEqual(@as(i64, 22), shutdown.value.object.get("total_ms").?.integer);
+    const crash = try traceRecordOf(alloc, finished.bytes, "last_crash");
+    defer crash.deinit();
+    try std.testing.expectEqualStrings("recorded", crash.value.object.get("status").?.string);
+    try std.testing.expect(finished.crash != null);
+    try std.testing.expect(std.mem.find(u8, finished.bytes, "openai/set-after-the-snapshot") != null);
+}
+
+test "a /trace report gets its process object and git record where the snapshot left them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.workspace_root = home;
+
+    var taken = try trace_report.snapshot(alloc, app);
+    defer taken.deinit(alloc);
+    const process_at = taken.holeOf(.process).?;
+    try std.testing.expectEqualStrings("null", taken.bytes[process_at.start..process_at.end]);
+    var not_cancelled: std.atomic.Value(bool) = .init(false);
+    const finished = try trace_report.finish(alloc, &taken, &not_cancelled);
+    const report = finished.bytes;
+    defer alloc.free(report);
+
+    var records: usize = 0;
+    var git_records: usize = 0;
+    var types_in_order: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (types_in_order.items) |kind| alloc.free(kind);
+        types_in_order.deinit(alloc);
+    }
+    var lines = std.mem.splitScalar(u8, report, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+        defer parsed.deinit();
+        const record = parsed.value.object;
+        const kind = try crashReportText(record, "type");
+        try types_in_order.append(alloc, try alloc.dupe(u8, kind));
+        if (std.mem.eql(u8, kind, "end")) {
+            try std.testing.expectEqual(@as(i64, @intCast(records)), record.get("records").?.integer);
+            continue;
+        }
+        records += 1;
+        if (std.mem.eql(u8, kind, "git")) git_records += 1;
+        if (std.mem.eql(u8, kind, "current_state")) {
+            const process = (record.get("process") orelse return error.TestExpectedProcess).object;
+            try std.testing.expect(process.get("pid") != null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), git_records);
+    // The git record keeps its place: after the auto reviews, before the settings.
+    var git_index: ?usize = null;
+    for (types_in_order.items, 0..) |kind, index| {
+        if (std.mem.eql(u8, kind, "git")) git_index = index;
+    }
+    try std.testing.expect(git_index != null);
+    try std.testing.expectEqualStrings("settings", types_in_order.items[git_index.? + 1]);
+}
+
 test "a /trace report lists the session approvals" {
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
@@ -11928,9 +12913,12 @@ test "a /trace report lists the session approvals" {
     try Permission.allowForSession(app, &app.main_agent, "shell", "zig build", 0);
     defer Permission.deinitSessionGrants(app, &app.main_agent);
 
-    const built = try trace_report.build(app);
-    defer alloc.free(built.bytes);
-    try expectReportListsApproval(built.bytes);
+    var taken = try trace_report.snapshot(alloc, app);
+    defer taken.deinit(alloc);
+    var not_cancelled: std.atomic.Value(bool) = .init(false);
+    const report = (try trace_report.finish(alloc, &taken, &not_cancelled)).bytes;
+    defer alloc.free(report);
+    try expectReportListsApproval(report);
 }
 
 test "a crash report masks the secrets in an always-approved command" {
@@ -12061,7 +13049,61 @@ test "a crash report does not wait for a real MCP host to read the saved logins"
     const records = try reportRecords(arena_state.allocator(), report);
     const context = try reportRecord(records, "runtime_context");
     try std.testing.expectEqual(@as(i64, 1), (context.get("mcp_servers") orelse return error.TestExpectedField).integer);
-    _ = try reportRecordWith(records, "mcp_server", "name", "fake");
+    // The report says the logins were not read, and so says nothing of a login.
+    try std.testing.expectEqualStrings("not_read", try crashReportText(context, "mcp_saved_logins"));
+    const fake = try reportRecordWith(records, "mcp_server", "name", "fake");
+    try std.testing.expect(fake.get("signed_in") == null);
+    try std.testing.expect(fake.get("needs_login") == null);
+}
+
+test "a /trace taken before a real MCP host read the saved logins says so, and not that a server is signed out" {
+    const alloc = std.testing.allocator;
+    const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
+    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const mcp = try mcp_host.Host.create(alloc, std.testing.io, &configs, &f.inherited, f.options(), .{});
+    defer mcp.destroy();
+    // Unset again, it stands for a read of the saved logins that has not
+    // ended, as when the Keychain does not answer.
+    const restored = &mcp.runtime.credentials_restored;
+    restored.waitUncancelable(io_mod.getIo());
+    restored.reset();
+    defer restored.set(io_mod.getIo());
+    var fixture: EndsFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.mcp.host = mcp;
+    defer app.mcp.host = null;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var unread = try trace_report.snapshot(alloc, app);
+    defer unread.deinit(alloc);
+    const unread_records = try reportRecords(arena, unread.bytes);
+    try std.testing.expectEqualStrings("not_read", try crashReportText(try reportRecord(unread_records, "runtime_context"), "mcp_saved_logins"));
+    const unread_fake = try reportRecordWith(unread_records, "mcp_server", "name", "fake");
+    try std.testing.expect(unread_fake.get("signed_in") == null);
+    try std.testing.expect(unread_fake.get("needs_login") == null);
+
+    restored.set(io_mod.getIo());
+    var read = try trace_report.snapshot(alloc, app);
+    defer read.deinit(alloc);
+    const read_records = try reportRecords(arena, read.bytes);
+    try std.testing.expectEqualStrings("read", try crashReportText(try reportRecord(read_records, "runtime_context"), "mcp_saved_logins"));
+    const read_fake = try reportRecordWith(read_records, "mcp_server", "name", "fake");
+    // A stdio server has no login.
+    try std.testing.expect(!(read_fake.get("signed_in") orelse return error.TestExpectedField).bool);
 }
 
 test "an instance's row keeps its states whatever its turns did" {
@@ -13567,7 +14609,7 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 
     // The user types a turn on the subagent's screen, and that turn messages
     // its parent.
-    const work_id = parent_host.beginUserWork(alloc, child_id, null) orelse return error.TestUnexpectedResult;
+    const work_id = parent_host.beginUserWork(alloc, child_id, null, null) orelse return error.TestUnexpectedResult;
     defer alloc.free(work_id);
     try App.postSubagentReport(&app, &own_host, .{ .message = .{
         .to = .owners_parent,
@@ -13661,7 +14703,7 @@ test "the restart's queued-work check names the subagent on screen while its par
 
     // The user's own turn runs on the subagent's screen, so its parent's
     // message waits in the host for the next turn. Its worker queue is empty.
-    const work_id = parent_host.beginUserWork(alloc, child_id, null) orelse return error.TestUnexpectedResult;
+    const work_id = parent_host.beginUserWork(alloc, child_id, null, null) orelse return error.TestUnexpectedResult;
     defer alloc.free(work_id);
     _ = try AnsweringReviewer.send(arena, parent_host, parent.parent.id(), "call-2");
     try std.testing.expect(parent_host.hasWaitingMessage(child_id));
@@ -13819,7 +14861,7 @@ fn runReportBetweenFinishAndCommit(
     // The worker streamed turn N and finished it. Its finish waits for the loop.
     try session.appendProgress(user_n, .{}, .{});
     if (spawn_child) try session.appendChildLines(&.{.{ .spawned = .{ .child = "late", .work_id = "w-late", .data = "{\"kind\":\"persistent\"}" } }});
-    try child.agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn_n } });
+    try child.agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn_n } });
     try postTestReport(&app, &reporter, "SECOND_CHILD_REPORT");
     App.AgentsAppRuntime.takePosts(&app);
     try std.testing.expectEqual(@as(usize, 1), child.agent.worker.queuedPromptCount());
@@ -14102,7 +15144,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
-    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = turn } });
     const earlier = try gpa.alloc(types.HistoryTurn, 1);
     earlier[0] = .{ .assistant = .{
         .user = .{ .text = try gpa.dupe(u8, "earlier prompt") },
@@ -14502,6 +15544,33 @@ test "wait card: each choice reaches the subagent that waits" {
     try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
 }
 
+test "wait card: a cancel of a subagent's failed request saves that its line asks nothing" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    writer.agent.worker.active_turn_id = 7;
+    testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.wait_card_lender == writer);
+
+    // The card shows the subagent's failed request, so its turn's saved end
+    // keeps the line its own screen's Esc would show, and a resume shows it.
+    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .cancel));
+    try std.testing.expect(writer.agent.worker.worker_cancel_requested.load(.seq_cst));
+    try std.testing.expectEqual(types.CancelQuestion.none, writer.agent.worker.cancelQuestion(7));
+}
+
 test "wait card: the Enter after an answer reaches a picker that opened meanwhile" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -14570,6 +15639,49 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     defer _ = app.shell.worker_status_state().clear();
     try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &signer.agent));
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
+test "Enter on a composer that sends nothing answers a request that waits for the user, and clears the blanks and a stray image" {
+    const alloc = std.testing.allocator;
+    const pasted = @import("core/input/pasted_blocks.zig");
+    // A blank paste shows as its placeholder, and an image staged without one shows nothing: neither sends anything.
+    for ([_]enum { blank_paste, stray_image }{ .blank_paste, .stray_image }) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.main_agent.pending_images.deinit(alloc);
+        defer app.clearPendingImages(&app.main_agent);
+        app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+        defer _ = app.shell.worker_status_state().clear();
+        switch (case) {
+            .blank_paste => {
+                var buf: [64]u8 = undefined;
+                const placeholder = try pasted.formatPlaceholder(&buf, 1, 3);
+                try app.input_runtime.edit_state.setText(alloc, placeholder);
+                try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+                    .id = 1,
+                    .text = try alloc.dupe(u8, "\n  \n\t\n"),
+                    .line_count = 3,
+                    .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+                });
+            },
+            .stray_image => try app.main_agent.pending_images.append(alloc, .{
+                .id = 2,
+                .path = try alloc.dupe(u8, "/tmp/2.png"),
+                .media_type = try alloc.dupe(u8, "image/png"),
+            }),
+        }
+
+        try sendTerminalBytes(&app, "\r");
+
+        try std.testing.expect(app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
+        try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
+    }
 }
 
 test "a hidden first instance reads and sets its own fast mode while another instance is on show" {
@@ -15011,10 +16123,83 @@ test "a subagent's Google API key prompt that opens over the agent list closes t
     try std.testing.expect(app.instances.agents_menu.draft == null);
     try std.testing.expect(app.auth.picker_active);
     try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+    // The list gave the draft back, and the prompt set it aside.
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 
     // Ctrl+C is the prompt's, not a list's left open over it.
     try sendTerminalBytes(&app, "\x03");
     try std.testing.expect(!app.auth.picker_active);
+}
+
+test "a worker's Google API key prompt sets the draft aside, text and image, and gives it back once when Esc, Ctrl+C, or a saved key closes it" {
+    const alloc = std.testing.allocator;
+    const Close = enum { escape, ctrl_c, saved_key };
+    for ([_]bool{ false, true }) |with_image| {
+        for (std.enums.values(Close)) |close| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.main_agent.pending_images.deinit(alloc);
+            defer app.clearPendingImages(&app.main_agent);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            const payer = try addTestChildAgent(&app, "payer-id");
+            payer.name = try alloc.dupe(u8, "payer");
+            const draft = if (with_image) "look [Image #1]" else "keep my draft";
+            try app.input_runtime.textReplacementState().replace(alloc, draft);
+            if (with_image) {
+                try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
+                try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
+            }
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+            try handlers.open_google_api_key_picker(handlers.ctx);
+
+            // The prompt's line borrows the composer, and the draft waits aside.
+            try std.testing.expect(app.auth.picker_active);
+            try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqualStrings(draft, app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            // The key's bytes are the field's, so the draft stays aside.
+            try sendTerminalBytes(&app, "AIza");
+            try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.input_runtime.model_picker_draft != null);
+
+            switch (close) {
+                .escape => try sendTerminalBytes(&app, "\x1b[27u"),
+                .ctrl_c => try sendTerminalBytes(&app, "\x03"),
+                .saved_key => {
+                    // Enter leaves the field as this does and hands the key
+                    // to a save worker. `running` stands for that worker,
+                    // which writes the profile's key store, so the test does
+                    // not start it.
+                    app.auth.cancelInlineApiKeyEntry(alloc);
+                    app.auth.api_key_save.running = true;
+                    try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+                    // While the key saves, the line stays to say so.
+                    try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+                    try std.testing.expect(app.input_runtime.model_picker_draft != null);
+                    app.auth.api_key_save.running = false;
+                },
+            }
+            // The next tick retires the key column.
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+
+            try std.testing.expect(!app.auth.picker_active);
+            try std.testing.expect(!app.input_runtime.picker.key_field_open);
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+            try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+            const images: usize = if (with_image) 1 else 0;
+            try std.testing.expectEqual(images, app.input_runtime.entities.image_tokens.items.len);
+            try std.testing.expectEqual(images, app.main_agent.pending_images.items.len);
+
+            // Once: a later tick keeps the draft as it is.
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(images, app.input_runtime.entities.image_tokens.items.len);
+        }
+    }
 }
 
 test "a worker's Google API key prompt closes /effort and /usage, which give back the draft they set aside" {
@@ -15046,6 +16231,7 @@ test "a worker's Google API key prompt closes /effort and /usage, which give bac
         try std.testing.expect(app.input_runtime.usage_draft == null);
         try std.testing.expect(app.auth.picker_active);
         try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
     }
 }
 
@@ -15248,6 +16434,11 @@ test "a typed query menu's query never becomes the draft when another surface re
             try std.testing.expect(!app.model_cache.menu.active);
             if (opener == .skills_command) {
                 try std.testing.expect(app.skills.menu.active and app.skills.menu.origin == .command);
+            } else if (kept and opener == .agent_list) {
+                // The agent list gave the draft back, so its `$` word at the
+                // cursor shows the list again, as a typed one.
+                try std.testing.expect(app.skills.menu.active and app.skills.menu.origin == .dollar);
+                try std.testing.expectEqual(@as(usize, "use ".len), app.skills.menu.target.?.start);
             } else {
                 try std.testing.expect(!app.skills.menu.active);
             }
@@ -15361,6 +16552,116 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
             defer alloc.free(trace);
             try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "discarding borrowed composer"));
             try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        }
+    }
+}
+
+test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, and the list stays under it" {
+    const alloc = std.testing.allocator;
+    const Key = enum { enter, escape, down, super_r };
+    for (std.enums.values(Key)) |key| {
+        errdefer std.debug.print("key={t}\n", .{key});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.auth.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+        const listed = try addTestChildAgent(&app, "listed-id");
+        listed.name = try alloc.dupe(u8, "listed");
+        try app.openAgentsMenu();
+        // The picker opens on its own and keeps the list, which sets its own
+        // draft aside (`composer_menu.own_draft_menus`); the footer draws the
+        // picker over it.
+        app.auth.openPicker(alloc);
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().selectedIndex());
+
+        switch (key) {
+            // The first row opens the connections.
+            .enter => {
+                try sendTerminalBytes(&app, "\r");
+                try std.testing.expectEqual(auth_runtime.PickerStage.connections, app.auth.pickerView().stage);
+            },
+            .escape => {
+                try sendTerminalBytes(&app, "\x1b[27u");
+                try std.testing.expect(!app.auth.pickerView().active);
+            },
+            .down => {
+                try sendTerminalBytes(&app, "\x1b[B");
+                try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+            },
+            // Super+R checks the menu that holds the composer, which the
+            // list is, and opens no session picker under it.
+            .super_r => {
+                try sendTerminalBytes(&app, "\x1b[114;9u");
+                try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+                try std.testing.expect(app.auth.pickerView().active);
+            },
+        }
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expect(app.agent_on_screen == null);
+    }
+}
+
+test "Esc on the sign-in picker over the agent list closes the picker, not the prompt the list covers" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    for (std.enums.values(Prompt)) |prompt| {
+        // Idle, and in a turn that waits for this sign-in.
+        for ([_]bool{ false, true }) |turn_waits| {
+            errdefer std.debug.print("prompt={t} turn_waits={}\n", .{ prompt, turn_waits });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer {
+                app.main_agent.approval_prompt.deinit(alloc);
+                app.main_agent.question_prompt.deinit(alloc);
+            }
+            app.rebindAfterInit(&app.main_agent);
+            const listed = try addTestChildAgent(&app, "listed-id");
+            listed.name = try alloc.dupe(u8, "listed");
+            switch (prompt) {
+                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .question => {
+                    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+                    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+                .approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
+            }
+            if (turn_waits) {
+                app.main_agent.stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+            }
+            defer _ = app.shell.worker_status_state().clear();
+            // The list covers the prompt, and the picker covers the list.
+            try app.openAgentsMenu();
+            app.auth.openPicker(alloc);
+
+            try sendTerminalBytes(&app, "\x1b[27u");
+
+            try std.testing.expect(!app.auth.pickerView().active);
+            try std.testing.expect(app.instances.agents_menu.open);
+            // Idle, nothing else changes. A turn that waits for the sign-in
+            // ends with it, as on the picker alone.
+            if (!turn_waits) {
+                try std.testing.expect(switch (prompt) {
+                    .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                    .question => app.main_agent.question_prompt.isActive(),
+                    .approval => app.main_agent.approval_prompt.isActive(),
+                });
+            }
         }
     }
 }
@@ -15876,7 +17177,8 @@ test "a hidden subagent's Google API key prompt over a Ctrl+P picker gives the d
         try handlers.open_google_api_key_picker(handlers.ctx);
 
         if (hidden_subagent) {
-            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+            // The Ctrl+P flow gave its draft back, and the prompt set it aside.
+            try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
             try std.testing.expect(app.auth.picker_active);
             try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
         } else {
@@ -15926,8 +17228,8 @@ test "a wait card's Change model over the /login key entry drops its command lin
     refuser.name = try alloc.dupe(u8, "refuser");
     // `/login vercel api-key` opened its masked key field; its command line
     // stays in the composer while the field is open.
-    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key");
-    try app.input_runtime.picker.beginProviderPickerFlow(alloc, "vercel", "api-key", .api_key);
+    try app.input_runtime.textReplacementState().replace(alloc, "/login vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
     app.auth.picker_active = true;
     app.auth.picker_stage = .api_key;
 
@@ -15938,7 +17240,7 @@ test "a wait card's Change model over the /login key entry drops its command lin
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     // The pick gives back an empty composer, as Esc on the key field leaves it.
     try std.testing.expectEqualStrings("", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
-    try std.testing.expect(app.input_runtime.picker.provider_picker_stage == .provider);
+    try std.testing.expect(!app.input_runtime.picker.key_field_open);
 }
 
 test "a worker's model picker closes /status, /statusline, and /workspace, and sets the draft aside" {
@@ -16046,6 +17348,154 @@ test "a worker's model picker closes a $ skill list, whose query the picker repl
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("use $", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+}
+
+test "a picker that takes the composer from the agent list over a $ draft leaves no $ list, whose draft the agent list gave back" {
+    const alloc = std.testing.allocator;
+    const Opener = enum { subagent_model_picker, main_model_picker, google_api_key_prompt };
+    for (std.enums.values(Opener)) |opener| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        const skills = [_]skill_runtime.Skill{.{
+            .name = "demo",
+            .description = "demo",
+            .path = "/tmp/demo/SKILL.md",
+            .source = .workspace_shared,
+        }};
+        app.skills.items = @constCast(&skills);
+        defer app.skills.items = &.{};
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        // Ctrl+X reached fx in the same read as the card's choice, so the
+        // agent list holds the `$` draft when the worker asks for the picker.
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(if (opener == .main_model_picker) &app.main_agent else &payer.agent);
+
+        switch (opener) {
+            .subagent_model_picker, .main_model_picker => try handlers.open_model_picker(handlers.ctx),
+            .google_api_key_prompt => try handlers.open_google_api_key_picker(handlers.ctx),
+        }
+
+        errdefer std.debug.print("opener={t} composer=\"{s}\"\n", .{ opener, app.input_runtime.edit_state.input.items });
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expectEqual(false, app.skills.menu.active);
+        switch (opener) {
+            .subagent_model_picker, .main_model_picker => {
+                try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings("use $de", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            },
+            .google_api_key_prompt => {
+                try std.testing.expect(app.auth.picker_active);
+                // Ctrl+C closes the prompt and its key line, and no `$` list
+                // shows over the composer it leaves.
+                try sendTerminalBytes(&app, "\x03");
+                try std.testing.expect(!app.auth.picker_active);
+                try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+            },
+        }
+    }
+}
+
+test "restored prompts that join a $ draft leave the $ list on the text at the cursor" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    const Case = struct {
+        name: []const u8,
+        agent_list_open: bool,
+        esc_hid_list: bool = false,
+        restored: []const u8,
+        // Where the `$` word of the list shown after the restore starts, or
+        // null when no list shows.
+        list_start: ?usize,
+    };
+    const cases = [_]Case{
+        .{ .name = "$ list on the draft", .agent_list_open = false, .restored = "restored prompt", .list_start = null },
+        .{ .name = "agent list over the draft", .agent_list_open = true, .restored = "restored prompt", .list_start = null },
+        .{ .name = "restored $ word at the cursor", .agent_list_open = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
+        .{ .name = "Esc hid the draft's list", .agent_list_open = true, .esc_hid_list = true, .restored = "restored prompt", .list_start = null },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try test_session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        const sid = blk: {
+            var model = "test-model".*;
+            const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+                .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+                .language = types.ConversationLanguage.default(),
+                .permission_state = .{},
+            });
+            defer writer.close();
+            try writer.commitTurn(.{ .assistant = .{
+                .user = .{ .text = @constCast("turn one") },
+                .assistant = @constCast("done"),
+            } }, types.ConversationLanguage.default());
+            _ = try writer.recordInputAccepted(case.restored);
+            break :blk try alloc.dupe(u8, writer.id());
+        };
+        defer alloc.free(sid);
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const persistence = &app.main_agent.session_persistence;
+        defer {
+            persistence.pending_input_restore.deinit();
+            if (persistence.v2) |v2| v2.close();
+        }
+        persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+        try persistence.pending_input_restore.queue(persistence.v2.?.id(), persistence.v2.?.pendingInputsReader());
+        _ = try addTestChildAgent(&app, "child-1");
+        const skills = [_]skill_runtime.Skill{.{
+            .name = "demo",
+            .description = "demo",
+            .path = "/tmp/demo/SKILL.md",
+            .source = .workspace_shared,
+        }};
+        app.skills.items = @constCast(&skills);
+        defer app.skills.items = &.{};
+
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        if (case.esc_hid_list) try sendTerminalBytes(&app, "\x1b[27u");
+        if (case.agent_list_open) {
+            try sendTerminalBytes(&app, "\x18");
+            try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        }
+
+        try persistence.pending_input_restore.startQueued();
+        @import("core/app/restore_test_controls.zig").awaitRunning(&persistence.pending_input_restore);
+        try App.SessionAppRuntime.pollPendingInputRestore(&app, app.screenAgent());
+
+        errdefer std.debug.print("case={s} composer=\"{s}\" cursor={d}\n", .{ case.name, app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor });
+        const text = app.input_runtime.edit_state.input.items;
+        const expected_text = try std.mem.concat(alloc, u8, &.{ "use $de\n\n", case.restored });
+        defer alloc.free(expected_text);
+        try std.testing.expectEqualStrings(expected_text, text);
+        try std.testing.expectEqual(text.len, app.input_runtime.edit_state.cursor);
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        const menu = &app.skills.menu;
+        const shown_start: ?usize = if (menu.active and app.skills.menuVisible(text)) (if (menu.target) |target| target.start else null) else null;
+        try std.testing.expectEqual(case.list_start, shown_start);
+        try std.testing.expectEqual(case.list_start != null, menu.active);
+    }
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
@@ -16831,6 +18281,11 @@ fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
 /// Adds `id` to the model catalog with low and high effort, and marks the
 /// catalog ready.
 fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
+    return addTestCatalogModelWithLevels(app, id_text, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("high") });
+}
+
+/// Adds `id` to the model catalog with `levels`, and marks the catalog ready.
+fn addTestCatalogModelWithLevels(app: *App, id_text: []const u8, levels: []const types.ReasoningEffort) !void {
     const cache_alloc = std.heap.c_allocator;
     const id = try cache_alloc.dupe(u8, id_text);
     errdefer cache_alloc.free(id);
@@ -16838,8 +18293,7 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
     errdefer cache_alloc.free(model_type);
     var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
     errdefer efforts.deinit(cache_alloc);
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("low"));
-    try efforts.append(cache_alloc, types.ReasoningEffort.literal("high"));
+    try efforts.appendSlice(cache_alloc, levels);
     try app.model_cache.catalog.append(cache_alloc, .{
         .id = id,
         .model_type = model_type,
@@ -16847,6 +18301,56 @@ fn addTestCatalogModel(app: *App, id_text: []const u8) !void {
         .reasoning_efforts = efforts,
     });
     app.model_cache.state = .ready;
+}
+
+const standing_pick_model = "acme/unlisted-model";
+
+/// Main's pick of `standing_pick_model`, which no catalog entry lists, at high
+/// effort with the effort standing: a typed `/model <id> high` when the model
+/// list was not read (`setting_change.PickedModel.effort_stands`).
+fn submitStandingPick(app: *App) !void {
+    try @import("core/session/session_commands.zig").Commands(App).selectPickFrom(app, &app.main_agent, .{
+        .model = standing_pick_model,
+        .fast_mode = false,
+        .ultrafast_mode = false,
+        .effort_stands = true,
+    }, model_capabilities.resolveForApp(App, app, standing_pick_model), types.ReasoningEffort.literal("high"));
+}
+
+test "a pick whose effort stands asks the ConfigChange hook, and a refusal keeps the model and the effort" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.deny));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const effort_before = app.main_agent.effort;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.deny);
+
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings(effort_before.label(), app.main_agent.effort.label());
+}
+
+test "a pick whose effort stands keeps its level, and requests fit it once the catalog lists the model" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
+    defer fixture.deinit();
+    const app = &fixture.app;
+
+    try submitStandingPick(app);
+    try std.testing.expect(app.hook_gate.pending != null);
+    try fixture.answer(.allow);
+    try std.testing.expectEqualStrings(standing_pick_model, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+
+    // The catalog lists the model later, without high: the saved level stays,
+    // and a request sends the level it fits to, as for a saved effort.
+    try addTestCatalogModelWithLevels(app, standing_pick_model, &.{ types.ReasoningEffort.literal("low"), types.ReasoningEffort.literal("medium") });
+    const capabilities = app.resolvedModelCapabilitiesOf(&app.main_agent, standing_pick_model);
+    try std.testing.expectEqualStrings("high", app.main_agent.effort.label());
+    try std.testing.expectEqualStrings("medium", model_capabilities.effectiveEffort(capabilities, app.main_agent.effort).label());
 }
 
 const HookHeldMeanwhile = enum { sign_in_opens, newer_card_picker, newer_ctrl_p, subagent_closes };

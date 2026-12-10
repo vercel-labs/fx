@@ -22,6 +22,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
@@ -478,6 +479,9 @@ function writeHostSwitchSkill(home: string, name: string) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
+
+// The skill S1c's `$s1` lists, named so that only its list row shows it.
+const S1C_SKILL = "s1c-skill";
 
 // The releases of every held reply not yet released. `withFx` releases them
 // when its test ends, so a test that fails before its own `release` leaves no
@@ -6522,7 +6526,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "closing the window while main and a subagent wait on the model resumes main without a crash notice",
+    "closing the window while main and a subagent wait on the model resumes main and the subagent without a crash notice",
     async () => {
       // Full access runs the subagent's command without a review.
       const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
@@ -6558,18 +6562,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(records.child).toEqual({ phase: 1, clean: true });
 
         // The window closes the same way again, while main's resumed request
-        // and a new subagent request wait.
+        // and the subagent's continued turn wait: the close stopped the
+        // subagent's turn too, so it goes on by itself.
         const second = await context.launch(`--resume ${records.rootId}`);
         await until("main's resumed request", () => mainSends === 2, 30_000);
-        await showAgent(second, "solo");
-        await second.sendText("SOLO_AGAIN");
-        await until("the subagent's request after main's", () => subagentSends === 2, 30_000);
+        await until("the subagent's continued request", () => subagentSends === 2, 30_000);
         process.kill(second.processPid(), "SIGHUP");
         expect(await second.waitForSessionEnd(15_000)).toBe(true);
 
-        // fx never crashed, so main's request goes out again without asking.
+        // fx never crashed, so main's request and the subagent's go out
+        // again without asking.
         const third = await context.launch(`--resume ${records.rootId}`);
         await until("main's request to resume again", () => mainSends === 3, 30_000);
+        await until("the subagent's request to continue again", () => subagentSends === 3, 30_000);
         expect(await third.capturePane()).not.toContain("This turn crashed fx three times");
       }, (dir) => {
         home = dir;
@@ -6702,6 +6707,64 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     "a second report more than the limit after the first hold starts its turn while a subagent's approval stays open",
     async () => {
       await reportWhilePromptStaysOpen("approval", 6000, true);
+    },
+    TIMEOUT,
+  );
+
+  // The agent list takes the composer as its search box, so Ctrl+X over the
+  // /model menu closes the menu and drops its search first
+  // (`app_commands.closeFooterMenus`). After the list closes, no menu filters
+  // with a search the composer does not show: neither the model search nor
+  // the one typed into the list comes back.
+  test(
+    "Ctrl+X over the /model menu closes it, and no menu filters with an old search after the agent list closes",
+    async () => {
+      const model = (id: string) => ({ id, type: "language" as const, owned_by: "openai", tags: ["tool-use"] });
+      const models = [model(FAKE_GATEWAY_MODEL), model("openai/gpt-list-one"), model("openai/zz-list-two")];
+      let mainCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) return text("menu_child", "MENU_CHILD_DONE");
+          mainCalls += 1;
+          if (mainCalls === 1) return toolCall("main_menu", "subagent", { request: { action: "message", agent: "helper", message: "MENU_CHILD" } });
+          return text("main_menu_done", "MENU_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER start the helper");
+          await waitForSent(session, "helper");
+          // The helper's report starts main's second turn; the menu opens after it.
+          await session.waitForPane(
+            (pane) => pane.includes("helper finished") && pane.split("MENU_MAIN_DONE").length === 3 && hasEmptyComposer(pane) && turnSettled(pane),
+            30_000,
+          );
+          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "models");
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("gpt");
+          // Only gpt-5 and gpt-list-one match the model search.
+          await session.waitForPane((pane) => composerContains(pane, "gpt") && rows(pane) === 2, 10_000);
+          const list = await openAgentList(session);
+          expect(rows(list)).toBeNull();
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === null, 10_000);
+          // The first Esc clears the list's search, the second closes the list.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => pane.includes(LIST_HINT) && !composerContains(pane, "zz"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && hasEmptyComposer(pane), 10_000);
+          expect(rows(back)).toBeNull();
+          expect(back).not.toContain("zz-list-two");
+          // A new /model search filters with what the composer shows.
+          await session.sendText("/model");
+          await session.waitForPane((pane) => rows(pane) === 3, 15_000);
+          await session.sendLiteral("zz");
+          await session.waitForPane((pane) => composerContains(pane, "zz") && rows(pane) === 1 && pane.includes("zz-list-two"), 10_000);
+        },
+        undefined,
+        false,
+        {},
+        { models },
+      );
     },
     TIMEOUT,
   );
@@ -7372,6 +7435,72 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S1c: a $ skill list shows on the screen of the agent whose draft has the $ word, at every switch",
+    async () => {
+      const childWaits = held();
+      // The list's row for the skill; the composer only ever holds "$s1".
+      const listShown = (pane: string) => pane.includes(S1C_SKILL);
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1c"')) {
+            return toolCall("main_s1c", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1C_CHILD" } });
+          }
+          return text("main_s1c_done", "WAIT_S1C_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1C_MAIN_DONE", 30_000);
+          await session.sendLiteral("MAIN_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && listShown(pane), 10_000);
+
+          // The card opens the subagent's screen, whose draft is empty: no list.
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          const arrived = await session.waitForPane(
+            (pane) => pane.includes("WAIT_S1C_CHILD") && !pane.includes("Open reviewer's screen") && !composerContains(pane, "MAIN_S1C"),
+            15_000,
+          );
+          expect(listShown(arrived)).toBe(false);
+          await session.waitForPane((pane) => pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 "), 10_000);
+
+          // The subagent's own `$` word opens its list; Esc hides it there.
+          await session.sendLiteral("CHILD_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Back on main, the subagent's wait shows its card again, and Esc
+          // ends that wait (S1b). Main's draft shows its own list on its own word.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes("Open reviewer's screen") && composerContains(pane, "MAIN_S1C $s1") && listShown(pane),
+            15_000,
+          );
+
+          // Esc hides main's list; the subagent's draft still shows its own.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await showAgent(session, "reviewer");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Main's list stays hidden on return, until main's next edit.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await session.sendKeys("BSpace");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s") && listShown(pane), 10_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2: the out-of-credits picker changes the subagent's model, and main's stays",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -7502,6 +7631,62 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2q: Switch to another model over the agent list and a $ draft shows the model picker, not the draft's skill list, and the picker takes the keys",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2Q_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2q"')) {
+            return toolCall("main_s2q", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2Q_CHILD" } });
+          }
+          return text("main_s2q_done", "WAIT_S2Q_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2Q_TASK");
+          await session.waitForText("WAIT_S2Q_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2Q_DRAFT $s1");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1") && pane.includes(S1C_SKILL), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // As in S2d, the agent list opens over the draft before the picker
+          // takes the composer, and closing it gives the `$` draft back.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          await session.waitForPane(
+            (pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT) && !pane.includes(S1C_SKILL),
+            15_000,
+          );
+          // Down and Enter reach the model picker, not a skill list.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
     },
     TIMEOUT,
   );

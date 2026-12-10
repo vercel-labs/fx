@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { onlySessionId } from "./saved-sessions";
+import { processAlive } from "./process-alive";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { stdoutFrames } from "./render-lab/tape";
 
@@ -72,6 +73,28 @@ function stalledReply(text: string): Response {
     new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n`));
+        timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+      },
+      cancel() {
+        clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+/// A reply that streams only reasoning and then stays open until the client
+/// goes, so it shows no text.
+function stalledReasoning(text: string): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const event of [
+          { type: "reasoning-start", id: "reasoning_1" },
+          { type: "reasoning-delta", id: "reasoning_1", delta: text },
+        ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
         timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
       },
       cancel() {
@@ -387,6 +410,37 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("a message sent while a rate-limited request waits goes with that request's next try, after its wait", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "3" },
+    });
+    const env = setup([limited, textReply("Answered with the message.", 90, 4, genId(12))]);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Try the limited route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_DURING_WAIT");
+      await session.waitForPane((pane) => pane.includes("Answered with the message.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+      // One wait, one resend: the message went with fx's own try 2, after
+      // the gateway's wait, not as a new request at once.
+      expect(env.gateway.requests).toHaveLength(2);
+      expect(env.gateway.requests[0]!.body).not.toContain("STEER_DURING_WAIT");
+      expect(env.gateway.requests[1]!.body.split("STEER_DURING_WAIT")).toHaveLength(2);
+      const rows = await fullDetail(session);
+      expectInOrder(rows, [
+        ["┃ Try the limited route"],
+        ["Rate limited · retrying (try 2)"],
+        ["Answered with the message."],
+        [MODEL, "recovered on try 2", genId(12)],
+      ]);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("Esc in a retry's wait shows the failed call as an error above the turn's end, live and after a resume", async () => {
     const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
       status: 503,
@@ -399,14 +453,51 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
+      // The person stopped a wait for the gateway, not fx's work, so the
+      // turn's end asks nothing.
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("What can fx do differently?");
       const live = await fullDetail(session);
       expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"]]);
       expect(live.some((row) => row.includes("retrying (try"))).toBe(false);
       await session.kill();
       session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(await session.captureFullScrollback()).not.toContain("What can fx do differently?");
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Esc after a retry started answering asks what fx can do differently, live and after a resume", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "1" },
+    });
+    // The resend answers with reasoning only, so it shows no text, and then
+    // waits: the model is working when the person stops it.
+    const env = setup([limited, () => stalledReasoning("THINKING_ABOUT_IT")]);
+    const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Retry, then think");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      // The resend's first event clears the retry status.
+      await session.waitForPane((pane) => env.gateway.requests.length === 2 && !pane.includes("Rate limited"), TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const live = cancelRows(await session.captureFullScrollback());
+      expect(live).toEqual(["▪ Cancelled · What can fx do differently?"]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(cancelRows(await session.captureFullScrollback())).toEqual(live);
     } finally {
       await session?.kill();
       env.cleanup();
@@ -427,7 +518,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("press Esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
       expectInOrder(live, [
@@ -463,7 +554,7 @@ describe("Ctrl+O full detail", () => {
       await session.sendText("Wait, then stop");
       await session.waitForText("retrying in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText(/^skills\s/m, TIMEOUT);
@@ -643,6 +734,55 @@ describe("Ctrl+O full detail", () => {
     } finally {
       await session?.kill();
       env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a message sent while a configured provider's request waits survives a kill and goes with the resumed request", async () => {
+    let sends = 0;
+    const reply = (body: any) => {
+      sends += 1;
+      if (sends === 1) {
+        return new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "20" },
+        });
+      }
+      const chunks = [
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "RESUMED_WITH_THE_MESSAGE" }, finish_reason: null }] },
+        { id: "chatcmpl-KILL1", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      ];
+      return new Response(chunks.map((value) => `data: ${JSON.stringify(value)}\n\n`).join("") + "data: [DONE]\n\n", {
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+    const f = createConfiguredProviderFixture(reply);
+    // How many times the session's saved files hold `text`.
+    const savedCopies = (text: string) =>
+      readdirSync(join(f.home, ".fx", "sessions"), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .reduce((count, entry) => count + readFileSync(join(entry.parentPath, entry.name), "utf8").split(text).length - 1, 0);
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), f.workspace, f.env);
+      await session.sendText("Try the limited local route");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.sendText("STEER_BEFORE_KILL");
+      // The message joins the waiting request, and the turn is saved with it:
+      // the queued input is one copy, and the turn's save is another.
+      await session.waitForPane(() => savedCopies("STEER_BEFORE_KILL") >= 2, TIMEOUT);
+      expect(f.requests).toHaveLength(1);
+      const pid = session.processPid();
+      process.kill(pid, "SIGKILL");
+      await session.waitForPane(() => !processAlive(pid), TIMEOUT);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(f.home)}`, f.workspace, f.env);
+      await session.waitForText("RESUMED_WITH_THE_MESSAGE", TIMEOUT);
+      const resent = JSON.stringify(f.requests[f.requests.length - 1]!.body);
+      expect(resent.split("STEER_BEFORE_KILL")).toHaveLength(2);
+      expect(await session.captureFullScrollback()).not.toContain("was not delivered");
+    } finally {
+      await session?.kill();
+      f.close();
     }
   }, 120_000);
 

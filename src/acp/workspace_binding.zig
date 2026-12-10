@@ -82,10 +82,15 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
 
 /// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
 /// folder, whatever folder an earlier session bound (D112). Returns null when
-/// the server works there already.
+/// the server works there already. A launch folder that is gone, or that fx
+/// cannot open, is no place to open the session, so the restore is refused
+/// for its `cwd`, as before D112.
 pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) PrepareError!?Binding {
     const launch_root = state.launch_workspace_root;
-    if (launch_root.len == 0 or std.mem.eql(u8, launch_root, state.workspace_root)) return null;
+    if (launch_root.len == 0) return error.CwdMissing;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), launch_root, .{}) catch |err| return cwdFailure(err);
+    dir.close(io_mod.getIo());
+    if (std.mem.eql(u8, launch_root, state.workspace_root)) return null;
     const root = try alloc.dupe(u8, launch_root);
     errdefer alloc.free(root);
     const access = try loadAccess(state, alloc, root);
@@ -115,10 +120,9 @@ test "a cwd that names nothing or a file names no folder, and one fx cannot read
 /// Saved directories come from the profile entry for the new root; command
 /// line directories and suppression apply to every session.
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
-    var detailed = (if (state.cfg.home_override) |home|
-        config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
-    else
-        config_runtime.loadMergedSettingsDetailed(alloc, root)) catch |err| switch (err) {
+    // Only the saved directories are read here, so the default provider is
+    // not picked, and a stale one does not refuse the workspace.
+    var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});

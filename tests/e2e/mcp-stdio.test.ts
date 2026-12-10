@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
@@ -32,6 +32,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { bunSpawnFx } from "./fx-spawn";
+import { catalogMenuShown } from "./tui-render-assertions";
 
 const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
@@ -981,7 +982,7 @@ describe("modern MCP stdio compatibility", () => {
       expect(menu).toMatch(/canary +disabled +profile/);
       expect(menu).not.toContain("secret-prefix");
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       await tui.sendText("/mcp list");
       const listed = await tui.waitForText("MISSING_WORKSPACE_COMMAND", 10_000);
       expect(listed).toContain("field command");
@@ -1099,7 +1100,7 @@ describe("modern MCP stdio compatibility", () => {
       const menu = await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 10_000);
       expect(menu).not.toContain("not started");
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
 
       // `/mcp show` lists the tools from the list fx kept, so nothing starts again, and says the same words.
       const pidsBefore = new Set(readWire(root.wireLogPath).map((entry) => entry.pid));
@@ -1127,6 +1128,38 @@ describe("modern MCP stdio compatibility", () => {
       // No key from here on: the stop alone redraws the row.
       await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
       await tui.waitForText(/fixture +idle · 1 tool · starts on demand +profile/, 2_000);
+    },
+    40_000,
+  );
+
+  test.skipIf(process.platform === "win32" || !tmuxAvailable())(
+    "Ctrl+O over /mcp gives the frame back to the menu, and Esc then closes the menu",
+    async () => {
+      const root = createRoot("ctrl-o-menu", MODERN_FIXTURE);
+      cleanupRoot = root.root;
+      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const env = { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,full_transcript" };
+      const trace = () => (existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "");
+      tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/fixture +ready · 1 tool +profile/, 10_000);
+
+      await tui.sendKeys("C-o");
+      // Ctrl+O opens the full transcript, and the next frame closes it again for the menu.
+      await tui.waitForPane(
+        (pane) =>
+          trace().includes("depth_transition from=inline to=full") &&
+          trace().includes("close_full_transcript") &&
+          /fixture +ready · 1 tool +profile/.test(pane) &&
+          !pane.includes("pgup/pgdn scroll"),
+        10_000,
+      );
+
+      // The transcript is gone, so Esc closes the menu itself.
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("pgup/pgdn scroll"), 5_000);
+      await tui.waitForComposer(5_000);
     },
     40_000,
   );
@@ -1181,7 +1214,7 @@ describe("modern MCP stdio compatibility", () => {
         await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);
         await tui.sendKeys("Escape");
-        await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+        await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
         await tui.sendText("/exit");
         await waitForTtyAskExit(tui, 0);
         await expectFixtureProcessesExited(readWire(root.wireLogPath));
@@ -1285,7 +1318,7 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       expect(readAttemptedPids(root.launchLogPath).length).toBeGreaterThanOrEqual(1);
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
 
       await tui.sendText("/mcp reject fixture");
       await tui.waitForText("Rejected fixture", 10_000);
@@ -5575,7 +5608,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await tui.sendText("/mcp");
       await tui.waitForText(/fixture +ready · 1 tool/, 15_000);
       await tui.sendKeys("Escape");
-      await tui.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       const firstPid = Number(readFileSync(join(root.root, "mcp.pid"), "utf8"));
       process.kill(firstPid, "SIGKILL");
       const childExitDeadline = Date.now() + 5_000;
@@ -7095,7 +7128,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   // ---- a `tty: true` command's `fx mcp call` ----
   // A terminal's command reaches the bridge as a captured one does, until the terminal ends. A terminal needs a
   // saved session, so these runs save one.
-  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>) => {
+  const runShellCalls = async (root: FixtureRoot, calls: Array<Record<string, unknown>>, env: Record<string, string> = {}) => {
     const seen: string[] = [];
     const steps: Array<unknown> = [fakeGatewayToolCall("call_0", "shell", calls[0])];
     for (let index = 1; index <= calls.length; index += 1) {
@@ -7111,13 +7144,106 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
       cwd: root.workspace,
-      env: fixtureEnv(root, gateway),
+      env: { ...fixtureEnv(root, gateway), ...env },
       timeoutMs: 80_000,
     });
     expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
     expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
     return seen;
   };
+
+  test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
+    const root = bridgeRoot("bridge-sweep");
+    // A short folder of the test's own as the temp folder, so a socket path fits and the sweep sees only this test's.
+    const base = mkdtempSync("/tmp/fxsw-");
+    const models = { models: [{ id: MODEL, type: "language" as const, tags: ["tool-use"] }] };
+    const firstGateway = startFakeGateway([
+      fakeGatewayToolCall("call_0", "shell", {
+        action: "run",
+        command: `printf %s "$FX_MCP_CALL_SOCKET" > first-socket.txt; sleep 60`,
+        yield_time_ms: 60_000,
+      }),
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], models);
+    const first = bunSpawnFx(["ask", "--json", "--full-access", "Run the command."], {
+      cwd: root.workspace, env: fxChildEnv({ ...fixtureEnv(root, firstGateway), TMPDIR: base }), stdout: "ignore", stderr: "ignore",
+    });
+    // One fx run whose command starts that fx's bridge, and with it a sweep.
+    const runOnce = async (label: string) => {
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
+        fakeGatewayFinalText(label),
+      ], models);
+      const result = await runFx(["ask", "--json", "--full-access", "Run the command."], {
+        cwd: root.workspace, env: { ...fixtureEnv(root, gateway), TMPDIR: base }, timeoutMs: 60_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain(label);
+    };
+    const socketFile = join(root.workspace, "first-socket.txt");
+    try {
+      expect(await waitUntil(() => fileText(socketFile).length > 0, 20_000)).toBe(true);
+      const folder = dirname(fileText(socketFile));
+      expect(folder.startsWith(`${base}/fx-mcp-`)).toBe(true);
+      // A running fx's folder stays when another fx starts its bridge.
+      await runOnce("SECOND_DONE");
+      expect(existsSync(join(folder, "s"))).toBe(true);
+      first.kill("SIGKILL");
+      await first.exited;
+      // A killed fx leaves its folder behind, and the next fx's bridge start removes it.
+      expect(existsSync(join(folder, "s"))).toBe(true);
+      await runOnce("THIRD_DONE");
+      expect(existsSync(folder)).toBe(false);
+    } finally {
+      if (first.exitCode === null) first.kill("SIGKILL");
+      await first.exited;
+      firstGateway.stop();
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const show = `printf 'socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN"`;
+    const calls = [{ action: "run", command: show }, { action: "run", tty: true, command: show }];
+
+    // With MCP tools, the bridge registers each command and gives it its own access.
+    const withTools = bridgeRoot("bridge-outer-access");
+    for (const seen of await runShellCalls(withTools, calls, outer)) {
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+      expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
+      expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+    }
+
+    // Without MCP tools, the bridge registers no command, so a command gets no access at all.
+    const withoutTools = bridgeRoot("bridge-outer-no-tools");
+    rmSync(join(withoutTools.home, ".fx", "mcp.json"));
+    for (const seen of await runShellCalls(withoutTools, calls, outer)) {
+      expect(seen).toContain("socket= token= end");
+    }
+  }, 120_000);
+
+  test.skipIf(!existsSync("/bin/bash"))("a shell's startup files never get the fx mcp call access an outer fx's command gave this fx", async () => {
+    // An outer fx's command started this fx. The user's startup files run in the shell fx reads them with, for a
+    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const root = bridgeRoot("bridge-outer-startup-files");
+    const seenPath = join(root.workspace, "startup-seen.txt");
+    const record = `printf 'startup socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" >> '${seenPath}'\n`;
+    for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
+    const results = await runShellCalls(root, [
+      { action: "run", command: "echo CAPTURED_RAN" },
+      { action: "run", tty: true, command: "echo TERMINAL_RAN" },
+    ], { ...outer, SHELL: "/bin/bash" });
+    expect(results[0]).toContain("CAPTURED_RAN");
+    expect(results[1]).toContain("TERMINAL_RAN");
+    const seen = readFileSync(seenPath, "utf8");
+    // Both shells ran the startup files.
+    expect(seen.split("\n").filter((line) => line.startsWith("startup ")).length).toBeGreaterThanOrEqual(2);
+    expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
+    expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+  }, 120_000);
 
   test("a tty: true command's fx mcp call saves the tool's data, as a captured command's does", async () => {
     const root = bridgeRoot("bridge-tty");
@@ -7276,6 +7402,50 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(exitedAt - finalSentAt).toBeLessThan(5_000);
     expect(toolCalls(root)).toHaveLength(0);
   }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("fx ask on a terminal exits at once while a tty command's fx mcp call waits for the person's approval", async () => {
+    const root = bridgeRoot("bridge-tty-ask-prompt-exit", { permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" } });
+    // The turn ends only once the call's prompt shows, or after a long safety limit, so a run that waits for the
+    // answer shows as a slow exit instead of a hung test.
+    let promptShown: () => void = () => {};
+    const shown = new Promise<void>((resolve) => { promptShown = resolve; });
+    const valve = setTimeout(promptShown, 20_000);
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_0", "shell", {
+        action: "run",
+        tty: true,
+        yield_time_ms: 0,
+        command: `${shellQuote(FX_BIN)} mcp call ${TOOL_NAME} '{"text":"held"}' > held.txt 2> held-err.txt`,
+      }),
+      async () => {
+        await shown;
+        return fakeGatewayFinalText("BRIDGE_TTY_PROMPT_EXIT");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      // The command's own safety review clears it; the call's rule asks the person.
+      classifierResponses: Array.from({ length: 4 }, () => fakeGatewayPermissionDecision("clear")),
+    });
+    const stdoutPath = join(root.root, "ask.stdout");
+    try {
+      tui = await TmuxSession.create({
+        // A tty command needs a saved session.
+        cmd: `${shellQuote(FX_BIN)} ask --json --auto --prompt-permissions "Run the command." > ${shellQuote(stdoutPath)}`,
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway),
+      });
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      promptShown();
+      // The prompt stays unanswered: the run's end stops it.
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      const result = JSON.parse(readFileSync(stdoutPath, "utf8"));
+      expect({ exit_code: result.exit_code, output: result.output }).toEqual({ exit_code: 0, output: "BRIDGE_TTY_PROMPT_EXIT" });
+    } finally {
+      clearTimeout(valve);
+      promptShown();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
 
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");

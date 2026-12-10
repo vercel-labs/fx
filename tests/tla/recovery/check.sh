@@ -22,6 +22,10 @@
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
+#   schedule-never-ends a capped request keeps resending past its own
+#                       waits                                              ScheduleEnds
+#   schedule-on-uncapped  every 5xx ends on the provider's waits, on a
+#                       host that can ask too                              NeverGivesUp
 #   updates-return      a send after a wait carries the refused effort
 #                       updates again                                      DropsUpdatesOnce
 #
@@ -103,15 +107,19 @@
 # without faults.
 #
 # ChildResume.tla models how a subagent's work continues across a Ctrl+G
-# restart. The child's turn yields and holds at a step boundary, the restart's
-# exit leaves its work open and cancelled, and the next launch repairs what was
-# left open, saves one continuation work that names the work it replaces, and
-# delivers the owed reports that no later work replaces. childresume.cfg is
-# the design without crashes and must pass, with its TaskReported liveness;
-# childresume-crash.cfg is the design with crashes, and childresume-simulate.cfg
-# runs random behaviors with crashes. childresume-current.cfg is fx today, which
-# saves no continuation, so the yielded turn is never resumed
-# (YieldedTurnKeptOpen). Each childresume-mutation-*.cfg plants one defect:
+# restart or a close, such as a closed window. The child's turn yields and
+# holds at a step boundary, or a close marks it at any time; the restart's
+# exit leaves its work open and cancelled, a close leaves it open, and the
+# next launch repairs what was left open, saves one continuation work that
+# names the work it replaces, and delivers the owed reports that no later work
+# replaces. childresume.cfg is the design without crashes and must pass, with
+# its TaskReported liveness; childresume-crash.cfg is the design with crashes,
+# and childresume-simulate.cfg runs random behaviors with crashes.
+# childresume-current.cfg is fx before the continuation, which saves none, so
+# the yielded turn is never resumed, and childresume-close-current.cfg is fx
+# before a close's turn was continued, so the closed turn is never resumed
+# (StoppedTurnKeptOpen for both). Each childresume-mutation-*.cfg plants one
+# defect:
 #
 #   no-replaces       the continuation does not name the work it replaces   OneReport
 #   reports-first     owed reports go out before the continuation is saved  NoReplacedReport
@@ -236,6 +244,8 @@ Recovery recovery-mutation-asking-host-resends AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
+Recovery recovery-mutation-schedule-never-ends ScheduleEnds
+Recovery recovery-mutation-schedule-on-uncapped NeverGivesUp
 Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
@@ -298,7 +308,8 @@ RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
 ChildResume childresume-crash -
-ChildResume childresume-current YieldedTurnKeptOpen
+ChildResume childresume-current StoppedTurnKeptOpen
+ChildResume childresume-close-current StoppedTurnKeptOpen
 ChildResume childresume-mutation-no-replaces OneReport
 ChildResume childresume-mutation-reports-first NoReplacedReport
 ChildResume childresume-mutation-double OneContinuation

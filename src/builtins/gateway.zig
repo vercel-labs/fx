@@ -773,6 +773,7 @@ fn streamAgentCompletion(
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
+        .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
         .provider_attempt_owner = switch (request.provider_attempt_owner) {
             .transport => .transport,
             .agent => .agent,
@@ -824,10 +825,15 @@ fn streamAgentCompletion(
             .ownership = .owned,
         } };
     }
-    return .{ .completed = .{
+    var completed: agent_stream_provider_contract.Result = .{ .completed = .{
         .completion = result.completion,
         .ownership = .owned,
     } };
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    return completed;
 }
 
 /// Gateway reports the last provider it tried, so a provider's size rejection
@@ -929,6 +935,61 @@ test "a Gateway 400 that quotes the key in its schema fields keeps no key in its
         try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.invalid_request, failure.kind);
         try std.testing.expectEqualStrings(case.schema, schema);
         try std.testing.expect(!detail_has_key);
+        try scan.expectWiped();
+    }
+}
+
+test "a Gateway reply whose error event quotes the key hands out its detail masked" {
+    const alloc = std.testing.allocator;
+    const finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ finish,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ finish,
+    }) |wire| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = switch (result) {
+            .completed => |completed| completed.completion,
+            .failed => return error.TestExpectedCompletion,
+        };
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
         try scan.expectWiped();
     }
 }
@@ -3493,11 +3554,16 @@ fn parsePickerModelIds(alloc: std.mem.Allocator, json_text: []const u8) !std.Arr
     return parseModelIdsForView(alloc, json_text, .picker);
 }
 
+fn isChatModelType(model_type: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(model_type, "language") or
+        std.ascii.eqlIgnoreCase(model_type, "router");
+}
+
 fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?ModelCatalogEntry {
     if (entry != .object) return null;
 
     const model_type = if (entry.object.get("type")) |type_value| blk: {
-        if (type_value == .string and !std.ascii.eqlIgnoreCase(type_value.string, "language")) {
+        if (type_value == .string and !isChatModelType(type_value.string)) {
             return null;
         }
         break :blk if (type_value == .string) type_value.string else "";
@@ -3913,6 +3979,44 @@ test "gateway catalog accepts an explicit empty data array" {
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
     try std.testing.expectEqual(@as(usize, 0), catalog.items.len);
+}
+
+test "gateway catalog keeps router entries and skips other non-chat types" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"provider/chat-model","type":"language","released":20,"tags":["tool-use"]},
+        \\  {"id":"vercel/auto","type":"router","tags":["reasoning","tool-use","vision"],"context_window":1000000,"max_tokens":128000},
+        \\  {"id":"router/example-router","type":"Router","tags":["tool-use"]},
+        \\  {"id":"provider/embedding-model","type":"embedding"},
+        \\  {"id":"provider/image-model","type":"image"}
+        \\]}
+    ;
+
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(usize, 3), catalog.items.len);
+    var saw_chat = false;
+    var saw_auto = false;
+    var saw_router = false;
+    for (catalog.items) |entry| {
+        if (std.mem.eql(u8, entry.id, "provider/chat-model")) {
+            saw_chat = true;
+        } else if (std.mem.eql(u8, entry.id, "vercel/auto")) {
+            saw_auto = true;
+            try std.testing.expectEqualStrings("router", entry.model_type);
+            try std.testing.expect(entry.has_tool_use);
+            try std.testing.expect(entry.has_reasoning);
+            try std.testing.expect(entry.has_vision);
+            try std.testing.expectEqual(@as(u32, 1_000_000), entry.context_window);
+            try std.testing.expectEqual(@as(u32, 128_000), entry.max_tokens);
+        } else if (std.mem.eql(u8, entry.id, "router/example-router")) {
+            saw_router = true;
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(saw_chat and saw_auto and saw_router);
 }
 
 test "gateway catalog retains broad capability metadata" {

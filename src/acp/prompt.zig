@@ -699,6 +699,16 @@ const AcpContext = struct {
         return &self.message_id;
     }
 
+    /// fx's own text that stays in the conversation, such as why a turn
+    /// failed or stopped, starts a line of its own in the agent text. For a
+    /// client that shows notices, the line break before it can go out with a
+    /// notice, as before the Ultrafast notice, so the agent text's line can
+    /// still be open.
+    fn sendOwnText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
+        if (text.len > 0 and text[0] != '\n' and self.text_end == .open_line) try self.sendAgentText(message_id, "\n");
+        try self.sendAgentText(message_id, text);
+    }
+
     fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
         try self.sendAgentTextPart(message_id, text, .text);
     }
@@ -798,7 +808,7 @@ const AcpContext = struct {
     /// stopped; only the stop reason differs.
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
-        self.sendAgentText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
+        self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
             debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
         };
     }
@@ -1898,16 +1908,6 @@ pub fn handlePrompt(
     return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
-fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
-    const id = maybe_id orelse return;
-    if (!session.sink.keeps(.inputs)) return;
-    session.session_write_mutex.lockUncancelable(io_mod.getIo());
-    defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
-    };
-}
-
 /// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
 /// with non-text content blocks (images, resources, resource links, etc.) or
 /// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
@@ -2153,7 +2153,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.model),
+            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -2242,7 +2242,7 @@ const PromptExitScope = struct {
         if (self.prior_image_catalog) |cat_ptr| {
             if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
         }
-        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+        if (self.unused_v2_input_id) |id| server.withdrawUnusedV2Input(self.session, id);
     }
 };
 
@@ -2366,7 +2366,7 @@ pub fn handlePromptWithInputId(
     const is_manual_compact = preclassified_manual_compact orelse
         try isManualCompactParams(state, session, alloc, msg.params_raw);
     if (is_manual_compact) {
-        withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+        server.withdrawUnusedV2Input(session, scope.unused_v2_input_id);
         scope.unused_v2_input_id = null;
         return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
     }
@@ -5377,7 +5377,12 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
         debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
-    const sent = if (notice) ctx.sendNoticeAsText(message_id, text) else ctx.sendAgentText(message_id, text);
+    const sent = if (notice)
+        ctx.sendNoticeAsText(message_id, text)
+    else switch (emission) {
+        .saved_reply, .turn_failure => ctx.sendOwnText(message_id, text),
+        else => ctx.sendAgentText(message_id, text),
+    };
     sent catch |err| {
         debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
     };
@@ -5454,7 +5459,7 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
+    ctx.sendOwnText(ctx.operationalMessageId(), text) catch |err| {
         debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
     };
 }
@@ -5624,7 +5629,9 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
     // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
-    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
+    ctx.sendOwnText(ctx.operationalMessageId(), msg) catch |err| {
+        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {s}", .{ msg.len, @errorName(err) });
+    };
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -7335,7 +7342,10 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
-    const notices = [_]agent_runtime.HookNotice{.{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" }};
+    const notices = [_]agent_runtime.HookNotice{
+        .{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" },
+        .{ .tone = .neutral, .text = "Hook lint: checked 3 files" },
+    };
 
     state.client_notices = false;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
@@ -7343,8 +7353,53 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
 
     state.client_notices = true;
     sendSettingsHookNotices(&state, alloc, "session_1", &notices);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    // Each notice once, in order, with its own severity.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Hook guard failed: exited with code 1: oops\"",
+        "\"severity\":\"info\",\"title\":\"Hook lint: checked 3 files\"",
+    });
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
+}
+
+/// Fails unless each of `parts` appears in `frames` once, in this order.
+fn expectInOrder(frames: []const u8, parts: []const []const u8) !void {
+    var from: usize = 0;
+    for (parts) |part| {
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frames, part));
+        const at = std.mem.findPos(u8, frames, from, part) orelse return error.TestUnexpectedResult;
+        from = at + part.len;
+    }
+}
+
+test "every startup note is sent once, in order, with its severity, then cleared" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const notes = [_]server.StartupNote{
+        .{ .text = @constCast("Profile settings.json has an unknown key"), .warning = true },
+        .{ .text = @constCast("Loaded 2 skills"), .warning = false },
+    };
+
+    // A client with no notices gets none, and the notes are cleared.
+    state.client_notices = false;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 0), capture.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
+
+    state.client_notices = true;
+    for (notes) |note| try state.startup_notes.append(state.alloc, .{ .text = try state.alloc.dupe(u8, note.text), .warning = note.warning });
+    sendStartupNotes(&state, "session_1");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\""));
+    try expectInOrder(capture.bytes.items, &.{
+        "\"severity\":\"warning\",\"title\":\"Profile settings.json has an unknown key\"",
+        "\"severity\":\"info\",\"title\":\"Loaded 2 skills\"",
+    });
+    try std.testing.expectEqual(@as(usize, 0), state.startup_notes.items.len);
 }
 
 test "a hook's tone is the ACP notice severity" {
@@ -7409,7 +7464,7 @@ test "fx's notice that a client without notices reads as text is its own paragra
     // one blank line from the text around it.
     const restarted = "\n\n↻ Restarted the answer\n\n";
     const ultrafast = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
-    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8 };
+    const Step = union(enum) { reply: []const u8, system: []const u8, operational: []const u8, restarted: []const u8, saved: []const u8 };
     const Run = struct { steps: []const Step, joined: []const u8 };
     const runs = [_]Run{
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
@@ -7433,6 +7488,7 @@ test "fx's notice that a client without notices reads as text is its own paragra
             .system => |text| try pushSystemNotice(@ptrCast(&ctx), text),
             .operational => |text| try pushText(@ptrCast(&ctx), .{ .operational = text }),
             .restarted => |text| try pushText(@ptrCast(&ctx), .{ .assistant_restarted = text }),
+            .saved => unreachable,
         };
         try std.testing.expectEqualStrings(run.joined, capture.text.items);
     }
@@ -7450,6 +7506,63 @@ test "fx's notice that a client without notices reads as text is its own paragra
     try pushText(@ptrCast(&ctx), .{ .assistant_source = " goes on" });
     try std.testing.expectEqualStrings("the answer goes on", capture.text.items);
     try std.testing.expectEqual(@as(usize, 1), capture.notices);
+
+    // Why the turn stopped stays in the conversation, on a line of its own,
+    // also when the line break before it went out with a notice.
+    const stopped = "The reply reached the output limit before it was complete, so fx stopped the turn.";
+    const own_runs = [_]Run{
+        .{ .steps = &.{ .{ .reply = "The first half" }, .{ .operational = "\n" }, .{ .operational = ultrafast }, .{ .saved = stopped } }, .joined = "The first half\n" ++ stopped },
+        .{ .steps = &.{ .{ .reply = "The first half" }, .{ .saved = "\n" }, .{ .saved = stopped } }, .joined = "The first half\n" ++ stopped },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .saved = stopped } }, .joined = "a line\n" ++ stopped },
+        .{ .steps = &.{.{ .saved = stopped }}, .joined = stopped },
+    };
+    for (own_runs) |run| {
+        capture.text.clearRetainingCapacity();
+        var run_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&run_ctx), .{ .assistant_source = text }),
+            .operational => |text| try pushText(@ptrCast(&run_ctx), .{ .operational = text }),
+            .saved => |text| try pushText(@ptrCast(&run_ctx), .{ .saved_reply = text }),
+            .system, .restarted => unreachable,
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
+    }
+}
+
+test "fx's failure text starts a line of its own after open agent text" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const Failure = enum { turn_failure_notice, http_error, content_filter };
+    const Case = struct { failure: Failure, before: []const u8, failure_text: []const u8 };
+    const cases = [_]Case{
+        .{ .failure = .turn_failure_notice, .before = "The first half", .failure_text = "The model stopped." },
+        .{ .failure = .http_error, .before = "The first half", .failure_text = "HTTP 500: boom" },
+        .{ .failure = .content_filter, .before = "The first half", .failure_text = content_filter_refusal_text },
+        .{ .failure = .turn_failure_notice, .before = "a line\n", .failure_text = "The model stopped." },
+        .{ .failure = .http_error, .before = "", .failure_text = "HTTP 500: boom" },
+    };
+    for ([_]bool{ true, false }) |notices| {
+        state.client_notices = notices;
+        for (cases) |case| {
+            errdefer std.debug.print("failed case: {s} after \"{s}\", notices: {}\n", .{ @tagName(case.failure), case.before, notices });
+            capture.text.clearRetainingCapacity();
+            var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+            if (case.before.len > 0) try pushText(@ptrCast(&ctx), .{ .assistant_source = case.before });
+            switch (case.failure) {
+                .turn_failure_notice => try pushTurnFailureNotice(@ptrCast(&ctx), case.failure_text),
+                .http_error => try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null),
+                .content_filter => ctx.refuseAfterContentFilter(),
+            }
+            const line_end = if (case.before.len > 0 and case.before[case.before.len - 1] != '\n') "\n" else "";
+            const joined = try std.mem.concat(alloc, u8, &.{ case.before, line_end, case.failure_text });
+            defer alloc.free(joined);
+            try std.testing.expectEqualStrings(joined, capture.text.items);
+        }
+    }
 }
 
 test "a text part that fails to send leaves how the text ends as it was" {

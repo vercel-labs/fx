@@ -108,9 +108,7 @@ test "a runtime resuming after its frozen prefix prepares what a full render pre
     const text = try alloc.dupe(u8, "Keep going");
     defer alloc.free(text);
     _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = text }, true, &.{});
-    const notice = try runtime.appendReplaceableSemanticNotice(alloc, .{ .topic = "context", .tone = .neutral, .body = "Preparing compaction" });
-    _ = try expectSameAsFull(alloc, &runtime);
-    _ = try runtime.replaceSemanticNotice(alloc, notice, .{ .topic = "context", .tone = .success, .body = "Compacted" });
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "context", .tone = .success, .body = "Compacted" });
     _ = try expectSameAsFull(alloc, &runtime);
 
     // An entry inside the prefix changes in place: the prefix no longer
@@ -267,13 +265,14 @@ fn fuzzRuntime(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a runtime resuming after its frozen prefix matches a full render on arbitrary edits" {
-    try std.testing.fuzz({}, fuzzRuntime, .{
-        .corpus = &(.{
-            // The draws `driveRuntime` reads, in order. Two finished turns, a tool line in the first edited
-            // in place, a new width, then a third turn with command output and a notice.
-            comptime @import("fuzz_seed").sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
-        } ++ @import("fuzz_corpus").frozen_prefix.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The draws `driveRuntime` reads, in order. Two finished turns, a tool line in the first edited
+        // in place, a new width, then a third turn with command output and a notice.
+        comptime fuzz_seed.sequence(.{ 16, 0, 1, 3, 3, 5, 0, 1, 6, 0, 5, 8, 40, 4, 5, 9, 1, 5, 7, 0 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzRuntime, &seeds);
+    try std.testing.fuzz({}, fuzzRuntime, .{ .corpus = &(seeds ++ @import("fuzz_corpus").frozen_prefix.*) });
 }
 
 test "a runtime resuming after its frozen prefix matches a full render on seeded random edits" {

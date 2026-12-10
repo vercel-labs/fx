@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const composer_menu = @import("composer_menu.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -169,6 +170,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return agent.session_persistence.fork_menu.asking();
         }
 
+        /// The session picker's folder question (D112) takes no text, so a
+        /// paste never reaches the search behind it.
+        fn folderQuestionShows(agent: *const AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return agent.session_persistence.session_picker_open.question != null;
+        }
+
         fn captureTargetForOwner(
             app: *App,
             agent: *AppAgent,
@@ -200,7 +209,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .approval_amendment
             else if (agent.approval_prompt.isActive())
                 .decision_prompt
-            else if (forkMenuAsking(agent))
+            else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
@@ -576,34 +585,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
             }, true);
         }
 
-        /// Menus whose query box is the composer: typing filters them and
-        /// closing them clears it. Under one, the composer holds only that
-        /// query, never a command to run or a skill to mention.
+        /// Whether a menu holds the composer as its search
+        /// (`composer_menu.Menus.active`). Under one, the composer holds only
+        /// that query, never a command to run or a skill to mention.
         pub fn catalogMenuOwnsComposer(app: *App) bool {
-            const input = &app.input_runtime;
-            if (input.effort_menu.active or input.help_menu.active or input.settings_menu.active) return true;
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (input.usage_menu.active) return true;
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
-                    if (app.mcp.hostMenuActive()) return true;
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) return true;
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                if (agents.screenAgentOf(app).session_persistence.session_picker.active) return true;
-            }
-            // The agent list sets the draft aside and filters by the composer.
-            if (comptime @hasField(App, "instances")) {
-                if (app.instances.agents_menu.open) return true;
-            }
-            return false;
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            return composer_menu.Menus(App).active(app, agent) != null;
         }
 
         /// Whether the composer holds a query that something else owns: a

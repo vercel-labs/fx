@@ -46,6 +46,10 @@ pub const PendingSubmission = struct {
     /// When the prompt began to wait for its skill refresh, on the awake
     /// clock; null until it waits.
     skill_refresh_wait_started_ms: ?i64 = null,
+    /// When the prompt began to wait for an MCP config reload, on the awake
+    /// clock, or for its skill refresh before it, since the two waits share
+    /// one limit; null until it waits.
+    mcp_reload_wait_started_ms: ?i64 = null,
     /// What the prompt waits for now, which the activity row names. Cleared
     /// when it leaves a state that shows itself, so its next wait starts
     /// then.
@@ -94,6 +98,13 @@ pub const PendingSkillRefresh = enum {
     current,
 };
 
+/// Whether a reload of a changed MCP config still runs before a waiting
+/// prompt's turn.
+pub const PendingMcpReload = enum {
+    pending,
+    current,
+};
+
 /// How long a prompt waits for the skill refresh it asked for. A prompt
 /// holds the turn start while it waits, so a refresh that never finishes
 /// would hold every turn behind it (R2.3).
@@ -112,6 +123,86 @@ test "a prompt waits for its skill refresh only until the limit" {
     try std.testing.expect(!waitsForSkillRefresh(1_000, 1_000 + skill_refresh_wait_ms));
     // A clock that moved back counts as no wait yet.
     try std.testing.expect(waitsForSkillRefresh(1_000, 500));
+}
+
+/// How long a prompt waits for the reload of a changed MCP config, as long
+/// as it waits for a skill refresh, and counted from the start of that wait
+/// when there was one, so a prompt waits no longer for both. The reload
+/// reads the config off the terminal's thread and waits on each mod pin
+/// another fx holds, so a busy pin would otherwise hold the turn too (R2.3).
+pub const mcp_reload_wait_ms: i64 = skill_refresh_wait_ms;
+
+/// Whether a prompt that began to wait for an MCP reload at `started_ms`
+/// still waits at `now_ms`. After that it goes with the servers fx has.
+pub fn waitsForMcpReload(started_ms: i64, now_ms: i64) bool {
+    return now_ms - started_ms < mcp_reload_wait_ms;
+}
+
+test "a prompt waits for an MCP reload only until the limit, as long as for a skill refresh" {
+    try std.testing.expectEqual(skill_refresh_wait_ms, mcp_reload_wait_ms);
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000));
+    try std.testing.expect(waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms - 1));
+    try std.testing.expect(!waitsForMcpReload(1_000, 1_000 + mcp_reload_wait_ms));
+    try std.testing.expect(waitsForMcpReload(1_000, 500));
+}
+
+/// What the launch prompt does on a loop turn after the first frame. Pure.
+pub const LaunchPromptStep = enum {
+    submit,
+    /// The picker asks where the launch's session works (D112): the prompt
+    /// waits for the person to open that session.
+    wait,
+    /// The picker closed and opened none, or opened another session: the
+    /// prompt goes to the composer, unsent, so nothing runs that the person
+    /// did not choose.
+    to_composer,
+};
+
+pub fn launchPromptStep(waits_for_pick: bool, picker_open: bool) LaunchPromptStep {
+    if (!waits_for_pick) return .submit;
+    return if (picker_open) .wait else .to_composer;
+}
+
+test "a launch prompt waits for the picker's open, and goes to the composer when it opens none (D112)" {
+    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, false));
+    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
+    try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
+    try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
+}
+
+/// A session id the launch prompt is for, kept without an allocation.
+pub const LaunchSession = struct {
+    const max_bytes = 256;
+    buf: [max_bytes]u8 = undefined,
+    len: usize = 0,
+
+    /// Keeps `id`; false, keeping none, when it is too long for an id.
+    pub fn set(self: *LaunchSession, id: []const u8) bool {
+        if (id.len == 0 or id.len > max_bytes) {
+            self.len = 0;
+            return false;
+        }
+        @memcpy(self.buf[0..id.len], id);
+        self.len = id.len;
+        return true;
+    }
+
+    /// Whether the prompt is for session `id`.
+    pub fn is(self: *const LaunchSession, id: []const u8) bool {
+        return self.len > 0 and std.mem.eql(u8, self.buf[0..self.len], id);
+    }
+};
+
+test "a launch prompt is only for the session the launch named (D112)" {
+    var session: LaunchSession = .{};
+    try std.testing.expect(!session.is("abc"));
+    try std.testing.expect(session.set("abc"));
+    try std.testing.expect(session.is("abc"));
+    try std.testing.expect(!session.is("abd"));
+    try std.testing.expect(!session.is(""));
+    const long: [LaunchSession.max_bytes + 1]u8 = @splat('a');
+    try std.testing.expect(!session.set(&long));
+    try std.testing.expect(!session.is("abc"));
 }
 
 /// What the composer sends when Enter is pressed.
@@ -178,6 +269,12 @@ pub const State = struct {
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
+    /// The launch's session works in another folder, so its prompt waits
+    /// for the picker (D112).
+    launch_prompt_waits: bool = false,
+    /// The session the waiting launch prompt is for. Only that session
+    /// gets it; another the person opens gets it in its composer, unsent.
+    launch_prompt_session: LaunchSession = .{},
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.

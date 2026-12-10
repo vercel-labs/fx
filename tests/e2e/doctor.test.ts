@@ -8,7 +8,7 @@ import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "fake/doctor-model";
@@ -123,7 +123,8 @@ async function doctor(r: Root, environment: Record<string, string>, args: string
 
 /** Processes whose command line contains `marker`. */
 function running(marker: string): string {
-  return spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  return answeredToolRun(run, `pgrep -f ${marker}`).stdout.toString().trim();
 }
 
 /** An fx login with no team, which loads only the public model list. */
@@ -445,6 +446,17 @@ describe("fx doctor areas", () => {
     writeFileSync(join(project.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
     const projectText = await doctor(project, env(project, { HOME: undefined }), ["mcp"]);
     expect(projectText.stdout).toContain("\nMCP servers\n  ! mcp        1 MCP server was not checked: HOME is not set to an absolute path\n               fix: set HOME, then run fx doctor mcp again\n");
+
+    // A config issue beside them is its own line, and does not stand in for
+    // the servers that were not checked.
+    const mixed = makeRoot();
+    writeFileSync(join(mixed.workspace, ".mcp.json"), JSON.stringify({
+      mcpServers: { proj1: { command: "/bin/true" }, proj2: { command: "/bin/true" }, bad1: { type: "http", url: "http://example.com/mcp" } },
+    }));
+    const mixedJson = JSON.parse((await doctor(mixed, env(mixed, { HOME: undefined }), ["mcp", "--json"])).stdout);
+    expect(mixedJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(mixedJson.checks[0].detail).toContain(".mcp.json server 'bad1' was skipped");
+    expect(mixedJson.checks[1]).toMatchObject({ detail: "2 MCP servers were not checked: HOME is not set to an absolute path", fix: "set HOME, then run fx doctor mcp again" });
   }, TIMEOUT);
 
   test("--fix and --deep check sessions alone, unless other areas are named", async () => {
@@ -883,8 +895,48 @@ describe("fx doctor MCP", () => {
     const unreadable = makeRoot();
     writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
     const whole = await doctor(unreadable, env(unreadable, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
-    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers.\n               fix: fix .mcp.json, then run fx doctor mcp again\n");
+    expect(whole.stdout).not.toContain("unknown");
     expect(whole.code).toBe(1);
+
+    // A .mcp.json that is not a regular file is named as the file, not as a server.
+    const folder = makeRoot();
+    mkdirSync(join(folder.workspace, ".mcp.json"));
+    const notFile = await doctor(folder, env(folder, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(notFile.stdout).toContain("  ✗ mcp_config .mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A link to a good file is refused as a link, not as too big or unreadable.
+    const linked = makeRoot();
+    writeFileSync(join(linked.root, "real.json"), JSON.stringify({ mcpServers: { real: { command: "/bin/true" } } }));
+    symlinkSync(join(linked.root, "real.json"), join(linked.workspace, ".mcp.json"));
+    const link = await doctor(linked, env(linked, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(link.stdout).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers.\n");
+
+    // A file of exactly 1 MiB is read; one byte more is refused as too big.
+    const mib = 1024 * 1024;
+    const sized = (size: number) => {
+      const head = `{"mcpServers":{"big":{"command":"/bin/true"}},"pad":"`;
+      return head + "x".repeat(size - head.length - 2) + `"}`;
+    };
+    const atLimit = makeRoot();
+    writeFileSync(join(atLimit.workspace, ".mcp.json"), sized(mib));
+    const atLimitJson = JSON.parse((await doctor(atLimit, env(atLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(atLimitJson.mcp.servers.map((server: any) => server.name)).toEqual(["big"]);
+    expect(atLimitJson.checks.filter((check: any) => check.name === "mcp_config")).toEqual([]);
+    const overLimit = makeRoot();
+    writeFileSync(join(overLimit.workspace, ".mcp.json"), sized(mib + 1));
+    const tooBig = await doctor(overLimit, env(overLimit, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp"]);
+    expect(tooBig.stdout).toContain(".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers.\n");
+
+    // A ~/.fx/mcp.json fx can't read stops every MCP server, so the
+    // project's server is still listed, and doctor says it was not checked.
+    const brokenProfile = makeRoot();
+    writeFileSync(join(brokenProfile.home, ".fx", "mcp.json"), "{not json\n");
+    writeFileSync(join(brokenProfile.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj1: { command: "/bin/true" } } }));
+    const profileJson = JSON.parse((await doctor(brokenProfile, env(brokenProfile, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }), ["mcp", "--json"])).stdout);
+    expect(profileJson.mcp.servers.map((server: any) => server.name)).toEqual(["proj1"]);
+    expect(profileJson.checks.map((check: any) => [check.name, check.status])).toEqual([["mcp_config", "fail"], ["mcp", "warn"]]);
+    expect(profileJson.checks[1]).toMatchObject({ detail: "1 MCP server was not checked: the MCP config could not be read", fix: "fix the MCP config, then run fx doctor mcp again" });
 
     const oneBad = makeRoot();
     writeFileSync(join(oneBad.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { odd: { type: "weird", url: "x" }, docs: { command: "/bin/sh", args: ["-c", "exit 0"] } } }));

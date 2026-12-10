@@ -872,14 +872,25 @@ fn composeWireFrame(
         }
     }
 
-    const terminal_foreground = if (movement.reset.isRis()) null else input.previous.default_foreground;
-    try writeThemeForeground(&wire_frame.writer, themeForeground(), terminal_foreground);
-    const terminal_background = if (movement.reset.isRis()) null else input.previous.default_background;
-    try writeThemeBackground(&wire_frame.writer, themeBackground(), terminal_background);
+    const foreground = themeForeground();
+    try writeThemeForeground(&wire_frame.writer, foreground, colorAfterReset(movement.reset, foreground, input.previous.default_foreground));
+    const background = themeBackground();
+    try writeThemeBackground(&wire_frame.writer, background, colorAfterReset(movement.reset, background, input.previous.default_background));
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
     return prefix_len;
+}
+
+/// The default text color or background a frame takes the terminal to hold
+/// before it writes the theme's: `recorded`, the one the committed shadow
+/// says it has. After RIS that is unknown, since xterm, tmux, VTE, and kitty
+/// keep an OSC 10 or 11 color over RIS and others drop it, so the frame sets
+/// the theme's color again, or gives back the one fx set
+/// (`tests/tla/theme/TerminalColors.tla` Ris, GivesBack, Shows).
+fn colorAfterReset(reset: FrameReset, wanted: ?u24, recorded: ?u24) ?u24 {
+    if (!reset.isRis() or wanted == null) return recorded;
+    return null;
 }
 
 /// The default text color the active theme gives the terminal. A terminal
@@ -972,7 +983,8 @@ test "a theme's foreground is sent until a whole frame commits it, never without
     try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = targets[2] })).is_committed());
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;") == null);
 
-    // RIS gives the terminal its own color back, with or without paste events.
+    // A terminal may drop the color at RIS, so a RIS frame sends it again,
+    // with or without paste events.
     var reset_plan = testPlan();
     reset_plan.reset_terminal = true;
     for ([_]bool{ true, false }) |paste_events| {
@@ -1073,8 +1085,8 @@ test "a frame with a background theme sets the terminal's background, and a them
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
     try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
 
-    // RIS gives the terminal its own background, as the fx app's reattach
-    // does, so the next frame sets the theme's again.
+    // A terminal may drop the background at RIS, as the fx app's reattach
+    // does, so a RIS frame sets the theme's again.
     shared_theme.activate(holly);
     _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
     var reset_plan = testPlan();
@@ -1093,6 +1105,46 @@ test "a frame with a background theme sets the terminal's background, and a them
     sink.bytes.clearRetainingCapacity();
     _ = try flush_test_frame(&plain_shadow, &sink, .{ .surface_shadow = target });
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
+}
+
+test "a RIS frame to a theme without colors gives back the background and text color fx set" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\", \"colors\": { \"foreground\": \"#f4f0e0\" } }", .{});
+    const plain = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\" }", .{});
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("holly");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    shared_theme.activate(holly);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+
+    // xterm, tmux, VTE, and kitty keep OSC 10 and 11 colors over RIS.
+    shared_theme.activate(plain);
+    var reset_plan = testPlan();
+    reset_plan.reset_terminal = true;
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .plan = reset_plan, .surface_shadow = target, .history_reset_uses_ris = true })).is_committed());
+    const ris = std.mem.find(u8, sink.bytes.items, "\x1bc") orelse return error.TestExpectedRis;
+    const background = std.mem.find(u8, sink.bytes.items, ui_terminal.background_reset_sequence) orelse return error.TestExpectedBackgroundReset;
+    const foreground = std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) orelse return error.TestExpectedForegroundReset;
+    try std.testing.expect(background > ris);
+    try std.testing.expect(foreground > ris);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    // A terminal that never had fx's colors gets no reset after RIS.
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .plan = reset_plan, .surface_shadow = target, .history_reset_uses_ris = true })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.background_reset_sequence) == null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) == null);
 }
 
 fn recoverPartialFrame(
@@ -1153,9 +1205,13 @@ fn recoverPartialFrame(
     }
     // A frame that resets the terminal replays the whole flow, and while the
     // reset is pending every next frame replays it all again from the start:
-    // on a terminal that cannot take it in one write that never ends. So a
-    // cut redraw ends fx, after its cleanup went out or is owed; only fill
-    // and live frames recover from a cut (FXC-3067).
+    // on a terminal that cannot take it in one write that never ends. A
+    // terminal that would block keeps a cut redraw's unsent tail owed
+    // instead, so the redraw lands whole (`owe_frame_bytes` above;
+    // `tests/tla/flow_ledger/FlowLedger.tla` ResizeCut, RedrawDrain). fx gets
+    // here only when it cannot keep that tail, and then a cut redraw ends
+    // fx, after its cleanup went out or is owed; only fill and live frames
+    // recover from a cut.
     if (input.surface.plan.reset_terminal) {
         debug_trace.logf(
             "frame_commit",
@@ -3042,9 +3098,9 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
                 .prepared_movement = &movement,
                 .history_reset_uses_ris = reset == .ris,
             });
-            // The next frame would replay the whole flow again, so a cut
-            // redraw ends fx; the cleanup still leaves the terminal out of
-            // synchronized output.
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the whole flow again, so a cut redraw ends fx; the
+            // cleanup still leaves the terminal out of synchronized output.
             try std.testing.expectError(error.TerminalRedrawCut, failure);
             try physical.feed(failing_sink.bytes.items);
             try std.testing.expect(!physical.sync_active);
@@ -4018,8 +4074,9 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
         var failing_sink = TestSink{ .fail_after_prefix = 3 };
         defer failing_sink.deinit(std.testing.allocator);
         if (scenario == .reset) {
-            // The next frame would replay the reset again from the start, so
-            // a cut reset ends fx (`recoverPartialFrame`).
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the reset again from the start, so a cut reset
+            // ends fx (`recoverPartialFrame`).
             try std.testing.expectError(error.TerminalRedrawCut, flush_test_frame(
                 &authoritative,
                 &failing_sink,
@@ -5413,7 +5470,7 @@ test "CAN prefixed cleanup recovers cuts inside CSI and OSC state" {
     try osc.feed(recoveryBytes(false, true));
     try osc.feed("plain");
     try std.testing.expect(authoritativeShadowHasSteadyState(osc, true, true));
-    try std.testing.expectEqual(@as(u32, 0), osc.cellAt(1, 1).?.style.hyperlink_id);
+    try std.testing.expect(osc.cellAt(1, 1).?.style.eql(.{}));
 }
 
 test "checked cleanup closes active hyperlink and resets presentation before later text" {
@@ -5425,8 +5482,7 @@ test "checked cleanup closes active hyperlink and resets presentation before lat
     try shadow.feed("\x1b[2;1Hplain");
 
     const plain = shadow.cellAt(2, 1).?;
-    try std.testing.expectEqual(@as(u32, 0), plain.style.hyperlink_id);
-    try std.testing.expect(plain.style.fg.eql(.default));
+    try std.testing.expect(plain.style.eql(.{}));
 }
 
 test "repairAcceptedScroll resizes atomically and preserves authoritative modes" {

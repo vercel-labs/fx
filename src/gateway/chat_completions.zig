@@ -531,28 +531,30 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         }
     }.with;
     const cases = [_]struct {
+        name: []const u8,
         sent: anyerror!streams.Result,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
     }{
-        .{ .sent = error.Cancelled, .outcome = .cancelled },
+        .{ .name = "a cancel", .sent = error.Cancelled, .outcome = .cancelled },
         // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
-        .{ .sent = error.Canceled, .outcome = .cancelled },
+        .{ .name = "a cancel spelled Canceled", .sent = error.Canceled, .outcome = .cancelled },
         // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
-        .{ .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
-        .{ .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
+        .{ .name = "an Esc while a proxy refuses", .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
+        .{ .name = "an Esc after a finished reply", .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
         // A filter refuses the same review again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
-        .{ .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
-        .{ .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
-        .{ .sent = finished(.length), .outcome = .failed, .kind = .rejected },
-        .{ .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
-        .{ .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
-        .{ .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
-        .{ .sent = finished(.tool_calls), .outcome = .completion },
-        .{ .sent = finished(null), .outcome = .completion },
+        .{ .name = "a content filter", .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
+        .{ .name = "a provider error", .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
+        .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
+        .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
+        .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
+        .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
+        .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));

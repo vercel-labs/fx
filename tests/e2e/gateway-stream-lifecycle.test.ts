@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -13921,7 +13921,20 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       () => fakeGatewayFinalText(", and the second half."),
     ], { context_window: 1_000_000 });
     expect(continued.stdout).toContain("The first half of the answer, and the second half.");
-  }, 80_000);
+
+    // An empty cut between the parts asks the model to act now; the answer it
+    // was continuing stays open, so it stays joined on stdout and in --json.
+    const emptyBetween = [
+      cutTextReply("The first half of the answer"),
+      emptyLengthLimitedReply,
+      () => fakeGatewayFinalText(", and the second half."),
+    ];
+    const piped = await askPipedWithReplies("piped-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(piped.stdout).toContain("The first half of the answer, and the second half.");
+    const { json } = await askWithReplies("json-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(json.output).toContain("The first half of the answer, and the second half.");
+    expect(json.final_output).toContain("The first half of the answer, and the second half.");
+  }, 120_000);
 
   test("piped fx ask starts the notice of a third cut reply on its own line after the answer's open line", async () => {
     const { merged } = await askPipedWithReplies("piped-third-cut-notice", [
@@ -16342,6 +16355,43 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test.each([
+    ["plain", "SECRET_GW_42"],
+    ["as a JSON escape", "\\u0053ECRET_GW_42"],
+  ])("a key that a gateway error event quotes %s reaches no output, trace, or saved session", async (_form, quoted) => {
+    const key = "SECRET_GW_42";
+    const root = createFixtureRoot("gateway-error-key");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: {"type":"error","error":{"code":"invalid_api_key","message":"refused ${quoted}"}}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"}}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Return the fixture response."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), AI_GATEWAY_API_KEY: key },
+        timeoutMs: 15_000,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(root.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      // The provider's own words still reach every place, without the key.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) expect(place).not.toContain(key);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("an unreadable provider finish is resent without running its tool", async () => {
     const root = createFixtureRoot("empty-finish-reason");
     const tracePath = join(root.root, "trace.log");
@@ -16565,6 +16615,38 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("a restarted answer's line on stderr has no blank line around it in --json, --quiet and --stream-events", async () => {
+    for (const mode of ["--json", "--quiet", "--stream-events"]) {
+      const root = createFixtureRoot(`restart-line${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      let requestIndex = 0;
+      // The first reply streams text, then ends with no finish, so fx sends the request again and
+      // restarts the answer.
+      const gateway = startGateway(() =>
+        requestIndex++ === 0
+          ? sse('data: {"type":"text-delta","id":"answer","delta":"visible partial text"}\n\n')
+          : fakeGatewayFinalText("A complete replacement response.")
+      );
+      try {
+        const result = await runFx(["ask", mode, "--auto", "--no-save", "Return the fixture response."], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        });
+
+        expect(result.code, mode).toBe(0);
+        expect(result.stderr, mode).toContain("↻ Restarted the answer\n");
+        // The answer is not on stderr here, so the line breaks that end open answer text show
+        // nothing on it.
+        expect(result.stderr, mode).not.toContain("\n\n↻ Restarted the answer");
+        expect(result.stderr, mode).not.toContain("↻ Restarted the answer\n\n");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
 
   test("missing provider finish recovers across framing and content variants", async () => {
     const cases = [

@@ -67,15 +67,21 @@
   },
   {
     "description": "The inspection fails the whole profile on one bad entry, and hides the project's servers with it, as fx status and fx doctor did",
-    "old": "InspectShown(f) == IF InspectFailed THEN {} ELSE LoadedNames(f)",
-    "new": "InspectShown(f) == IF InspectFailed \\/ SkippedNames(\"profile\") # {} THEN {} ELSE LoadedNames(f)",
+    "old": "InspectShown(f) == LoadedNames(f)",
+    "new": "InspectShown(f) == IF SkippedNames(\"profile\") # {} THEN {} ELSE LoadedNames(f)",
     "invariant": "InspectKeepsGood"
   },
   {
     "description": "The inspection leaves out a skipped entry of the profile without a note",
-    "old": "InspectNoted(f) == IF InspectFailed THEN {} ELSE SkippedNames(f)",
-    "new": "InspectNoted(f) == IF InspectFailed \\/ f = \"profile\" THEN {} ELSE SkippedNames(f)",
+    "old": "InspectNoted(f) == SkippedNames(f)",
+    "new": "InspectNoted(f) == IF f = \"profile\" THEN {} ELSE SkippedNames(f)",
     "invariant": "InspectNotesSkipped"
+  },
+  {
+    "description": "A profile that is not JSON empties the whole inspection and hides the project's servers, as fx status and fx doctor did",
+    "old": "InspectShown(f) == LoadedNames(f)",
+    "new": "InspectShown(f) == IF InspectFailed THEN {} ELSE LoadedNames(f)",
+    "invariant": "InspectKeepsGood"
   },
   {
     "description": "An ACP session that asks for the profile's servers loses all of them when one entry is bad, as it did before it read the profile as the terminal app does",
@@ -88,5 +94,89 @@
     "old": "AcpRuns(f) == HostLoads(f)",
     "new": "AcpRuns(f) == HostLoads(f) \\cup SkippedNames(f)",
     "invariant": "AcpRunsWhatTheTerminalRuns"
+  },
+  {
+    "description": "The stamp a reload leaves is the check's, not what it read: an edit during the reload, then one back to the files as the check saw them, never loads",
+    "old": "    /\\ stamp' = IF taken = NoView THEN stamp ELSE taken",
+    "new": "    /\\ stamp' = stamp",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The reload takes its stamp by reading the files again at its hook, after the mod pins: a server another session removed from the profile during the wait is never loaded, and stays callable",
+    "old": "            /\\ UNCHANGED taken\n       ELSE",
+    "new": "            /\\ taken' = DiskView\n       ELSE",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The reload stamps the files as they are once the mod pins let it, not the profile it read before the wait: a server removed from the profile during the wait is never loaded",
+    "old": "    /\\ taken' = ProjectRead(taken)",
+    "new": "    /\\ taken' = DiskView",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A reload that fails on a profile that is not JSON keeps the check's stamp: a repair back to the config the check saw never loads",
+    "old": "       THEN /\\ snap' = Failed /\\ taken' = Failed /\\ job' = \"done\"",
+    "new": "       THEN /\\ snap' = Failed /\\ taken' = NoView /\\ job' = \"done\"",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A change a check sees while a reload runs makes no reload after it, so it waits for the next check",
+    "old": "            THEN /\\ due' = kind",
+    "new": "            THEN /\\ due' = due",
+    "invariant": "NoChangeMissed",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit does not close the gate a pass opened, so a reload that still waited on a pin changes the host under the prompt's turn",
+    "old": "            /\\ gate' = Closed",
+    "new": "            /\\ gate' = gate",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit goes while the reload is changing the host, so its turn starts on servers that change under it",
+    "old": "       ELSE /\\ late /\\ gate # \"passed\"",
+    "new": "       ELSE /\\ late",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt goes at once while a reload runs, without the change it could have waited for and without saying so",
+    "old": "       ELSE /\\ late /\\ gate # \"passed\"",
+    "new": "       ELSE /\\ gate # \"passed\"",
+    "invariant": "PromptWaitsForReload",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit cancels the reload instead of closing its gate, so the edit it read is lost",
+    "old": "            /\\ gate' = Closed",
+    "new": "            /\\ gate' = IF job \\in {\"reading\", \"read\"} THEN \"cancelled\" ELSE gate",
+    "invariant": "HostCurrent",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "A prompt past its limit drops the one more reload a change during the running one asked for, so that change never loads",
+    "old": "            /\\ due' = due",
+    "new": "            /\\ due' = \"no\"",
+    "invariant": "NoChangeMissed",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "The one more reload a change asked for changes the host at once, under the turn of a prompt that went past its limit",
+    "old": "            /\\ gate' = IF due = \"now\" THEN \"go\" ELSE \"wait\"",
+    "new": "            /\\ gate' = \"go\"",
+    "invariant": "TurnKeepsServers",
+    "config": "ConfigEdit.reload.cfg"
+  },
+  {
+    "description": "Exit does not cancel the reload, which changes the host while fx closes",
+    "old": "    /\\ gate' = IF Before /\\ gate # \"passed\" THEN \"cancelled\" ELSE gate",
+    "new": "    /\\ gate' = gate",
+    "invariant": "ExitChangesNothing",
+    "config": "ConfigEdit.reload.cfg"
   }
 ]

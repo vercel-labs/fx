@@ -223,7 +223,7 @@ pub const CapabilityResolver = struct {
         const now = model_catalog.clockMs();
         const requested = model_catalog.AccessMetadata.init(input.access);
         if (!self.loadDue(provider, requested, now)) return;
-        self.leaveLoadForOtherAccess(provider, input.access);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
 
         try self.adopt(alloc, provider, requested, now, model_catalog.fetchWithPublicFallback(provider, alloc, input));
     }
@@ -338,11 +338,7 @@ pub const CapabilityResolver = struct {
         if (comptime builtin.single_threaded) return;
         if (!provider.reports_connection) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        self.leaveLoadForOtherAccess(provider, input.access);
-        // A load left before has ended by now or will; free those that have,
-        // or a server whose setup replies take loads only through
-        // `startLoad` and `adoptEndedLoad` keeps every one until `deinit`.
-        self.freeEndedAbandonedLoads(alloc);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
         if (self.pending_load != null) return;
         self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
@@ -427,9 +423,8 @@ pub const CapabilityResolver = struct {
         wait_ms: i64,
     ) model_capabilities.ResolveError!void {
         if (comptime builtin.single_threaded) return self.refreshIfDue(alloc, provider, input);
-        self.leaveLoadForOtherAccess(provider, input.access);
+        self.leaveLoadForOtherAccess(alloc, provider, input.access);
         if (!provider.reports_connection) return self.refreshIfDue(alloc, provider, input);
-        self.freeEndedAbandonedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         const load = self.pending_load orelse started: {
             const started = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
@@ -467,8 +462,10 @@ pub const CapabilityResolver = struct {
     /// Leaves a pending load started for another provider or access, such as
     /// by `startLoad`: it would answer for the wrong catalog. Every call that
     /// loads or adopts a catalog leaves it first, also for a provider that
-    /// loads on the caller's thread.
-    fn leaveLoadForOtherAccess(self: *CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
+    /// loads on the caller's thread. It also frees the loads left before that
+    /// have ended, so a long-lived server does not keep each until `deinit`.
+    fn leaveLoadForOtherAccess(self: *CapabilityResolver, alloc: Allocator, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
+        defer self.freeEndedAbandonedLoads(alloc);
         const pending = self.pending_load orelse return;
         if (pending.serves(provider, access)) return;
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
@@ -589,7 +586,7 @@ pub const CapabilityResolver = struct {
         access: credentials.CatalogAccess,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
-        self.leaveLoadForOtherAccess(provider, access);
+        self.leaveLoadForOtherAccess(alloc, provider, access);
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
@@ -633,6 +630,16 @@ const test_load_wait_limit_ms: i64 = 3_000;
 /// keeps a catalog that is never released from hanging the thread that joins
 /// its load.
 const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
+
+/// Whether `load` is still on `resolver`'s list of loads left for other
+/// access. Compares addresses only, so `load` may be freed.
+fn abandonedHoldsForTest(resolver: *const CapabilityResolver, load: *const CatalogLoad) bool {
+    var link = resolver.abandoned_loads;
+    while (link) |left| : (link = left.next) {
+        if (left == load) return true;
+    }
+    return false;
+}
 
 /// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
 /// whether it ended.
@@ -1499,6 +1506,36 @@ test "early catalog loads left for other access are freed once they end, not kep
     }
     try std.testing.expectEqual(@as(usize, 0), ended);
     gated.released.store(true, .seq_cst);
+}
+
+test "a catalog that loads on the caller's thread, or one the owner hands in, frees the early loads left before that ended" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{ .connects = true };
+    defer gated.released.store(true, .seq_cst);
+    var ready = FakeCatalog{ .outcome = .ready };
+    const inline_provider: model_catalog.Provider = .{ .context = &ready, .fetch_fn = FakeCatalog.fetch };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    const inputs = [_]model_catalog.FetchInput{
+        .{ .endpoint = "/v1/models" },
+        .{ .endpoint = "/v1/models", .access = .host_managed },
+    };
+
+    // The second early load leaves the first, which ends at its cancel.
+    resolver.startLoad(alloc, gated.provider(), inputs[0]);
+    resolver.startLoad(alloc, gated.provider(), inputs[1]);
+    const first = resolver.abandoned_loads.?;
+    try std.testing.expect(loadEndedForTest(first));
+    // A load on the caller's thread leaves the second and frees the first.
+    try resolver.refreshIfDue(alloc, inline_provider, inputs[0]);
+    try std.testing.expect(!abandonedHoldsForTest(&resolver, first));
+    const second = resolver.abandoned_loads.?;
+    try std.testing.expect(loadEndedForTest(second));
+    // A catalog the owner hands in frees the second.
+    var owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    resolver.adoptOwnedCatalog(alloc, inline_provider, inputs[1].access, &owned);
+    try std.testing.expect(resolver.abandoned_loads == null);
 }
 
 test "an early catalog load for other access is left by the next early load, which starts its own" {

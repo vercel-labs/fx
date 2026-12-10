@@ -567,6 +567,8 @@ pub const RenderContext = struct {
     mcp_status: []const u8 = "",
     /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
     hook_status: []const u8 = "",
+    /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
+    trace_status: []const u8 = "",
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
@@ -1535,6 +1537,7 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
         .{ .name = .loading_models, .label = "• Loading models (2s)" },
+        .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
     };
     for (cases) |case| {
         ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };

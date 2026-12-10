@@ -1010,7 +1010,13 @@ const TestApp = struct {
             return self.active;
         }
     } = .{},
-    mcp: struct { host_menu: struct { active: bool = false } = .{} } = .{},
+    mcp: struct {
+        host_menu: struct { active: bool = false } = .{},
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.host_menu.active;
+        }
+    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},

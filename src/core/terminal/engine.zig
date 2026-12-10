@@ -30,8 +30,9 @@ pub const max_reply_effect_bytes: usize = 256;
 pub const max_reply_effect_total_bytes: usize = 4096;
 const max_csi_params: usize = 16;
 const max_csi_intermediates: usize = 2;
-/// The longest OSC or DCS payload the engine reads; a longer one fails the
-/// feed with `error.ControlStringTooLarge`.
+/// The longest OSC or DCS payload the engine reads. A longer one fails the
+/// feed with `error.ControlStringTooLarge` under `Grid.over_limit = .fail`,
+/// and under `.drop` the engine drops it (`Grid.appendStringByte`).
 pub const max_string_bytes: usize = 4096;
 
 /// Whether an OSC 8 link to `uri` with `params` fits the payload the engine
@@ -339,10 +340,11 @@ pub const Grid = struct {
     cursor_shape: contracts.CursorShape = .block,
     cursor_blinking: bool = true,
     /// The default text color OSC 10 gave the terminal, as 0xRRGGBB. Null is
-    /// the terminal's own color, which OSC 110 and RIS bring back.
+    /// the terminal's own color, which OSC 110 brings back. RIS keeps it, as
+    /// xterm, tmux, VTE, and kitty do, so fx still gives it back.
     default_foreground: ?u24 = null,
     /// The background OSC 11 gave the terminal, kept as `default_foreground`
-    /// is, with OSC 111 and RIS bringing back the terminal's own.
+    /// is, with OSC 111 bringing back the terminal's own.
     default_background: ?u24 = null,
     scroll_top: u16,
     scroll_bottom: u16,
@@ -2147,8 +2149,6 @@ pub const Grid = struct {
     fn resetTerminal(self: *Grid) void {
         if (self.saved_normal_screen != null) self.leaveAlternateScreen();
         @memset(self.cells, .{});
-        self.default_foreground = null;
-        self.default_background = null;
         self.row_origin = 0;
         self.cursor_row = 1;
         self.cursor_col = 1;
@@ -3810,10 +3810,16 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
         switch (value) {
             30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
             38, 48, 58 => {
-                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own operands.
+                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
+                // operands. The mode is read by value, as `applySgr` reads
+                // it, so the `05;1` of `38;05;1` goes with its color.
                 if (head.len == group.len) {
-                    const mode = groups.peek() orelse "";
-                    color_operands = if (std.mem.eql(u8, mode, "5")) 2 else if (std.mem.eql(u8, mode, "2")) 4 else 0;
+                    const mode = std.fmt.parseUnsigned(u16, groups.peek() orelse "", 10) catch 0;
+                    color_operands = switch (mode) {
+                        5 => 2,
+                        2 => 4,
+                        else => 0,
+                    };
                 }
                 continue;
             },
@@ -3834,6 +3840,10 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
         .{ .in = "\x1b[39;49;22m", .out = "\x1b[22m" },
         .{ .in = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l", .out = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l" },
         .{ .in = "tail\x1b[38;5", .out = "tail\x1b[38;5" },
+        // A color mode with a leading zero still takes its operands.
+        .{ .in = "\x1b[38;05;1mX", .out = "X" },
+        .{ .in = "\x1b[1;38;02;1;2;3;4mX", .out = "\x1b[1;4mX" },
+        .{ .in = "\x1b[48;005;9;3mY", .out = "\x1b[3mY" },
     };
     for (cases) |case| {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -6321,7 +6331,7 @@ test "bounded deterministic corrupt checkpoint fuzz" {
     }
 }
 
-test "OSC 11 sets the background the grid records, and OSC 111 and RIS clear it" {
+test "OSC 11 sets the background the grid records, OSC 111 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
     try testing.expectEqual(@as(?u24, null), grid.default_background);
@@ -6337,10 +6347,10 @@ test "OSC 11 sets the background the grid records, and OSC 111 and RIS clear it"
     try grid.feed("\x1b]111\x1b\\");
     try testing.expectEqual(@as(?u24, null), grid.default_background);
     try grid.feed("\x1b]11;#010203\x07\x1bc");
-    try testing.expectEqual(@as(?u24, null), grid.default_background);
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_background);
 }
 
-test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS clear it" {
+test "OSC 10 sets the default text color the grid records, OSC 110 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
@@ -6356,7 +6366,7 @@ test "OSC 10 sets the default text color the grid records, and OSC 110 and RIS c
     try grid.feed("\x1b]110\x1b\\");
     try testing.expectEqual(@as(?u24, null), grid.default_foreground);
     try grid.feed("\x1b]10;#010203\x07\x1bc");
-    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, 0x010203), grid.default_foreground);
 }
 
 test "rowsMatch is false for a row outside either grid, row 0 included" {

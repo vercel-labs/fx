@@ -412,7 +412,9 @@ pub fn discoverPaths(alloc: Allocator, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
 }
 
-pub fn discoverPathsFromHome(alloc: Allocator, home_dir: []const u8, workspace_root: []const u8) !Paths {
+/// `discoverPaths` with the home `home_dir`, as a thread that must not read the
+/// environment takes it; null finds no profile files.
+pub fn discoverPathsFromHome(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !Paths {
     return discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
 }
 
@@ -527,7 +529,18 @@ pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-fn resolve_provider_selection(settings: *Settings) !void {
+/// Whether a settings load picks the default provider, FX_PROVIDER over the
+/// settings' `provider`, or leaves it to a caller that chose the provider
+/// another way, such as `--provider`, or reads only the rest, such as
+/// `models`. A default that fails to bind refuses only a load that picks it,
+/// so a stale one never fails a run that does not use it.
+pub const DefaultProvider = enum { resolve, chosen_by_caller };
+
+fn resolve_provider_selection(settings: *Settings, default_provider: DefaultProvider) !void {
+    if (default_provider == .chosen_by_caller) {
+        settings.provider = null;
+        return;
+    }
     if (providerEnvOverride()) |raw| {
         settings.provider = model_provider.parse(raw) orelse return error.InvalidProviderValue;
     }
@@ -1011,22 +1024,33 @@ pub fn loadMergedSettingsFromHome(alloc: Allocator, home_dir: []const u8, worksp
     return loadMergedSettingsFromPaths(alloc, paths);
 }
 
+/// The settings for `workspace_root`, with `home_dir`'s profile when given,
+/// and the default provider as `default_provider` says. Caller owns them.
+pub fn loadMergedSettingsFor(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8, default_provider: DefaultProvider) !Settings {
+    var paths = try discoverPathsWithOptionalHome(alloc, home_dir, workspace_root);
+    defer paths.deinit(alloc);
+    return loadMergedSettingsFromPathsFor(alloc, paths, default_provider);
+}
+
 pub fn loadMergedSettingsDetailedFromHome(
     alloc: Allocator,
     home_dir: []const u8,
     workspace_root: []const u8,
 ) !DetailedSettings {
-    return loadMergedSettingsDetailedWithOptionalHome(alloc, home_dir, workspace_root);
+    return loadMergedSettingsDetailedFor(alloc, home_dir, workspace_root, .resolve);
 }
 
 pub fn loadMergedSettingsDetailed(alloc: Allocator, workspace_root: []const u8) !DetailedSettings {
-    return loadMergedSettingsDetailedWithOptionalHome(alloc, io_mod.homeDir(), workspace_root);
+    return loadMergedSettingsDetailedFor(alloc, io_mod.homeDir(), workspace_root, .resolve);
 }
 
-fn loadMergedSettingsDetailedWithOptionalHome(
+/// `loadMergedSettingsDetailed` with `home_dir`'s profile when given, and the
+/// default provider as `default_provider` says. Caller owns them.
+pub fn loadMergedSettingsDetailedFor(
     alloc: Allocator,
     home_dir: ?[]const u8,
     workspace_root: []const u8,
+    default_provider: DefaultProvider,
 ) !DetailedSettings {
     var settings = Settings{};
     errdefer settings.deinit(alloc);
@@ -1227,8 +1251,8 @@ fn loadMergedSettingsDetailedWithOptionalHome(
     }
 
     const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
-    try resolve_provider_selection(&settings);
-    if (providerEnvOverride() != null) sources.provider = .process_override;
+    try resolve_provider_selection(&settings, default_provider);
+    if (default_provider == .resolve and providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
         const override_provider = model_provider.NameKey.fromProvider(settings.provider orelse .gateway);
         sources.models.set(override_provider, .process_override) catch |err| switch (err) {
@@ -1947,6 +1971,10 @@ fn discoverPathsWithOptionalHome(alloc: Allocator, home_dir: ?[]const u8, worksp
 }
 
 pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
+    return loadMergedSettingsFromPathsFor(alloc, paths, .resolve);
+}
+
+fn loadMergedSettingsFromPathsFor(alloc: Allocator, paths: Paths, default_provider: DefaultProvider) !Settings {
     var settings = Settings{};
     errdefer settings.deinit(alloc);
 
@@ -1969,7 +1997,7 @@ pub fn loadMergedSettingsFromPaths(alloc: Allocator, paths: Paths) !Settings {
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, null);
     }
-    try resolve_provider_selection(&settings);
+    try resolve_provider_selection(&settings, default_provider);
     return settings;
 }
 
@@ -5898,7 +5926,7 @@ test "selectProviderModel picks the Google default model when none is saved" {
     const missing_google = Settings{ .provider = .google };
     const selection = try selectProviderModel("default/model", &missing_google, null, null);
     try std.testing.expectEqual(model_provider.ProviderId.google, selection.provider);
-    try std.testing.expectEqualStrings("gemini-4-neon", selection.model);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", selection.model);
 }
 
 test "modelNotSelectedMessage names the provider and both ways to recover" {

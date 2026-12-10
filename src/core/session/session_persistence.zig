@@ -36,6 +36,31 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
+/// The id of the session whose log holds a switch's recorded input ids, kept
+/// without an allocation, so it is known whenever the ids are: a session id
+/// has at most 255 bytes (`session_layout.validateSessionId`).
+pub const SwitchInputsSession = struct {
+    bytes: [255]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps `id` when no session is kept yet; a longer one is not kept.
+    pub fn keep(self: *SwitchInputsSession, id: []const u8) void {
+        if (self.len != 0 or id.len == 0 or id.len > self.bytes.len) return;
+        @memcpy(self.bytes[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+
+    /// Whether a session is kept.
+    pub fn kept(self: *const SwitchInputsSession) bool {
+        return self.len != 0;
+    }
+
+    /// Whether the kept session is `id`.
+    pub fn is(self: *const SwitchInputsSession, id: []const u8) bool {
+        return self.len != 0 and std.mem.eql(u8, self.bytes[0..self.len], id);
+    }
+};
+
 /// A save-failure notice in the transcript: its entry and the save's error.
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
@@ -83,11 +108,16 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// The session a launch named, which works in another folder (D112):
+    /// the listing that shows its row selects it, and the picker opens it
+    /// there. Owned by the allocator `deinit` takes.
+    launch_pick: ?[]u8 = null,
 
     pub fn deinit(self: *SessionPicker, alloc: Allocator) void {
         for (self.summaries.items) |*summary| summary.deinit(alloc);
         self.summaries.deinit(alloc);
         if (self.continuation) |*continuation| continuation.deinit(alloc);
+        if (self.launch_pick) |id| alloc.free(id);
         self.* = .{};
     }
 
@@ -363,7 +393,8 @@ pub fn applySessionPickerCatalogPage(
     var page_limit = limit;
     if (!append) {
         page_limit = @max(page_limit, picker.summaries.items.len);
-        if (picker.selectedId(query)) |selected_id| {
+        const kept_id: ?[]const u8 = picker.launch_pick orelse picker.selectedId(query);
+        if (kept_id) |selected_id| {
             var index: usize = 0;
             const listed = session_catalog.pickerFilter(cache.catalog.summaries.items, workspace, query, .resumable);
             for (cache.catalog.summaries.items, 0..) |summary, position| {
@@ -429,6 +460,66 @@ pub fn selectionAfterLoadedPage(
     if (filtered_count > previous_filtered_count) return previous_filtered_count;
     if (has_more) return filtered_count;
     return filtered_count -| 1;
+}
+
+/// What the picker does with the session a launch named (D112) after a
+/// poll. Pure.
+pub const LaunchPickStep = enum {
+    /// No listing shows its row yet, or an open the person chose runs.
+    wait,
+    /// Open the selected row, the session's own, as Enter does: its folder
+    /// question shows there.
+    open_row,
+    /// No listing can show its row, such as when the listing failed: open
+    /// it here, with the line that says it moved, never a silent move.
+    open_here,
+    /// The person's search hides its row: the picker is theirs now.
+    drop,
+};
+
+pub const LaunchPickFacts = struct {
+    load_state: session_catalog.LoadState,
+    /// The picker shows v2's sessions while the listing still reads v1's.
+    rest_loading: bool,
+    row_selected: bool,
+    searching: bool,
+    open_busy: bool,
+};
+
+pub fn planLaunchPick(facts: LaunchPickFacts) LaunchPickStep {
+    if (facts.open_busy) return .wait;
+    if (facts.row_selected) return .open_row;
+    if (facts.load_state == .loading or facts.rest_loading) return .wait;
+    if (facts.searching) return .drop;
+    return .open_here;
+}
+
+test "the launch's session opens on its row once a listing shows it, and here only when none can (D112)" {
+    const listed: LaunchPickFacts = .{ .load_state = .ready, .rest_loading = false, .row_selected = true, .searching = false, .open_busy = false };
+    try std.testing.expectEqual(LaunchPickStep.open_row, planLaunchPick(listed));
+    var loading = listed;
+    loading.row_selected = false;
+    loading.load_state = .loading;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(loading));
+    var partial = listed;
+    partial.row_selected = false;
+    partial.rest_loading = true;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(partial));
+    var failed = loading;
+    failed.load_state = .failed;
+    try std.testing.expectEqual(LaunchPickStep.open_here, planLaunchPick(failed));
+    var unlisted = listed;
+    unlisted.row_selected = false;
+    try std.testing.expectEqual(LaunchPickStep.open_here, planLaunchPick(unlisted));
+}
+
+test "a person's search or open takes the picker from the launch (D112)" {
+    const hidden: LaunchPickFacts = .{ .load_state = .ready, .rest_loading = false, .row_selected = false, .searching = true, .open_busy = false };
+    try std.testing.expectEqual(LaunchPickStep.drop, planLaunchPick(hidden));
+    var opening = hidden;
+    opening.open_busy = true;
+    opening.row_selected = true;
+    try std.testing.expectEqual(LaunchPickStep.wait, planLaunchPick(opening));
 }
 
 pub const SessionPickerLoad = struct {
@@ -992,8 +1083,15 @@ pub const SessionPickerOpen = struct {
         return if (task.abandoned) null else task.request.session_id;
     }
 
+    /// Whether anything of the open is left: work, or a question.
     pub fn busy(self: *const SessionPickerOpen) bool {
-        return self.task != null or self.pending != null or self.question != null;
+        return self.working() or self.question != null;
+    }
+
+    /// Whether the open has work in flight or queued, which the main loop
+    /// polls for. A question waits on the person, so it is not work.
+    pub fn working(self: *const SessionPickerOpen) bool {
+        return self.task != null or self.pending != null;
     }
 
     pub fn asking(self: *SessionPickerOpen) ?*Question {
@@ -1187,9 +1285,21 @@ pub const FolderRelaunch = struct {
     folder_len: usize = 0,
     session_id_buf: [max_session_id_bytes]u8 = undefined,
     session_id_len: usize = 0,
+    /// The launch's first prompt, which waited for the answer: the new fx
+    /// sends it in the session, as any launch prompt goes in. Owned by the
+    /// app allocator; whoever holds the restart frees it with `deinit`.
+    launch_prompt: ?[]u8 = null,
+    /// A launch prompt for another session than the one the restart opens:
+    /// fx prints it before the restart instead of sending it. Owned like
+    /// `launch_prompt`.
+    unsent_prompt: ?[]u8 = null,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
+
+    /// A waiting launch prompt for the restart, and whether it is for the
+    /// session the restart opens.
+    pub const Prompt = struct { text: []u8, sends: bool };
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -1202,6 +1312,10 @@ pub const FolderRelaunch = struct {
     }
 
     pub fn deinit(self: *FolderRelaunch, alloc: Allocator) void {
+        if (self.launch_prompt) |prompt| alloc.free(prompt);
+        self.launch_prompt = null;
+        if (self.unsent_prompt) |prompt| alloc.free(prompt);
+        self.unsent_prompt = null;
         for (self.args) |arg| alloc.free(arg);
         if (self.args.len > 0) alloc.free(self.args);
         self.args = &.{};
@@ -1233,14 +1347,20 @@ pub const FolderRelaunch = struct {
         return words;
     }
 
-    /// `exe`, the flags, then `--resume <id>`. Borrows every word; caller
-    /// frees the slice.
+    /// `exe`, the flags, then `--resume <id>`, and the launch's first prompt
+    /// after `--` when it waited for the answer, so a prompt that starts with
+    /// `-` stays a prompt. Borrows every word; caller frees the slice.
     pub fn argv(self: *const FolderRelaunch, alloc: Allocator, exe: []const u8) ![]const []const u8 {
-        const words = try alloc.alloc([]const u8, self.args.len + 3);
+        const prompt_words: usize = if (self.launch_prompt != null) 2 else 0;
+        const words = try alloc.alloc([]const u8, self.args.len + 3 + prompt_words);
         words[0] = exe;
         for (self.args, 1..) |arg, index| words[index] = arg;
         words[self.args.len + 1] = "--resume";
         words[self.args.len + 2] = self.sessionId();
+        if (self.launch_prompt) |prompt| {
+            words[self.args.len + 3] = "--";
+            words[self.args.len + 4] = prompt;
+        }
         return words;
     }
 
@@ -1269,6 +1389,24 @@ test "the folder restart waits for no work: it is refused while another instance
     try std.testing.expectEqualStrings("abc123", relaunch.sessionId());
     const long: [std.Io.Dir.max_path_bytes + 1]u8 = @splat('a');
     try std.testing.expectError(error.NameTooLong, FolderRelaunch.init(&long, "abc123"));
+}
+
+test "the folder restart passes the launch's waiting first prompt on after --" {
+    const alloc = std.testing.allocator;
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    defer relaunch.deinit(alloc);
+    relaunch.args = try FolderRelaunch.restartArgs(alloc, &.{}, .ask);
+    const plain = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(plain);
+    try std.testing.expectEqual(@as(usize, 4), plain.len);
+    try std.testing.expectEqualStrings("abc123", plain[3]);
+    relaunch.launch_prompt = try alloc.dupe(u8, "-fix the bug");
+    const with_prompt = try relaunch.argv(alloc, "/bin/fx");
+    defer alloc.free(with_prompt);
+    try std.testing.expectEqual(@as(usize, 6), with_prompt.len);
+    try std.testing.expectEqualStrings("--resume", with_prompt[2]);
+    try std.testing.expectEqualStrings("--", with_prompt[4]);
+    try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
 }
 
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
@@ -2032,6 +2170,10 @@ pub const Persistence = struct {
     /// moves it into `launch_choices`, or does not list it, which drops it, as
     /// fx ask does. Owns its model.
     launch_pair_choice: ?session_codec.ProviderModel = null,
+    /// Whether the person chose the provider and model in a session of this
+    /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
+    /// it resumes (R4.7).
+    chose_pair: bool = false,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -2044,6 +2186,17 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
+    /// How many prompts the person typed were queued and not started with no
+    /// record in the previous session's log, from an unsaved session or a
+    /// failed write, which the switch drops for good, for the same notice.
+    switch_unsaved_queued_prompts: usize = 0,
+    /// The session log's input ids of the prompts `switch_kept_queued_prompts`
+    /// counts, from `std.heap.c_allocator`, so a switch that fails after it
+    /// cleared the queue withdraws them and they do not come back later.
+    switch_recorded_input_ids: std.ArrayList(u64) = .empty,
+    /// The session whose log holds those ids: a withdrawal is written there
+    /// only while the person is still in it.
+    switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2100,7 +2253,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 51) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2126,6 +2279,7 @@ pub const Persistence = struct {
         storage.launch_choices = .{};
         storage.launch_effort_choice = null;
         storage.launch_pair_choice = null;
+        storage.chose_pair = false;
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -2133,6 +2287,9 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
+        storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_recorded_input_ids = .empty;
+        storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
@@ -2160,6 +2317,45 @@ pub const Persistence = struct {
 
     pub fn deinit(self: *Persistence, alloc: Allocator) void {
         self.deinitWithCatalog(alloc, .free);
+    }
+
+    /// What a person chooses in a session: `/model` and `/provider` choose
+    /// the provider and model as one pair, the rest one value each.
+    pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
+
+    /// The person chose `choice` in the session. It wins over what the
+    /// launch's flags, its profile, and the environment chose, here and in
+    /// every session this launch opens later. A launch pair that still waits
+    /// for its catalog is dropped too, so it never moves the session back to
+    /// the launch's provider, and `FX_PROVIDER` no longer moves a session
+    /// this launch resumes (R4.7).
+    pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
+        switch (choice) {
+            .pair => {
+                if (self.launch_pair_choice) |pair| alloc.free(pair.model);
+                self.launch_pair_choice = null;
+                if (self.launch_choices.pair) |pair| alloc.free(pair.model);
+                self.launch_choices.pair = null;
+                self.launch_choices.pair_model_flagged = false;
+                if (self.process_model_override) |model| alloc.free(model);
+                self.process_model_override = null;
+                self.process_provider_override = null;
+                self.chose_pair = true;
+            },
+            .effort => {
+                self.process_effort_override = null;
+                self.launch_effort_choice = null;
+                self.launch_choices.effort = null;
+            },
+            .fast_mode => {
+                self.process_fast_override = null;
+                self.launch_choices.fast_mode = null;
+            },
+            .ultrafast_mode => {
+                self.process_ultrafast_override = null;
+                self.launch_choices.ultrafast_mode = null;
+            },
+        }
     }
 
     /// Copies a fork's workspace captures as a `std.Io` task, so the fork
@@ -2913,4 +3109,46 @@ test "a listing's first part shows from the cache but is never fresh, and the wh
     try cache.install(&whole, null);
     try std.testing.expect(cache.isFresh());
     try std.testing.expectEqual(@as(usize, 2), cache.catalog.summaries.items.len);
+}
+
+test "a person's choice in a session replaces the launch's for it, and leaves the others" {
+    const alloc = std.testing.allocator;
+    var persistence: Persistence = .{};
+    defer persistence.deinit(alloc);
+    persistence.process_provider_override = .gateway;
+    persistence.process_model_override = try alloc.dupe(u8, "flag/model");
+    persistence.process_effort_override = .literal("low");
+    persistence.process_fast_override = true;
+    persistence.process_ultrafast_override = false;
+    persistence.launch_pair_choice = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") };
+    persistence.launch_choices = .{
+        .pair = .{ .provider = .gateway, .model = try alloc.dupe(u8, "flag/model") },
+        .pair_model_flagged = true,
+        .effort = .literal("low"),
+        .fast_mode = true,
+        .ultrafast_mode = false,
+    };
+    persistence.launch_effort_choice = .literal("low");
+
+    // `/model` or `/provider`: the pair, which no late catalog brings back.
+    persistence.personChose(alloc, .pair);
+    try std.testing.expect(persistence.launch_pair_choice == null and persistence.launch_choices.pair == null);
+    try std.testing.expect(!persistence.launch_choices.pair_model_flagged);
+    try std.testing.expect(persistence.process_model_override == null and persistence.process_provider_override == null);
+    try std.testing.expect(persistence.chose_pair);
+    try std.testing.expectEqual(@as(?bool, true), persistence.launch_choices.fast_mode);
+    try std.testing.expectEqual(@as(?bool, true), persistence.process_fast_override);
+
+    persistence.personChose(alloc, .fast_mode);
+    try std.testing.expect(persistence.launch_choices.fast_mode == null and persistence.process_fast_override == null);
+    try std.testing.expectEqual(@as(?bool, false), persistence.launch_choices.ultrafast_mode);
+
+    persistence.personChose(alloc, .ultrafast_mode);
+    try std.testing.expect(persistence.launch_choices.ultrafast_mode == null and persistence.process_ultrafast_override == null);
+    try std.testing.expect(persistence.launch_choices.effort != null);
+
+    persistence.personChose(alloc, .effort);
+    try std.testing.expect(persistence.launch_choices.effort == null and persistence.launch_effort_choice == null);
+    try std.testing.expect(persistence.process_effort_override == null);
+    try std.testing.expect(!persistence.launch_choices.any());
 }

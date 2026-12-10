@@ -1,0 +1,131 @@
+name: Sign macOS arm64 from run
+
+# Signs and notarizes the macOS arm64 PGSO candidate that an earlier Release
+# run built, when that run's own sign-macos-arm64 job cannot run. It uploads
+# fx-macos-aarch64 the same way Release does, for a release published by hand.
+# It never publishes. The job holds the Apple signing secrets, so it accepts
+# only a Release push run on main at the commit the maintainer names, signs
+# only the bytes whose SHA-256 the maintainer gives, and never runs the
+# downloaded binary.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the Release run that built the candidate
+        required: true
+        type: string
+      artifact_name:
+        description: The run's PGSO candidate artifact, such as pgso-candidate-<sha>-attempt-<n>
+        required: true
+        type: string
+      expected_head_sha:
+        description: The full commit SHA the Release run built
+        required: true
+        type: string
+      expected_sha256:
+        description: The SHA-256 of the run's candidate/fx, checked by a maintainer
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-macos-arm64-from-run
+  cancel-in-progress: false
+
+jobs:
+  sign-macos-arm64:
+    if: github.ref == 'refs/heads/main'
+    name: Sign macos-arm64
+    runs-on: macos-15
+    environment: apple-signing
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      # Before any download: the artifact must come from a Release run that a
+      # push to main started at the expected commit, never from a pull request
+      # or another workflow.
+      - name: Confirm the run is a Release push run on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          if ! [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::run_id must be a workflow run number"
+            exit 1
+          fi
+          actual=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '[.path, .event, .head_branch, .repository.full_name, .head_repository.full_name, .head_sha] | map(. // "") | join("\n")')
+          expected=$(printf '%s\n' .github/workflows/release.yml push main "$REPOSITORY" "$REPOSITORY" "$EXPECTED_HEAD_SHA")
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::run $RUN_ID is not a Release push run on main at $EXPECTED_HEAD_SHA"
+            printf 'path, event, branch, repository, head repository, head SHA:\n%s\n' "$actual"
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      # Release's "Confirm release eligibility" step is left out on purpose:
+      # this workflow exists for a run whose qualification failed on a
+      # test-only bug. The SHA-256 a maintainer gives decides which bytes are
+      # signed; the artifact's own manifest.json comes with the bytes, so it
+      # proves nothing about them.
+      - name: Confirm the candidate is the expected binary
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          actual=$(shasum -a 256 "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" | cut -d ' ' -f 1)
+          if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
+            echo "::error::candidate SHA-256 $actual is not the expected $EXPECTED_SHA256"
+            exit 1
+          fi
+
+      # Release's validate-only path also signs a 4096-byte page control and
+      # its "Verify notarized arm64 binaries" step runs both binaries with
+      # --version and help. This job must never run the downloaded binary, so
+      # it signs only the way Release does when it publishes.
+      - name: Sign and notarize stable release candidate
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      - name: Package stable release candidate
+        run: |
+          archive="$RUNNER_TEMP/fx-macos-aarch64.tar.gz"
+          package_dir="$RUNNER_TEMP/fx-release-package"
+          mkdir -p "$package_dir"
+          cp "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "$archive" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          cd "$RUNNER_TEMP"
+          shasum -a 256 fx-macos-aarch64.tar.gz > fx-macos-aarch64.tar.gz.sha256
+
+      - name: Upload stable release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-macos-aarch64
+          path: |
+            ${{ runner.temp }}/fx-macos-aarch64.tar.gz
+            ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
+          if-no-files-found: error

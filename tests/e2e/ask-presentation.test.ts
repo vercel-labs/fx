@@ -279,10 +279,15 @@ const FOREGROUND_RESET = "\x1b]110\x1b\\";
 /// An interactive shell in a tmux server of the test's own, whose raw output
 /// goes to a file, with a theme that sets the text color and the background
 /// in an isolated HOME. The shell exports `env`, so the fx it starts gets it.
-async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway>) {
+/// `settings` adds to the profile's settings, and `env` to the shell's
+/// environment. `ask` runs `prelude` in the shell that then execs fx.
+async function themedAskShell(
+  gateway: ReturnType<typeof startDynamicFakeGateway>,
+  options: { settings?: Record<string, unknown>; env?: Record<string, string | undefined>; prelude?: string } = {},
+) {
   const root = createShortRoot();
   mkdirSync(join(root.home, ".fx", "themes"), { recursive: true });
-  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ theme: "holly" }));
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ theme: "holly", ...options.settings }));
   writeFileSync(
     join(root.home, ".fx", "themes", "holly.json"),
     JSON.stringify({ type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } }),
@@ -293,7 +298,7 @@ async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway
     isolated: true,
     cmd: "bash --norc --noprofile -i",
     cwd: root.workspace,
-    env: { ...gatewayEnv(root.home, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ " },
+    env: { ...gatewayEnv(root.home, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ ", ...options.env },
     width: 100,
     height: 30,
   });
@@ -302,7 +307,7 @@ async function themedAskShell(gateway: ReturnType<typeof startDynamicFakeGateway
   session.startPaneOutputCapture(wire);
   const pidFile = join(root.root, "fx.pid");
   // `exec` makes the pid the shell writes fx's own.
-  const ask = `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'`)}`;
+  const ask = `/bin/sh -c ${shellQuote(`${options.prelude ?? ""}echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(FX_BIN)} ask --no-save 'deck the halls'`)}`;
   // tmux copies the pane's output to the file through `cat`, so a test reads
   // the file once it holds the text the pane shows, not when the pane does.
   const wireHas = async (text: string) => {
@@ -368,6 +373,76 @@ describe("fx ask gives back the colors its theme set", () => {
       expect(setAgain).toBeGreaterThanOrEqual(0);
       expect(afterFg.indexOf(THEME_FOREGROUND)).toBeGreaterThanOrEqual(0);
       expect(afterFg.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(setAgain);
+    },
+    TIMEOUT,
+  );
+
+  // After the prompt fx draws nothing until the held reply comes, so only
+  // what the presentation recorded at the prompt's end gives the colors back.
+  for (const stop of ["SIGTERM", "Ctrl+Z"] as const) test.skipIf(!tmuxAvailable())(
+    `${stop} after an approval prompt gives the terminal its own text color and background back`,
+    async () => {
+      let replies = 0;
+      const gateway = startDynamicFakeGateway(() =>
+        ++replies === 1 ? fakeShellRun("deny_shell", "echo hi") : new Promise<Response>(() => {})
+      );
+      gateways.push(gateway);
+      const { session, wireHas, pidFile, ask } = await themedAskShell(gateway, {
+        settings: { permission_mode: "ask", sandbox: "none" },
+        env: { FX_PERMISSION_MODE: undefined },
+      });
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      await session.waitForText("Approve? [y/N]", TIMEOUT);
+      await session.sendText("n");
+      // The request after the answer proves the prompt ended in fx itself.
+      expect(await waitForCondition(() => gateway.requests.length === 2, TIMEOUT)).toBe(true);
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      let end: string;
+      if (stop === "SIGTERM") {
+        process.kill(pid, "SIGTERM");
+        end = "__FX_EXIT_143__";
+      } else {
+        await session.sendKeys("C-z");
+        end = "Stopped";
+      }
+      const written = await wireHas(end);
+      const before = written.slice(0, written.lastIndexOf(end));
+      const prompt = before.lastIndexOf("Approve?");
+      expect(prompt).toBeGreaterThan(before.indexOf(THEME_BACKGROUND));
+      expect(before.lastIndexOf(BACKGROUND_RESET)).toBeGreaterThan(prompt);
+      expect(before.lastIndexOf(FOREGROUND_RESET)).toBeGreaterThan(prompt);
+      if (stop === "Ctrl+Z") process.kill(pid, "SIGKILL");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a SIGTSTP that the parent shell ignores does not stop fx ask",
+    async () => {
+      let release: (() => void) | undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async () => {
+        await released;
+        return fakeGatewayFinalText("HOLLY_KEPT_RUNNING");
+      });
+      gateways.push(gateway);
+      const { session, wire, wireHas, pidFile, ask } = await themedAskShell(gateway, { prelude: "trap '' TSTP; " });
+      await session.sendText(`${ask}; echo "__FX_EXIT_$?__"`);
+      expect(await waitForCondition(() => gateway.requests.length > 0 && existsSync(pidFile), TIMEOUT)).toBe(true);
+      await wireHas(THEME_BACKGROUND);
+      await session.sendKeys("C-z");
+      // kill(2) makes the signal pending before it returns, so fx takes it
+      // before it can read the reply.
+      process.kill(Number(readFileSync(pidFile, "utf8").trim()), "SIGTSTP");
+      release!();
+      const exited = () => /__FX_EXIT_\d+__/.test(readFileSync(wire, "latin1"));
+      expect(await waitForCondition(exited, TIMEOUT)).toBe(true);
+      const written = readFileSync(wire, "latin1");
+      expect(written).toContain("HOLLY_KEPT_RUNNING");
+      expect(written).toContain("__FX_EXIT_0__");
+      expect(written).not.toContain("Stopped");
     },
     TIMEOUT,
   );
@@ -526,6 +601,30 @@ describe("fx ask presentation", () => {
       { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
       { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
+      // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
+      // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+      { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
+      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
+      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
+      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
+      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
+      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
+      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
+      // Nested user info that a `&` cuts runs past a `/` or `?` to an `@` in the fragment, or past an earlier `@` to
+      // the last one (FXC-3596).
+      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
+      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
+      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
+      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/p?next=[redacted]" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -541,7 +640,7 @@ describe("fx ask presentation", () => {
       expect(warnings[0], value).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${shown} is ignored:`);
       expect(result.stderr, value).not.toContain("tok_test_");
     }
-  }, TIMEOUT * 2);
+  }, TIMEOUT * 4);
 
   // A `://` later in a password or a query is no scheme, so no URL reader finds one host and none of the value shows.
   test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
@@ -1039,7 +1138,8 @@ describe("fx ask presentation", () => {
       sessions.push(session);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       const pane = await session.capturePane();
-      expect(pane).toMatch(/^● Couldn't run ls, printf · 3 invalid fields ✗$/m);
+      // The missing action and the profile and shell conflict, each once.
+      expect(pane).toMatch(/^● Couldn't run ls, printf · 2 invalid fields ✗$/m);
       expect(pane).toContain("I could not list the folder.");
     },
     TIMEOUT,
@@ -3366,6 +3466,26 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
     { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
     { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
+    // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
+    // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+    { id: "fetch_byp1", url: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
+    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
+    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
+    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
+    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
+    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
+    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
+    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
+    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "https://example.com:443/[redacted]" },
+    // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@` (FXC-3596).
+    { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
+    { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/p?next=[redacted]" },
   ];
 
   function fetchGateway() {

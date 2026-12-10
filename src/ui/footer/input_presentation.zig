@@ -602,6 +602,8 @@ pub fn composeHintRow(
         ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
+    else if (ctx.trace_status.len > 0)
+        ctx.trace_status
     else
         ctx.mcp_status;
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
@@ -1155,11 +1157,11 @@ fn appendLayoutUnitContent(
     switch (unit.kind) {
         .text => {
             if (unit.cell_width == 0) {
-                if (!omitted_positive_unit.*) try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                if (!omitted_positive_unit.*) try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 return;
             }
             if (unit.cell_width <= remaining_cells.*) {
-                try row.appendSlice(alloc, source.input[unit.raw_start..unit.raw_end]);
+                try text_utils.appendWithoutControls(alloc, row, source.input[unit.raw_start..unit.raw_end]);
                 remaining_cells.* -= unit.cell_width;
                 omitted_positive_unit.* = false;
             } else {
@@ -1324,6 +1326,49 @@ test "composer skill token shows only its name" {
     try std.testing.expectEqual(@as(usize, 1), composed.rows.items.len);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "review") != null);
     try std.testing.expect(std.mem.find(u8, composed.rows.items[0].items, "workspace .codex") == null);
+}
+
+test "composer rows draw no control codepoint from the draft" {
+    const alloc = std.testing.allocator;
+    const source = visual_layout.Source{
+        .input = "pre\u{85}post\u{9b}31m o\u{80}k \xff!",
+        .cursor = 0,
+        .terminal_cols = 60,
+    };
+    const summary = visual_layout.summarize(source, null);
+    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 1);
+    var composed = try composeVisibleInputRows(alloc, source, window);
+    defer composed.deinit(alloc);
+    const row = composed.rows.items[0].items;
+    for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}", "\xff" }) |unsafe| {
+        try std.testing.expect(std.mem.find(u8, row, unsafe) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, row, "prepost31m ok \u{fffd}!") != null);
+}
+
+test "composer rows cut at a narrow width or painted as a selection draw no control codepoint" {
+    const alloc = std.testing.allocator;
+    const input = "ab\u{85}漢\u{9b}漢\u{80}c d";
+    for ([_]u16{ 4, 5, 7, 40 }) |cols| {
+        for ([_]?visual_layout.RawRange{ null, .{ .start = 1, .end = input.len - 1 } }) |selection| {
+            const source = visual_layout.Source{
+                .input = input,
+                .cursor = 0,
+                .terminal_cols = cols,
+                .selection = selection,
+            };
+            const summary = visual_layout.summarize(source, null);
+            const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, summary.total_rows);
+            var composed = try composeVisibleInputRows(alloc, source, window);
+            defer composed.deinit(alloc);
+            for (composed.rows.items) |row| {
+                for ([_][]const u8{ "\u{85}", "\u{9b}", "\u{80}" }) |control| {
+                    try std.testing.expect(std.mem.find(u8, row.items, control) == null);
+                }
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= cols);
+            }
+        }
+    }
 }
 
 test "composeVisibleInputRows avoids clear-to-eol after full-width input" {
@@ -2300,21 +2345,23 @@ test "compose hint row drops the subagent count before it cuts a long model name
     }
 }
 
-test "compose hint row joins the subagent count to hook statuses and without an agent label" {
+test "compose hint row joins the subagent count to hook and trace statuses and without an agent label" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var ctx = testRenderContext(&input);
     ctx.working_note = "1 subagent working";
     var right_buf: [256]u8 = undefined;
 
-    const statuses = [_]struct { gate: []const u8, hook: []const u8, shown: []const u8 }{
+    const statuses = [_]struct { gate: []const u8, hook: []const u8, trace: []const u8 = "", shown: []const u8 }{
         .{ .gate = "Checking hooks for the model change… Esc twice stops it", .hook = "", .shown = "Checking hooks for the model change… Esc twice stops it · 1 subagent working" },
-        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "Running /hook test… Esc twice stops it", .trace = "Preparing trace…", .shown = "Running /hook test… Esc twice stops it · 1 subagent working" },
+        .{ .gate = "", .hook = "", .trace = "Preparing trace…", .shown = "Preparing trace… · 1 subagent working" },
         .{ .gate = "", .hook = "", .shown = "1 subagent working" },
     };
     for (statuses) |status| {
         ctx.gate_status = status.gate;
         ctx.hook_status = status.hook;
+        ctx.trace_status = status.trace;
         var row = try composeHintRow(std.testing.allocator, false, ctx, 200);
         defer row.deinit(std.testing.allocator);
         try std.testing.expectEqualStrings(status.shown, hintRowRightText(row.items, &right_buf));
@@ -2323,6 +2370,7 @@ test "compose hint row joins the subagent count to hook statuses and without an 
     // With no agent label, the count still gives way first on a short row.
     ctx.gate_status = "";
     ctx.hook_status = "";
+    ctx.trace_status = "";
     ctx.upgrade_status = "update ready: ctrl+g to reload";
     var wide = try composeHintRow(std.testing.allocator, false, ctx, 120);
     defer wide.deinit(std.testing.allocator);
