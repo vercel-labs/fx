@@ -73,15 +73,17 @@ def check_profile_use_stderr(stderr: str) -> None:
         if line.strip():
             emit_progress(f"profile use: {line.strip()}")
 from scripts.pgso.ir_cold_pre_minsize import (
+    apply_warning_round_update,
     check_profile_summary_equal,
-    compute_cold_reachable,
-    compute_keep_cone,
+    classify_unprofiled_bench_inlined,
     expand_hash_warning_cone,
     extract_hash_mismatch_functions,
     extract_return_path_warning_functions,
-    nearest_cold_callers,
+    initial_cold_mark,
+    invert_call_graph,
     profiled_function_names,
     require_zero_hash_warnings,
+    select_hot_diff_unmark_targets,
 )
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
@@ -2003,6 +2005,413 @@ def _profile_summary_text(
     return result.stdout
 
 
+@dataclasses.dataclass(frozen=True)
+class _ColdPreMinsizeContext:
+    base_hot: set[str]
+    base_opt: set[str]
+    protected: set[str]
+    k_roots: set[str]
+    cold_mark: set[str]
+    baseline_symbols: tuple[tuple[str, str], ...]
+    after_prep: pathlib.Path
+    prep_callees: dict[str, list[str]]
+    prep_callers_of: dict[str, set[str]]
+    prep_insns: dict[str, int]
+    orig_proftext: pathlib.Path
+    orig_summary: str
+    profiled_names: set[str]
+    baseline_return_path_warnings: set[str]
+
+
+def _prepare_cold_pre_minsize_context(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    stage_dir: pathlib.Path,
+    *,
+    seed_input: pathlib.Path,
+    profile: pathlib.Path,
+    protected: set[str],
+    baseline_return_path_warnings: set[str],
+) -> _ColdPreMinsizeContext:
+    """Inspect baseline and post-prep IR, extract profile text, and seed `cold_mark`."""
+    base_info = _inspect_bitcode_functions(
+        toolchain,
+        paths,
+        paths.profile_use_base_bitcode,
+        stage_dir / "base-inspect.json",
+        "cold-pre-minsize-base-inspect.json",
+    )
+    base_hot = set(base_info["hot"])
+    base_opt = set(base_info["optsize"])
+    base_min = set(base_info["minsize"])
+    baseline_symbols = _defined_external_symbols(
+        toolchain,
+        paths.profile_use_base_bitcode,
+        paths.logs / "cold-pre-minsize-public-before.json",
+    )
+
+    after_prep = stage_dir / "after-prep.bc"
+    run_checked(
+        (str(toolchain.opt), f"-passes={PROFILE_PREPARATION_PASSES}", str(seed_input), "-o", str(after_prep)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / "cold-pre-minsize-prep.json",
+        require_empty_stderr=True,
+    )
+    _require_bitcode_header(after_prep)
+    prep_info = _inspect_bitcode_functions(
+        toolchain,
+        paths,
+        after_prep,
+        stage_dir / "prep-inspect.json",
+        "cold-pre-minsize-prep-inspect.json",
+    )
+    k_roots, cold_mark = initial_cold_mark(base_hot, base_opt, base_min, protected, prep_info)
+    orig_proftext = stage_dir / "merged.proftext"
+    orig_summary = ""
+    profiled_names: set[str] = set()
+    if cold_mark:
+        run_checked(
+            (str(toolchain.llvm_profdata), "merge", "--text", str(profile), "-o", str(orig_proftext)),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-pre-minsize-proftext.json",
+            require_empty_stderr=True,
+        )
+        orig_summary = _profile_summary_text(
+            toolchain, paths, profile, "cold-pre-minsize-summary-orig.json"
+        )
+        profiled_names = profiled_function_names(read_text(orig_proftext, "merged text profile"))
+    return _ColdPreMinsizeContext(
+        base_hot=base_hot,
+        base_opt=base_opt,
+        protected=protected,
+        k_roots=k_roots,
+        cold_mark=cold_mark,
+        baseline_symbols=baseline_symbols,
+        after_prep=after_prep,
+        prep_callees=prep_info["callees"],
+        prep_callers_of=invert_call_graph(prep_info["callees"]),
+        prep_insns=prep_info["insns"],
+        orig_proftext=orig_proftext,
+        orig_summary=orig_summary,
+        profiled_names=profiled_names,
+        baseline_return_path_warnings=baseline_return_path_warnings,
+    )
+
+
+def _run_cold_pre_minsize_round(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    stage_dir: pathlib.Path,
+    ctx: _ColdPreMinsizeContext,
+    cold_mark: set[str],
+    attempt: int,
+    candidate_bc: pathlib.Path,
+) -> str:
+    """Rename profile records, mark `cold_mark` functions cold, and run post-prep `opt`."""
+    sorted_cold = "\n".join(sorted(cold_mark)) + "\n"
+    drop_prof_file = stage_dir / f"drop-prof-{attempt}.txt"
+    write_text(drop_prof_file, sorted_cold, "cold pre-minsize drop-profile list")
+    renamed_proftext = stage_dir / f"renamed-{attempt}.proftext"
+    run_checked(
+        cold_pre_minsize_argv(
+            toolchain,
+            "rename-profile",
+            "--drop-functions",
+            str(drop_prof_file),
+            str(ctx.orig_proftext),
+            str(renamed_proftext),
+            use_libllvm=False,
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=300,
+        log_path=paths.logs / f"cold-pre-minsize-rename-{attempt}.json",
+        require_empty_stderr=True,
+    )
+    renamed_profdata = stage_dir / f"renamed-{attempt}.profdata"
+    run_checked(
+        (str(toolchain.llvm_profdata), "merge", "--binary", str(renamed_proftext), "-o", str(renamed_profdata)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=300,
+        log_path=paths.logs / f"cold-pre-minsize-merge-{attempt}.json",
+        require_empty_stderr=True,
+    )
+    renamed_summary = _profile_summary_text(
+        toolchain, paths, renamed_profdata, f"cold-pre-minsize-summary-{attempt}.json"
+    )
+    check_profile_summary_equal(ctx.orig_summary, renamed_summary)
+
+    mark_list = stage_dir / f"cold-mark-{attempt}.txt"
+    write_text(mark_list, sorted_cold, "cold pre-minsize function list")
+    marked_input = stage_dir / f"marked-{attempt}.bc"
+    run_checked(
+        cold_pre_minsize_argv(
+            toolchain, "mark-cold", "--functions", str(mark_list), str(ctx.after_prep), str(marked_input)
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / f"cold-pre-minsize-mark-{attempt}.json",
+        require_empty_stderr=True,
+    )
+    _require_bitcode_header(marked_input)
+    use_result = run_checked(
+        (
+            str(toolchain.opt),
+            *USE_POST_PREP_FLAGS,
+            f"-profile-file={renamed_profdata}",
+            str(marked_input),
+            "-o",
+            str(candidate_bc),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / f"cold-pre-minsize-use-{attempt}.json",
+    )
+    return use_result.stderr
+
+
+def _converge_cold_pre_minsize(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    stage_dir: pathlib.Path,
+    ctx: _ColdPreMinsizeContext,
+) -> tuple[pathlib.Path, dict[str, Any], set[str], int]:
+    """Iterate profile-use rounds until warnings clear and hot `-O2` sets stabilize."""
+    candidate_bc = stage_dir / "candidate.bc"
+    cold_mark = set(ctx.cold_mark)
+    pinned_unmarked: set[str] = set()
+    force_cold_warned: set[str] = set()
+    hot_or_startup = ctx.base_hot | ctx.base_opt
+    cand_info: dict[str, Any] | None = None
+    attempts_used = 0
+
+    for attempt in range(1, COLD_PRE_MINSIZE_MAX_ROUNDS + 1):
+        attempts_used = attempt
+        stderr = _run_cold_pre_minsize_round(
+            toolchain, paths, stage_dir, ctx, cold_mark, attempt, candidate_bc
+        )
+        warned = extract_hash_mismatch_functions(stderr)
+        new_return_path = extract_return_path_warning_functions(stderr) - ctx.baseline_return_path_warnings
+        converge_targets = warned | new_return_path
+        if not converge_targets:
+            require_zero_hash_warnings(stderr)
+            check_profile_use_stderr(stderr)
+            _require_bitcode_header(candidate_bc)
+            cand_info = _inspect_bitcode_functions(
+                toolchain,
+                paths,
+                candidate_bc,
+                stage_dir / "cand-inspect.json",
+                "cold-pre-minsize-cand-inspect.json",
+            )
+            cand_hot = set(cand_info["hot"])
+            raw_missing = ctx.base_hot - cand_hot
+            raw_extra = cand_hot - ctx.base_hot
+            allowed_missing, allowed_extra = classify_unprofiled_bench_inlined(
+                paths.selector,
+                raw_missing,
+                raw_extra,
+                cand_info,
+                ctx.prep_callees,
+                ctx.profiled_names,
+                ctx.protected,
+            )
+            missing_hot = sorted(raw_missing - allowed_missing)
+            extra_hot = sorted(raw_extra - allowed_extra)
+            if (missing_hot or extra_hot) and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
+                unmark_targets = select_hot_diff_unmark_targets(
+                    missing_hot,
+                    extra_hot,
+                    hot_or_startup=hot_or_startup,
+                    protected=ctx.protected,
+                    cand_callers_of=invert_call_graph(cand_info["callees"]),
+                    prep_callers_of=ctx.prep_callers_of,
+                    prep_callees=ctx.prep_callees,
+                    prep_insns=ctx.prep_insns,
+                    unmarkable_cold=cold_mark - force_cold_warned,
+                    callee_hops=min(attempt + 1, 4),
+                )
+                if unmark_targets:
+                    pinned_unmarked |= unmark_targets
+                    for target in unmark_targets:
+                        cold_mark -= (
+                            expand_hash_warning_cone(target, ctx.prep_callees, ctx.prep_insns, hops=1)
+                            - force_cold_warned
+                        )
+                    cand_info = None
+                    continue
+            break
+        if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
+            require_zero_hash_warnings(stderr)
+            check_profile_use_stderr(stderr)
+            raise PgsoError(
+                f"cold pre-minsize did not converge within {COLD_PRE_MINSIZE_MAX_ROUNDS} rounds"
+            )
+        apply_warning_round_update(
+            converge_targets,
+            attempt=attempt,
+            cold_mark=cold_mark,
+            pinned_unmarked=pinned_unmarked,
+            force_cold_warned=force_cold_warned,
+            hot_or_startup=hot_or_startup,
+            k_roots=ctx.k_roots,
+            prep_callees=ctx.prep_callees,
+            prep_insns=ctx.prep_insns,
+        )
+
+    _require_bitcode_header(candidate_bc)
+    if cand_info is None:
+        cand_info = _inspect_bitcode_functions(
+            toolchain,
+            paths,
+            candidate_bc,
+            stage_dir / "cand-inspect.json",
+            "cold-pre-minsize-cand-inspect.json",
+        )
+    return candidate_bc, cand_info, cold_mark, attempts_used
+
+
+def _verify_and_finalize_cold_pre_minsize(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    stage_dir: pathlib.Path,
+    ctx: _ColdPreMinsizeContext,
+    candidate_bc: pathlib.Path,
+    cand_info: dict[str, Any],
+    cold_mark: set[str],
+    attempts_used: int,
+) -> tuple[str, ...]:
+    """Enforce hot/startup/symbol invariants, mark cold-only survivors, and install bitcode."""
+    cand_hot = set(cand_info["hot"])
+    cand_opt = set(cand_info["optsize"])
+    raw_missing = ctx.base_hot - cand_hot
+    raw_extra = cand_hot - ctx.base_hot
+    allowed_missing, allowed_extra = classify_unprofiled_bench_inlined(
+        paths.selector,
+        raw_missing,
+        raw_extra,
+        cand_info,
+        ctx.prep_callees,
+        ctx.profiled_names,
+        ctx.protected,
+    )
+    missing_hot = sorted(raw_missing - allowed_missing)
+    if missing_hot:
+        raise PgsoError(
+            f"cold pre-minsize lost {len(missing_hot)} hot -O2 function(s): "
+            + ", ".join(missing_hot[:10])
+        )
+    if cand_opt != ctx.base_opt:
+        raise PgsoError(
+            "cold pre-minsize changed startup optsize set: "
+            f"missing={sorted(ctx.base_opt - cand_opt)[:10]}, "
+            f"extra={sorted(cand_opt - ctx.base_opt)[:10]}"
+        )
+
+    expected_hot = (ctx.base_hot - allowed_missing) | allowed_extra
+    extra_hot = sorted(raw_extra - allowed_extra)
+    if extra_hot:
+        callers_of = invert_call_graph(cand_info["callees"])
+        hot_or_startup = ctx.base_hot | ctx.base_opt
+        hot_called_extra = [
+            fn for fn in extra_hot if fn in ctx.protected or (callers_of.get(fn, set()) & hot_or_startup)
+        ]
+        if hot_called_extra:
+            raise PgsoError(
+                "cold pre-minsize changed hot -O2 set with hot/startup-called function(s): "
+                + ", ".join(hot_called_extra[:10])
+            )
+        extra_file = stage_dir / "cold-survivors.txt"
+        write_text(extra_file, "\n".join(extra_hot) + "\n", "cold-only survivor list")
+        post_marked = stage_dir / "candidate-post.bc"
+        run_checked(
+            cold_pre_minsize_argv(
+                toolchain, "mark-cold", "--functions", str(extra_file), str(candidate_bc), str(post_marked)
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "cold-pre-minsize-mark-survivors.json",
+            require_empty_stderr=True,
+        )
+        _require_bitcode_header(post_marked)
+        move_file(post_marked, candidate_bc, "cold pre-minsize candidate bitcode")
+        final_info = _inspect_bitcode_functions(
+            toolchain,
+            paths,
+            candidate_bc,
+            stage_dir / "final-inspect.json",
+            "cold-pre-minsize-final-inspect.json",
+        )
+        if set(final_info["hot"]) != expected_hot:
+            raise PgsoError(
+                "cold pre-minsize hot -O2 set still differs after marking cold-only survivors"
+            )
+        if set(final_info["optsize"]) != ctx.base_opt:
+            raise PgsoError(
+                "cold pre-minsize startup optsize set changed after marking cold-only survivors"
+            )
+
+    refined_symbols = _defined_external_symbols(
+        toolchain, candidate_bc, paths.logs / "cold-pre-minsize-public-after.json"
+    )
+    if refined_symbols != ctx.baseline_symbols:
+        raise PgsoError(
+            "cold pre-minsize changed the public symbol surface: "
+            f"before={ctx.baseline_symbols}, after={refined_symbols}"
+        )
+
+    move_file(candidate_bc, paths.profile_use_base_bitcode, "profile-use base bitcode")
+    summary_record = {
+        "applied": True,
+        "fallback": False,
+        "fallback_reason": None,
+        "attempts": attempts_used,
+        "marked_cold": len(cold_mark),
+        "hot_functions": sorted(expected_hot),
+        "optsize_functions": sorted(ctx.base_opt),
+        "hash_warnings": 0,
+        "cold_only_survivors": len(extra_hot),
+        "inlined_unprofiled_bench_hot": sorted(allowed_missing),
+        "kept_unprofiled_bench_hot": sorted(allowed_extra),
+    }
+    write_text(
+        paths.logs / "cold-pre-minsize.json",
+        json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
+        "cold pre-minsize summary",
+    )
+    return tuple(sorted(expected_hot))
+
+
+def _record_cold_pre_minsize_fallback(paths: PipelinePaths, reason: str) -> None:
+    """Record a clean fallback to base profile-use bitcode and emit one warning line."""
+    summary_record = {
+        "applied": False,
+        "fallback": True,
+        "fallback_reason": reason,
+        "selector": paths.selector,
+        "attempts": 0,
+        "marked_cold": 0,
+        "hot_functions": [],
+        "optsize_functions": [],
+        "hash_warnings": 0,
+        "cold_only_survivors": 0,
+    }
+    write_text(
+        paths.logs / "cold-pre-minsize.json",
+        json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
+        "cold pre-minsize summary",
+    )
+    emit_progress(f"warning: cold pre-minsize fallback ({paths.selector}): {reason}")
+
+
 def _refine_cold_pre_minsize(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -2014,89 +2423,34 @@ def _refine_cold_pre_minsize(
     no_merge_functions: pathlib.Path | None,
     baseline_return_path_warnings: set[str] | None = None,
 ) -> tuple[str, ...]:
-    """Re-run single-module profile-use after marking known-cold functions `minsize` + `cold`.
-
-    Fails closed if:
-    - profile-use reports any hash mismatch warning after convergence;
-    - the renamed profile's `ProfileSummary` differs from `profile` in any field;
-    - the final hot `-O2` or startup `optsize` function sets differ from baseline;
-    - any public symbol changes compared to baseline `profile_use_base_bitcode`.
-
-    Returns the sorted baseline hot `-O2` function names for `nooutline` protection.
-    """
+    """Run single-module cold pre-minsize refinement; fall back to base on any guard trip."""
+    protected = (
+        _read_optional_function_names(opt_size_functions, "opt-size function list")
+        | _read_optional_function_names(no_outline_functions, "no-outline function list")
+        | _read_optional_function_names(no_merge_functions, "no-merge function list")
+    )
     stage_dir = paths.candidate / f"{paths.binary_name}.cold-pre-minsize"
     shutil.rmtree(stage_dir, ignore_errors=True)
     make_folder(stage_dir, "cold pre-minsize staging folder")
     try:
-        base_info = _inspect_bitcode_functions(
+        ctx = _prepare_cold_pre_minsize_context(
             toolchain,
             paths,
-            paths.profile_use_base_bitcode,
-            stage_dir / "base-inspect.json",
-            "cold-pre-minsize-base-inspect.json",
+            stage_dir,
+            seed_input=seed_input,
+            profile=profile,
+            protected=protected,
+            baseline_return_path_warnings=baseline_return_path_warnings or set(),
         )
-        base_hot = set(base_info["hot"])
-        base_opt = set(base_info["optsize"])
-        base_min = set(base_info["minsize"])
-
-        baseline_symbols = _defined_external_symbols(
-            toolchain,
-            paths.profile_use_base_bitcode,
-            paths.logs / "cold-pre-minsize-public-before.json",
-        )
-
-        after_prep = stage_dir / "after-prep.bc"
-        run_checked(
-            (
-                str(toolchain.opt),
-                f"-passes={PROFILE_PREPARATION_PASSES}",
-                str(seed_input),
-                "-o",
-                str(after_prep),
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=900,
-            log_path=paths.logs / "cold-pre-minsize-prep.json",
-            require_empty_stderr=True,
-        )
-        _require_bitcode_header(after_prep)
-
-        prep_info = _inspect_bitcode_functions(
-            toolchain,
-            paths,
-            after_prep,
-            stage_dir / "prep-inspect.json",
-            "cold-pre-minsize-prep-inspect.json",
-        )
-        all_defined = set(prep_info["all_defined"])
-        prep_callees = prep_info["callees"]
-        prep_insns = prep_info["insns"]
-
-        protected = (
-            _read_optional_function_names(opt_size_functions, "opt-size function list")
-            | _read_optional_function_names(no_outline_functions, "no-outline function list")
-            | _read_optional_function_names(no_merge_functions, "no-merge function list")
-        )
-        k_roots = base_hot | base_opt | protected
-        keep_cone = compute_keep_cone(k_roots, prep_callees, prep_insns)
-        startup_cold_callees = {
-            callee
-            for fn in base_opt
-            for callee in prep_callees.get(fn, ())
-            if callee not in keep_cone
-        }
-        cold_reachable = compute_cold_reachable(
-            base_min | startup_cold_callees,
-            prep_callees,
-        )
-        cold_mark = (cold_reachable & all_defined) - keep_cone
-        if not cold_mark:
+        if not ctx.cold_mark:
             summary_record = {
+                "applied": False,
+                "fallback": False,
+                "fallback_reason": None,
                 "attempts": 0,
                 "marked_cold": 0,
-                "hot_functions": sorted(base_hot),
-                "optsize_functions": sorted(base_opt),
+                "hot_functions": sorted(ctx.base_hot),
+                "optsize_functions": sorted(ctx.base_opt),
                 "hash_warnings": 0,
                 "cold_only_survivors": 0,
                 "skipped": "no cold functions outside keep cone",
@@ -2106,434 +2460,16 @@ def _refine_cold_pre_minsize(
                 json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
                 "cold pre-minsize summary",
             )
-            return tuple(sorted(base_hot))
-
-        orig_proftext = stage_dir / "merged.proftext"
-        run_checked(
-            (
-                str(toolchain.llvm_profdata),
-                "merge",
-                "--text",
-                str(profile),
-                "-o",
-                str(orig_proftext),
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=300,
-            log_path=paths.logs / "cold-pre-minsize-proftext.json",
-            require_empty_stderr=True,
+            return tuple(sorted(ctx.base_hot))
+        candidate_bc, cand_info, cold_mark, attempts_used = _converge_cold_pre_minsize(
+            toolchain, paths, stage_dir, ctx
         )
-        orig_summary = _profile_summary_text(
-            toolchain,
-            paths,
-            profile,
-            "cold-pre-minsize-summary-orig.json",
+        return _verify_and_finalize_cold_pre_minsize(
+            toolchain, paths, stage_dir, ctx, candidate_bc, cand_info, cold_mark, attempts_used
         )
-        profiled_names = profiled_function_names(
-            read_text(orig_proftext, "merged text profile")
-        )
-
-        def _classify_unprofiled_bench_inlined(
-            missing_set: set[str],
-            extra_set: set[str],
-            info: dict[str, Any],
-        ) -> tuple[set[str], set[str]]:
-            if paths.selector == "fx" or not missing_set:
-                return set(), set()
-            cand_min = set(info["minsize"])
-            cand_all = set(info["all_defined"])
-            allowed_missing = {
-                fn
-                for fn in missing_set
-                if fn not in profiled_names
-                and fn not in protected
-                and fn not in cand_all
-                and not (set(prep_callees.get(fn, ())) & cand_min)
-            }
-            if not allowed_missing:
-                return set(), set()
-            inlined_callees = {
-                callee
-                for fn in allowed_missing
-                for callee in prep_callees.get(fn, ())
-            }
-            allowed_extra = {
-                fn
-                for fn in extra_set
-                if fn not in profiled_names
-                and fn not in protected
-                and fn in inlined_callees
-            }
-            return allowed_missing, allowed_extra
-
-        prep_callers_of: dict[str, set[str]] = {}
-        for caller, callees in prep_callees.items():
-            for callee in callees:
-                prep_callers_of.setdefault(callee, set()).add(caller)
-
-        candidate_bc = stage_dir / "candidate.bc"
-        attempts_used = 0
-        pinned_unmarked: set[str] = set()
-        force_cold_warned: set[str] = set()
-        cand_info: dict[str, Any] | None = None
-        hot_or_startup = base_hot | base_opt
-        for attempt in range(1, COLD_PRE_MINSIZE_MAX_ROUNDS + 1):
-            attempts_used = attempt
-            drop_prof_file = stage_dir / f"drop-prof-{attempt}.txt"
-            write_text(
-                drop_prof_file,
-                "\n".join(sorted(cold_mark)) + "\n",
-                "cold pre-minsize drop-profile list",
-            )
-            renamed_proftext = stage_dir / f"renamed-{attempt}.proftext"
-            run_checked(
-                cold_pre_minsize_argv(
-                    toolchain,
-                    "rename-profile",
-                    "--drop-functions",
-                    str(drop_prof_file),
-                    str(orig_proftext),
-                    str(renamed_proftext),
-                    use_libllvm=False,
-                ),
-                cwd=paths.root,
-                env=os.environ.copy(),
-                timeout_s=300,
-                log_path=paths.logs / f"cold-pre-minsize-rename-{attempt}.json",
-                require_empty_stderr=True,
-            )
-            renamed_profdata = stage_dir / f"renamed-{attempt}.profdata"
-            run_checked(
-                (
-                    str(toolchain.llvm_profdata),
-                    "merge",
-                    "--binary",
-                    str(renamed_proftext),
-                    "-o",
-                    str(renamed_profdata),
-                ),
-                cwd=paths.root,
-                env=os.environ.copy(),
-                timeout_s=300,
-                log_path=paths.logs / f"cold-pre-minsize-merge-{attempt}.json",
-                require_empty_stderr=True,
-            )
-            renamed_summary = _profile_summary_text(
-                toolchain,
-                paths,
-                renamed_profdata,
-                f"cold-pre-minsize-summary-{attempt}.json",
-            )
-            check_profile_summary_equal(orig_summary, renamed_summary)
-
-            mark_list = stage_dir / f"cold-mark-{attempt}.txt"
-            write_text(
-                mark_list,
-                "\n".join(sorted(cold_mark)) + "\n",
-                "cold pre-minsize function list",
-            )
-            marked_input = stage_dir / f"marked-{attempt}.bc"
-            run_checked(
-                cold_pre_minsize_argv(
-                    toolchain,
-                    "mark-cold",
-                    "--functions",
-                    str(mark_list),
-                    str(after_prep),
-                    str(marked_input),
-                ),
-                cwd=paths.root,
-                env=os.environ.copy(),
-                timeout_s=900,
-                log_path=paths.logs / f"cold-pre-minsize-mark-{attempt}.json",
-                require_empty_stderr=True,
-            )
-            _require_bitcode_header(marked_input)
-
-            use_result = run_checked(
-                (
-                    str(toolchain.opt),
-                    *USE_POST_PREP_FLAGS,
-                    f"-profile-file={renamed_profdata}",
-                    str(marked_input),
-                    "-o",
-                    str(candidate_bc),
-                ),
-                cwd=paths.root,
-                env=os.environ.copy(),
-                timeout_s=900,
-                log_path=paths.logs / f"cold-pre-minsize-use-{attempt}.json",
-            )
-            warned = extract_hash_mismatch_functions(use_result.stderr)
-            new_return_path = (
-                extract_return_path_warning_functions(use_result.stderr)
-                - (baseline_return_path_warnings or set())
-            )
-            converge_targets = warned | new_return_path
-            if not converge_targets:
-                require_zero_hash_warnings(use_result.stderr)
-                check_profile_use_stderr(use_result.stderr)
-                _require_bitcode_header(candidate_bc)
-                cand_info = _inspect_bitcode_functions(
-                    toolchain,
-                    paths,
-                    candidate_bc,
-                    stage_dir / "cand-inspect.json",
-                    "cold-pre-minsize-cand-inspect.json",
-                )
-                cand_hot_round = set(cand_info["hot"])
-                raw_missing_round = base_hot - cand_hot_round
-                raw_extra_round = cand_hot_round - base_hot
-                allowed_missing_round, allowed_extra_round = (
-                    _classify_unprofiled_bench_inlined(
-                        raw_missing_round,
-                        raw_extra_round,
-                        cand_info,
-                    )
-                )
-                missing_hot_round = sorted(raw_missing_round - allowed_missing_round)
-                extra_hot_round = sorted(raw_extra_round - allowed_extra_round)
-                if (missing_hot_round or extra_hot_round) and attempt < COLD_PRE_MINSIZE_MAX_ROUNDS:
-                    cand_callers_of: dict[str, set[str]] = {}
-                    for caller, callees in cand_info["callees"].items():
-                        for callee in callees:
-                            cand_callers_of.setdefault(callee, set()).add(caller)
-                    hot_called_extra_round = [
-                        fn
-                        for fn in extra_hot_round
-                        if fn in protected
-                        or (cand_callers_of.get(fn, set()) & hot_or_startup)
-                    ]
-                    unmark_targets: set[str] = set()
-                    callee_hops = min(attempt + 1, 4)
-                    unmarkable_cold = cold_mark - force_cold_warned
-                    for fn in (*hot_called_extra_round, *missing_hot_round):
-                        unmark_targets |= (
-                            cand_callers_of.get(fn, set()) | {fn}
-                        ) & unmarkable_cold
-                        unmark_targets |= nearest_cold_callers(
-                            fn,
-                            prep_callers_of,
-                            unmarkable_cold,
-                            max_hops=6,
-                        )
-                        unmark_targets |= (
-                            expand_hash_warning_cone(
-                                fn,
-                                prep_callees,
-                                prep_insns,
-                                hops=callee_hops,
-                            )
-                            & unmarkable_cold
-                        )
-                    if not unmark_targets:
-                        for fn in (*hot_called_extra_round, *missing_hot_round):
-                            ancestors: set[str] = set()
-                            frontier = (
-                                cand_callers_of.get(fn, set())
-                                | prep_callers_of.get(fn, set())
-                            )
-                            for _ in range(3):
-                                nxt = frontier - ancestors
-                                if not nxt:
-                                    break
-                                ancestors |= nxt
-                                next_frontier: set[str] = set()
-                                fn_targets: set[str] = set()
-                                for anc in nxt:
-                                    fn_targets |= (
-                                        expand_hash_warning_cone(
-                                            anc,
-                                            prep_callees,
-                                            prep_insns,
-                                            hops=1,
-                                        )
-                                        & unmarkable_cold
-                                    )
-                                    next_frontier |= prep_callers_of.get(
-                                        anc, set()
-                                    )
-                                if fn_targets:
-                                    unmark_targets |= fn_targets
-                                    break
-                                frontier = next_frontier
-                    if unmark_targets:
-                        pinned_unmarked |= unmark_targets
-                        for target in unmark_targets:
-                            cold_mark -= (
-                                expand_hash_warning_cone(
-                                    target,
-                                    prep_callees,
-                                    prep_insns,
-                                    hops=1,
-                                )
-                                - force_cold_warned
-                            )
-                        cand_info = None
-                        continue
-                break
-            if attempt == COLD_PRE_MINSIZE_MAX_ROUNDS:
-                require_zero_hash_warnings(use_result.stderr)
-                check_profile_use_stderr(use_result.stderr)
-                break
-            round_cold_mark = set(cold_mark)
-            round_force_cold = set(force_cold_warned)
-            round_unmarkable = round_cold_mark - round_force_cold
-            hot_unmark: set[str] = set()
-            for fn in sorted(converge_targets):
-                if fn in hot_or_startup or (fn in k_roots and attempt <= 2):
-                    hot_unmark |= expand_hash_warning_cone(
-                        fn,
-                        prep_callees,
-                        prep_insns,
-                        hops=min(attempt, 4),
-                    )
-                elif fn in pinned_unmarked:
-                    cone = expand_hash_warning_cone(
-                        fn,
-                        prep_callees,
-                        prep_insns,
-                        hops=min(attempt, 4),
-                    )
-                    if cone & round_unmarkable:
-                        cold_mark -= cone - round_force_cold
-                    else:
-                        full_cone = expand_hash_warning_cone(
-                            fn,
-                            prep_callees,
-                            prep_insns,
-                            hops=4,
-                        )
-                        if full_cone & round_unmarkable:
-                            cold_mark -= full_cone - round_force_cold
-                        else:
-                            pinned_unmarked.discard(fn)
-                            force_cold_warned.add(fn)
-                            cold_mark.add(fn)
-                else:
-                    # A cold (non-hot, non-startup) function that still warned is
-                    # marked cold+minsize and its profile record is renamed (since
-                    # drop_prof == cold_mark strictly).
-                    force_cold_warned.add(fn)
-                    cold_mark.add(fn)
-            if hot_unmark:
-                force_cold_warned -= hot_unmark
-                cold_mark -= hot_unmark
-
-        _require_bitcode_header(candidate_bc)
-        if cand_info is None:
-            cand_info = _inspect_bitcode_functions(
-                toolchain,
-                paths,
-                candidate_bc,
-                stage_dir / "cand-inspect.json",
-                "cold-pre-minsize-cand-inspect.json",
-            )
-        cand_hot = set(cand_info["hot"])
-        cand_opt = set(cand_info["optsize"])
-        raw_missing_hot = base_hot - cand_hot
-        raw_extra_hot = cand_hot - base_hot
-        allowed_missing_hot, allowed_extra_hot = _classify_unprofiled_bench_inlined(
-            raw_missing_hot,
-            raw_extra_hot,
-            cand_info,
-        )
-        missing_hot = sorted(raw_missing_hot - allowed_missing_hot)
-        if missing_hot:
-            raise PgsoError(
-                f"cold pre-minsize lost {len(missing_hot)} hot -O2 function(s): "
-                + ", ".join(missing_hot[:10])
-            )
-        if cand_opt != base_opt:
-            added_opt = sorted(cand_opt - base_opt)
-            missing_opt = sorted(base_opt - cand_opt)
-            raise PgsoError(
-                "cold pre-minsize changed startup optsize set: "
-                f"missing={missing_opt[:10]}, extra={added_opt[:10]}"
-            )
-
-        expected_hot = (base_hot - allowed_missing_hot) | allowed_extra_hot
-        extra_hot = sorted(raw_extra_hot - allowed_extra_hot)
-        if extra_hot:
-            callers_of: dict[str, set[str]] = {}
-            for caller, callees in cand_info["callees"].items():
-                for callee in callees:
-                    callers_of.setdefault(callee, set()).add(caller)
-            hot_called_extra = [
-                fn
-                for fn in extra_hot
-                if fn in protected or (callers_of.get(fn, set()) & hot_or_startup)
-            ]
-            if hot_called_extra:
-                raise PgsoError(
-                    "cold pre-minsize changed hot -O2 set with hot/startup-called function(s): "
-                    + ", ".join(hot_called_extra[:10])
-                )
-            extra_file = stage_dir / "cold-survivors.txt"
-            write_text(extra_file, "\n".join(extra_hot) + "\n", "cold-only survivor list")
-            post_marked = stage_dir / "candidate-post.bc"
-            run_checked(
-                cold_pre_minsize_argv(
-                    toolchain,
-                    "mark-cold",
-                    "--functions",
-                    str(extra_file),
-                    str(candidate_bc),
-                    str(post_marked),
-                ),
-                cwd=paths.root,
-                env=os.environ.copy(),
-                timeout_s=900,
-                log_path=paths.logs / "cold-pre-minsize-mark-survivors.json",
-                require_empty_stderr=True,
-            )
-            _require_bitcode_header(post_marked)
-            move_file(post_marked, candidate_bc, "cold pre-minsize candidate bitcode")
-            final_info = _inspect_bitcode_functions(
-                toolchain,
-                paths,
-                candidate_bc,
-                stage_dir / "final-inspect.json",
-                "cold-pre-minsize-final-inspect.json",
-            )
-            if set(final_info["hot"]) != expected_hot:
-                raise PgsoError(
-                    "cold pre-minsize hot -O2 set still differs after marking cold-only survivors"
-                )
-            if set(final_info["optsize"]) != base_opt:
-                raise PgsoError(
-                    "cold pre-minsize startup optsize set changed after marking cold-only survivors"
-                )
-
-        refined_symbols = _defined_external_symbols(
-            toolchain,
-            candidate_bc,
-            paths.logs / "cold-pre-minsize-public-after.json",
-        )
-        if refined_symbols != baseline_symbols:
-            raise PgsoError(
-                "cold pre-minsize changed the public symbol surface: "
-                f"before={baseline_symbols}, after={refined_symbols}"
-            )
-
-        move_file(candidate_bc, paths.profile_use_base_bitcode, "profile-use base bitcode")
-        summary_record = {
-            "attempts": attempts_used,
-            "marked_cold": len(cold_mark),
-            "hot_functions": sorted(expected_hot),
-            "optsize_functions": sorted(base_opt),
-            "hash_warnings": 0,
-            "cold_only_survivors": len(extra_hot),
-            "inlined_unprofiled_bench_hot": sorted(allowed_missing_hot),
-            "kept_unprofiled_bench_hot": sorted(allowed_extra_hot),
-        }
-        write_text(
-            paths.logs / "cold-pre-minsize.json",
-            json.dumps(summary_record, indent=2, sort_keys=True) + "\n",
-            "cold pre-minsize summary",
-        )
-        return tuple(sorted(expected_hot))
+    except PgsoError as error:
+        _record_cold_pre_minsize_fallback(paths, str(error))
+        return ()
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
 

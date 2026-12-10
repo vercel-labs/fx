@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -671,38 +673,42 @@ elif cmd == "rename-profile":
             ir_cold_pre_minsize=ir_cold,
         )
 
-    def test_aborts_on_hash_warning(self) -> None:
-        tc = self._fake_toolchain(hash_warning=True)
-        with self.assertRaisesRegex(PgsoError, "hash mismatch"):
+    def _assert_falls_back(self, tc: Toolchain, expected_reason: str) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
             apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text())
+        self.assertTrue(summary["fallback"])
+        self.assertFalse(summary["applied"])
+        self.assertIn(expected_reason, str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", buf.getvalue())
 
-    def test_aborts_on_profile_summary_change(self) -> None:
-        tc = self._fake_toolchain(mutate_summary=True)
-        with self.assertRaisesRegex(PgsoError, "ProfileSummary"):
-            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+    def test_falls_back_on_hash_warning(self) -> None:
+        self._assert_falls_back(self._fake_toolchain(hash_warning=True), "hash mismatch")
 
-    def test_aborts_on_missing_hot_function(self) -> None:
-        tc = self._fake_toolchain(cand_hot=[])
-        with self.assertRaisesRegex(PgsoError, "hot -O2"):
-            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+    def test_falls_back_on_profile_summary_change(self) -> None:
+        self._assert_falls_back(self._fake_toolchain(mutate_summary=True), "ProfileSummary")
 
-    def test_aborts_on_changed_startup_optsize_set(self) -> None:
-        tc = self._fake_toolchain(cand_opt=["start_a", "unexpected_opt"])
-        with self.assertRaisesRegex(PgsoError, "startup optsize"):
-            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+    def test_falls_back_on_missing_hot_function(self) -> None:
+        self._assert_falls_back(self._fake_toolchain(cand_hot=[]), "hot -O2")
 
-    def test_aborts_on_extra_hot_called_by_hot_or_startup(self) -> None:
-        tc = self._fake_toolchain(
-            cand_hot=["hot_a", "leaked_helper"],
-            cand_callees={"hot_a": ["leaked_helper"], "start_a": [], "cold_a": [], "leaked_helper": []},
+    def test_falls_back_on_changed_startup_optsize_set(self) -> None:
+        self._assert_falls_back(
+            self._fake_toolchain(cand_opt=["start_a", "unexpected_opt"]),
+            "startup optsize",
         )
-        with self.assertRaisesRegex(PgsoError, "hot -O2"):
-            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
 
-    def test_aborts_on_public_symbol_change(self) -> None:
-        tc = self._fake_toolchain(mutate_public_symbols=True)
-        with self.assertRaisesRegex(PgsoError, "public symbol"):
-            apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+    def test_falls_back_on_extra_hot_called_by_hot_or_startup(self) -> None:
+        self._assert_falls_back(
+            self._fake_toolchain(
+                cand_hot=["hot_a", "leaked_helper"],
+                cand_callees={"hot_a": ["leaked_helper"], "start_a": [], "cold_a": [], "leaked_helper": []},
+            ),
+            "hot -O2",
+        )
+
+    def test_falls_back_on_public_symbol_change(self) -> None:
+        self._assert_falls_back(self._fake_toolchain(mutate_public_symbols=True), "public symbol")
 
     def test_hot_o2_functions_are_marked_nooutline_even_without_startup_order(self) -> None:
         actions = self.root / "actions.log"
@@ -2407,19 +2413,283 @@ elif cmd == "inspect":
             apply_profile(tc, paths, sha256_file(paths.bitcode), production_flags=True)
             return json.loads((paths.logs / "cold-pre-minsize.json").read_text())
 
-        # Shipped fx ALWAYS fails closed, even for an unprofiled inlined wrapper.
-        with self.assertRaisesRegex(PgsoError, "lost 1 hot -O2"):
-            run_case("fx")
-        # Benchmark harness fails closed if the missing function IS profiled.
-        with self.assertRaisesRegex(PgsoError, "lost 1 hot -O2"):
-            run_case("file_index", in_profile=True)
-        # Benchmark harness fails closed if the missing function was demoted to minsize.
-        with self.assertRaisesRegex(PgsoError, "lost 1 hot -O2"):
-            run_case("file_index", demoted=True)
+        # Shipped fx ALWAYS rejects (falls back), even for an unprofiled inlined wrapper.
+        fx_summary = run_case("fx")
+        self.assertTrue(fx_summary["fallback"])
+        self.assertIn("lost 1 hot -O2", str(fx_summary["fallback_reason"]))
+        # Benchmark harness rejects (falls back) if the missing function IS profiled.
+        prof_summary = run_case("file_index", in_profile=True)
+        self.assertTrue(prof_summary["fallback"])
+        self.assertIn("lost 1 hot -O2", str(prof_summary["fallback_reason"]))
+        # Benchmark harness rejects (falls back) if the missing function was demoted to minsize.
+        demoted_summary = run_case("file_index", demoted=True)
+        self.assertTrue(demoted_summary["fallback"])
+        self.assertIn("lost 1 hot -O2", str(demoted_summary["fallback_reason"]))
         # Benchmark harness allows unprofiled wrapper inlined at -O2 (callee stays -O2) and records it.
         summary = run_case("file_index")
+        self.assertFalse(summary["fallback"])
         self.assertEqual(["unprof_wrap"], summary["inlined_unprofiled_bench_hot"])
         self.assertEqual(["unprof_body"], summary["kept_unprofiled_bench_hot"])
+
+
+class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name)
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def _write_exec(self, name: str, body: str) -> pathlib.Path:
+        path = self.root / name
+        path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _run_pair(
+        self,
+        case: str,
+        *,
+        opt_stderr: str = "",
+        summary_changes: bool = False,
+        cand_hot: list[str] | None = None,
+        cand_optsize: list[str] | None = None,
+        public_after: str | None = None,
+        never_converges: bool = False,
+    ) -> tuple[bytes, bytes, dict[str, object], str]:
+        from scripts.pgso import platforms
+
+        def build_one(subdir: str, *, skip_refine: bool) -> tuple[bytes, pathlib.Path, str]:
+            run_root = self.root / f"{case}-{subdir}"
+            paths = PipelinePaths.create(run_root, selector="fx")
+            paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-module-bytes")
+            paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+            paths.merged_profile.write_bytes(b"prof-bytes")
+
+            opt_err = opt_stderr
+            if never_converges:
+                opt_err = (
+                    "warning: marked.bc: function control flow change detected "
+                    "(hash mismatch) hot_a Hash = 99 up to 1000 count discarded\n"
+                )
+            opt = self._write_exec(
+                f"opt-{case}-{subdir}",
+                f"""import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+if "cold-pre-minsize" in str(out) and out.name == "candidate.bc":
+    out.write_bytes(b"BC\\xc0\\xde" + b"MUTATED-CANDIDATE")
+    sys.stderr.write({opt_err!r})
+elif out.name == "fx.profile-use.bc":
+    out.write_bytes(b"BC\\xc0\\xde" + b"BASE-PROFILE-USE")
+elif out.name == "fx.bc":
+    src = pathlib.Path(sys.argv[-3])
+    out.write_bytes(b"BC\\xc0\\xde" + b"CLEAN:" + src.read_bytes())
+else:
+    out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+""",
+            )
+            profdata = self._write_exec(
+                f"profdata-{case}-{subdir}",
+                f"""import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(
+        ":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n"
+    )
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    if {summary_changes!r} and "renamed-" in sys.argv[-1]:
+        print("Total functions: 2\\nTotal count: 999")
+    else:
+        print("Total functions: 2\\nTotal count: 1000")
+""",
+            )
+            pub_after = public_after or "_main T ---------------- 0\n"
+            nm = self._write_exec(
+                f"nm-{case}-{subdir}",
+                f"""import sys
+if "cold-pre-minsize" in sys.argv[-1]:
+    sys.stdout.write({pub_after!r})
+else:
+    sys.stdout.write("_main T ---------------- 0\\n")
+""",
+            )
+            ir_size = self._write_exec(
+                f"ir-size-{case}-{subdir}",
+                """import pathlib, sys
+if "dropped-outputs" in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if "check-outlined" in sys.argv:
+    print('{"checked": 0}')
+    sys.exit(0)
+in_bc = pathlib.Path(sys.argv[-2])
+out_bc = pathlib.Path(sys.argv[-1])
+out_bc.write_bytes(in_bc.read_bytes())
+print("{}")
+""",
+            )
+            ir_merge = self._write_exec(
+                f"ir-merge-{case}-{subdir}",
+                """import pathlib, sys
+pathlib.Path(sys.argv[-1]).write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
+print('{"pass": "merge-similar-cold"}')
+""",
+            )
+            c_hot = cand_hot if cand_hot is not None else ["hot_a"]
+            c_opt = cand_optsize if cand_optsize is not None else []
+            ir_cold = self._write_exec(
+                f"ir-cold-{case}-{subdir}",
+                f"""import json, pathlib, sys
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": 1}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    if "cold-pre-minsize" in bc and pathlib.Path(bc).name.startswith("candidate"):
+        payload = {{
+            "hot": {c_hot!r},
+            "optsize": {c_opt!r},
+            "minsize": ["cold_a"],
+            "cold": ["cold_a"],
+            "all_defined": sorted(set({c_hot!r}) | set({c_opt!r}) | {{"cold_a"}}),
+            "callees": {{"hot_a": [], "cold_a": []}},
+            "insns": {{"hot_a": 50, "cold_a": 300}},
+        }}
+    elif "cold-pre-minsize" in bc and "after-prep" in bc:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": [],
+            "minsize": [],
+            "cold": [],
+            "all_defined": ["hot_a", "cold_a"],
+            "callees": {{"hot_a": [], "cold_a": []}},
+            "insns": {{"hot_a": 50, "cold_a": 300}},
+        }}
+    else:
+        payload = {{
+            "hot": ["hot_a"],
+            "optsize": [],
+            "minsize": ["cold_a"],
+            "cold": ["cold_a"],
+            "all_defined": ["hot_a", "cold_a"],
+            "callees": {{"hot_a": [], "cold_a": []}},
+            "insns": {{"hot_a": 50, "cold_a": 300}},
+        }}
+    pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+    print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+""",
+            )
+            dummy = self._write_exec(f"dummy-{case}-{subdir}", "import sys; sys.exit(0)\n")
+            tc = Toolchain(
+                zig=dummy,
+                llvm_bin=self.root,
+                opt=opt,
+                llc=dummy,
+                llvm_profdata=profdata,
+                llvm_ar=dummy,
+                llvm_nm=nm,
+                llvm_link=dummy,
+                llvm_split=dummy,
+                clang=dummy,
+                libllvm=self.root / "libLLVM.so",
+                ir_size=ir_size,
+                platform=platforms.for_target("aarch64-macos"),
+                tools=None,
+                profile_runtime=self.root / "libclang_rt.profile_osx.a",
+                zig_version="0.17.1",
+                llvm_version="22.1.8",
+                target="aarch64-macos",
+                host_arch="arm64",
+                ir_merge_similar=ir_merge,
+                ir_cold_pre_minsize=ir_cold,
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                if skip_refine:
+                    with mock.patch("scripts.pgso.pipeline._refine_cold_pre_minsize", return_value=()):
+                        out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode))
+                else:
+                    out_bc = apply_profile(tc, paths, sha256_file(paths.bitcode))
+            return out_bc.read_bytes(), paths.logs / "cold-pre-minsize.json", buf.getvalue()
+
+        base_bytes, _, _ = build_one("base", skip_refine=True)
+        cand_bytes, summary_path, stdout_text = build_one("cand", skip_refine=False)
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        return base_bytes, cand_bytes, summary, stdout_text
+
+    def test_non_converging_falls_back_to_byte_identical_base_bitcode(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("nonconv", never_converges=True)
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("hash mismatch", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_profile_summary_guard_falls_back_to_byte_identical_base_bitcode(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("summary", summary_changes=True)
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("ProfileSummary", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_hot_set_guard_falls_back_to_byte_identical_base_bitcode(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("hot", cand_hot=[])
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("lost 1 hot -O2", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_startup_optsize_guard_falls_back_to_byte_identical_base_bitcode(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("opt", cand_optsize=["unexpected_start"])
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("startup optsize", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_public_symbol_guard_falls_back_to_byte_identical_base_bitcode(self) -> None:
+        base_b, cand_b, summary, out = self._run_pair("pub", public_after="_main T ---------------- 0\n_extra T ---------------- 0\n")
+        self.assertEqual(base_b, cand_b)
+        self.assertTrue(summary["fallback"])
+        self.assertIn("public symbol surface", str(summary["fallback_reason"]))
+        self.assertIn("cold pre-minsize fallback (fx):", out)
+
+    def test_summarize_cold_pre_minsize_evidence_reports_fallbacks(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        logs = self.root / "logs"
+        logs.mkdir()
+        (logs / "cold-pre-minsize.json").write_text(
+            json.dumps({"fallback": False, "attempts": 6, "marked_cold": 46091, "cold_only_survivors": 29, "hash_warnings": 0}),
+            encoding="utf-8",
+        )
+        heavy_logs = self.root / "heavy" / "file_index" / "logs"
+        heavy_logs.mkdir(parents=True)
+        (heavy_logs / "cold-pre-minsize.json").write_text(
+            json.dumps({"fallback": True, "fallback_reason": "hash mismatch", "attempts": 10, "marked_cold": 0, "cold_only_survivors": 0, "hash_warnings": 0}),
+            encoding="utf-8",
+        )
+        evidence = mod.summarize_cold_pre_minsize_evidence(logs, heavy_root=self.root / "heavy")
+        self.assertTrue(evidence["any_fallback"])
+        self.assertEqual(["file_index"], evidence["fallbacks"])
+        self.assertFalse(evidence["fx"]["fallback"])
+        self.assertTrue(evidence["benchmarks"]["file_index"]["fallback"])
+        self.assertEqual("hash mismatch", evidence["benchmarks"]["file_index"]["fallback_reason"])
+        summary_md = mod.format_cold_pre_minsize_summary_markdown(evidence)
+        self.assertIn("file_index", summary_md)
+        self.assertIn("FALLBACK", summary_md)
+        self.assertIn("hash mismatch", summary_md)
+        step_summary = self.root / "step-summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(step_summary)}):
+            mod.append_github_step_summary(summary_md)
+        written = step_summary.read_text(encoding="utf-8")
+        self.assertIn("### Cold pre-minsize summary", written)
+        self.assertIn("file_index", written)
+        self.assertIn("FALLBACK", written)
 
 
 if __name__ == "__main__":
