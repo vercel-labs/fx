@@ -71,16 +71,6 @@ pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, 
     return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name });
 }
 
-/// Whether a rule denies opening `tool` of `server_name`: a deny of
-/// `mcp_select_tool` whose target is either of its names.
-pub fn rulesDenyOpen(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) Allocator.Error!bool {
-    if (permission_rules.rules.len == 0) return false;
-    const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
-    defer scratch.free(permission_name);
-    const names: permissions.McpNames = .{ .alias = tool.prefixed_name, .permission = permission_name };
-    return permissions.mcpRuleDecision(permission_rules, "mcp_select_tool", names) == .deny;
-}
-
 /// Whether a tool may appear in a search at all: no rule denies it, and the
 /// model's text projection keeps its names intact.
 pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) !bool {

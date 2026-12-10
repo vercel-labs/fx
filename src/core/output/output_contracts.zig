@@ -3282,9 +3282,9 @@ pub const PermissionsSnapshot = struct {
     /// names one is never taken for an older fx's name of a tool
     /// (`tool_names.ruleNamesOlderAlias`).
     mcp_permission_names: []const []const u8 = &.{},
-    /// The names exact allow rules give that more than one MCP tool could
-    /// have, so fx asks for each of those tools.
-    mcp_shared_names: []const []const u8 = &.{},
+    /// The names exact allow rules give that are an MCP tool's permission
+    /// name and not its alias, so the allow no longer runs it and fx asks.
+    mcp_permission_only_names: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3315,9 +3315,9 @@ pub const PermissionsSnapshot = struct {
                 try w.writeAll("[permissions] warning: ");
                 try writeOlderAliasWarning(w, "the", rule);
                 try w.writeByte('\n');
-            } else if (self.allowsSharedName(rule)) {
+            } else if (self.allowsByPermissionOnly(rule)) {
                 try w.writeAll("[permissions] warning: ");
-                try writeSharedAllowWarning(w, "the", rule);
+                try writePermissionOnlyAllowWarning(w, "the", rule);
                 try w.writeByte('\n');
             }
         }
@@ -3356,8 +3356,8 @@ pub const PermissionsSnapshot = struct {
             var warning: std.Io.Writer.Allocating = .init(alloc);
             if (self.namesOlderAlias(rule)) {
                 try writeOlderAliasWarning(&warning.writer, "The", rule);
-            } else if (self.allowsSharedName(rule)) {
-                try writeSharedAllowWarning(&warning.writer, "The", rule);
+            } else if (self.allowsByPermissionOnly(rule)) {
+                try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
             } else continue;
             try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
         }
@@ -3387,11 +3387,11 @@ pub const PermissionsSnapshot = struct {
         return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
     }
 
-    /// Whether a configured rule allows, by one exact name, a permission name
-    /// more than one MCP tool could have (`mcp_shared_names`).
-    fn allowsSharedName(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+    /// Whether a configured rule allows, by one exact name, an MCP tool's
+    /// permission name that is not its alias (`mcp_permission_only_names`).
+    fn allowsByPermissionOnly(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
         if (rule.action != .allow) return false;
-        for (self.mcp_shared_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
+        for (self.mcp_permission_only_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
         return false;
     }
 
@@ -4993,8 +4993,8 @@ fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: typ
 
 /// What `/permissions` and `fx permissions` say of an exact allow of a
 /// permission name more than one MCP tool could have. Terminal-safe.
-fn writeSharedAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
-    try writer.print("{s} rule allow {f} names a permission name that more than one MCP tool could have, so it allows none of them on its own and fx will ask for each of these tools. To allow one tool, name it by the name toolbox search shows for it.", .{ article, text_utils.terminalSafe(rule.permission) });
+fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.", .{ article, text_utils.terminalSafe(rule.permission) });
 }
 
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
@@ -5999,13 +5999,13 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
         .grants = &.{},
         .rules = .{ .rules = @constCast(&rules) },
         .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
-        .mcp_shared_names = &.{"mcp_fixture_get_item"},
+        .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
     };
     const text = try snapshot.renderText(arena);
     const words = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.\n";
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ words) != null);
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ words) != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names a permission name that more than one MCP tool could have, so it allows none of them on its own and fx will ask for each of these tools. To allow one tool, name it by the name toolbox search shows for it.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n") != null);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;

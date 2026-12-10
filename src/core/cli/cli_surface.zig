@@ -2865,10 +2865,10 @@ fn runNonInteractiveWithDeps(
             }
             const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
             defer alloc.free(exact_allows);
-            var shared_names: std.ArrayList([]const u8) = .empty;
-            defer shared_names.deinit(alloc);
+            var permission_only_names: std.ArrayList([]const u8) = .empty;
+            defer permission_only_names.deinit(alloc);
             for (exact_allows) |name| {
-                if (mcp_tool_names.couldBeShared(name, mcp_servers)) try shared_names.append(alloc, name);
+                if (mcp_tool_names.namesNoAlias(name, mcp_servers)) try permission_only_names.append(alloc, name);
             }
 
             const text = try (output_contracts.PermissionsSnapshot{
@@ -2877,7 +2877,7 @@ fn runNonInteractiveWithDeps(
                 .grants = &.{},
                 .rules = rules,
                 .runtime_grants_available = false,
-                .mcp_shared_names = shared_names.items,
+                .mcp_permission_only_names = permission_only_names.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);

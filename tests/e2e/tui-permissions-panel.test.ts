@@ -110,9 +110,10 @@ scenario("only a rule that names an MCP tool the way an older fx did shows a war
   );
 });
 
-// An exact allow of a permission name two configured servers could have
-// covers neither tool on its own, so the panel says fx asks for each.
-scenario("an exact allow of a permission name two MCP servers could have shows that fx will ask for each tool", async (profile) => {
+// An exact allow of a permission name that is no tool's alias, here because
+// the servers a and a_b overlap and every tool of both is hashed, runs no tool
+// without asking, so the panel says so and how to allow the tool again.
+scenario("an exact allow of an MCP permission name that is no tool's alias shows that fx now asks for that tool", async (profile) => {
   const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
   const server = (index: number, tools: string[]) => {
     const file = join(profile.root, `shared-tools-${index}.json`);
@@ -130,7 +131,7 @@ scenario("an exact allow of a permission name two MCP servers could have shows t
   expectPanel(report!, "auto");
   expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
   expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
-    "The rule allow mcp_a_b_c names a permission name that more than one MCP tool could have, so it allows none of them on its own and fx will ask for each of these tools. To allow one tool, name it by the name toolbox search shows for it.",
+    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.",
   );
 });
 

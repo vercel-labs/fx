@@ -457,14 +457,14 @@ pub const State = struct {
         return .{ .state = self, .host = h };
     }
 
-    /// Of `names`, the permission names fx would not take as one tool's
-    /// (`Catalog.sharedPermissionNames`), for the warning `/permissions`
-    /// gives about an exact allow of one. In `alloc`, which should be an
-    /// arena; empty when there is no host.
-    pub fn sharedPermissionNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+    /// Of `names`, the ones a listed tool has as its permission name and not
+    /// as its alias (`Catalog.permissionOnlyNames`), for the warning
+    /// `/permissions` gives about an exact allow of one. In `alloc`, which
+    /// should be an arena; empty when there is no host.
+    pub fn permissionOnlyNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
         const lease = self.leaseHost() orelse return &.{};
         defer lease.deinit();
-        return lease.host.catalog.sharedPermissionNames(alloc, names);
+        return lease.host.catalog.permissionOnlyNames(alloc, names);
     }
 
     /// The permission names of the tools the catalog has listed, for the

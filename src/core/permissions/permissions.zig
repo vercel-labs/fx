@@ -1304,43 +1304,29 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
     return if (mode == .yolo) .{} else rules;
 }
 
-/// One MCP tool as the rules see it: the alias the model calls it by, its
-/// permission name `mcp_<server>_<tool>`, and whether each name could be only
-/// this tool's (`types.McpPermission.unique`, `alias_unique`). Each is false
-/// unless the catalog showed it, so a check that leaves them out can deny or
-/// ask but never allow.
+/// One MCP tool as the rules see it: the alias the model calls it by, and
+/// its permission name `mcp_<server>_<tool>`. Only one tool ever has an
+/// alias (`src/core/mcp/tool_names.zig`), so an allow is keyed on it; the
+/// permission name can be several tools', so it can only deny or ask.
 pub const McpNames = struct {
     alias: []const u8,
     permission: []const u8,
-    unique: bool = false,
-    alias_unique: bool = false,
 
     pub fn of(permission: types.McpPermission, alias: []const u8) McpNames {
         return .{
             .alias = if (permission.alias.len > 0) permission.alias else alias,
             .permission = permission.name,
-            .unique = permission.unique,
-            .alias_unique = permission.alias_unique,
         };
-    }
-
-    /// Whether an allow that matched the alias (`on_alias`) or the permission
-    /// name (`on_permission`) stands: only through a name that is this tool's
-    /// alone. An allow that reaches the tool only through a name another tool
-    /// could have does not.
-    pub fn allowStands(names: McpNames, on_alias: bool, on_permission: bool) bool {
-        return (on_alias and names.alias_unique) or (on_permission and names.unique);
     }
 };
 
 /// What `rules` decide for one MCP tool, the one matcher every rule check of
 /// an MCP tool uses. `select` is the permission an open is decided as,
 /// `mcp_select_tool`, whose target is the tool; null for a call, which the
-/// rules name by the tool itself. A rule applies when it matches either name.
-/// A deny or ask stands as written. An allow stands only through a name it
-/// matches that no other tool could have (`McpNames.allowStands`), whether
-/// the name is the alias or the permission name; otherwise it asks. The last
-/// rule that applies decides, as for every other tool.
+/// rules name by the tool itself. A deny or ask applies when it matches
+/// either name. An allow applies only when it matches the alias; one that
+/// matches only the permission name asks. The last rule that applies
+/// decides, as for every other tool.
 pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
     var decided: RuleDecision = .none;
     for (rules.rules) |rule| {
@@ -1350,7 +1336,7 @@ pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, name
         decided = switch (rule.action) {
             .deny => .deny,
             .ask => .ask,
-            .allow => if (names.allowStands(on_alias, on_permission)) .allow else .ask,
+            .allow => if (on_alias) .allow else .ask,
         };
     }
     return decided;
@@ -1361,11 +1347,24 @@ fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const
     return wildcard.match(rule.permission, keyed) and permissionPatternMatchesTarget(rule.pattern, name);
 }
 
-/// Whether a rule takes an MCP tool away: a deny of every target by either
-/// of its names.
+/// Whether the rules take an MCP tool away: the last rule that names it by
+/// either name for every target denies, and no later rule that names it
+/// allows or asks, in the order `mcpRuleDecision` reads them.
 pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
-    return rulesDenyAllTargetsForPermission(rules, names.alias) or
-        rulesDenyAllTargetsForPermission(rules, names.permission);
+    var last_global_deny: ?usize = null;
+    for (rules.rules, 0..) |rule, index| {
+        if (!mcpRuleNamesTool(rule, names) or !isGlobalTargetPattern(rule.pattern)) continue;
+        last_global_deny = if (rule.action == .deny) index else null;
+    }
+    const deny_index = last_global_deny orelse return false;
+    for (rules.rules[deny_index + 1 ..]) |rule| {
+        if (mcpRuleNamesTool(rule, names) and rule.action != .deny) return false;
+    }
+    return true;
+}
+
+fn mcpRuleNamesTool(rule: types.PermissionRule, names: McpNames) bool {
+    return wildcard.match(rule.permission, names.alias) or wildcard.match(rule.permission, names.permission);
 }
 
 /// The target an MCP tool's session grant keeps: its exact identity, so the
@@ -1385,11 +1384,11 @@ pub fn mcpGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u
     return null;
 }
 
-test "an MCP rule applies by either name, a deny or ask stands, and an allow stands only through a name one tool has" {
-    // `read.page` on `files`: its hashed alias is its own, its permission name is shared with `read_page`.
-    const hashed: McpNames = .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .permission = "mcp_files_read_page", .alias_unique = true };
-    // `read_page` beside it: its plain alias is that same shared name, so neither of its names is its own.
-    const plain_shared: McpNames = .{ .alias = "mcp_files_read_page", .permission = "mcp_files_read_page" };
+test "an MCP rule denies or asks by either name and allows only by the alias" {
+    // `read.page` on `files`: a hashed alias, and the permission name `read_page` has too.
+    const hashed: McpNames = .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .permission = "mcp_files_read_page" };
+    // `read_page` beside it: its plain alias is its permission name.
+    const plain: McpNames = .{ .alias = "mcp_files_read_page", .permission = "mcp_files_read_page" };
     const rule = struct {
         fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
             return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
@@ -1403,26 +1402,15 @@ test "an MCP rule applies by either name, a deny or ask stands, and an allow sta
     // A deny by the alias or by the permission name beside a broad allow.
     try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule(hashed.alias, "*", .deny) }, null, hashed));
     try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, null, hashed));
-    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, null, plain_shared));
-    // An allow by the hashed alias runs; by the shared permission name it asks, by a unique one it runs.
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .ask) }, null, hashed));
+    // An allow by an alias runs the tool that has it, plain or hashed.
     try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(hashed.alias, "*", .allow)}, null, hashed));
-    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, hashed));
-    var unique = hashed;
-    unique.unique = true;
-    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, unique));
-    // A plain alias that is also another tool's permission name is no tool's own (#48): an exact or a
-    // wildcard allow asks, since it reaches `read_page` only through that name.
-    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, plain_shared));
-    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_*", "*", .allow)}, null, plain_shared));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, plain));
     try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_*", "*", .allow)}, null, hashed));
-    // A plain alias no other tool has runs by its allow.
-    const plain_own: McpNames = .{ .alias = "mcp_files_write", .permission = "mcp_files_write", .unique = true, .alias_unique = true };
-    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_write", "*", .allow)}, null, plain_own));
-    // Names the catalog did not show as unique allow nothing.
-    const unknown: McpNames = .{ .alias = "mcp_files_write", .permission = "mcp_files_write" };
-    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_write", "*", .allow)}, null, unknown));
-    // A wildcard that matches only the permission name follows the same rule.
-    const long: McpNames = .{ .alias = "mcp_prefix-repro-server-whose-name-is-long-enou_c4f370ec0522d66d", .permission = "mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_send_message", .alias_unique = true };
+    // An allow that matches only the permission name asks.
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, hashed));
+    const long: McpNames = .{ .alias = "mcp_prefix-repro-server-whose-name-is-long-enou_c4f370ec0522d66d", .permission = "mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule(long.permission, "*", .allow)}, null, long));
     try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_*", "*", .allow)}, null, long));
     try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_prefix-*", "*", .allow)}, null, long));
     // Opens are decided as mcp_select_tool with either name as the target.
@@ -1430,8 +1418,12 @@ test "an MCP rule applies by either name, a deny or ask stands, and an allow sta
     try std.testing.expectEqual(RuleDecision.none, decide(&.{rule("mcp_files_read_page", "*", .deny)}, "mcp_select_tool", hashed));
     // The last rule that applies decides.
     try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_files_*", "*", .deny), rule(hashed.alias, "*", .allow) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .allow) }, null, plain));
     try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule(hashed.alias, "*", .deny)}) }, hashed));
     try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule("mcp_files_read_page", "*", .deny)}) }, hashed));
+    // A later allow by the alias keeps the tool, as it decides the call.
+    try std.testing.expect(!mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule("mcp_*", "*", .deny), rule(hashed.alias, "*", .allow) }) }, hashed));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule(hashed.alias, "*", .allow), rule("mcp_*", "*", .deny) }) }, hashed));
 }
 
 test "an MCP grant matches only its exact name and identity, with no wildcard" {

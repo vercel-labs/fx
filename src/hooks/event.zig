@@ -208,11 +208,10 @@ pub const Event = struct {
     /// A second name matchers test, such as an MCP tool's permission name
     /// beside its alias; null when the event has one name.
     alt_match_value: ?[]const u8 = null,
-    /// Whether an allow from a hook that matched `match_value` stands. False
-    /// when another tool could have that name: such an allow counts as no
-    /// decision, and a deny or ask still stands.
-    match_allows: bool = true,
-    /// The same as `match_allows`, for `alt_match_value`.
+    /// Whether an allow from a hook that matched only `alt_match_value`
+    /// stands. False for an MCP tool's permission name, which more than one
+    /// tool can have: such an allow counts as no decision, and a deny or ask
+    /// still stands.
     alt_allows: bool = true,
     /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},

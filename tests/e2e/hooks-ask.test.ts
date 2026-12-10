@@ -1435,8 +1435,8 @@ describe("fx ask with a deep updatedInput", () => {
 
 // MCP tools in hooks: `tool_name` is the alias the model called, and an MCP
 // tool's input also has `mcp_permission_name`. A matcher on either name
-// fires. An allow from a hook that matched only a permission name another
-// tool shares counts as no decision (src/core/agent/runtime/user_hooks.zig).
+// fires. An allow from a hook that matched only the permission name counts as
+// no decision (src/core/agent/runtime/user_hooks.zig).
 describe("fx ask with hooks on MCP tools", () => {
   const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
 
@@ -1466,19 +1466,19 @@ describe("fx ask with hooks on MCP tools", () => {
     ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "ask" });
   }
 
-  test("an exact PreToolUse allow for mcp_files_read_page approves neither read_page nor read.page, which share that name (#40, #48)", async () => {
-    for (const first of ["mcp_files_read_page", hashedAlias("files", "read.page")]) {
+  test("an exact PreToolUse allow for mcp_files_read_page approves read_page, whose alias it is, and not read.page, whose permission name it is (#40)", async () => {
+    for (const [first, runs] of [["mcp_files_read_page", true], [hashedAlias("files", "read.page"), false]] as const) {
       const root = createRoot({ experimental: { hooks: true } });
       const called = serveFiles(root, ["read_page", "read.page"]);
       const { result } = await askWithAllowHook(root, "mcp_files_read_page", [["first", first]]);
-      // The call needs a person's answer, which fx ask cannot get.
-      expect(result.code, first).toBe(1);
-      expect(askJson(result.stdout).error).toBe("NonInteractivePermissionRequired");
-      expect(called()).toEqual([]);
+      expect(result.code, first).toBe(runs ? 0 : 1);
+      // read.page needs a person's answer, which fx ask cannot get.
+      if (!runs) expect(askJson(result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(called()).toEqual(runs ? ["read_page"] : []);
     }
   }, TIMEOUT);
 
-  test("a PreToolUse allow runs a tool through a name that is its own: a plain alias no other tool has, or a hashed alias (#48b)", async () => {
+  test("a PreToolUse allow by a plain alias or a hashed alias runs that tool (alias)", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveFiles(root, ["write", "read_page", "read.page"]);
     const { result } = await askWithAllowHook(root, "mcp_files_write", [["write", "mcp_files_write"]]);
