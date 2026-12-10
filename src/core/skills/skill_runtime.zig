@@ -1638,12 +1638,15 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
 
 /// Where the name of the `$` mention whose name starts at `start` in
 /// `text` ends: after the bytes of a skill name, and the `.` and `:` a
-/// mention menu's query can hold. Typed and pasted mentions share it.
+/// mention menu's query can hold. A name can hold UTF-8 letters, as
+/// `café-tools` does, so every byte of 0x80 and up continues it; ASCII
+/// whitespace and the other ASCII bytes end it. Typed and pasted mentions
+/// share it.
 pub fn skillTokenEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len) : (end += 1) {
         const byte = text[end];
-        if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+        if (!(std.ascii.isAlphanumeric(byte) or byte >= 0x80 or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
     }
     return end;
 }
@@ -2294,6 +2297,10 @@ const CatalogRefreshTask = struct {
     catalog: ?LoadedCatalog = null,
     unchanged: bool = false,
     failure: ?anyerror = null,
+    /// How the last scan read the skills, and when it began on the awake
+    /// clock, for its trace line.
+    scan: ScanKind = .none,
+    scan_started_ms: i64 = 0,
     /// The pins this task loaded, until they move into its catalog.
     pins: ?ModPinsSet = null,
     /// Guards `chained` and the moment the task sets `done`, so a load handed
@@ -2302,6 +2309,16 @@ const CatalogRefreshTask = struct {
     /// A newer folder's load, handed over while this one scans. The worker
     /// scans it next, in place of finishing, and its result replaces this one's.
     chained: ?ChainedRefresh = null,
+
+    const ScanKind = enum {
+        none,
+        /// Every root and every known skill file stat as before.
+        unchanged,
+        /// The roots stat as before, and only the changed skill files are read.
+        changed_skills,
+        /// Every root is read again.
+        full,
+    };
 
     const ChainedRefresh = struct {
         generation: u64,
@@ -2360,6 +2377,8 @@ const CatalogRefreshTask = struct {
 
     fn run(self: *CatalogRefreshTask) void {
         while (true) {
+            self.scan = .none;
+            self.scan_started_ms = io_mod.awakeMilliTimestamp();
             self.refresh() catch |err| {
                 self.failure = err;
             };
@@ -2422,7 +2441,12 @@ const CatalogRefreshTask = struct {
             "failed"
         else
             "ok";
-        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s}", .{ self.generation, outcome });
+        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s} scan={s} ms={d}", .{
+            self.generation,
+            outcome,
+            @tagName(self.scan),
+            io_mod.awakeMilliTimestamp() - self.scan_started_ms,
+        });
         var next = self.chained orelse {
             self.done.store(true, .release);
             return false;
@@ -2466,14 +2490,21 @@ const CatalogRefreshTask = struct {
             mod_roots.items,
             stamp,
         )) {
-            .unchanged => self.unchanged = true,
+            .unchanged => {
+                self.scan = .unchanged;
+                self.unchanged = true;
+            },
             .catalog => |catalog| {
+                self.scan = .changed_skills;
                 var owned = catalog;
                 owned.mod_pins = self.pins;
                 self.pins = null;
                 self.catalog = owned;
             },
-            .full_discovery => try self.discover(mod_roots.items, stamp),
+            .full_discovery => {
+                self.scan = .full;
+                try self.discover(mod_roots.items, stamp);
+            },
         }
     }
 
@@ -2682,10 +2713,20 @@ pub const Runtime = struct {
     retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
-    failed_refresh_generation: ?u64 = null,
+    /// The newest generation whose scan failed since the last adopted
+    /// catalog. Scans end in the order they were asked for, so it answers
+    /// every older generation that no later scan made current too.
+    newest_failed_generation: ?u64 = null,
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
+    /// The refresh that began while the person wrote the prompt in the
+    /// composer, after every turn that could change a skill had ended and
+    /// after every refresh anyone else asked for, such as a `/mods` change
+    /// (`requestRefresh` forgets it). The
+    /// prompt waits on it when it is sent, in place of a scan of its own,
+    /// which would hold the send for a whole scan of the skill folders.
+    draft_refresh_generation: ?u64 = null,
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         if (self.refresh_task) |task| {
@@ -2716,6 +2757,9 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        // First, before any step can fail: whoever asks for a refresh knows
+        // the skills may have changed since the draft refresh read them.
+        self.forgetDraftRefresh();
         const configured_home = home orelse {
             const generation = self.nextGeneration();
             self.fresh_through_generation = @max(
@@ -2759,6 +2803,7 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        self.forgetDraftRefresh();
         const configured_home = home orelse return self.requestRefresh(alloc, workspace_root, null, root_policy);
         const generation = self.nextGeneration();
         if (self.refresh_task) |task| {
@@ -2841,7 +2886,7 @@ pub const Runtime = struct {
     /// differs. On failure the task and the active catalog are unchanged.
     fn takeRefreshResult(self: *Runtime, alloc: Allocator, task: *CatalogRefreshTask) Allocator.Error!RefreshCompletion {
         if (task.failure != null) {
-            self.failed_refresh_generation = task.generation;
+            self.newest_failed_generation = @max(self.newest_failed_generation orelse 0, task.generation);
             return .failed;
         }
         if (!task.unchanged) {
@@ -2921,10 +2966,44 @@ pub const Runtime = struct {
 
     pub fn generationStatus(self: *const Runtime, generation: u64) GenerationStatus {
         if (self.fresh_through_generation >= generation) return .current;
-        if (self.failed_refresh_generation) |failed| {
-            if (failed == generation) return .failed;
+        if (self.newest_failed_generation) |failed| {
+            if (failed >= generation) return .failed;
         }
         return .pending;
+    }
+
+    /// Whether the app starts the draft refresh now: the composer holds a
+    /// prompt being written, no agent works, and none began since the
+    /// composer was last empty or a turn last ended. An empty composer
+    /// forgets the one it had, so the next prompt starts its own.
+    pub fn draftRefreshWanted(self: *Runtime, drafting: bool, agents_working: bool) bool {
+        if (!drafting) {
+            self.draft_refresh_generation = null;
+            return false;
+        }
+        return !agents_working and self.draft_refresh_generation == null;
+    }
+
+    pub fn noteDraftRefresh(self: *Runtime, generation: u64) void {
+        self.draft_refresh_generation = generation;
+    }
+
+    /// A turn ended, or a refresh was asked for: a skill may have changed
+    /// after the draft refresh read it.
+    pub fn forgetDraftRefresh(self: *Runtime) void {
+        self.draft_refresh_generation = null;
+    }
+
+    /// The draft refresh a prompt sent now waits on, or null when the prompt
+    /// needs a refresh of its own: none began, an agent works, which may
+    /// change a skill after the refresh read it, or the refresh failed, which
+    /// a new one may not.
+    pub fn takeDraftRefresh(self: *Runtime, agents_working: bool) ?u64 {
+        const generation = self.draft_refresh_generation orelse return null;
+        self.draft_refresh_generation = null;
+        if (agents_working) return null;
+        if (self.generationStatus(generation) == .failed) return null;
+        return generation;
     }
 
     /// Whether a refresh runs, or waits to start.
@@ -3109,7 +3188,7 @@ pub const Runtime = struct {
             self.fresh_through_generation,
             generation,
         );
-        self.failed_refresh_generation = null;
+        self.newest_failed_generation = null;
         // The index lists the rows for the composer text, which this runtime
         // never sees; until the next `menuTextChanged` the readers filter
         // the new catalog themselves.
@@ -3186,15 +3265,17 @@ pub const Runtime = struct {
         self.menu.close();
     }
 
-    /// Makes a `$` mention's menu follow the mention in `text`, the
-    /// composer after an edit: the menu searches with the name there now,
-    /// or closes when no `$` starts the mention any more. A menu that
-    /// `/skills` opened is left alone.
+    /// Makes a `$` mention's menu follow the mention in `text` and the
+    /// `cursor`, the composer after an edit or a cursor move: the menu
+    /// searches with the name there now, or closes when no `$` starts the
+    /// mention any more. A menu that `/skills` opened is left alone.
     ///
-    /// A `cursor` inside the name ends the query and the text a pick
-    /// replaces there, as the `@` query ends at the cursor, so a `$` typed
-    /// right before a word keeps that word. Elsewhere, as after a paste, the
-    /// whole name is the query (`SkillMenu.query`).
+    /// A `cursor` in the name ends the query and the text a pick replaces
+    /// there, as the `@` query ends at the cursor, so a `$` typed right
+    /// before a word keeps that word. A typed `$` list closes once the
+    /// cursor leaves the name, as the `@` list does. A pasted one keeps the
+    /// whole name as its query with the cursor elsewhere, as the paste
+    /// leaves it (`SkillMenu.query`).
     pub fn syncMentionMenu(self: *Runtime, text: []const u8, cursor: usize) void {
         if (!self.menu.active or !self.menu.origin.isMention()) return;
         const target = self.menu.target orelse return;
@@ -3204,8 +3285,12 @@ pub const Runtime = struct {
         }
         const name_start = target.start + 1;
         const name_end = skillTokenEnd(text, name_start);
-        const end = if (cursor >= name_start and cursor < name_end) cursor else name_end;
-        self.menu.target = .{ .start = target.start, .end = end };
+        const cursor_in_name = cursor >= name_start and cursor <= name_end;
+        if (!cursor_in_name and self.menu.origin == .dollar) {
+            self.closeMenu();
+            return;
+        }
+        self.menu.target = .{ .start = target.start, .end = if (cursor_in_name) cursor else name_end };
         self.menuTextChanged(text);
     }
 
@@ -4595,6 +4680,80 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
 }
 
+test "a prompt being written starts one draft refresh while no agent works, and an empty composer forgets it" {
+    var runtime = Runtime{};
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+    runtime.noteDraftRefresh(7);
+    try std.testing.expect(!runtime.draftRefreshWanted(true, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expectEqual(@as(?u64, 7), runtime.draft_refresh_generation);
+
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a turn's end forgets the draft refresh, so the next one reads what the turn changed" {
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(3);
+    runtime.forgetDraftRefresh();
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a sent prompt takes the draft refresh once, unless an agent works or the refresh failed" {
+    var runtime = Runtime{};
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(4);
+    try std.testing.expectEqual(@as(?u64, 4), runtime.takeDraftRefresh(false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // An agent that works may change a skill after the refresh read it.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(true));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+
+    runtime.noteDraftRefresh(6);
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // One still running is the prompt's to wait on.
+    runtime.noteDraftRefresh(8);
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(8));
+    try std.testing.expectEqual(@as(?u64, 8), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for after the draft refresh began makes the sent prompt ask for its own" {
+    const alloc = std.testing.allocator;
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    // Such as the refresh that `/mods enable` or `/skills create` asks for once it changed a skill.
+    _ = try runtime.requestRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    _ = try runtime.requestWorkspaceRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+test "a generation reads failed once any scan as new as it failed, also when a newer one failed after it" {
+    var runtime = Runtime{ .next_refresh_generation = 6, .fresh_through_generation = 4 };
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(4));
+    // Its own scan failed, and a newer one failed before anyone read it.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(5));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(6));
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(7));
+
+    // So the sent prompt asks for a refresh of its own, and never waits out the limit on one that ended.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
 /// Tests only: whether the active catalog holds a skill named `name`.
 fn hasSkillForTest(runtime: *const Runtime, name: []const u8) bool {
     for (runtime.items) |skill| {
@@ -5212,7 +5371,7 @@ test "a skills menu searches with the whole composer text, past 256 bytes" {
 
     // A `$` mention searches with the word after its `$` only.
     runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $sho rest");
-    runtime.syncMentionMenu("use $sho rest", "use $sho rest".len);
+    runtime.syncMentionMenu("use $sho rest", "use $sho".len);
     try std.testing.expectEqualStrings("sho", runtime.menu.query("use $sho rest"));
     try std.testing.expectEqualStrings("short", runtime.selectedMenuSkill("use $sho rest").?.name);
 }
@@ -5267,6 +5426,45 @@ test "a mention menu's name ends at a cursor inside it, and is the whole name wi
         try std.testing.expectEqualStrings(case.query, runtime.menu.query(text));
         try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
     }
+}
+
+test "a typed $ list closes once the cursor leaves its name, and a pasted one keeps its whole name there" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $man now";
+    for ([_]usize{ 0, "use ".len, "use $man ".len, text.len }) |cursor| {
+        runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expect(!runtime.menu.active);
+
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+        try std.testing.expect(runtime.menuVisible(text));
+    }
+    runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $".len }, text);
+    runtime.syncMentionMenu(text, "use $ma".len);
+    try std.testing.expectEqualStrings("ma", runtime.menu.query(text));
+    runtime.syncMentionMenu(text, "use $man".len);
+    try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+}
+
+test "a $ name holds UTF-8 bytes, and whitespace or an ASCII stop byte still ends it" {
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café tail", 1));
+    try std.testing.expectEqual(@as(usize, "$数".len), skillTokenEnd("$数", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café\ttail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café, tail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café!", 1));
+
+    const skills = [_]Skill{staticSkill("café-tools", "", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "$café tail";
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = 1 }, text);
+    runtime.syncMentionMenu(text, "$café".len);
+    try std.testing.expect(runtime.menuVisible(text));
+    try std.testing.expectEqualStrings("café", runtime.menu.query(text));
+    try std.testing.expectEqual(@as(usize, "$café".len), runtime.menu.target.?.end);
+    try std.testing.expectEqualStrings("café-tools", runtime.selectedMenuSkill(text).?.name);
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {

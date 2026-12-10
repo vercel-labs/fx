@@ -12,6 +12,7 @@ const themes = @import("../themes/themes.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
+const startup_credential_read = @import("../auth/startup_credential_read.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -887,6 +888,9 @@ const AskContext = struct {
     /// line of its own then. Atomic: tool progress, command output, and the
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
+    /// fx's own text on stderr left its line open. Atomic for the same
+    /// writers as `answer_line_open`.
+    stderr_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
     /// A command's output on stderr left its line open. Guarded by
     /// `command_output_mutex`, which also holds each write that changes it:
@@ -1449,6 +1453,7 @@ const AskContext = struct {
             try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
         }
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.stderr_line_open.store(text[text.len - 1] != '\n', .release);
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -2087,6 +2092,9 @@ const AskExitScope = struct {
     presenter: ?*?ask_presentation.Runtime = null,
     ctx: ?*AskContext = null,
     routed_credential: ?*?credentials.Credential = null,
+    /// The launch credential read that runs beside the setup, until the
+    /// step that needs the credential takes it.
+    startup_read: ?*startup_credential_read.Read = null,
     token_pass_run: ?*?token_pass_check.Check = null,
     restored_image_catalog: ?[]types.ImageAttachment = null,
     current_images: ?[]types.ImageAttachment = null,
@@ -2098,6 +2106,8 @@ const AskExitScope = struct {
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
 
     noinline fn release(self: *const AskExitScope) void {
+        // First: it reads with the run's startup transport.
+        if (self.startup_read) |read| read.deinit();
         if (self.toolbox_arena_state) |arena| arena.deinit();
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
@@ -2127,6 +2137,16 @@ const AskExitScope = struct {
         if (self.owned_prompt) |p| self.alloc.free(p);
     }
 };
+
+/// Moves out the launch credential read that runs beside the setup when it is
+/// the read `provider` with `preferred` needs. A read for another provider,
+/// such as a resumed session's, stays for `AskExitScope.release` to end.
+fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, preferred: ?credentials.Source) ?*startup_credential_read.Read {
+    const read = scope.startup_read orelse return null;
+    if (!read.request.answers(provider, preferred, .refresh_if_needed)) return null;
+    scope.startup_read = null;
+    return read;
+}
 
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
@@ -2170,6 +2190,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         );
     scope.startup = &startup;
     scope.shutdown_command_auth = true;
+    // A credential the Keychain holds is read beside the setup below, when
+    // it may be there; the step that needs it waits for it.
+    if (startup.deferred_credential) |request| {
+        if (credentials.savedGatewayCredentialMayExist(cfg.secret_store, request.preferred)) {
+            scope.startup_read = try startup_credential_read.Read.start(alloc, startup_transport.provider(), cfg.secret_store, request, null);
+        }
+    }
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
@@ -2222,7 +2249,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
 
     if (cfg.auth_mode == .local and
-        options.resume_target == null and startup.credential == null)
+        options.resume_target == null and startup.credential == null and scope.startup_read == null)
     {
         if (startup.credential_load_failure) |failure| {
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
@@ -2423,6 +2450,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
             routed_credential = if (startup_read) |*read|
                 try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
+            else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read|
+                try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, read.finish())
             else
                 try auth_runtime.prepareCredential(
                     alloc,
@@ -3565,14 +3594,21 @@ fn promptCliPermissionApproval(
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
     if (outside) try ctx.presenter.?.beginOutsidePrompt();
     defer if (outside) ctx.presenter.?.endOutsidePrompt();
+    // The prompt writes through writeStderr, so it starts a line of its own
+    // after an answer line left open on stdout, as every stderr line does.
     return try ctx.deps.permission_approval_prompt(
         ctx.deps.permission_approval_prompt_ctx,
-        ctx.deps.stderr_ctx,
-        ctx.deps.write_stderr,
+        ctx,
+        writeAskStderr,
         label,
         ctx,
         notifyAskPermissionAttention,
     );
+}
+
+fn writeAskStderr(raw_ctx: ?*anyopaque, text: []const u8) anyerror!void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
+    try ctx.writeStderr(text);
 }
 
 fn notifyAskPermissionAttention(raw: ?*anyopaque) void {
@@ -4221,14 +4257,20 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
-        // The answer after a cut reply starts its own paragraph, as after a
-        // tool start (`pushToolLifecycle`).
+        // The answer after a reply that ended starts its own paragraph, as
+        // after a tool start (`pushToolLifecycle`).
         .answer_break => if (ctx.raw_has_output) {
             ctx.raw_boundary_pending = true;
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .raw => try ctx.writeStderr(text),
+            // The answer does not share stderr's lines here, so the break
+            // the runtime sends before a notice after open answer text ends
+            // no line; only a break that ends fx's own line is written.
+            .quiet, .json, .stream_events => if (!std.mem.eql(u8, text, "\n") or ctx.stderr_line_open.load(.acquire)) {
+                try ctx.writeStderr(text);
+            },
         },
     }
 }
@@ -5765,7 +5807,9 @@ fn loadStartupStateDefault(
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !startup_state.StartupState {
-    return startup_state.loadStartupStateForRunWithOverrides(
+    // A credential the Keychain holds is read beside the setup
+    // (`runPromptInternal`).
+    return startup_state.loadStartupStateLeavingKeychainRead(
         alloc,
         transport,
         secret_store,
@@ -8665,6 +8709,29 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
+test "piped fx ask starts a permission prompt on its own line after an unended answer line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    const runtime_deps = agentRuntimeDeps(&ctx);
+    try runtime_deps.push_text(runtime_deps.ctx, .{ .assistant_source = "I'll write hello.txt now." });
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, "file_mutation"));
+
+    try std.testing.expectEqual(@as(usize, 1), prompt.calls);
+    try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
+    try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
+}
+
 test "fx ask terminal permission prompt approves and denies run_command" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -11457,6 +11524,36 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
     }
 }
 
+test "fx ask --json, --quiet and --stream-events write no line break of the runtime's before a notice" {
+    const alloc = std.testing.allocator;
+    const notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+    for ([_]OutputMode{ .json, .quiet, .stream_events }) |mode| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(mode)});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        // The runtime ends the stream's open line, then shows two notices.
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        try deps.push_text(deps.ctx, .{ .operational = notice });
+        try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+
+        try std.testing.expectEqualStrings(notice ++ "The reply reached the limit.\n", stderr_capture.bytes.items);
+    }
+}
+
 test "fx ask --json keeps a notice as it is after unended answer text" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
@@ -13437,6 +13534,76 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
 
 fn testProcessQueuedPromptAnswers(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try testPushAssistantText(deps, "assistant text");
+}
+
+/// Tests only: the held Keychain `releaseHeldKeychainInSetup` lets go of,
+/// and whether that setup step ran while the held read still ran.
+var setup_keychain: ?*@import("../auth/oauth_session.zig").FakeOAuthKeychain = null;
+var setup_ran_beside_read: bool = false;
+
+/// Stands for the setup `fx ask` does before it needs the credential. It
+/// lets the held read end, so a run that waits for the read before its setup
+/// finds that read held out to its limit.
+fn releaseHeldKeychainInSetup(_: *AskContext) !void {
+    const keychain = setup_keychain.?;
+    try keychain.awaitLoadStarted();
+    setup_ran_beside_read = !keychain.timed_out.load(.acquire);
+    keychain.release();
+}
+
+test "fx ask goes on with its setup while a slow Keychain read of the fx login runs, and its turn gets that login" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    setup_keychain = &keychain;
+    defer setup_keychain = null;
+    setup_ran_beside_read = false;
+    // A run that fails before its setup leaves no read held.
+    defer keychain.release();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    deps.process_queued_prompt = testProcessQueuedPromptAnswers;
+    deps.initialize_session_stores = releaseHeldKeychainInSetup;
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    if (exit_code != 0) std.debug.print("fx ask stderr: {s}\n", .{stderr_capture.bytes.items});
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    if (!setup_ran_beside_read) {
+        std.debug.print("fx ask waited {d} ms for the held Keychain read before its setup\n", .{oauth_session.FakeOAuthKeychain.hold_limit_ms});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+}
+
+test "fx ask with no saved credential says so without a Keychain read" {
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    try std.testing.expect(exit_code != 0);
+    try std.testing.expectEqual(@as(usize, 0), keychain.load_calls);
 }
 
 test "fx ask reads the fx login from the store once, and every later read still reaches it" {

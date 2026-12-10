@@ -164,6 +164,29 @@ class CallScan:
 
 
 @dataclass(frozen=True)
+class DoorScan:
+    """Outside the top-level tests of the files of `sources`, a folder or a
+    list of files, no call is one that `matches` names and no line of their
+    code holds one of `patterns`, but in the files and folders `allowed` and
+    in the functions that `allowed_in` names with their file. A line belongs
+    to the innermost function that holds it. Zig's own parser reads the calls
+    and the functions, so a call that zig fmt splits over lines is one call;
+    a pattern reads one line of the code view (see Scan)."""
+
+    sources: str | tuple[str, ...]
+    matches: Callable[[zig_facts.Call], bool]
+    patterns: tuple[str, ...]
+    message: str
+    allowed: tuple[str, ...] = ()
+    allowed_in: tuple[tuple[str, str], ...] = ()
+    # A pattern that binds a local name to what the rule guards, and the
+    # patterns that write through such a name, with NAME in its place. A
+    # name holds from its line to the end of the function that binds it.
+    alias: str | None = None
+    alias_writes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class FieldSwitchScan:
     """No @field call that can read a field `fields` names, and no switch
     whose operand can end in a name `switch_on` names, in the files of
@@ -234,6 +257,121 @@ def appends_session_log(call: zig_facts.Call) -> bool:
     named `handle`, a session's field or a plain name. The check reads names,
     not types, so the same call through another name passes it."""
     return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
+
+
+# The notebook's lists, whose content every byte the transcript shows comes
+# from, and the list methods that change them.
+TRANSCRIPT_LISTS = ("entries", "tool_details", "command_output_blocks")
+TRANSCRIPT_LIST_CHANGES = frozenset(
+    {
+        "append",
+        "appendAssumeCapacity",
+        "appendSlice",
+        "appendSliceAssumeCapacity",
+        "addOne",
+        "addOneAssumeCapacity",
+        "insert",
+        "insertAssumeCapacity",
+        "insertSlice",
+        "orderedRemove",
+        "swapRemove",
+        "replaceRange",
+        "replaceRangeAssumeCapacity",
+        "pop",
+        "resize",
+        "clearRetainingCapacity",
+        "clearAndFree",
+        "shrinkRetainingCapacity",
+        "shrinkAndFree",
+        "toOwnedSlice",
+        "deinit",
+    }
+)
+_LISTS = r"notebook\.(?:entries|tool_details|command_output_blocks)"
+# The methods that change an entry, a detail, a block, or a list inside one,
+# such as a reply's text.
+_ITEM_CHANGES = "|".join(sorted(TRANSCRIPT_LIST_CHANGES | {"hideInline"}))
+TRANSCRIPT_WRITE_PATTERNS = (
+    # A pointer to a list or to one of its items.
+    rf"&[\w.]*\b{_LISTS}\b",
+    # A loop that takes each item by pointer.
+    rf"\b{_LISTS}\.items(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    # An assignment to an item, a field of one, a list, or its length.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"\b{_LISTS}\s*=[^=]",
+    rf"\b{_LISTS}\.items\.len\s*[-+]?=[^=]",
+    # A method that changes an item or a list inside one.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"@memset\([\w.]*\b{_LISTS}\b",
+)
+# A local name for a list, its items, or a slice of them, such as
+# `const entries = self.notebook.entries.items;`.
+TRANSCRIPT_ALIAS = rf"\b(?:const|var)\s+(\w+)\s*(?::[^=]*)?=\s*&?[\w.()]*\b{_LISTS}(?:\.items)?(?:\[[^\]\n]*\])?\s*;"
+# A write through such a name: a pointer into it, a loop by pointer, an
+# assignment, a changing method, its length, or a fill.
+TRANSCRIPT_ALIAS_WRITES = (
+    r"&NAME\b(?:\.items)?\[",
+    r"\bfor\s*\(\s*NAME\b(?:\.items)?(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    r"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"(?<![\w.])NAME\.(?:{_ITEM_CHANGES})\(",
+    r"(?<![\w.])NAME(?:\.items)?\.len\s*[-+]?=[^=]",
+    r"@memset\(\s*NAME\b",
+)
+
+
+# The setters of src/ui/transcript/runtime.zig that change a tool detail in
+# place, each through toolDetailPtr.
+TRANSCRIPT_DETAIL_SETTERS = (
+    "attachHistoricalBridgeCall",
+    "attachHistoricalCancelledCallDetail",
+    "attachHistoricalCancelledCommandDetail",
+    "attachHistoricalCommandOutput",
+    "attachHistoricalMcpToolName",
+    "attachHistoricalToolCallWithoutResult",
+    "attachHistoricalToolDetailResolved",
+    "attachSubagentReportDetail",
+    "commitToolDetailTerminal",
+    "commitToolPresentationGroup",
+    "keepCancelledSummary",
+    "keepShownToolDetail",
+    "nameMcpTool",
+    "setToolCommandMetadataForEntry",
+    "setToolDetailEnd",
+    "settleToolDetailAfterTerminal",
+)
+# The functions of src/ui/transcript/runtime.zig that change the notebook's
+# lists themselves: they add, remove, or free details and entries, or hand
+# out a pointer to one.
+TRANSCRIPT_DETAIL_DOOR = (
+    "appendTurnSummaryEntry",
+    "attachCommandOutputEntryForLifecycle",
+    "clearToolDetails",
+    "commitCommandProcessPresentationEntry",
+    "commitToolDetailStart",
+    "deinit",
+    "discardAssistantAttempt",
+    "pruneToolDetailsForRetainedEntries",
+    "shrinkSpareEntriesCapacity",
+    "toolDetailForEntry",
+    "toolDetailPtr",
+    "trimTranscriptArchiveToNewestPage",
+    # A test helper that builds a notebook directly.
+    "checkToolDetailResultReplacementAllocationFailures",
+)
+
+
+def writes_transcript(call: zig_facts.Call) -> bool:
+    """Whether `call` changes a notebook's entries, tool details, or command
+    output blocks with a list method. The check reads names, not types, so
+    the same call through another name passes it."""
+    parts = call.callee.split(".")
+    return len(parts) >= 3 and parts[-3] == "notebook" and parts[-2] in TRANSCRIPT_LISTS and parts[-1] in TRANSCRIPT_LIST_CHANGES
+
+
+def opens_tool_detail(call: zig_facts.Call) -> bool:
+    """Whether `call` takes a tool detail to change, with toolDetailPtr."""
+    return call.callee.split(".")[-1] == "toolDetailPtr"
 
 
 @dataclass(frozen=True)
@@ -437,7 +575,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
-        OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),
+        OwnImports(
+            "src/hooks",
+            "The hooks engine may import only std, its own files, and the regex front door:",
+            paths=("src/core/regex/regex.zig",),
+        ),
+        OwnImports(
+            ("src/core/regex/regex.zig",),
+            "The regex front door that hooks import may import only std:",
+            own=False,
+        ),
         Scan(
             "src/hooks",
             (
@@ -449,6 +596,17 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
             "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            globals=True,
+        ),
+        Scan(
+            ("src/core/regex/regex.zig",),
+            (
+                r"std\.(?:Io|fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
+                r"std\.crypto\.random(?![A-Za-z0-9_])",
+                r"std\.debug\.print",
+                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
+            ),
+            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
             globals=True,
         ),
     ),
@@ -664,10 +822,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan(
             "src/acp",
             SESSION_LOG_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink, no @field of its session log, no host import declared here, and no pick of the store by "
-            "the build target, which the sink's case types make once (RULES.md R6.6). Call the sink:",
-            view="code_and_strings",
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
+            "import declared here, and no pick of the store by the build target, which the sink's case types make "
+            "once (RULES.md R6.6). Call the sink:",
+            # Every pattern is code: a string that names one is text.
+            view="code",
             outside_tests=True,
             multiline=True,
         ),
@@ -704,6 +863,35 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "turnSettingsCopy, or a syncQueuedPrompt setter:",
             fields=("agent_turn_settings",),
             allowed=("src/core/agent/worker_runtime.zig",),
+        ),
+    ),
+    "transcript-write": (
+        DoorScan(
+            ("src", "benchmarks"),
+            writes_transcript,
+            TRANSCRIPT_WRITE_PATTERNS,
+            "Only the transcript store, the command output runtime, and the detail door of src/ui/transcript/runtime.zig "
+            "change a notebook's entries, tool details, or command output blocks, so each change passes one place that "
+            "knows what it changed (RULES.md R1.1). Change them there, through a store function or a detail setter:",
+            allowed=(
+                "src/ui/transcript/store.zig",
+                "src/ui/transcript/command_output_runtime.zig",
+                # Fixtures, which build a notebook directly before its first
+                # preparation.
+                "src/ui/transcript/runtime_tests.zig",
+                "benchmarks/approval_review.zig",
+            ),
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_DOOR),
+            alias=TRANSCRIPT_ALIAS,
+            alias_writes=TRANSCRIPT_ALIAS_WRITES,
+        ),
+        DoorScan(
+            ("src", "benchmarks"),
+            opens_tool_detail,
+            (),
+            "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
+            "Read one with toolDetailForEntry, or add a setter:",
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
         ),
     ),
     "capability-resolver": (
@@ -823,9 +1011,14 @@ class Tree:
             files = self.files(sources)
             self.need(sources, folder=True)
             return files
+        found = []
         for name in sources:
-            self.need(name)
-        return list(sources)
+            if name.endswith(".zig"):
+                self.need(name)
+                found.append(name)
+            else:
+                found += self.sources(name)
+        return found
 
     def text(self, path: str) -> str:
         """The text of the file `path`, as `zig_text.read` gives it. It is
@@ -1039,6 +1232,54 @@ def call_scan(tree: Tree, rule: CallScan) -> list[str]:
     return found
 
 
+def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable[tuple[int, int, str]]) -> set[int]:
+    """The lines that write through a name `rule.alias` binds, from the
+    binding to the end of the function that holds it."""
+    assert rule.alias is not None
+    binding = re.compile(rule.alias)
+    found = set()
+    for number, line in enumerate(code_lines, start=1):
+        match = binding.search(line)
+        if match is None:
+            continue
+        ends = [last for first, last, _ in functions if first <= number <= last]
+        end = min(ends) if ends else len(code_lines)
+        writes = [re.compile(pattern.replace("NAME", re.escape(match.group(1)))) for pattern in rule.alias_writes]
+        found |= {later for later in range(number, end + 1) if any(write.search(code_lines[later - 1]) for write in writes)}
+    return found
+
+
+def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
+    patterns = [re.compile(pattern) for pattern in rule.patterns]
+    found = []
+    for place in rule.allowed:
+        tree.need(place, folder=not place.endswith(".zig"))
+    for path, _ in rule.allowed_in:
+        tree.need(path)
+    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    tree.load(sources, code=True, calls=True)
+    for source in sources:
+        facts = tree.facts_of(source, code=True, calls=True)
+
+        def innermost(number: int) -> str:
+            holding = [(first, name) for first, last, name in facts.functions or () if first <= number <= last]
+            return max(holding)[1] if holding else ""
+
+        def in_test(number: int) -> bool:
+            return any(first <= number <= last for first, last, _ in facts.tests)
+
+        hits = {call.line for call in facts.calls or () if rule.matches(call)}
+        code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
+        hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
+        if rule.alias is not None:
+            hits |= alias_write_lines(rule, code_lines, facts.functions or ())
+        hits = {number for number in hits if not in_test(number) and (source, innermost(number)) not in rule.allowed_in}
+        if hits:
+            lines = zig_text.lines(tree.text(source))
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
+    return found
+
+
 def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
     for place in rule.allowed:
@@ -1047,9 +1288,10 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
-        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
-        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
-        hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+        # Zig's parser says which calls a top-level test holds, so code on the
+        # same line as a test, before or after it, still counts.
+        hits = {line for line, in_test, names in facts.fields if not in_test and any(name in rule.fields for name in names)}
+        hits |= {line for line, in_test, names in facts.switches if not in_test and any(name in rule.switch_on for name in names)}
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
@@ -1122,6 +1364,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken.append((rule.message, name_front_door(tree, rule)))
         elif isinstance(rule, CallScan):
             broken.append((rule.message, call_scan(tree, rule)))
+        elif isinstance(rule, DoorScan):
+            broken.append((rule.message, door_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
         elif isinstance(rule, FieldSwitchScan):

@@ -33,6 +33,7 @@ const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const transcript_store = @import("transcript/store.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const source_preparation = @import("transcript/source_preparation.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
@@ -4358,6 +4359,101 @@ test "answered question block re-wraps at word boundaries when the terminal resi
 
     try h.driveResize(72, 30, 4, true);
     try std.testing.expectEqual(wide_rows, try expectAnsweredBlockRows(&h));
+}
+
+/// Resizes to `cols` and back to 80: each frame commits, the narrow one draws
+/// `?` where no row holds a character, and `row_text` reads whole again.
+fn expectNarrowResizeRoundTrip(h: *Harness, cols: u16, row_text: []const u8) !void {
+    errdefer std.debug.print("cols {d}\n", .{cols});
+    try h.driveResize(cols, 160, 4, true);
+    try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+    if (cols == 1) _ = try findRowContaining(h, "?");
+
+    try h.driveResize(80, 24, 4, true);
+    try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
+    _ = try findRowContaining(h, row_text);
+}
+
+// From #5194's review (FXC-3620): at one column no row holds `日`, and a
+// resize there ended fx with AnsiBandOverflow. From #5268's deep review: nor
+// a keycap, which starts with an ASCII byte, and the rows still held it.
+const one_column_wide_texts = .{ "日本", "1\u{fe0f}\u{20e3}#\u{fe0f}\u{20e3}" };
+
+test "an answered question with a wide character survives a resize to one column" {
+    inline for (one_column_wide_texts) |wide| {
+        var cols: u16 = 1;
+        while (cols <= 3) : (cols += 1) {
+            var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+            defer h.deinit();
+            try h.shell.initViewport(&h.metrics, 1);
+
+            const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ wide, .answer = wide }};
+            _ = try h.shell.appendQuestionAnswers(h.alloc, &answers);
+            try h.renderTranscriptFrame();
+            try h.flush();
+
+            try expectNarrowResizeRoundTrip(&h, cols, "  1) Pick " ++ wide);
+        }
+    }
+}
+
+test "a raw row with a wide character survives a resize to one column" {
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "  ab " ++ wide ++ "\n", .unknown_raw);
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        try expectNarrowResizeRoundTrip(&h, 1, "  ab " ++ wide);
+    }
+}
+
+test "a notice with a wide character survives a resize to one column" {
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        _ = try h.shell.appendSemanticNotice(h.alloc, .{ .topic = "system", .tone = .warning, .body = "Saved " ++ wide ++ ".txt" });
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        try expectNarrowResizeRoundTrip(&h, 1, "Saved " ++ wide ++ ".txt");
+    }
+}
+
+test "a diff with a wide character in Ctrl+O survives a resize to one column" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    inline for (one_column_wide_texts) |wide| {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        var terminal = shell_runtime.TerminalState{};
+        try h.shell.initViewport(&h.metrics, 1);
+
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Wrote note.txt +2\n", .tool_status);
+        const diff = try diff_mod.wrapWithMarkers(
+            alloc,
+            1,
+            "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m " ++ wide ++ "\x1b[0m\n" ++
+                "\x1b[38;5;252m  │ \x1b[38;5;77m2 +\x1b[38;5;252m ab " ++ wide ++ "\x1b[0m\n",
+        );
+        defer alloc.free(diff);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, diff, .diff_block);
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try std.testing.expect(h.shell.fullTranscriptActive());
+
+        try expectNarrowResizeRoundTrip(&h, 1, "2 + ab " ++ wide);
+        try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    }
 }
 
 test "settled cancel projection keeps the retained transcript aligned with the footer" {
@@ -11824,6 +11920,13 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
         try fillFrameNotBusy(&h, &screen, &input, &approval, &live);
         try expectFillFrame(&h, &screen, &live, budget, false, false);
     }
+    // A busy terminal can still be owed the tail of the last step's frame,
+    // whose rows already count as written. fx sends that tail as soon as the
+    // terminal takes bytes again (`pollInputOrWritable`, `drainOwedBytes`),
+    // so the screen is read only once nothing is owed.
+    try h.shell.drainOwedBytes(&h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try std.testing.expect(!h.shell.hasOwedBytes());
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
 
@@ -12776,8 +12879,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
             if (step.published) try publishLastEntryForTest(&h);
             switch (step.cancel) {
                 .none => {},
-                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics),
-                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics),
+                .cancelling => try h.shell.writeTurnCancelling(alloc, &h.metrics, .ask),
+                .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
             if (step.tail_append) |text| _ = try h.shell.appendReplaceableTranscriptLine(alloc, &h.metrics, text);
@@ -14278,6 +14381,125 @@ test "a replay of rows owed at the view cut after any byte, then live rows, keep
 
 const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
 
+/// Brings `h` to a stable anchor that shows a six-row notice, then
+/// `raw_rows` rows, and rewrites the notice to two longer rows while a
+/// two-row draft grows the footer. The rewrite moves the anchor onto the new
+/// flow before any frame shows it (`flow_materialized` is false), and the
+/// next frame also displaces rows into history (`geometry_rebase`).
+fn setUpRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, raw_rows: usize) !void {
+    const alloc = h.alloc;
+    try h.shell.initViewport(&h.metrics, 1);
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
+    try fillFrame(h, screen, input, approval);
+    for (0..raw_rows) |i| {
+        var buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "row {d}\n", .{i}), .unknown_raw);
+        try fillFrame(h, screen, input, approval);
+    }
+    // The notice keeps its pin, so its rows are never final and the fill
+    // never counts as written: run frames until the anchor is stable.
+    for (0..3) |_| try fillFrame(h, screen, input, approval);
+    try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+    const before = try alloc.dupe(u8, h.shell.transcript_commit_state.stable.flow);
+    defer alloc.free(before);
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
+    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    var source = try h.shell.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(!std.mem.startsWith(u8, source.bytes, before));
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.flow_materialized);
+}
+
+/// Sets up `setUpRewriteShrinkWithFooterGrowth` and cuts its frame after
+/// `accept` bytes. Returns how many bytes the frame offered.
+fn cutRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, raw_rows: usize, accept: usize) !usize {
+    try setUpRewriteShrinkWithFooterGrowth(h, screen, input, approval, raw_rows);
+    var cut = PartialFrameSink{ .file = h.file, .accept = accept, .owed = &h.shell.terminal_owed };
+    h.shell.test_frame_sink = cut.sink();
+    defer h.shell.test_frame_sink = null;
+    try fillFrame(h, screen, input, approval);
+    return cut.offered;
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut in its paint, keeps a proven endpoint" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    // The paint wrote the view's two rows and stopped in the row under
+    // them, so the endpoint is the view's end, not the old notice's end.
+    _ = try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, 0, 56);
+    const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
+    const top = h.shell.committed_frame_layout.transcript_area.top;
+    try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
+    try std.testing.expect(!frame_cut.band_kept_by_paint);
+    try std.testing.expectEqual(top + 2, frame_cut.first_row_off_frame);
+    try std.testing.expect(h.shell.transcript_commit_state.recovering.cursor_row <= frame_cut.first_row_off_frame);
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut before its first byte, puts no replaced row in scrollback" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    // The terminal took none of the frame, so the screen still shows the
+    // notice's six old rows: no row of the rewritten flow is on it.
+    _ = try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, 0, 0);
+    const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
+    try std.testing.expectEqual(@as(u16, 0), frame_cut.scrolled_rows);
+    try std.testing.expect(h.shell.transcript_commit_state.recovering.screen_top == .unknown);
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows, keeps every row once" {
+    for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrinkWithFooterGrowth(raw_rows);
+}
+
+/// Cuts the frame after `setUpRewriteShrinkWithFooterGrowth` after every
+/// byte count below its length, each on a fresh terminal, then checks that
+/// live rows land once and scrollback holds the store's rows, not the
+/// rewritten notice's old ones.
+fn sweepRewriteShrinkWithFooterGrowth(raw_rows: usize) !void {
+    const alloc = std.testing.allocator;
+    const frame_len = len: {
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        break :len try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, raw_rows, std.math.maxInt(usize));
+    };
+    var accept: usize = 0;
+    while (accept < frame_len) : (accept += 1) {
+        errdefer std.debug.print("rewrite shrink with footer growth, {d} rows after it, cut after {d} of {d} bytes\n", .{ raw_rows, accept, frame_len });
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try std.testing.expectEqual(frame_len, try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, raw_rows, accept));
+        _ = h.last_frame.cut orelse return error.TestFrameNotCut;
+        try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+    }
+}
+
 test "a cut frame after an invalid state leaves no row known at the area's top" {
     // An invalid state trusts nothing on the screen, so a frame the terminal
     // took none of cannot prove which row is at the area's top.
@@ -14535,5 +14757,50 @@ test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes 
         try std.testing.expect(h.shell.terminalHoldsCommittedFrame());
         try std.testing.expect(!h.shell.terminal_reset_pending);
         try std.testing.expect(h.shell.shadow_vt.?.sameVisibleState(screen.grid));
+    }
+}
+
+test "an answered question from a saved result shows its control bytes as text, inline and in the full transcript" {
+    // From FXC-3645 (R4.6): a resume decodes the saved `ask_user_question`
+    // result, whose JSON can hold any control byte
+    // (`app_session_runtime.zig` `writeAnsweredQuestionResult`), and the
+    // block drew its question and answer as they came.
+    const alloc = std.testing.allocator;
+    const question_answer = @import("../core/agent/question_answer.zig");
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const saved = "[{\"question\":\"Pick a \\u001b[2J b \\u001b[31mred c \\u001b]8;;https://example.com\\u001b\\\\link\\u001b]8;;\\u001b\\\\ d \\u009b31m e\"," ++
+        "\"answer\":\"ans a \\u001b[2J b \\u001b[31mred \\u009b31m e\"}]";
+    const answers = (try question_answer.decodeJson(arena_state.allocator(), saved)).?;
+
+    var h = try Harness.init(alloc, 72, 30, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const inline_offset = try h.file.length(io_mod.getIo());
+    _ = try h.shell.appendQuestionAnswers(h.alloc, answers);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const inline_bytes = try readEmittedSince(&h, inline_offset);
+    defer h.alloc.free(inline_bytes);
+
+    var terminal = shell_runtime.TerminalState{};
+    const full_offset = try h.file.length(io_mod.getIo());
+    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const full_bytes = try readEmittedSince(&h, full_offset);
+    defer h.alloc.free(full_bytes);
+    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+
+    for ([_][]const u8{ inline_bytes, full_bytes }, [_][]const u8{ "inline", "full transcript" }) |painted, view| {
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("{s}: raw {f} in {f}\n", .{ view, std.zig.fmtString(control), std.zig.fmtString(painted) });
+            try std.testing.expect(std.mem.find(u8, painted, control) == null);
+        }
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("{s}: no {s} in {f}\n", .{ view, shown, std.zig.fmtString(painted) });
+            try std.testing.expect(std.mem.count(u8, painted, shown) >= 2);
+        }
     }
 }

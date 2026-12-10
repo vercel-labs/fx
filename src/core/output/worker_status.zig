@@ -109,6 +109,15 @@ pub const State = union(enum) {
         };
     }
 
+    /// Whether a cancel now stops a model request that failed
+    /// (`types.RouteRecoveryStatus.stopsFailedRequest`).
+    pub fn showsFailedRequest(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.stopsFailedRequest(),
+            .none, .api => false,
+        };
+    }
+
     /// Whether the status shown is a request waiting for the user to sign in.
     pub fn waitsForSignIn(self: *const State) bool {
         return switch (self.*) {
