@@ -2785,7 +2785,8 @@ not drop the cached prompt):
   session the person opens gets it in its composer, unsent, as a picker
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
-  person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
+  person did not choose and the prompt is not lost; it prints first, so a
+  restart that then fails to start prints it too. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
@@ -2793,7 +2794,9 @@ not drop the cached prompt):
   waits in its composer the same way. A launch prompt waits while any menu
   holds the composer as its search box, such as the agent list Ctrl+X opens
   in place of the picker, so it is never typed into a search; when the menu
-  closes, it goes on as it would have. A composer that already holds the person's
+  closes, it goes on as it would have. Closing the first instance while its
+  launch prompt waits frees the prompt, and the instance that takes over
+  says the prompt was not sent. A composer that already holds the person's
   own text, such as keys typed before fx started, keeps it, and a notice
   says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
