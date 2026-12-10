@@ -3820,6 +3820,9 @@ test "the shared permission-target failure text refuses a duplicate Vision path 
     try std.testing.expectEqualStrings(duplicate_vision_path_failure, failure.model);
 }
 
+/// A read tool's target is the guard's record or a held copy (`permissions.resolveFileToolPath`).
+const control_files_state_read_failure = "fx keeps its record of your control files itself, and no tool reads or changes it";
+
 pub fn permissionTargetResolutionFailureMessageTexts(
     arena: Allocator,
     call: ToolCall,
@@ -3831,6 +3834,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
     // permission check resolves them to the same file.
     if (err == error.DuplicateVisionPath) return .{ .model = try arena.dupe(u8, duplicate_vision_path_failure) };
     if (isInvalidToolArgumentsError(err)) return .{ .model = try arena.dupe(u8, invalid_tool_arguments_failure) };
+    if (err == error.ControlFilesState) return .{ .model = try arena.dupe(u8, control_files_state_read_failure) };
     const reason: ?[]const u8 = switch (err) {
         error.FileNotFound => "Path not found",
         error.NotDir => "Path is not a directory",

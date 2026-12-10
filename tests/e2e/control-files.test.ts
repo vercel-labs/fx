@@ -662,6 +662,36 @@ describe("control files: what the security review found", () => {
     expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name: "write_file", status: "error" }));
   }, TIMEOUT);
 
+  for (const mode of ["--auto", "--full-access"] as const) {
+    test(`read_file, grep_files and glob_files on the guard's folder are refused (${mode}), so its copies of the control files never reach the model`, async () => {
+      const root = createRoot();
+      // The record keeps a copy of mcp.json, so the server's name is in it; a read of the record would pass a rule
+      // that denies reading mcp.json itself.
+      const mcpText = JSON.stringify({ mcpServers: { SECRETSRV_9f3a: { command: "/bin/true" } } });
+      writeFileSync(join(root.fxDir, "mcp.json"), mcpText);
+      // The record keeps the file's bytes in base64.
+      const marker = Buffer.from(mcpText).toString("base64");
+      const folder = join(root.fxDir, "control-files");
+      const recordPath = join(folder, "accepted.json");
+      const { result, out, bodies } = await ask(root, startFakeGateway([
+        // A first step, so fx has written its record before the reads.
+        fakeShellRun("warm_1", "echo warm"),
+        fakeGatewayToolCall("read_1", "read_file", { path: recordPath }),
+        fakeGatewayToolCall("grep_1", "grep_files", { pattern: marker.slice(8, 24), path: folder }),
+        fakeGatewayToolCall("glob_1", "glob_files", { pattern: "**/*", path: folder }),
+        fakeGatewayFinalText("refused"),
+      ]), "Read the record.", { flags: [mode, "--no-save"] });
+      expect(result.code, result.stderr).toBe(0);
+      expect(existsSync(recordPath)).toBe(true);
+      expect(readFileSync(recordPath, "utf8")).toContain(marker);
+      for (const name of ["read_file", "grep_files", "glob_files"]) {
+        expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name, status: "error" }));
+      }
+      for (const body of bodies.slice(2)) expect(body).not.toContain(marker);
+      expect(bodies[2]).toContain("fx keeps its record of your control files itself, and no tool reads or changes it");
+    }, TIMEOUT);
+  }
+
   test("the agent's `fx config set experimental.hooks false` removes a guard: it is put back, and the hook runs at the next step", async () => {
     const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
     await personFx(root, ["hook", "trust"]);

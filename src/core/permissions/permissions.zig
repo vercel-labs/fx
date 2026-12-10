@@ -1085,14 +1085,16 @@ pub fn resolveFileToolPath(
     path_arg: []const u8,
     mode: types.ResolveMode,
 ) ![]const u8 {
-    if (!allowsExternalPath(tool_name)) {
-        return pathing.resolveWorkspacePath(arena, workspace_root, path_arg, mode);
-    }
-
-    return switch (mode) {
-        .existing => pathing.resolveWorkspaceOrExternalPath(arena, workspace_root, path_arg),
-        .create => pathing.resolveWorkspaceOrExternalCreatePath(arena, workspace_root, path_arg),
+    const resolved = if (!allowsExternalPath(tool_name))
+        try pathing.resolveWorkspacePath(arena, workspace_root, path_arg, mode)
+    else switch (mode) {
+        .existing => try pathing.resolveWorkspaceOrExternalPath(arena, workspace_root, path_arg),
+        .create => try pathing.resolveWorkspaceOrExternalCreatePath(arena, workspace_root, path_arg),
     };
+    // The guard's record and held copies hold copies of the control files, so no tool reads them, in any mode: a read
+    // of one would pass a rule that denies reading the file itself.
+    if (try control_files.classifyPath(arena, resolved) == .guard_state) return error.ControlFilesState;
+    return resolved;
 }
 
 const external_path_tools = [_][]const u8{
