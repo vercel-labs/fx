@@ -535,7 +535,8 @@ pub fn unseen(statuses: []const runtime.Status, seen: *const Seen, out: []runtim
 
 /// What the status line says about MCP, written into `buf`: fresh news,
 /// else the sign-in waiting for the browser, else what needs the user until
-/// it's handled. Empty when nothing does: `/mcp` lists every server.
+/// it's handled, else `MCP: connecting N` for the `connecting` servers in
+/// their first attempt. Empty when nothing does: `/mcp` lists every server.
 /// `notes` counts config problems, which `/mcp list` shows.
 pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]const u8, news: ?[]const u8, notes: usize, connecting: u16) []const u8 {
     var w: std.Io.Writer = .fixed(buf);

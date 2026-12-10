@@ -404,7 +404,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
-            if (composer_menu.Menus(App).active(app, agent)) |menu| {
+            if (composer_menu.Menus(App).keyMenu(app, agent)) |menu| {
                 if (try routeComposerMenuMove(app, agent, menu, delta)) return true;
             }
             if (routeAuthPickerMove(app, agent, delta)) return true;
@@ -610,7 +610,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeAuthPickerMove(app: *App, agent: *AppAgent, delta: i32) bool {
             if (comptime !@hasField(App, "auth")) return false;
-            if (agent.stream.active) return false;
+            if (!composer_menu.Menus(App).signInOnTop(app, agent)) return false;
             return app.auth.movePicker(delta);
         }
 
