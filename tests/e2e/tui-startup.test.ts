@@ -1440,8 +1440,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         escapes.replace(/\d+(?:\.\d+)?s(?= \()/g, "Ns").replace(/fx-e2e-theme-unpin-\w+/g, "fx-e2e-theme-unpin-X");
       type Terminal = { colorFgBg?: string; paneBackground?: string };
       // The pane after a styled reply and `/theme geist`, in an fx that
-      // started in `theme`: once two reads agree, or, given `want`, once it
-      // matches or 5 s passed, since the terminal's replies may redraw it.
+      // started in `theme`: once two reads 300 ms apart agree, or, given
+      // `want`, once it matches or 5 s passed, since the terminal's replies
+      // may redraw it.
       const afterSwitch = async (theme: string, terminal: Terminal, heading: boolean, want?: string) => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-unpin-")));
         roots.push(root);
@@ -1453,14 +1454,17 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         const startup = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
         await session!.sendText("/theme geist");
         await session!.waitForText("theme: geist", TIMEOUT);
-        let escapes = "";
-        let previous = "";
-        const deadline = Date.now() + 5_000;
-        while (Date.now() < deadline) {
-          escapes = normal(await session!.capturePaneEscapes());
-          if (want === undefined ? escapes === previous : escapes === want) break;
-          previous = escapes;
-          await Bun.sleep(want === undefined ? 300 : 50);
+        const capture = () => normal(session!.run(["capture-pane", "-t", session!.name, "-e", "-p", "-J"], { stdio: "pipe", encoding: "utf-8" }));
+        let escapes = capture();
+        if (want === undefined) {
+          let previous = "";
+          await waitForCondition(() => {
+            previous = escapes;
+            escapes = capture();
+            return escapes === previous;
+          }, 5_000, 300);
+        } else {
+          await waitForCondition(() => (escapes = capture()) === want, 5_000);
         }
         const all = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
         expect(readFileSync(stderrPath, "utf8")).toBe("");
