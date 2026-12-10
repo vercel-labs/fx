@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, frameFacts, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, exitStatus, frameFacts, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -27,6 +27,26 @@ function expectFacts(result: Awaited<ReturnType<typeof resumeWithLiveTurn>>, lin
   expect({ shown: result.frames.shown, hidden: result.frames.hidden, first_hidden: result.frames.first_hidden })
     .toEqual({ shown: true, hidden: 0, first_hidden: "" });
 }
+
+describe("the harness reads fx's exit status only once the relay wrote it whole", () => {
+  test("an exit file that holds no whole status yet is no status, never a clean exit", () => {
+    const folder = mkdtempSync(join(tmpdir(), "fx-exit-status-"));
+    try {
+      const exitFile = join(folder, "exit");
+      expect(exitStatus(exitFile)).toBeUndefined();
+      for (const partial of ["", "-", " ", "1\n2"]) {
+        writeFileSync(exitFile, partial);
+        expect({ partial, status: exitStatus(exitFile) }).toEqual({ partial, status: undefined });
+      }
+      for (const [text, status] of [["0", 0], ["1", 1], ["130", 130], ["-2", -2]] as const) {
+        writeFileSync(exitFile, text);
+        expect(exitStatus(exitFile)).toBe(status);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("the harness reads only what fx traces after the stop", () => {
   // A refused write and its commit from before the stop must not satisfy the
