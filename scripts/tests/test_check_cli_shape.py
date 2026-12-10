@@ -96,7 +96,7 @@ ACP_SESSIONS = r"""fn writeModelOption(w: *std.Io.Writer) !void {
 }
 """
 
-MAIN = 'pub const version = "0.0.14";\n'
+VERSION_FILE = 'pub const version = "0.0.14";\n'
 COMMAND_SPECS = 'pub const old_spelling_removal = "0.0.17";\n'
 
 ACP_SERVER = """\
@@ -162,7 +162,7 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.SETTINGS_KEYS: SETTINGS_KEYS,
             check_cli_shape.ACP_SESSIONS: ACP_SESSIONS,
             check_cli_shape.ACP_SERVER: ACP_SERVER,
-            check_cli_shape.MAIN: MAIN,
+            check_cli_shape.VERSION_FILE: VERSION_FILE,
             check_cli_shape.COMMAND_SPECS: COMMAND_SPECS,
             check_cli_shape.LIBFX_TYPES: LIBFX_TYPES,
             check_cli_shape.DOCTOR_AREAS: DOCTOR_AREAS,
@@ -576,27 +576,27 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "names", 'ACP config option "fast" needs a run_options row')
 
     def test_old_spellings_must_go_once_fx_reaches_their_removal(self) -> None:
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.17 drops the old spellings")
 
     def test_removal_check_passes_when_no_spelling_is_scheduled(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, 'pub const old_spelling_removal = "0.0.17";\n', "")
         self.assertEqual([], self.run_check())
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertEqual([], self.run_check())
 
     def test_a_scheduled_removal_still_fails_at_its_version(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, '"0.0.17"', '"0.0.18"')
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
 
     def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
         # The deep review of #4337: check_removal read main.zig and
         # command_specs.zig with read_text(), which fails on a byte that is not
         # UTF-8, where the check reads every other Zig file as its bytes.
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.run_check()
-        for path in (check_cli_shape.MAIN, check_cli_shape.COMMAND_SPECS):
+        for path in (check_cli_shape.VERSION_FILE, check_cli_shape.COMMAND_SPECS):
             target = self.root / path
             target.write_bytes(b"// \xff\n" + target.read_bytes())
         self.assertOnly(check_cli_shape.Checker(self.root).run(), "removal", "fx 0.0.17 drops the old spellings")

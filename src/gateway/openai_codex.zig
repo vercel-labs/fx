@@ -276,7 +276,7 @@ pub fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLeas
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| blk: {
-            const authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes});
+            const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes});
             errdefer secret.zeroAndFree(alloc, authorization);
             const account_id = if (direct.account_id) |account|
                 try alloc.dupe(u8, account)
@@ -386,7 +386,7 @@ pub fn completeFromStream(
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
     var events = request.events;
-    const completion = try consumeSse(
+    var completion = try consumeSse(
         alloc,
         reader,
         &events,
@@ -407,6 +407,8 @@ pub fn completeFromStream(
         } };
         owned.deinit(alloc);
     }
+    // An error event can quote the token this request sent, as an error body can.
+    try chat_completions_protocol.redactCompletionFailureDetail(alloc, &completion, request.credential.secret());
     return .{ .completed = .{
         .completion = completion,
         .ownership = .owned,
@@ -862,6 +864,71 @@ test "OpenAI Codex wipes the error body it reads and parses, over the limit too"
     }
 }
 
+test "OpenAI Codex masks the token that a reply's error event quotes" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    for (responses_protocol.test_quoting_failures) |event| {
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+
+        // The scan looks for the unmasked detail, not the bare token, whose
+        // Bearer header is built elsewhere.
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "refused SECRET_MARK" };
+        var cancelled = std.atomic.Value(bool).init(false);
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var callback_context: u8 = 0;
+        const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+        const streamed = agent_stream_provider.stream(scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+            .model = "gpt-5.6-sol",
+            .retry_count = 1,
+            .messages = &messages,
+            .tool_choice = .none,
+            .provider_options = .{},
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &callback_context, .emit_fn = struct {
+                fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+            }.ignore },
+            .admission = .{ .context = &callback_context, .admit_fn = struct {
+                fn admit(_: *anyopaque) anyerror!void {}
+            }.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "Codex request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .chatgpt_subscription, .account_id = "acct_codex_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
+}
+
 test "host-managed Codex request auth omits bearer and account headers" {
     var headers = try requestAuthHeaders(std.testing.allocator, .host_managed);
     defer headers.deinit(std.testing.allocator);
@@ -1036,6 +1103,7 @@ test "OpenAI Codex bounds every streamed argument representation and cleans stag
         prefix ++ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"arguments\":\"four\"}}\n\n",
     };
     for (cases) |sse_text| {
+        errdefer std.debug.print("failed case: {s}\n", .{sse_text});
         try expectOpenAICodexSseError(
             error.OpenAICodexToolArgumentsTooLarge,
             sse_text,

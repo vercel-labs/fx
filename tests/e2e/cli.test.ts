@@ -27,6 +27,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   fxChildEnv,
+  plainEnv,
   HAS_API_KEY,
   REPO_ROOT,
   runFx,
@@ -68,12 +69,6 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-
-/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
-function turnOnGoogle(home: string): void {
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
-}
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -142,9 +137,9 @@ function maxLineWidth(text: string): number {
 }
 
 function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/main.zig"), "utf8");
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
   const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/main.zig version declaration not found");
+  if (!match) throw new Error("src/version.zig version declaration not found");
   return match[1];
 }
 
@@ -1370,7 +1365,6 @@ describe("cli: closed terminal", () => {
     "fx login --api-key with stdin closed exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       try {
         for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
@@ -1402,7 +1396,6 @@ describe("cli: closed terminal", () => {
     "fx login google with stdin closed exits 129 with empty stderr without hanging",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -2201,7 +2194,7 @@ describe("cli: closed terminal", () => {
    * Returns the sign-in's path.
    */
   function writeGoogleLogin(home: string, refresh: string): string {
-    turnOnGoogle(home);
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const nowS = Math.floor(Date.now() / 1000);
     const sub = "10769150350006150715113082367";
@@ -2770,7 +2763,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-google-pty-kept-hangup-")));
       try {
-        turnOnGoogle(home);
         const kept = writeKeptSignOuts(home, "google-revocations.json", { refresh_token: "kept-google-refresh" });
         const paths = await expectQuietExitWhileHeld({
           argv: ["logout", "google"],
@@ -3501,7 +3493,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-google-pty-exchange-race-")));
       try {
-        turnOnGoogle(home);
         const paths = await expectQuietExitWhenBrowserSignInFailsAtHangUp("google", home, (base) => ({
           ...localSubscriptionEnv(home, base),
           FX_TEST_GOOGLE_AUTH_URL: `${base}/o/oauth2/v2/auth`,
@@ -4195,7 +4186,6 @@ describe("cli: closed terminal", () => {
     "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -5239,6 +5229,114 @@ describe("cli: status", () => {
         const refused = await runFx(["config", "get", "fast_mode"], { cwd, env });
         expect([refused.code, refused.stdout]).toEqual([0, "false\n"]);
         expect(refused.stderr).toContain("malformed_settings");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a mistyped settings key suggests the current name, never a renamed one",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-typo-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const [typo, current] of [
+          ["statusLin", "status_line"],
+          ["notifictions", "sound"],
+          ["statusLin.context", "status_line"],
+        ]) {
+          const typed = await runFx(["config", "get", typo], { cwd, env });
+          expect(typed.code).toBe(2);
+          expect(typed.stderr).toStartWith(`fx config: unknown setting ${typo.split(".")[0]} (did you mean ${current}?)\n`);
+        }
+
+        // The same suggestion for a key found in the file.
+        writeFileSync(settingsPath, JSON.stringify({ statusLin: { context: true } }) + "\n", { mode: 0o600 });
+        const list = await runFx(["config", "list", "--json"], { cwd, env });
+        expect(list.code).toBe(0);
+        expect(JSON.parse(list.stdout).unknown).toEqual([{ key: "statusLin", file: "~/.fx/settings.json", workspace: null, suggestion: "status_line" }]);
+        const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+        const details = JSON.parse(doctor.stdout).checks.map((check: { detail: string }) => check.detail);
+        expect(details).toContain("unknown setting statusLin in ~/.fx/settings.json (did you mean status_line?)");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config unset clears a bad value saved under a renamed settings key",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-renamed-unset-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const warnings = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          return JSON.parse(doctor.stdout)
+            .checks.filter((check: { name: string; status: string }) => check.name === "config" && check.status === "warn")
+            .map((check: { detail: string }) => check.detail)
+            .filter((detail: string) => detail.includes("not true or false"));
+        };
+
+        for (const [saved, key] of [
+          [{ statusLine: { context: "yes" } }, "status_line.context"],
+          [{ workspaces: { [cwd]: { statusLine: { context: "yes" } } }, theme: "dark" }, "status_line.context"],
+          [{ workspaces: { [cwd]: { notifications: { max: 1 } } } }, "sound.max"],
+        ] as const) {
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          expect((await warnings()).length).toBe(1);
+          const unset = await runFx(["config", "unset", key], { cwd, env });
+          expect([unset.code, unset.stdout, unset.stderr]).toEqual([0, `${key} removed from ~/.fx/settings.json.\n`, ""]);
+          const after = JSON.parse(readFileSync(settingsPath, "utf8"));
+          expect(JSON.stringify(after)).not.toMatch(/statusLine|notifications|status_line|"sound"/);
+          expect(await warnings()).toEqual([]);
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx config set sound removes the workspace copies, so the value takes effect",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-config-sound-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const env = { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+
+        for (const group of ["notifications", "sound"]) {
+          const saved = { workspaces: { [cwd]: { [group]: { max: true, turn_end: true }, fast_mode: true } } };
+          writeFileSync(settingsPath, JSON.stringify(saved) + "\n", { mode: 0o600 });
+          const set = await runFx(["config", "set", "sound.max", "false"], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, "sound.max set to false in ~/.fx/settings.json.\n", ""]);
+          const get = await runFx(["config", "get", "sound.max"], { cwd, env });
+          expect([get.code, get.stdout]).toEqual([0, "false\n"]);
+          // Only the key fx config wrote leaves the workspace entry.
+          expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({
+            workspaces: { [cwd]: { sound: { turn_end: true }, fast_mode: true } },
+            sound: { max: false },
+          });
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -6473,7 +6571,7 @@ describe("cli: fx ask --resume works in the session's folder", () => {
   /// another process removed it: the shell keeps its folder, gone.
   async function askFromRemovedFolder(folder: string, env: Record<string, string | undefined>, args: string[], launchArgs: string[] = []) {
     const proc = Bun.spawn(["sh", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "sh", folder, FX_BIN, ...launchArgs, "ask", "--json", "--full-access", ...args], {
-      env: env as Record<string, string>,
+      env: plainEnv(env) as Record<string, string>,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -7171,6 +7269,27 @@ describe("cli: usage", () => {
         const text = await runFx(["usage"], { env });
         expect(text.stdout).toContain("Refresh failed: AI Gateway refused this sign-in.");
         expect(text.stdout).toContain("Requests      7");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage says the team cannot read usage reports when AI Gateway answers 403",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-plan-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        expect(JSON.parse(json.stdout)).toMatchObject({ status: "failed", reason: "not_available" });
+        const text = await runFx(["usage"], { env });
+        expect(text.stdout).toContain("Refresh failed: usage reports aren't available for this team.");
+        expect(text.stdout).not.toContain("refused this sign-in");
       } finally {
         fixture.stop();
       }
@@ -14567,7 +14686,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -14608,7 +14726,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -14696,6 +14813,49 @@ describe("fx login Token Pass status", () => {
         // and within the same caching family even the cache breakpoints stay byte-for-byte identical.
         expect(reqB.prompt.slice(0, turnIdxB).map((m) => m.content)).toEqual(reqA.prompt.slice(0, turnIdxA).map((m) => m.content));
         expect(JSON.stringify(reqC.prompt.slice(0, turnIdxC))).toBe(JSON.stringify(reqB.prompt.slice(0, turnIdxB)));
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask names its version and stable channel in turn context for dev-channel doc checks",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace);
+      const gateway = startFakeGateway([fakeGatewayFinalText("ASK_VERSION_OK")]);
+      try {
+        const ask = await runFx(["ask", "--json", "--no-save", "Which fx am I running?"], {
+          cwd: workspace,
+          env: {
+            AI_GATEWAY_API_KEY: "fake-ask-version-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(ask.code, ask.stderr).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+
+        const request = JSON.parse(gateway.requests[0]!.body) as { prompt: Array<{ role: string; content: unknown }> };
+        const system = request.prompt
+          .filter((message) => message.role === "system")
+          .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+          .join("\n");
+        // The E2E binary is a stable build, as the --version test above expects.
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
+        expect(system).toContain("marked `(dev channel only, ships in v...)`");
+        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
+        expect(system).toContain("`fx upgrade --channel dev`");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -15297,6 +15457,206 @@ describe("cli: ask stream events", () => {
     TIMEOUT,
   );
 
+  // A shell starts a background job with SIGINT ignored, and `nohup` and `trap '' <signal>` start a program with
+  // the signal ignored; that parent expects fx not to take it (`src/core/shared/signal_disposition.zig`).
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    test(
+      `fx ask started with ${signal} ignored keeps running through a ${signal} and finishes its reply`,
+      async () => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        let reached: () => void = () => {};
+        const requested = new Promise<void>((resolve) => (reached = resolve));
+        let release: () => void = () => {};
+        const released = new Promise<void>((resolve) => (release = resolve));
+        const reply = `KEPT_THROUGH_${signal}`;
+        const gateway = startDynamicFakeGateway(async () => {
+          reached();
+          await released;
+          return fakeGatewayFinalText(reply);
+        });
+        // `exec` keeps the pid: the signal goes to fx itself, which starts with it ignored.
+        const proc = Bun.spawn(
+          [
+            "/bin/sh",
+            "-c",
+            `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+            FX_BIN,
+            "ask",
+            "--no-save",
+            "--full-access",
+            "--model",
+            FAKE_GATEWAY_MODEL,
+            "Answer once.",
+          ],
+          {
+            cwd: workspace,
+            env: fxChildEnv({
+              AI_GATEWAY_API_KEY: "fake-ask-ignored-signal-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            }),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        try {
+          // The request proves the gateway's address reached fx itself.
+          await requested;
+          proc.kill(signal);
+          release();
+          const [exitCode, stdout, stderr] = await Promise.all([
+            proc.exited,
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+          ]);
+          expect(proc.signalCode, stderr).toBeNull();
+          expect(exitCode, stderr).toBe(0);
+          expect(stdout).toContain(reply);
+        } finally {
+          proc.kill("SIGKILL");
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  // The ignore is for fx alone: every program fx starts gets the close signals at their default, as it would from
+  // fx's own handlers, since an exec keeps an ignored signal (`src/core/shared/signal_disposition.zig`
+  // `child_default_signals`).
+  describe("fx ask started with a close signal ignored", () => {
+    // A program that prints which close signals it started with ignored: perl's %SIG reads each one as IGNORE, on
+    // Linux and macOS alike, and reading it changes nothing. It runs as a command of its own, since an interactive
+    // shell's subshell ignores the job-control signals itself. The marker is printed in two parts, so the echo of the
+    // command in a terminal session cannot match it.
+    const IGNORED_PROBE =
+      `perl -e 'print "IGN", "ORED=", join(",", grep { ($SIG{$_} // "") eq "IGNORE" } qw(INT TERM HUP QUIT TSTP)), "\n"'`;
+
+    function ignoredCloseSignals(output: string): string {
+      const match = output.match(/IGNORED=([A-Z,]*)/);
+      if (!match) throw new Error(`no ignored-signal report in: ${JSON.stringify(output)}`);
+      return match[1]!;
+    }
+
+    /** What the shell tool returned to the model in the request `body`. */
+    function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
+      const request = JSON.parse(body);
+      const last = (request.prompt ?? request.messages).at(-1);
+      return JSON.parse(last.content[0].output.value);
+    }
+
+    /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
+    async function askIgnoring(signal: string, home: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const proc = Bun.spawn(
+        [
+          "/bin/sh",
+          "-c",
+          `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+          FX_BIN,
+          "ask",
+          "--full-access",
+          "--model",
+          FAKE_GATEWAY_MODEL,
+          "Probe the signals.",
+        ],
+        {
+          cwd: workspace,
+          env: fxChildEnv({
+            AI_GATEWAY_API_KEY: "fake-ask-child-signal-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          }),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+        return { exitCode, stderr };
+      } finally {
+        proc.kill("SIGKILL");
+      }
+    }
+
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      test(
+        `fx ask started with ${signal} ignored runs a shell command with no close signal ignored`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          // The request with the tool's answer proves the gateway's address reached fx itself.
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("probe_signals")) return fakeShellRun("probe_signals", IGNORED_PROBE);
+            answers.push(lastShellAnswer(body));
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(1);
+            expect(ignoredCloseSignals(answers[0]!.output_delta ?? "")).toBe("");
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+
+      test(
+        `fx ask started with ${signal} ignored runs a terminal session with no close signal ignored, and Ctrl+C stops its command`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("tty_probe")) {
+              return fakeShellRun("tty_probe", `${IGNORED_PROBE}; sleep 30 && echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
+            }
+            const answer = lastShellAnswer(body);
+            answers.push(answer);
+            if (answers.length === 1) {
+              return fakeGatewayToolCall("tty_interrupt", "shell", {
+                request: { action: "interact", session_id: answer.session_id, chars: "\u0003", yield_time_ms: 5_000 },
+              });
+            }
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(2);
+            const [started, interrupted] = answers;
+            expect(started!.state).toBe("running");
+            expect(ignoredCloseSignals(started!.output_delta ?? "")).toBe("");
+            // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds. `&&` prints
+            // SLEPT only after a sleep that ran out; a macOS shell goes on with the rest of a `;` list after Ctrl+C.
+            expect(interrupted!.state).toBe("completed");
+            expect(interrupted!.output_delta ?? "").not.toContain("SLEPT");
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  });
+
   test(
     "fx ask --stream-events emits result line on error exits with diagnostics on stderr",
     async () => {
@@ -15427,7 +15787,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(141);
@@ -15478,7 +15838,7 @@ describe("cli: ask stream events", () => {
               FAKE_GATEWAY_MODEL,
               "hello",
             ],
-            { cwd: workspace, env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+            { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
           );
           await proc.exited;
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(1);
@@ -15912,7 +16272,7 @@ describe("cli: ask stream events", () => {
             FAKE_GATEWAY_MODEL,
             "read q.txt",
           ],
-          { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+          { cwd: workspace, env: plainEnv(env), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
         );
         const exitCode = await proc.exited;
         expect(exitCode).toBe(1);
@@ -16062,7 +16422,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Choose the team." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-eio-key",
@@ -16080,7 +16440,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16159,7 +16519,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
       const started = Date.now();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --auto --no-save "Run ask_twice." 0<"$2" 1>"$3" 2>"$3"', "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "mcp-elicit2025-key",
@@ -16177,7 +16537,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask on 
           FX_STDIN_EIO_RECORD: record,
           FX_TRACE_LOG: trace,
           FX_TRACE_SCOPES: "mcp",
-        }),
+        })),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -16243,7 +16603,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mcp call mcp_fixture_echo - 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           FX_DISABLE_KEYCHAIN: "1",
@@ -16254,7 +16614,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx mcp cal
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16305,7 +16665,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
       const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" ask --no-save 0<"$2" 2>"$3"', "sh", FX_BIN, ttyPath, errPath], {
         cwd: home,
-        env: fxChildEnv({
+        env: plainEnv(fxChildEnv({
           HOME: home,
           FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "stdin-eio-key",
@@ -16320,7 +16680,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx ask pro
           LD_PRELOAD: library,
           FX_STDIN_EIO_ARM: arm,
           FX_STDIN_EIO_RECORD: record,
-        }),
+        })),
         stdin: "ignore",
         stdout: "pipe",
         stderr: "ignore",
@@ -16385,7 +16745,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       const errTtyPath = readFileSync(join(dir, "holder-err", "tty"), "utf8").trim();
       const fx = Bun.spawn(["/bin/sh", "-c", `exec "$1" ask --full-access ${askArgs} 0<"$2" 1>"$3" 2>"$3"`, "sh", FX_BIN, ttyPath, errTtyPath], {
         cwd: workspace,
-        env,
+        env: plainEnv(env),
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
