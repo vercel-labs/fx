@@ -50,9 +50,21 @@ pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
     };
 }
 
-const ImagePartData = struct {
-    type: []const u8 = "",
-    data: ?[]const u8 = null,
+/// AI SDK file parts wrap the payload as `{type,data}`; Gemini Interactions
+/// `image` parts carry the base64 payload as a bare string.
+const ImagePartData = union(enum) {
+    bare: []const u8,
+    wrapped: struct {
+        type: []const u8 = "",
+        data: ?[]const u8 = null,
+    },
+
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ImagePartData {
+        if (try source.peekNextTokenType() == .string) {
+            return .{ .bare = try json_decode.innerParse([]const u8, alloc, source, options) };
+        }
+        return .{ .wrapped = try json_decode.innerParse(@FieldType(ImagePartData, "wrapped"), alloc, source, options) };
+    }
 };
 
 /// Responses `input_image` parts carry the URL as a string; chat-completions
@@ -73,6 +85,7 @@ const ImageUrl = struct {
 const ImagePart = struct {
     type: []const u8 = "",
     mediaType: ?[]const u8 = null,
+    mime_type: ?[]const u8 = null,
     detail: ?[]const u8 = null,
     data: ?ImagePartData = null,
     image_url: ?ImageUrl = null,
@@ -151,8 +164,11 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
         // input_image parts inside function_call_output items, which carry no
-        // role. Scan both carriers.
+        // role. Scan both carriers. Gemini Interactions user turns are
+        // role-less user_input items; its function results carry no images.
         const parts = if (std.mem.eql(u8, message.role, "user"))
+            message.content.parts
+        else if (parsed.value.input != null and std.mem.eql(u8, message.type, "user_input"))
             message.content.parts
         else if (parsed.value.input != null and std.mem.eql(u8, message.type, "function_call_output"))
             message.output.parts
@@ -161,14 +177,18 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         for (parts) |part| {
             const payload = if (parsed.value.input != null and std.mem.eql(u8, part.type, "input_image"))
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
-            else if (parsed.value.messages != null and std.mem.eql(u8, part.type, "image_url"))
+            else if (parsed.value.input != null and std.mem.eql(u8, part.type, "image")) payload: {
+                const data = part.data orelse return error.InvalidRequestMeasurement;
+                if (data != .bare) return error.InvalidRequestMeasurement;
+                break :payload data.bare;
+            } else if (parsed.value.messages != null and std.mem.eql(u8, part.type, "image_url"))
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
             else if (parsed.value.prompt != null and std.mem.eql(u8, part.type, "file") and
                 std.mem.startsWith(u8, part.mediaType orelse "", "image/"))
             payload: {
                 const data = part.data orelse return error.InvalidRequestMeasurement;
-                if (!std.mem.eql(u8, data.type, "data")) return error.InvalidRequestMeasurement;
-                break :payload data.data orelse return error.InvalidRequestMeasurement;
+                if (data != .wrapped or !std.mem.eql(u8, data.wrapped.type, "data")) return error.InvalidRequestMeasurement;
+                break :payload data.wrapped.data orelse return error.InvalidRequestMeasurement;
             } else continue;
             const address = @intFromPtr(payload.ptr);
             if (address < @intFromPtr(body.ptr)) return error.InvalidRequestMeasurement;
@@ -176,7 +196,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             if (offset < cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
             estimator.consume(body[cursor..offset]);
             cursor = offset + payload.len;
-            for ([_][]const u8{ part.type, part.mediaType orelse "", part.detail orelse "", payload }) |value| {
+            for ([_][]const u8{ part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload }) |value| {
                 identity.update(std.mem.asBytes(&value.len));
                 identity.update(value);
             }
@@ -567,6 +587,41 @@ test "provider request measurement degrades to text estimate on unknown envelope
     try std.testing.expectEqual(@as(?[32]u8, null), measured.image_identity);
 }
 
+test "provider request measurement excludes gemini interactions image payloads" {
+    const gemini_interactions = @import("../../../gateway/gemini_interactions_protocol.zig");
+    const image_attachments = @import("../../images/image_attachments.zig");
+    const io_mod = @import("../../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const png = try alloc.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(png_b64));
+    defer alloc.free(png);
+    try std.base64.standard.Decoder.decode(png, png_b64);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "pixel.png", .data = png });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try io_mod.dirRealpathAlloc(arena, tmp.dir, "pixel.png");
+    var attachment: types.ImageAttachment = .{ .id = 1, .path = path, .media_type = try arena.dupe(u8, "image/png") };
+    try image_attachments.captureImageSnapshot(arena, &attachment, std.Io.Dir.path.dirname(path).?);
+
+    const request: stream_provider.RequestData = .{
+        .model = "gemini-4-neon",
+        .messages = &.{.{ .role = .user, .content = "whats this ?", .images = &.{attachment} }},
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    const body = try gemini_interactions.build_request(alloc, request, .{ .provider = .google });
+    defer alloc.free(body);
+    const measured = try measureProviderRequest(alloc, body, request);
+    try std.testing.expect(measured.image_identity != null);
+    const payload_at = std.mem.find(u8, body, png_b64).?;
+    const without_payload = try std.mem.concat(alloc, u8, &.{ body[0..payload_at], body[payload_at + png_b64.len ..] });
+    defer alloc.free(without_payload);
+    try std.testing.expectEqual(textTokens(without_payload), measured.text_tokens);
+}
+
 test "provider request image calibration uses exact usage plus text growth without compounding" {
     const first = RequestCost{ .serialized_bytes = 4_000_000, .text_tokens = 100, .image_identity = @as([32]u8, @splat(1)), .estimated_input_tokens = 100 };
     var next = first;
@@ -647,6 +702,10 @@ test "provider request image accounting handles allocation and malformed input f
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\"}}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"escaped\\nimage\"}}]}]}",
+        // Gemini Interactions image parts must carry the bare base64 string.
+        "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\"}]}]}",
+        "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}]}]}",
+        "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"escaped\\nimage\"}]}]}",
     }) |body| {
         try std.testing.expectError(error.InvalidRequestMeasurement, measureProviderRequest(std.testing.allocator, body, measurement_test_request(true)));
     }
