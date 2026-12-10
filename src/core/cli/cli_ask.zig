@@ -116,6 +116,7 @@ const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const ask_presentation = @import("../../ui/ask_presentation.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const url_opener = @import("../hosts/url_opener.zig");
 
 const Allocator = std.mem.Allocator;
@@ -203,6 +204,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
             const finish: closer.Finish = closeFinish;
+            // Every close asks the MCP servers to end before it kills them.
+            closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
             const close_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
                 .mask = std.posix.sigemptyset(),
@@ -2005,28 +2008,46 @@ fn preflightAskImages(
             const reason = switch (err) {
                 error.FileNotFound => "image file not found",
                 error.UnsupportedImageType => "unsupported image type",
-                error.ImageTooLarge => image_attachments.image_too_large_notice,
                 else => @errorName(err),
             };
-            if (!options.json_output) {
-                var message: std.Io.Writer.Allocating = .init(alloc);
-                defer message.deinit();
-                try message.writer.print("fx ask: failed to attach image \"{s}\": {s}\n", .{ image_path, reason });
-                try deps.write_stderr(deps.stderr_ctx, message.written());
-            }
-            if (options.json_output or options.stream_events) {
-                const detail = try alloc.print("{s}: {s}", .{ @errorName(err), image_path });
-                defer alloc.free(detail);
-                try writeErrorResultOutput(alloc, deps, options.stream_events, detail, 1);
-            }
+            try reportAskImageRefusal(alloc, options, deps, image_path, err, reason);
             return false;
         };
         var attachment_owned = true;
         errdefer if (attachment_owned) types.freeImageAttachment(alloc, attachment);
+        if (image_attachments.refusedBySize(attachment.path)) |too_large| {
+            const reason = try image_attachments.tooLargeNotice(alloc, too_large);
+            defer alloc.free(reason);
+            try reportAskImageRefusal(alloc, options, deps, image_path, error.ImageTooLarge, reason);
+            types.freeImageAttachment(alloc, attachment);
+            attachment_owned = false;
+            return false;
+        }
         try options.images.append(alloc, attachment);
         attachment_owned = false;
     }
     return true;
+}
+
+fn reportAskImageRefusal(
+    alloc: Allocator,
+    options: *const AskOptions,
+    deps: RunDeps,
+    image_path: []const u8,
+    err: anyerror,
+    reason: []const u8,
+) !void {
+    if (!options.json_output) {
+        var message: std.Io.Writer.Allocating = .init(alloc);
+        defer message.deinit();
+        try message.writer.print("fx ask: failed to attach image \"{s}\": {s}\n", .{ image_path, reason });
+        try deps.write_stderr(deps.stderr_ctx, message.written());
+    }
+    if (options.json_output or options.stream_events) {
+        const detail = try alloc.print("{s}: {s}", .{ @errorName(err), image_path });
+        defer alloc.free(detail);
+        try writeErrorResultOutput(alloc, deps, options.stream_events, detail, 1);
+    }
 }
 
 pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
@@ -2091,6 +2112,17 @@ fn missingCredentialResult(
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
+    };
+}
+
+/// A terminal larger than the live area's grids hold: the TUI's launch
+/// sentence, and no request goes out.
+fn terminalTooLargeResult(alloc: Allocator, options: RunOptions) !PromptRunResult {
+    try options.deps.write_stderr(options.deps.stderr_ctx, ui_terminal.too_large_message);
+    return .{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, ""),
+        .error_code = "TerminalTooLarge",
     };
 }
 
@@ -2411,12 +2443,15 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.turn_settings.provider_strict = strict;
     }
     if (options.output_mode.isTerminal()) {
-        presenter = try ask_presentation.Runtime.init(alloc, .{
+        presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
             .effort = if (ctx.turn_settings.effort.isDefault()) "" else ctx.turn_settings.effort.displayLabel(),
             .fast_mode = ctx.turn_settings.fast_mode,
             .ultrafast_mode = ctx.turn_settings.ultrafast_mode,
-        }, options.output_mode == .terminal_no_color);
+        }, options.output_mode == .terminal_no_color) catch |err| switch (err) {
+            error.TerminalTooLarge => return terminalTooLargeResult(alloc, options),
+            else => |other| return other,
+        };
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
             .workspace_root = ctx.workspace_root,
@@ -3068,6 +3103,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
@@ -3470,6 +3506,12 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
             local_grants,
         ),
     );
+}
+
+fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !bool {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = cliAdmissionContext(ctx, &.{}, null);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInput(), arena, path, permission_mode, local_grants);
 }
 
 inline fn failPermissionOutcome(err: anytype) @TypeOf(err)!command_admission.PermissionOutcome {
@@ -4312,11 +4354,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 /// In `--json`, `--quiet` and `--stream-events` the answer does not share
 /// stderr's lines, so the line breaks the runtime sends before its text to
 /// end open answer text end no line here. A leading run of them is dropped,
-/// and only one is written when it ends fx's own open line on stderr.
+/// and only one is written when it ends fx's own open line on stderr. A text
+/// ends its own line with at most one, so no blank line follows it either.
 fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
     const rest = std.mem.trimStart(u8, text, "\n");
     if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
-    if (rest.len > 0) try ctx.writeStderr(rest);
+    const end = std.mem.trimEnd(u8, rest, "\n").len;
+    const kept = if (end < rest.len) rest[0 .. end + 1] else rest;
+    if (kept.len > 0) try ctx.writeStderr(kept);
 }
 
 fn discard_restarted_json_preview(ctx: *AskContext) void {
@@ -11715,9 +11760,9 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
         try std.testing.expectEqualStrings(
             "The reply reached the limit.\n" ++
                 "[notice] Unreadable reply · retrying (try 2)\n" ++
-                "↻ Restarted the answer\n\n" ++
+                "↻ Restarted the answer\n" ++
                 "[notice] Unreadable reply · retrying (try 3)\n" ++
-                "↻ Restarted the answer\n\n",
+                "↻ Restarted the answer\n",
             stderr_capture.bytes.items,
         );
     }

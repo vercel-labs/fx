@@ -4816,9 +4816,7 @@ test "SGR 0 resets to default" {
     try testing.expect(hi1.style.flags.underline);
     try testing.expect(hi1.style.bg.eql(.{ .indexed = 236 }));
     const ok1 = g.cellAt(1, 3).?;
-    try testing.expect(!ok1.style.flags.bold);
-    try testing.expect(!ok1.style.flags.underline);
-    try testing.expect(ok1.style.bg.eql(.default));
+    try testing.expect(ok1.style.eql(.{}));
 }
 
 test "SGR 9 and 29 apply and clear strikethrough" {
@@ -4827,7 +4825,8 @@ test "SGR 9 and 29 apply and clear strikethrough" {
     try g.feed("\x1b[9mx\x1b[29my");
 
     try testing.expect(g.cellAt(1, 1).?.style.flags.strike);
-    try testing.expect(!g.cellAt(1, 2).?.style.flags.strike);
+    const y = g.cellAt(1, 2).?;
+    try testing.expect(y.codepoint == 'y' and y.style.eql(.{}));
 }
 
 test "presentation boundary resumes and steadies strikethrough" {
@@ -4853,7 +4852,8 @@ test "presentation boundary resumes and steadies strikethrough" {
 
     try resumed.feed(steady_writer.written());
     try resumed.feed("z");
-    try testing.expect(!resumed.cellAt(1, 2).?.style.flags.strike);
+    const z = resumed.cellAt(1, 2).?;
+    try testing.expect(z.codepoint == 'z' and z.style.eql(.{}));
 }
 
 test "presentation resume preserves OSC 8 parameters and close clears them" {
@@ -5051,7 +5051,7 @@ test "SGR reset preserves active OSC 8 hyperlink until explicit close" {
     const z = g.cellAt(1, 3).?;
     try testing.expect(x.style.hyperlink_id != 0);
     try testing.expectEqual(x.style.hyperlink_id, y.style.hyperlink_id);
-    try testing.expectEqual(@as(u32, 0), z.style.hyperlink_id);
+    try testing.expect(z.codepoint == 'z' and z.style.eql(.{}));
     try testing.expect(y.style.fg.eql(.default));
 }
 
@@ -5070,8 +5070,7 @@ test "empty SGR \\x1b[m resets like \\x1b[0m" {
     const x = g.cellAt(1, 1).?;
     try testing.expect(x.style.flags.bold);
     const y = g.cellAt(1, 2).?;
-    try testing.expect(!y.style.flags.bold);
-    try testing.expect(y.style.fg.eql(.default));
+    try testing.expect(y.style.eql(.{}));
 }
 
 fn gridsEqual(a: Grid, b: Grid) bool {
@@ -5361,8 +5360,7 @@ test "diffBand clears active presentation before plain repaint cells" {
 
     const cell = previous.cellAt(1, 1).?;
     try testing.expectEqual(@as(u21, 'q'), cell.codepoint);
-    try testing.expect(!cell.style.flags.bold);
-    try testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    try testing.expect(cell.style.eql(.{}));
     try testing.expect(previous.current_style.eql(.{}));
 }
 

@@ -1,10 +1,15 @@
 #!/bin/sh
 # Model-check how the interactive TUI ends on an outside SIGINT, SIGTERM, or
-# SIGHUP (TuiClose.tla), and require each config's expected verdict.
+# SIGHUP, and on its own exit (TuiClose.tla, HangupClose.tla), and require
+# each config's expected verdict.
 #
 # current-*.cfg is today's code: each must break the one rule named.
-# design-a.cfg and design-b.cfg are the two designs: each must pass every rule.
+# design-a.cfg, design-b.cfg, and design-c.cfg are the designs: each must pass
+# every rule it lists. design-c is the one bounded exit (HangupClose.tla's
+# hangup-design-c for an idle hang-up). current-unbounded-join is design a
+# on the clock: the key exit before design c.
 # mutant-*.cfg plants one defect in a design: the rule it names must catch it.
+# limit-*.cfg and hangup-limit-*.cfg are known limits: the rule named breaks.
 # simulate-*.cfg run random behaviors in ideal and non-ideal conditions;
 # SIM_RUNS sets how many (default 20000).
 #
@@ -33,10 +38,20 @@ TuiClose simulate-ideal simulate $sim
 TuiClose simulate-nonideal simulate $sim
 TuiClose simulate-ideal-b simulate $sim
 TuiClose simulate-nonideal-b simulate $sim
+TuiClose design-c -
+TuiClose current-unbounded-join ExitWithinBudget
+TuiClose mutant-c-no-deadline ExitWithinBudget
+TuiClose mutant-c-cut-skips-save SessionResumable
+TuiClose mutant-c-two-enders OneCloser
+TuiClose mutant-c-main-gives-up SessionResumable
+TuiClose mutant-c-late-signal-ends ChildrenStopped
+TuiClose limit-c-no-closer ExitWithinBudget
 HangupClose hangup-current RunningResumes
 HangupClose hangup-design-a -
 HangupClose hangup-design-b IdleCloseIsGraceful
 HangupClose hangup-mutant-close-skips-children RunningResumes
 HangupClose hangup-limit-finished FinishedCommitted
+HangupClose hangup-design-c -
+HangupClose hangup-mutant-c-no-deadline ExitWithinBudget
 HangupClose hangup-simulate simulate $sim
 EOF

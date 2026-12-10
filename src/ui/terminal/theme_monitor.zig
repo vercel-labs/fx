@@ -107,6 +107,9 @@ pub const Monitor = struct {
     /// The terminal derives its color-scheme report from the background it
     /// shows, fx's own included, as tmux does for its pane.
     report_follows_background: bool = false,
+    /// A switch out of a pin during a paste or the native clear probe held
+    /// its notifications and color-scheme request (`holdSchemeRequest`).
+    scheme_request_held: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -116,6 +119,23 @@ pub const Monitor = struct {
     /// job-control resume, whose terminal restore turned mode 2031 off.
     pub fn requestRearm(self: *Monitor) void {
         self.rearm.requestNow();
+    }
+
+    /// Notes that a switch held its notifications and color-scheme request
+    /// while fx could not write. The loop sends them before the read the
+    /// switch left to it, and a guess waits until then, so it never settles
+    /// before their report (`tests/tla/theme/ThemeReads.tla` GuessLast).
+    pub fn holdSchemeRequest(self: *Monitor) void {
+        self.scheme_request_held = true;
+    }
+
+    /// Whether the loop should now send the notifications and the
+    /// color-scheme request a switch held, once.
+    pub fn takeHeldSchemeRequest(self: *Monitor) bool {
+        if (!self.enabled) return false;
+        const held = self.scheme_request_held;
+        self.scheme_request_held = false;
+        return held;
     }
 
     /// Returns true when fx should turn theme notifications on again and ask
@@ -170,9 +190,15 @@ pub const Monitor = struct {
             self.theme_dirty = true;
             return .waiting;
         }
+        // A read that is out answers this one too. Its fence still flushes
+        // the replies ahead of it, and a report that came while it waits is
+        // newer than its reply (`finishResponseFence`), so the mark stays.
+        switch (self.query_state) {
+            .awaiting_background, .awaiting_response_fence => return .waiting,
+            .idle, .background_ready, .awaiting_report => {},
+        }
         // A waiting report takes this read's answer, as it takes any read's.
         self.theme_dirty = false;
-        if (self.query_state == .awaiting_background) return .waiting;
         const deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms);
         if (self.own_background) {
             self.query_state = .{ .awaiting_report = deadline_ms };
@@ -469,6 +495,7 @@ pub const Monitor = struct {
                     debug_trace.logf("theme", "theme_sample_dropped reason=newer_notification", .{});
                     return;
                 }
+                self.theme_dirty = false;
                 self.notification_light = null;
                 self.unanswered_light = null;
                 self.settled_update = update;
@@ -489,6 +516,16 @@ pub const Monitor = struct {
         self.unanswered_light = null;
         const light = self.notification_light orelse {
             if (unanswered) |guess| {
+                if (self.scheme_request_held) {
+                    // The report the held request asks for can still answer,
+                    // so the guess waits for the read the loop does once it
+                    // sends that request (`tests/tla/theme/ThemeReads.tla`
+                    // GuessLast).
+                    debug_trace.logf("theme", "theme_guess_held reason=scheme_request_held", .{});
+                    self.unanswered_light = guess;
+                    self.theme_dirty = true;
+                    return;
+                }
                 debug_trace.logf("theme", "theme_read_unanswered settled=environment light={s}", .{if (guess) "true" else "false"});
                 self.settled_update = .{ .light = guess };
             }
@@ -714,8 +751,11 @@ test "a report of the reply's mode keeps the reply, in either order, when fx the
         } else {
             for (light_report ++ light_reply ++ response_fence) |byte| _ = monitor.feed(byte, 1);
         }
+        // From #5329's deep review: the read is done in either order, so the
+        // monitor asks nothing more, before fx sets its background as after.
+        try std.testing.expect(monitor.takeQueryRequest(2) == null);
         monitor.noteOwnBackground(true);
-        _ = monitor.takeQueryRequest(2);
+        try std.testing.expect(monitor.takeQueryRequest(2) == null);
         monitor.poll(2 + background_response_timeout_ms);
         const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
         try std.testing.expect(update.light);
@@ -730,6 +770,78 @@ test "a report of the reply's mode keeps the reply, in either order, when fx the
     flip.noteOwnBackground(true);
     try std.testing.expect(flip.takeQueryRequest(2) == null);
     try std.testing.expect(!flip.takeSettledUpdate().?.light);
+}
+
+test "a report of the reply's mode that comes before the reply leaves one query and an idle monitor" {
+    // From #5329's deep review: the report marked the read dirty, the reply
+    // settled, and the mark stayed, so a theme without its own background
+    // sent a second fence and OSC 11 query.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    for ("\x1b[?997;2n" ++ "\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 1);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.rgb != null);
+    try std.testing.expect(monitor.takeQueryRequest(2) == null);
+    try std.testing.expect(monitor.query_state == .idle);
+    try std.testing.expect(!monitor.theme_dirty);
+}
+
+test "a report of the other mode that comes while a read waits wins over the read's reply" {
+    // From #5329's deep review: a second switch out of a pin, while the
+    // first read waited, cleared the report's mark, so the read's stale
+    // reply settled over the newer report (`tests/tla/theme/TerminalColors.tla`
+    // Follows).
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    for (light_response) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, true, 2));
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    // The loop reads the background again, and its reply settles.
+    try beginBackgroundSampleForTest(&monitor, 4);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 7);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+}
+
+test "a read that starts while a fence is out waits for it, so a reply from before the fence never settles" {
+    // From #5329's deep review: a switch's read replaced the fence that was
+    // out, so an old OSC 11 reply still on the wire before that fence took
+    // the read's place and settled.
+    var monitor = Monitor{};
+    monitor.start();
+    for (dark_response) |byte| _ = monitor.feed(byte, 0);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(null, true, 1));
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+}
+
+test "a read's deadline during a paste keeps a switch's guess until the scheme request it held goes out" {
+    // From the theme reads model (`tests/tla/theme/ThemeReads.tla`
+    // GuessLast): a read was out to a terminal that answers no OSC 11, a
+    // switch during a paste held its scheme request, and the read's deadline
+    // in the paste settled COLORFGBG's guess before the report could answer.
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 1));
+    monitor.holdSchemeRequest();
+    monitor.poll(background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+    // The paste ends: the loop sends the held request, then reads again.
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(2).?);
+    for (dark_response ++ response_fence) |byte| _ = monitor.feed(byte, 3);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(4).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 5);
+    monitor.poll(4 + background_response_timeout_ms);
+    try std.testing.expect(!monitor.takeSettledUpdate().?.light);
 }
 
 test "a guess that waits for a report reads the terminal once fx gives its background back" {

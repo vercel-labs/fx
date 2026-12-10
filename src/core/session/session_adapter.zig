@@ -2214,7 +2214,8 @@ pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8
 /// links itself through `open_node`, so registering never allocates. A
 /// session takes this lock after its own; the closer takes it first and waits
 /// on each session's mutex and on the blob write lock only `io_mod.close_wait_ms`,
-/// so the two cannot deadlock. Below the write lock, the append still takes the
+/// or what is left of the end's deadline (`close_latch.waitWithin`), so the two
+/// cannot deadlock. Below the write lock, the append still takes the
 /// session manager's own lock and the blob host's mutex, which this module does
 /// not bound.
 var open_registry_mutex: std.Io.Mutex = .init;
@@ -2242,7 +2243,7 @@ fn unregisterOpenTurn(session: *Session) void {
 /// Marks every open v2 turn in this process as closed by fx's close, for the
 /// closer in `src/core/agent/runtime/closer.zig`. A turn the person cancelled
 /// gets its cancel mark first, every such turn within one shared wait of at
-/// most `io_mod.close_wait_ms`, and no close mark (D108,
+/// most `io_mod.close_wait_ms` or what is left of the end's deadline, and no close mark (D108,
 /// `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel). Every other turn
 /// gets one `turn_closing` item and stays open, so a worker that still writes
 /// after the mark continues it. A session the closer cannot lock in time is
@@ -2251,11 +2252,11 @@ pub fn closeOpenTurns() usize {
     const io = io_mod.getIo();
     closing_marks.store(true, .seq_cst);
     // Before the registry lock, which the marker's scan takes.
-    const deadline = io_mod.awakeMilliTimestamp() + @as(i64, @intCast(io_mod.close_wait_ms));
+    const deadline = io_mod.awakeMilliTimestamp() + @as(i64, @intCast(close_latch.waitWithin(io_mod.close_wait_ms)));
     if (!cancel_marker.waitMarked(markCancelledTurns, deadline)) {
         debug_trace.logf("session", "event=sessions_v2_cancel_marks_missing reason=deadline", .{});
     }
-    if (!io_mod.lockWithin(&open_registry_mutex, io_mod.close_wait_ms)) {
+    if (!io_mod.lockWithin(&open_registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
         debug_trace.logf("session", "event=sessions_v2_closing_skipped reason=registry_busy", .{});
         return 0;
     }
@@ -2287,11 +2288,12 @@ pub fn wakeCancelMarker() void {
 /// would wait for, because a session takes the registry lock while it holds
 /// its own: one it cannot lock now counts as missing, and the marker tries
 /// again. A close without a marker runs it on its own thread, so even the
-/// registry lock is waited for only `io_mod.close_wait_ms`. Returns how many
+/// registry lock is waited for only `io_mod.close_wait_ms`, or what is left of
+/// the end's deadline. Returns how many
 /// still lack their mark, or 1 when the registry stayed busy.
 fn markCancelledTurns() usize {
     const io = io_mod.getIo();
-    if (!io_mod.lockWithin(&open_registry_mutex, io_mod.close_wait_ms)) return 1;
+    if (!io_mod.lockWithin(&open_registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) return 1;
     defer open_registry_mutex.unlock(io);
     var missing: usize = 0;
     var node = open_registry.first;
@@ -3087,6 +3089,7 @@ pub const Session = struct {
         const end = all.events[all.events.len - 1];
         self.commit_completes = end == .turn_completed;
         defer self.commit_completes = false;
+        self.adoptOpenTurnLocked();
         if (self.othersOpenTurn(owner)) try self.supersedeOpenTurn("other_turn");
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
@@ -3315,6 +3318,7 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
+        self.adoptOpenTurnLocked();
         const whole = saved_execution orelse execution;
         const view: TurnView = .{ .cut = saved_execution != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
         // A result's blob needs the turn on disk first (D44). Both views
@@ -3748,12 +3752,12 @@ pub const Session = struct {
     /// whether it wrote the close mark.
     fn markClosing(self: *Session) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("session", "event=sessions_v2_closing_skipped session={s} reason=session_busy", .{self.id()});
             return false;
         }
         defer self.mutex.unlock(io);
-        if (!io_mod.lockWithin(&self.host.write_lock, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.host.write_lock, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("session", "event=sessions_v2_closing_skipped session={s} reason=write_busy", .{self.id()});
             return false;
         }
@@ -4733,6 +4737,22 @@ pub const Session = struct {
         debug_trace.logf("session", "event=sessions_v2_stream_mismatch session={s} streamed={d} final={d} dropped=stale_turn", .{ self.id(), streamed.len, encoded.len });
         try self.supersedeOpenTurn("stream_mismatch");
         return 0;
+    }
+
+    /// The open log turn belongs to the host turn that writes it now. One
+    /// that a commit failed before its batch landed, or a crashed turn's
+    /// continuation whose write failed, stays open, so its own mark can still
+    /// keep it or a restart can resume it; a later host turn whose writes
+    /// match it continues it, and from then on the turn's cancel mark names
+    /// that later turn (`watchCancelSynced`, `tests/tla/subagent/TurnStop.tla`
+    /// SyncedMarkNamesItsTurn, MatchingTurnContinues). A host that names no
+    /// turns (0) leaves the name as it is.
+    fn adoptOpenTurnLocked(self: *Session) void {
+        if (!self.turn_open) return;
+        const watched = self.watched_host_turn.load(.seq_cst);
+        if (watched == 0 or watched == self.open_host_turn) return;
+        debug_trace.logf("session", "event=sessions_v2_open_turn_adopted session={s} from_host_turn={d} host_turn={d}", .{ self.id(), self.open_host_turn, watched });
+        self.open_host_turn = watched;
     }
 
     /// Drops the open turn, if one is open, as a superseded turn: readers drop
@@ -12973,6 +12993,63 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     // "Cancelled" now, for the turn that was open when the mark was written,
     // and for no other.
     try testing.expectEqual(@as(u64, 7), synced.load(.seq_cst));
+}
+
+test "a turn that continues the log turn a failed commit left open has its synced mark name it, not the turn before (D108)" {
+    // `tests/tla/subagent/TurnStop.tla` SyncedMarkNamesItsTurn.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    const retry: types.UserTurn = .{ .text = @constCast("retry") };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var synced = atomic_value.Value(u64).init(0);
+    // Host turn 1 writes its prompt, and its commit fails before the batch
+    // lands, so its log turn stays open.
+    s.watchCancelSynced(&cancelled, &synced, 1);
+    try s.appendProgress(retry, .{}, .{});
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language));
+    failing.fail_index = std.math.maxInt(usize);
+    // Host turn 2 sends the same prompt, and the person cancels it.
+    s.watchCancelSynced(&cancelled, &synced, 2);
+    try s.appendProgress(retry, .{}, .{});
+    cancelled.store(true, .seq_cst);
+    wakeCancelMarker();
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
+    try testing.expectEqual(@as(u64, 2), synced.load(.seq_cst));
+}
+
+test "a later host turn whose writes match the open log turn continues it, and nothing is superseded (D108)" {
+    // `tests/tla/subagent/TurnStop.tla` MatchingTurnContinues: a crashed
+    // turn's continuation, whose write failed, is continued by the person's
+    // next prompt, so the log turn belongs to that prompt's host turn.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const language = types.ConversationLanguage.default();
+    const retry: types.UserTurn = .{ .text = @constCast("retry") };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var synced = atomic_value.Value(u64).init(0);
+    s.watchCancelSynced(&cancelled, &synced, 1);
+    try s.appendProgress(retry, .{}, .{});
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language));
+    failing.fail_index = std.math.maxInt(usize);
+    s.watchCancelSynced(&cancelled, &synced, 2);
+    try s.appendProgress(retry, .{}, .{});
+    try s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {

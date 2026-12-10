@@ -184,6 +184,8 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
   // zombie or one that is gone, is not held.
   const stop = (pid: number) => stopHeld(s, pid, probes.stateAfterStop ?? waitForStop);
   const letGo = (pid: number) => {
+    // The empty catch: the call can be gone by then, as when the cleanup
+    // killed it first, and there is nothing left to continue.
     try { process.kill(pid, "SIGCONT"); } catch {}
     s.paused.delete(pid);
   };
@@ -206,12 +208,15 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
                 continue;
               }
             }
-            const n = calls++;
-            const ms = pauseFor(n);
+            // A call is counted only once it is held, or let go on the
+            // `only` path: a stop that missed leaves its number to the next
+            // call, so the first call counted is the first one held.
+            const ms = pauseFor(calls);
             if (ms > 0) {
               if (!only && !stop(pid)) continue;
               s.timers.push(setTimeout(() => letGo(pid), ms));
             } else if (only) letGo(pid);
+            const n = calls++;
             if (n === 0) resolveFirst({ pid, parent: p.child.pid });
           }
         }
@@ -309,9 +314,13 @@ async function stopInKeychainCall(s: Scene, p: Proc, opts: { pauseMs: number; fr
       if (exe !== "/usr/bin/osascript") continue;
       // A call that ended before its stop holds nothing, so fx is not frozen
       // after it: fx could be letting the lock go.
-      if (!holdStopped(s, pid, opts.pauseMs, stateAfterStop)) throw new Error(`${p.label} was not stopped inside its Keychain call: the call ended before its stop`);
+      // The call's state as the hold read it, so it is not read twice.
+      let held = "";
+      if (!holdStopped(s, pid, opts.pauseMs, (call) => (held = stateAfterStop(call)))) throw new Error(`${p.label} was not stopped inside its Keychain call: the call ended before its stop`);
+      // The empty catch: fx can be gone by then, and the state read next
+      // says so ("" is a stop that missed).
       if (opts.freeze) try { process.kill(p.child.pid, "SIGSTOP"); } catch {}
-      const state = stateAfterStop(opts.freeze ? p.child.pid : pid);
+      const state = opts.freeze ? stateAfterStop(p.child.pid) : held;
       const reason = notInKeychainCall(state, probes.children(p.child.pid).includes(pid));
       if (reason) throw new Error(`${p.label} was not stopped inside its Keychain call: ${reason}`);
       return pid;
@@ -465,10 +474,15 @@ function cleanup(s: Scene) {
   if (s.seeded) try { keychainItem(s, "delete"); } catch (err) { console.log(String(err)); }
   for (const t of s.timers) clearTimeout(t);
   // Each call still in `paused` is still stopped, so its pid is still that
-  // call: SIGKILL ends it at once, also while it is stopped.
+  // call: SIGKILL ends it at once, also while it is stopped. The empty
+  // catch: a call that SIGKILL cannot reach (ESRCH) has ended already.
   for (const pid of s.paused) try { process.kill(pid, "SIGKILL"); } catch {}
   s.paused.clear();
+  // The empty catch: an fx that has exited already gives ESRCH, and there is
+  // nothing left to continue or end.
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
+  // The empty catch: a scene whose Keychains link was not made, or is gone
+  // already, gives ENOENT, and there is nothing to remove.
   try { unlinkSync(join(s.f.home, "Library", "Keychains")); } catch {}
 }
 
@@ -626,6 +640,8 @@ test.skipIf(!darwin)("a holder killed mid-hold: the next waiter takes the lock a
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally {
     cleanup(s);
+    // The empty catch: the read call has ended already, by the cleanup's own
+    // SIGKILL or by itself (ESRCH), and there is nothing left to end.
     if (read > 1) try { process.kill(read, "SIGKILL"); } catch {}
   }
 }, 90_000);
@@ -926,27 +942,47 @@ test("a Keychain call that slowReads stops after it ended is not held for the cl
   // The deep review of #5181, FOLLOW-UP 2: slowReads' own stop held every
   // call whose SIGSTOP went through, also a zombie, whose pid its parent can
   // reap and the system reuse before the cleanup's SIGKILL. It now holds by
-  // holdStopped's rule. The probe reads each call as a zombie.
+  // holdStopped's rule. The probe reads `call` as a zombie.
+  // The deep review of #5319, BLOCKING 1: with no `only`, a call was counted
+  // before its stop, so a stop that missed took number 0, the live call
+  // after it got pauseFor(1) and was not slowed as the first, and `first`
+  // never resolved. A live call is listed after the zombie here, from the
+  // sixth look on: it is the first one counted, gets pauseFor(0), is held,
+  // and is let go after its pause.
   for (const only of [undefined, "load"] as const) {
     const fxStandIn = Bun.spawn(["sleep", "30"]);
     const call = Bun.spawn(["sleep", "30"]);
+    const live = Bun.spawn(["sleep", "30"]);
     const s = { procs: [{ child: fxStandIn }], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
     openScenes.add(s);
     let looks = 0;
     let wasHeld = false;
     const looked = Promise.withResolvers<void>();
+    // `shown` is the look that first listed the live call; by the look after
+    // it, the loop has dealt with it.
+    let shown = 0;
+    let liveHeld = false;
+    const lookedAfterLive = Promise.withResolvers<void>();
+    const liveLetGo = Promise.withResolvers<void>();
+    const asked: number[] = [];
     let ended: Promise<void> | undefined;
     try {
-      const slow = slowReads(s, () => 60_000, only, {
+      const slow = slowReads(s, (n) => { asked.push(n); return n === 0 ? 50 : 60_000; }, only, {
         children: (pid) => {
           wasHeld ||= s.paused.has(call.pid);
+          if (s.paused.has(live.pid)) liveHeld = true;
+          else if (liveHeld) liveLetGo.resolve();
           looks += 1;
           if (looks === 5) looked.resolve();
-          return pid === fxStandIn.pid ? [call.pid] : [];
+          if (shown > 0 && looks === shown + 1) lookedAfterLive.resolve();
+          if (pid !== fxStandIn.pid) return [];
+          if (looks < 6) return [call.pid];
+          shown ||= looks;
+          return [call.pid, live.pid];
         },
         executable: () => "/usr/bin/osascript",
         argv: () => "osascript -l JavaScript - load ",
-        stateAfterStop: () => "Z",
+        stateAfterStop: (pid) => (pid === call.pid ? "Z" : waitForStop(pid)),
       });
       ended = slow.ended;
       // A call that is not held is not counted either, so `first` never
@@ -956,14 +992,52 @@ test("a Keychain call that slowReads stops after it ended is not held for the cl
       await looked.promise;
       expect(wasHeld || s.paused.has(call.pid), `only=${only}`).toBe(false);
       expect(counted, `only=${only}`).toBe(false);
+      await lookedAfterLive.promise;
+      // The live call is the first counted, and pauseFor got 0 for it.
+      expect(await Promise.race([slow.first, Promise.resolve(null)]), `only=${only}`).toEqual({ pid: live.pid, parent: fxStandIn.pid });
+      expect(asked, `only=${only}`).toEqual(only === undefined ? [0, 0] : [0]);
+      // It is held for its pause, then let go.
+      await liveLetGo.promise;
+      expect(liveHeld, `only=${only}`).toBe(true);
+      expect(processState(live.pid), `only=${only}`).not.toStartWith("T");
       slow.stop();
     } finally {
       cleanup(s);
       // Our own sleeps: the probe's zombie is a stopped sleep in truth.
       call.kill("SIGKILL");
+      live.kill("SIGKILL");
       fxStandIn.kill("SIGKILL");
     }
     await ended;
+    await Promise.all([call.exited, live.exited, fxStandIn.exited]);
+  }
+});
+
+test("stopInKeychainCall reads the call's state once, and fx's only when it freezes fx", async () => {
+  // The deep review of #5319, FOLLOW-UP 3: without `freeze`, the call's
+  // state was read once in holdStopped and once more after it, a second ps
+  // poll for an answer it already had.
+  for (const freeze of [false, true]) {
+    const fxStandIn = Bun.spawn(["sleep", "30"]);
+    const call = Bun.spawn(["sleep", "30"]);
+    const s = { procs: [], paused: new Set<number>(), timers: [], halts: [] } as unknown as Scene;
+    openScenes.add(s);
+    const holder = { label: "holder", child: fxStandIn } as unknown as Proc;
+    const reads: number[] = [];
+    try {
+      const stopped = await stopInKeychainCall(s, holder, { pauseMs: 60_000, freeze }, {
+        children: (pid) => (pid === fxStandIn.pid ? [call.pid] : []),
+        executable: () => "/usr/bin/osascript",
+        argv: () => "osascript -l JavaScript - load ",
+        stateAfterStop: (pid) => { reads.push(pid); return waitForStop(pid); },
+      });
+      expect(stopped).toBe(call.pid);
+      expect(reads, `freeze=${freeze}`).toEqual(freeze ? [call.pid, fxStandIn.pid] : [call.pid]);
+    } finally {
+      cleanupOpenScenes();
+      call.kill("SIGKILL");
+      fxStandIn.kill("SIGKILL");
+    }
     await Promise.all([call.exited, fxStandIn.exited]);
   }
 });

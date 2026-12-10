@@ -9,7 +9,9 @@
 //! live file with a free lock can belong to a start on its way, while a socket
 //! with a free lock means its fx is gone (`NoLiveFolderRemoved`, planted bug
 //! `no-socket-check`). Holding the lock, the sweep removes the socket, then
-//! the live file, then the folder, as a stop does.
+//! the live file, then the folder, as a stop does. It opens the live file
+//! without following a link and without waiting, and leaves a folder whose
+//! live file is not a regular file (`HostileUntouched`, `NeverStuck`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -77,7 +79,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: its socket is not one", .{name});
         return false;
     }
-    const live = folder.openFile(io, wire.live_file, .{}) catch |err| {
+    const live = openLiveFile(io, folder) catch |err| {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: live file not opened err={s}", .{ name, @errorName(err) });
         return false;
     };
@@ -93,6 +95,22 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     base_dir.deleteDir(io, name) catch |err| return leftAfter(name, "folder", err);
     debug_trace.logf("mcp-call", "socket sweep removed a killed fx's folder name={s}", .{name});
     return true;
+}
+
+/// Opens a folder's live file in one step, without following a link and
+/// without waiting, and keeps it only when it is a regular file. A FIFO that
+/// no process writes would make a plain open wait forever, under the
+/// bridge's lock (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck), and a
+/// link would lead the sweep to the lock of a file outside
+/// (`HostileUntouched`). The kind is read from the open file itself, so no
+/// swap of the name between a check and the open can get past it.
+fn openLiveFile(io: std.Io, folder: std.Io.Dir) !std.Io.File {
+    const fd = try std.posix.openat(folder.handle, wire.live_file, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer live.close(io);
+    const stat = try live.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    return live;
 }
 
 fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
@@ -221,6 +239,69 @@ test "the socket sweep leaves a link, a shared folder, a file, and other names a
     try testing.expect(exists(io, base.dir, shared));
     try testing.expect(exists(io, base.dir, "fx-mcp-00000000000000ff"));
     try testing.expect(exists(io, base.dir, wrong));
+}
+
+/// Puts a FIFO, which no process writes, in place of `name`'s live file.
+fn liveFileToFifo(io: std.Io, base: *const Base, name: []const u8) !void {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var folder = try base.dir.openDir(io, name, .{});
+    defer folder.close(io);
+    try folder.deleteFile(io, wire.live_file);
+    var buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    const path = try fmt_rt.bufPrint(buffer[0..std.Io.Dir.max_path_bytes], "{s}/{s}/{s}", .{ base.path, name, wire.live_file });
+    buffer[path.len] = 0;
+    if (fifo_c.mkfifo(buffer[0..path.len :0], 0o600) != 0) return error.MkfifoFailed;
+}
+
+// An open of a FIFO that no process writes waits forever, and the sweep runs
+// under the bridge's lock, so one such folder would stop every later bridge
+// start (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck).
+test "the socket sweep leaves a folder whose live file is a FIFO, and does not wait on it" {
+    if (comptime !(builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin())) return error.SkipZigTest;
+    const io = testing.io;
+    var base: Base = .{};
+    try base.make(io);
+    defer base.cleanup(io);
+
+    const name = "fx-mcp-0000000000000a01";
+    var listener = (try makeFolder(io, &base, name, true)).?;
+    listener.deinit(io);
+    try liveFileToFifo(io, &base, name);
+
+    try testing.expectEqual(@as(usize, 0), sweep(io, base.path));
+    var folder = try base.dir.openDir(io, name, .{});
+    defer folder.close(io);
+    try testing.expect(exists(io, folder, socket_name));
+    try testing.expect(exists(io, folder, wire.live_file));
+}
+
+// A live file that is a link would lead the sweep to lock the file it names
+// and then remove the folder (`tests/tla/tool_bridge/SocketSweep.tla`
+// HostileUntouched).
+test "the socket sweep leaves a folder whose live file is a link" {
+    if (comptime !(builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin())) return error.SkipZigTest;
+    const io = testing.io;
+    var base: Base = .{};
+    try base.make(io);
+    defer base.cleanup(io);
+
+    const outside = try base.dir.createFile(io, "outside", .{});
+    outside.close(io);
+    const name = "fx-mcp-0000000000000a02";
+    var listener = (try makeFolder(io, &base, name, true)).?;
+    listener.deinit(io);
+    var folder = try base.dir.openDir(io, name, .{});
+    defer folder.close(io);
+    try folder.deleteFile(io, wire.live_file);
+    try folder.symLink(io, "../outside", wire.live_file, .{});
+
+    try testing.expectEqual(@as(usize, 0), sweep(io, base.path));
+    try testing.expect(exists(io, base.dir, name));
+    try testing.expect(exists(io, folder, socket_name));
+    try testing.expect(exists(io, folder, wire.live_file));
+    try testing.expect(exists(io, base.dir, "outside"));
 }
 
 test "a bridge folder's name is the prefix and 16 lowercase hex digits" {

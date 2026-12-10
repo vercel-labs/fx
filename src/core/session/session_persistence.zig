@@ -36,6 +36,31 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
+/// The id of the session whose log holds a switch's recorded input ids, kept
+/// without an allocation, so it is known whenever the ids are: a session id
+/// has at most 255 bytes (`session_layout.validateSessionId`).
+pub const SwitchInputsSession = struct {
+    bytes: [255]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps `id` when no session is kept yet; a longer one is not kept.
+    pub fn keep(self: *SwitchInputsSession, id: []const u8) void {
+        if (self.len != 0 or id.len == 0 or id.len > self.bytes.len) return;
+        @memcpy(self.bytes[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+
+    /// Whether a session is kept.
+    pub fn kept(self: *const SwitchInputsSession) bool {
+        return self.len != 0;
+    }
+
+    /// Whether the kept session is `id`.
+    pub fn is(self: *const SwitchInputsSession, id: []const u8) bool {
+        return self.len != 0 and std.mem.eql(u8, self.bytes[0..self.len], id);
+    }
+};
+
 /// A save-failure notice in the transcript: its entry and the save's error.
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
@@ -1264,17 +1289,28 @@ pub const FolderRelaunch = struct {
     /// sends it in the session, as any launch prompt goes in. Owned by the
     /// app allocator; whoever holds the restart frees it with `deinit`.
     launch_prompt: ?[]u8 = null,
-    /// A launch prompt for another session than the one the restart opens:
-    /// fx prints it before the restart instead of sending it. Owned like
-    /// `launch_prompt`.
+    /// A launch prompt for another session than the one the restart opens,
+    /// or for none: fx prints it before the restart instead of sending it.
+    /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
+    /// Whether the launch named the session `unsent_prompt` was for. A bare
+    /// `fx --resume` named none (D112).
+    unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
-    /// A waiting launch prompt for the restart, and whether it is for the
-    /// session the restart opens.
-    pub const Prompt = struct { text: []u8, sends: bool };
+    /// A waiting launch prompt for the restart, whether it is for the
+    /// session the restart opens, and whether the launch named a session.
+    pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
+
+    /// Why fx prints `unsent_prompt` and does not send it.
+    pub fn unsentReason(self: *const FolderRelaunch) []const u8 {
+        return if (self.unsent_named_session)
+            "the first prompt of the launch was for another session, so it was not sent"
+        else
+            "the launch named no session, so its first prompt was not sent";
+    }
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -2161,6 +2197,17 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
+    /// How many prompts the person typed were queued and not started with no
+    /// record in the previous session's log, from an unsaved session or a
+    /// failed write, which the switch drops for good, for the same notice.
+    switch_unsaved_queued_prompts: usize = 0,
+    /// The session log's input ids of the prompts `switch_kept_queued_prompts`
+    /// counts, from `std.heap.c_allocator`, so a switch that fails after it
+    /// cleared the queue withdraws them and they do not come back later.
+    switch_recorded_input_ids: std.ArrayList(u64) = .empty,
+    /// The session whose log holds those ids: a withdrawal is written there
+    /// only while the person is still in it.
+    switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2217,7 +2264,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 52) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2251,6 +2298,9 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
+        storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_recorded_input_ids = .empty;
+        storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
