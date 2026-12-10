@@ -138,8 +138,7 @@ pub const Owed = struct {
         // The reply ends at its BEL or its `ESC \`, and holds no other escape.
         const body = sequence[background_reply_prefix.len..];
         const last = body[body.len - 1];
-        if (last == 0x07) return .background_reply;
-        const escape = std.mem.findScalar(u8, body, 0x1b) orelse return .prefix;
+        const escape = std.mem.findScalar(u8, body, 0x1b) orelse return if (last == 0x07) .background_reply else .prefix;
         if (escape + 1 == body.len) return .prefix;
         if (escape + 2 == body.len and last == '\\') return .background_reply;
         return .other;
@@ -229,8 +228,8 @@ test "bytes shaped only in part like an owed reply are no reply" {
     owed.oweAnswer();
     owed.oweBackground(true);
     owed.restart();
-    // One half of the answer, a reply with an escape inside, a fence cut by a key, and a reply with no end.
-    const bytes = "\x1b[3;1Rx" ++ "\x1b]11;rgb:ff\x1bXff\x07" ++ "\x1b[?62;2x2c" ++ "\x1b]11;rgb:ffff";
+    // One half of the answer, replies with an escape inside, a fence cut by a key, and a reply with no end.
+    const bytes = "\x1b[3;1Rx" ++ "\x1b]11;rgb:ff\x1bXff\x07" ++ "\x1b]11;rgb:ff\x1b\x07" ++ "\x1b[?62;2x2c" ++ "\x1b]11;rgb:ffff";
     try testing.expectEqual(@as(usize, 0), takeAll(&owed, bytes));
     try testing.expect(owed.answer and owed.background_reply and owed.fence);
 }
@@ -263,4 +262,175 @@ test "the end of the delivery the hold left open ends every owed reply" {
     owed.restart();
     try testing.expect(!owed.any());
     try testing.expectEqual(@as(usize, 0), takeAll(&owed, answer_row_3 ++ light_reply ++ fence));
+}
+
+test "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzOwedReplies, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01" ++ answer_row_3,
+            // The terminal answers once, so a second answer is input.
+            "\x01" ++ answer_row_3 ++ answer_row_3,
+            "\x07EVIL" ++ answer_row_3 ++ "\r" ++ light_reply ++ "x" ++ fence ++ "\x1b[201~",
+            // A paste's end starts the match over, and the end of the delivery ends it.
+            "\x07\x1b[3;1R\x1b[3;\x00\x002R" ++ answer_row_3 ++ "\x00\x01" ++ light_reply ++ fence,
+            "\x06\x1b]11;rgb:ff\x1bXff\x07\x1b[?62;2x2c" ++ fence ++ light_reply,
+            // A reply cut by a paste's end is two pastes' bytes, so no reply.
+            "\x06\x1b]11;rgb:ff\x00\x00ff\x1b\\" ++ fence,
+            "\x06\x9b3;1R\x9b3;2R\x1b]11;\x07\x1b[?1c",
+        }) ++ @import("fuzz_corpus").owed_replies.*),
+    });
+}
+
+test "every saved input of the owed_replies fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").owed_replies, owed_replies_input_bytes);
+}
+
+/// The most bytes of an input that `fuzzOwedReplies` reads. A saved input past it reads as empty.
+const owed_replies_input_bytes = 4096;
+
+/// One input: its first byte says what the terminal owes, bit 0 the answer, bit 1 the fence, and bit 2 the
+/// background reply too. Each byte after it came after a paste's end marker, except a 0 byte, which makes the byte
+/// after it a step: 0 another paste's end marker came (`restart`), 1 the delivery the hold left open is over
+/// (`end`), and 2 a 0 byte the terminal sent.
+fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
+    var input: [owed_replies_input_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    if (len == 0) return;
+    var owed: Owed = .{};
+    if (input[0] & 1 != 0) owed.oweAnswer();
+    if (input[0] & 2 != 0) owed.oweBackground(input[0] & 4 != 0);
+    const owed_answer = owed.answer;
+    const owed_background_reply = owed.background_reply;
+    const owed_fence = owed.fence;
+    owed.restart();
+
+    // The bytes of the current paste's suffix, where the last reply counted in it ends, and whether its replies
+    // came with no other byte between them.
+    var suffix: [owed_replies_input_bytes]u8 = undefined;
+    var suffix_len: usize = 0;
+    var counted_end: usize = 0;
+    var counted: usize = 0;
+    var gapless = true;
+    var answers: usize = 0;
+    var background_replies: usize = 0;
+    var fences: usize = 0;
+    var ended = false;
+    var at: usize = 1;
+    while (at < len) {
+        const byte = input[at];
+        at += 1;
+        if (byte == 0) {
+            if (at == len) break;
+            const step = input[at] % 3;
+            at += 1;
+            switch (step) {
+                0 => {
+                    try expectSuffixCounted(suffix_len, counted, gapless);
+                    owed.restart();
+                    suffix_len = 0;
+                    counted_end = 0;
+                    counted = 0;
+                    gapless = true;
+                    continue;
+                },
+                1 => {
+                    owed.end();
+                    ended = true;
+                    continue;
+                },
+                else => {},
+            }
+        }
+        suffix[suffix_len] = byte;
+        suffix_len += 1;
+        const taken = owed.take(byte);
+        if (taken == 0) continue;
+        // Nothing counts once the delivery the hold left open is over.
+        try testing.expect(!ended);
+        // A reply is made of bytes after the last one counted, in this suffix only, so no byte counts twice.
+        try testing.expect(taken <= suffix_len - counted_end);
+        const start = suffix_len - taken;
+        if (start != counted_end) gapless = false;
+        // Only a whole reply of a kind the terminal owed counts, and the fence ends the background reply.
+        switch (replyKind(suffix[start..suffix_len]) orelse return error.TestUnexpectedResult) {
+            .answer => {
+                try testing.expect(owed_answer);
+                answers += 1;
+            },
+            .background_reply => {
+                try testing.expect(owed_background_reply and fences == 0);
+                background_replies += 1;
+            },
+            .fence => {
+                try testing.expect(owed_fence);
+                fences += 1;
+            },
+        }
+        counted_end = suffix_len;
+        counted += taken;
+    }
+    try expectSuffixCounted(suffix_len, counted, gapless);
+    // Each owed reply counts at most once.
+    try testing.expect(answers <= 1 and background_replies <= 1 and fences <= 1);
+}
+
+/// A suffix whose every byte counted is made only of owed replies, one after another.
+fn expectSuffixCounted(suffix_len: usize, counted: usize, gapless: bool) !void {
+    try testing.expect(counted <= suffix_len);
+    if (counted == suffix_len) try testing.expect(gapless);
+}
+
+const ReplyKind = enum { answer, background_reply, fence };
+
+/// Which owed reply `bytes` is whole, read on its own, not through `Owed`: the cursor answer at columns 1 and 2 of
+/// one row, a background reply that ends at its first BEL or `ESC \`, or a device attributes fence. Null for any
+/// other bytes.
+fn replyKind(bytes: []const u8) ?ReplyKind {
+    if (isCursorAnswer(bytes)) return .answer;
+    if (std.mem.startsWith(u8, bytes, background_reply_prefix)) {
+        const body = bytes[background_reply_prefix.len..];
+        const terminator_len: usize = if (std.mem.endsWith(u8, body, "\x07")) 1 else if (std.mem.endsWith(u8, body, "\x1b\\")) 2 else return null;
+        const text = body[0 .. body.len - terminator_len];
+        if (std.mem.findScalar(u8, text, 0x07) != null or std.mem.findScalar(u8, text, 0x1b) != null) return null;
+        return .background_reply;
+    }
+    if (std.mem.startsWith(u8, bytes, "\x1b[?") and bytes.len > 4 and bytes[bytes.len - 1] == 'c') {
+        var params = std.mem.splitScalar(u8, bytes[3 .. bytes.len - 1], ';');
+        while (params.next()) |param| {
+            if (param.len == 0) return null;
+            for (param) |digit| if (!std.ascii.isDigit(digit)) return null;
+        }
+        return .fence;
+    }
+    return null;
+}
+
+/// Two cursor position reports for one row, at columns 1 and 2, each `CSI row ; col R` with at most five digits.
+fn isCursorAnswer(bytes: []const u8) bool {
+    var rest = bytes;
+    const first = takeCursorReport(&rest) orelse return false;
+    const second = takeCursorReport(&rest) orelse return false;
+    return rest.len == 0 and first.col == 1 and second.col == 2 and first.row == second.row;
+}
+
+fn takeCursorReport(rest: *[]const u8) ?cursor_probe.Position {
+    var bytes = rest.*;
+    if (std.mem.startsWith(u8, bytes, "\x1b[")) bytes = bytes[2..] else if (bytes.len > 0 and bytes[0] == 0x9b) bytes = bytes[1..] else return null;
+    const row = takeNumber(&bytes, ';') orelse return null;
+    const col = takeNumber(&bytes, 'R') orelse return null;
+    rest.* = bytes;
+    return .{ .row = row, .col = col };
+}
+
+/// A number of one to five digits that is not 0 and fits a u16, then `end`.
+fn takeNumber(bytes: *[]const u8, end: u8) ?u16 {
+    const at = std.mem.findScalar(u8, bytes.*, end) orelse return null;
+    const digits = bytes.*[0..at];
+    if (digits.len == 0 or digits.len > 5) return null;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    const value = std.fmt.parseUnsigned(u16, digits, 10) catch return null;
+    if (value == 0) return null;
+    bytes.* = bytes.*[at + 1 ..];
+    return value;
 }
