@@ -15945,12 +15945,12 @@ pub const TranscriptRuntime = struct {
         const result = try transcript_painter.paintPreparedTranscriptIntoSurface(self, alloc, surface, prepared);
         if (@import("builtin").is_test and self.test_plant_busy_flip and self.test_plant_busy_phase and self.transcript_commit_state == .recovering) {
             const area = self.committed_frame_layout.transcript_area;
-            if (!area.isEmpty()) surface.writeCell(area.top, self.layout.cols, .{
+            if (!area.isEmpty()) try surface.writeCell(area.top, self.layout.cols, .{
                 .codepoint = '~',
                 .width = 1,
                 .style = .{},
                 .owner = .transcript,
-            }, .same_owner) catch {};
+            }, .same_owner);
         }
         return result;
     }
