@@ -18,14 +18,13 @@ pub const ResolvedProviderOptions = struct {
     ultrafast: bool = false,
     parallel_tool_calls: ?bool = null,
     prompt_caching: bool = false,
-    /// Marker syntax for flagged messages; written only with
-    /// `prompt_caching`. `none` writes no markers.
+    /// Marker syntax for flagged messages; written only with `prompt_caching`
+    /// or `explicit_prefix_caching`. `none` writes no markers.
     cache_markers: CacheMarkers = .none,
-    /// Asks OpenAI GPT-5.6 and later to write no prompt-cache entries
-    /// (explicit cache mode with no breakpoints), for a request whose prefix
-    /// no later request shares. Such a model otherwise writes the whole
-    /// prompt at the cache-write price on every call.
-    skip_cache_writes: bool = false,
+    /// Caches only flagged system prefixes without Gateway automatic tail
+    /// caching, and on OpenAI GPT-5.6 and later requests explicit cache mode
+    /// so dynamic per-action tails do not trigger implicit cache writes.
+    explicit_prefix_caching: bool = false,
     /// The model takes one system message, at the start of the conversation,
     /// so the Gateway request joins the leading system messages into one.
     single_system_message: bool = false,

@@ -31,6 +31,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
   rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
+  rule("src/core/app/app_lifecycle.zig", "(?:exitCutFinish|writeExitLines)", /fixed_fd_write/, "crash_recovery", "async-signal-safe terminal give-back and last words when the closer cuts the exit"),
   rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
   rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
   rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
@@ -89,7 +90,8 @@ export const allowlist: AllowRule[] = [
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/render_engine/transcript_blocks.zig", "expectToolStatusRowCells", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured|expectOnlyTableEscapes)", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
@@ -100,7 +102,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
-  rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|run|expectState|caseFailsAfterStart)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
+  rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
   rule("src/tools/web/url_policy.zig", "(?:expectReaderMatchesFetch|expectReaderLaws)", /debug_print/, "tests", "test diagnostics: names the URL that the reader and normalize disagree on, or that breaks a display law, called only from test blocks"),
   rule("src/core/subagent/managed_owner.zig", "waitRanOut", /debug_print/, "tests", "test diagnostics: a test wait names the state that no signal reported"),
   rule("src/core/subagent/tool_host.zig", "(?:waitForRuns|startBlocked|finish|waitInSettleGap|expectEndedWithoutReport|heldRunFailed|reportReleaseBroken|holdForTest|waitRanOut|waitUntilQuiet|countHookWait|expectAnswerHas|print|runAccountCell)", /debug_print/, "tests", "test diagnostics"),
@@ -116,6 +118,9 @@ export const allowlist: AllowRule[] = [
   rule("src/core/session_manager/api.zig", "expectWaitEndsAtBudget", /debug_print/, "tests", "test diagnostics: a helper of the test-only api_tests struct"),
   rule("src/core/tooling/tool_presentation.zig", "checkStreamedArguments", /debug_print/, "tests", "test diagnostics: names the fuzzed arguments, called only from a fuzz test"),
   rule("src/tools/capabilities/toolbox.zig", "expectScratchStaysOutOfTurn", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameBold|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, or the first cell that differs, called only from test blocks"),
+  rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
+  rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
 ];
 
 /**

@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
+const composer_menu = @import("../../core/app/composer_menu.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const diff_mod = @import("../../core/output/diff.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -373,6 +374,28 @@ pub fn clampSteeringBannerRows(
     return @min(requested, terminal_rows -| non_banner_rows);
 }
 
+/// The surfaces open in the footer's menu block, as `ctx` projects them.
+fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
+    var open = composer_menu.SurfaceSet.empty;
+    open.setPresent(.sign_in, (composer_menu.SignInPicker{
+        .open = ctx.auth_picker.active,
+        .key_in_composer = ctx.auth_picker.stage == .api_key and ctx.auth_picker.api_key_inline,
+        .turn_running = ctx.stream.active,
+        .turn_waits_for_sign_in = ctx.auth_picker_during_turn,
+    }).shows());
+    open.setPresent(.agents, ctx.agents_menu.active());
+    open.setPresent(.settings, ctx.settings_menu.active);
+    open.setPresent(.mcp, ctx.mcp_host_menu.active());
+    open.setPresent(.help, ctx.help_menu.active);
+    open.setPresent(.sessions, ctx.session_menu.active);
+    open.setPresent(.fork, ctx.fork_menu.active());
+    open.setPresent(.model, ctx.model_menu.active);
+    open.setPresent(.effort, ctx.effort_menu.active);
+    open.setPresent(.usage, ctx.usage_menu.active);
+    open.setPresent(.skills, ctx.skills_menu.active);
+    return open;
+}
+
 fn buildFooterSurfaceProjection(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -406,23 +429,21 @@ fn buildFooterSurfaceProjection(
     };
     const input_visible = ctx.composer_visible and !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
-    // The provider flow's inline API-key field is rendered in the composer column,
-    // not as the legacy auth panel.
-    const inline_api_key = ctx.auth_picker.active and ctx.auth_picker.stage == .api_key and ctx.auth_picker.api_key_inline;
-    const show_auth_picker = !viewer_active and !modal_active and
-        (!ctx.stream.active or ctx.auth_picker_during_turn) and
-        ctx.auth_picker.active and !inline_api_key;
-    const show_settings_menu = !viewer_active and !show_auth_picker and !modal_active and ctx.settings_menu.active;
-    const show_mcp_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !modal_active and ctx.mcp_host_menu.active();
-    const show_help_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !modal_active and ctx.help_menu.active;
-    const show_session_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !modal_active and ctx.session_menu.active;
-    const show_fork_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !modal_active and ctx.fork_menu.active();
-    const show_agents_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !modal_active and ctx.agents_menu.active();
-    const show_models_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !modal_active and ctx.model_menu.active;
-    const show_effort_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !modal_active and ctx.effort_menu.active;
-    const show_usage_menu = !viewer_active and !show_auth_picker and !show_settings_menu and !show_mcp_menu and !show_help_menu and !show_session_menu and !show_fork_menu and !show_agents_menu and !show_models_menu and !show_effort_menu and !modal_active and ctx.usage_menu.active;
+    // The menu block draws only the surface on top, the one the keys go to
+    // (`composer_menu.Surface`).
+    const top_surface = if (viewer_active or modal_active) null else composer_menu.topOf(openMenuBlockSurfaces(ctx));
+    const show_auth_picker = top_surface == .sign_in;
+    const show_settings_menu = top_surface == .settings;
+    const show_mcp_menu = top_surface == .mcp;
+    const show_help_menu = top_surface == .help;
+    const show_session_menu = top_surface == .sessions;
+    const show_fork_menu = top_surface == .fork;
+    const show_agents_menu = top_surface == .agents;
+    const show_models_menu = top_surface == .model;
+    const show_effort_menu = top_surface == .effort;
+    const show_usage_menu = top_surface == .usage;
     const show_inline_catalog = show_settings_menu or show_mcp_menu or show_help_menu or show_session_menu or show_fork_menu or show_agents_menu or show_models_menu or show_effort_menu or show_usage_menu;
-    const show_skills_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !modal_active and ctx.skills_menu.active;
+    const show_skills_query = top_surface == .skills;
     const show_model_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
         ctx.model_query_active;
     const show_provider_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and !ctx.stream.active and
@@ -474,7 +495,7 @@ fn buildFooterSurfaceProjection(
     const picker_selection_index: usize = if (show_skills_query)
         ctx.skills_menu.selected_index
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_index
+        ctx.input.picker.draft.slash_completion_index
     else if (show_auth_picker)
         ctx.auth_picker.selectedIndex()
     else if (show_model_query)
@@ -488,7 +509,7 @@ fn buildFooterSurfaceProjection(
     const picker_window_start: usize = if (show_skills_query)
         ctx.skills_menu.window_start
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_window_start
+        ctx.input.picker.draft.slash_completion_window_start
     else if (show_model_query)
         ctx.model_completion_window_start
     else if (show_provider_query)
@@ -2028,6 +2049,41 @@ test "surface footer exposes model picker while a response streams" {
     try std.testing.expect(visible.show_picker);
     try std.testing.expectEqual(PickerKind.model_stage, visible.picker_kind);
     try std.testing.expect(visible.picker_rows > 0);
+}
+
+test "the footer reads each surface of its menu block as composer_menu names it" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const session_adapter = @import("../../core/session/session_adapter.zig");
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var prompt = "first".*;
+    const points = [_]session_adapter.Session.ForkPoint{.{ .turn = 1, .prompt = &prompt }};
+    // The footer draws the first open surface in `Surface`'s order
+    // (`composer_menu.topOf`), and the keys go to the one `Menus.top` reads
+    // from the same order, so each surface must read as itself here.
+    for (std.enums.values(composer_menu.Surface)) |surface| {
+        var ctx = surfaceTestContext(&input);
+        switch (surface) {
+            .sign_in => ctx.auth_picker = .{
+                .active = true,
+                .available_sources = auth_runtime.SourceSet.initOne(.fx_login),
+                .selected_choice = null,
+                .active_source = null,
+                .include_skip = false,
+            },
+            .agents => ctx.agents_menu.search = "x",
+            .settings => ctx.settings_menu.active = true,
+            .mcp => ctx.mcp_host_menu.state.active = true,
+            .help => ctx.help_menu.active = true,
+            .sessions => ctx.session_menu.active = true,
+            .fork => ctx.fork_menu.points = &points,
+            .model => ctx.model_menu.active = true,
+            .effort => ctx.effort_menu.active = true,
+            .usage => ctx.usage_menu.active = true,
+            .skills => ctx.skills_menu.active = true,
+        }
+        try std.testing.expectEqual(composer_menu.SurfaceSet.initOne(surface), openMenuBlockSurfaces(ctx));
+    }
 }
 
 test "surface footer measurement reserves only the compact auth picker rows" {
