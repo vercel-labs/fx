@@ -1682,7 +1682,8 @@ describe("control files: what a put-back writes", () => {
 
   // A mode is part of the file: one fx cannot read, or one others can write, gives up the person's settings as much as
   // new text does. The person's mode here is one fx never writes, so a put-back that only made the file private fails.
-  for (const mode of ["000", "666"]) {
+  // An exec bit is put back too: a mode change during the agent's work is never the person's.
+  for (const mode of ["000", "666", "u+x,g+x,o+x"]) {
     test(`the agent's \`chmod ${mode}\` on settings.json is put back: the person's mode and bytes, with the put-back notice`, async () => {
       const root = createRoot();
       const settingsText = '{"theme": "dark",\n  "permission_mode": "auto"}\n';
@@ -1704,4 +1705,48 @@ describe("control files: what a put-back writes", () => {
       expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json" });
     }, TIMEOUT);
   }
+
+  test("the agent's `chmod 666` on an agent profile is put back: the person's mode and bytes, with the put-back notice", async () => {
+    const root = createRoot();
+    const profile = join(root.fxDir, "agents", "x", "profile.json");
+    const profileText = JSON.stringify({ description: "x", tools: ["shell"] });
+    mkdirSync(join(root.fxDir, "agents", "x"), { recursive: true, mode: 0o700 });
+    writeFileSync(profile, profileText);
+    chmodSync(profile, 0o640);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("chmod_1", `chmod 666 '${profile}'`),
+      fakeShellRun("next_1", "echo after-the-chmod"),
+      fakeGatewayFinalText("done"),
+    ]), "Change the profile's mode.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect((statSync(profile).mode & 0o777).toString(8), "the person's mode is back").toBe("640");
+    expect(readFileSync(profile, "utf8")).toBe(profileText);
+    const notice = controlNotices(out).find((entry) => entry.action === "put_back" && entry.file === join(root.fxDir, "agents"));
+    expect(notice, JSON.stringify(out?.notices ?? [])).toBeDefined();
+    expect(notice!.text).toStartWith("fx put back ~/.fx/agents");
+  }, TIMEOUT);
+
+  test("a directory the agent puts where settings.json belongs moves into the held folder, and the person's file comes back", async () => {
+    const root = createRoot();
+    const settingsText = '{"theme": "dark",\n  "permission_mode": "auto"}\n';
+    writeFileSync(root.settingsPath, settingsText);
+    chmodSync(root.settingsPath, 0o640);
+
+    const { result, out } = await ask(root, startFakeGateway([
+      fakeShellRun("dir_1", `rm -f '${root.settingsPath}' && mkdir '${root.settingsPath}' && touch '${root.settingsPath}/inside'`),
+      fakeShellRun("next_1", "echo after-the-mkdir"),
+      fakeGatewayFinalText("done"),
+    ]), "Replace the settings file.");
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(statSync(root.settingsPath).isFile(), "settings.json is a file again").toBe(true);
+    expect(readFileSync(root.settingsPath, "utf8")).toBe(settingsText);
+    expect((statSync(root.settingsPath).mode & 0o777).toString(8)).toBe("640");
+    const notice = expectPutBack(out, root, { file: root.settingsPath, display: SETTINGS_DISPLAY, base: "settings.json" });
+    // The held copy is the agent's directory itself, with what it held.
+    expect(statSync(notice.held_copy!).isDirectory()).toBe(true);
+    expect(existsSync(join(notice.held_copy!, "inside"))).toBe(true);
+  }, TIMEOUT);
 });

@@ -17,16 +17,15 @@ pub const Result = struct {
 
 pub fn change(arena: std.mem.Allocator, item: items.Item, accepted: []const Entry, now: []const Entry) std.mem.Allocator.Error!Result {
     if (observe.sameContent(accepted, now)) return .{ .change = .none };
-    return switch (items.spec(item).kind) {
-        .whole_file => .{ .change = if (observe.modeWidened(accepted, now)) .widens else try wholeChange(arena, item, accepted, now) },
-        .keys => {
-            const result = try keysChange(arena, item, accepted, now);
-            // A mode that gives the file up widens whatever its text says (`observe.modeWidens`).
-            return if (observe.modeWidened(accepted, now)) .{ .change = .widens, .changed_keys = result.changed_keys } else result;
-        },
+    const result: Result = switch (items.spec(item).kind) {
+        .whole_file => .{ .change = try wholeChange(arena, item, accepted, now) },
+        .keys => try keysChange(arena, item, accepted, now),
         .agents => .{ .change = if (onlyRemoved(accepted, now)) .narrows else .widens },
         .mods => .{ .change = if (modsOnlyTurnedOff(accepted, now)) .narrows else .widens },
     };
+    // A mode the person did not accept widens whatever the text says (`observe.modeWidens`).
+    if (observe.modeWidened(accepted, now)) return .{ .change = .widens, .changed_keys = result.changed_keys };
+    return result;
 }
 
 /// The bytes of a single regular file, null when there is no file, or error.NotAFile for a link or anything else.
@@ -204,8 +203,8 @@ test "a control file whose mode gives it up widens; one whose mode only takes ac
     var accepted = [_]Entry{file("", bytes)};
     accepted[0].mode = 0o644;
     var now = [_]Entry{file("", bytes)};
-    // Lost the owner's read, or gained a write bit for the group or others.
-    for ([_]u32{ 0o000, 0o244, 0o666, 0o664, 0o646, 0o4666 }) |mode| {
+    // Lost the owner's read, or gained a bit: write for the group or others, an exec bit, a set-id bit.
+    for ([_]u32{ 0o000, 0o244, 0o666, 0o664, 0o646, 0o4666, 0o744, 0o655, 0o2644 }) |mode| {
         now[0].mode = mode;
         try testing.expectEqual(plan.Change.widens, (try change(arena, .settings, &accepted, &now)).change);
         try testing.expectEqual(plan.Change.widens, (try change(arena, .hooks_trust, &accepted, &now)).change);
@@ -219,6 +218,14 @@ test "a control file whose mode gives it up widens; one whose mode only takes ac
     now[0] = file("", "{\"permission_mode\":\"ask\"}");
     now[0].mode = 0o666;
     try testing.expectEqual(plan.Change.widens, (try change(arena, .settings, &accepted, &now)).change);
+    // An agent profile's file is judged the same way: a mode it was not given widens, and its bytes alone do not.
+    var profile_before = [_]Entry{file("x/profile.json", "{}")};
+    profile_before[0].mode = 0o640;
+    var profile_now = [_]Entry{file("x/profile.json", "{}")};
+    profile_now[0].mode = 0o666;
+    try testing.expectEqual(plan.Change.widens, (try change(arena, .agents, &profile_before, &profile_now)).change);
+    profile_now[0].mode = 0o600;
+    try testing.expectEqual(plan.Change.narrows, (try change(arena, .agents, &profile_before, &profile_now)).change);
     // A record from before fx kept modes leaves the mode unjudged.
     accepted[0].mode = null;
     now[0] = file("", bytes);

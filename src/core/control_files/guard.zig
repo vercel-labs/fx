@@ -997,7 +997,10 @@ pub const Guard = struct {
     fn putBackFile(self: *Guard, arena: Allocator, item: Item, path: []const u8, accepted: *const observe.Observation, now: *const observe.Observation) ![]const u8 {
         const base = std.Io.Dir.path.basename(path);
         const held_copy = try put_back.heldPath(arena, self.record_folder, self.held_sequence, base);
-        try put_back.keepCopy(self.gpa, held_copy, try put_back.changedBytes(arena, now));
+        // A directory where the file belongs goes to the held folder whole, so the person's file can take its place.
+        if (!try put_back.moveAsideIfNotFile(self.gpa, path, held_copy)) {
+            try put_back.keepCopy(self.gpa, held_copy, try put_back.changedBytes(arena, now));
+        }
         const accepted_bytes = accepted.fileBytes();
         const now_bytes = now.fileBytes();
         // The accepted mode comes back too, whatever mode the agent left (`observe.Entry.mode`).
@@ -1034,7 +1037,7 @@ pub const Guard = struct {
         var first: ?[]const u8 = null;
         for (now.entries) |entry| {
             const before = findEntry(accepted.entries, entry.rel);
-            if (before != null and before.?.kind == entry.kind and std.mem.eql(u8, before.?.bytes, entry.bytes)) continue;
+            if (before != null and observe.sameContent(&[_]observe.Entry{before.?}, &[_]observe.Entry{entry})) continue;
             const full = try std.Io.Dir.path.join(arena, &.{ root, entry.rel });
             const base = try std.mem.replaceOwned(u8, arena, entry.rel, "/", "-");
             const held_copy = try put_back.heldPath(arena, self.record_folder, self.held_sequence, try arena.print("agents-{s}", .{base}));
@@ -1044,13 +1047,19 @@ pub const Guard = struct {
                 if (observe.lstat(full) != null) try put_back.moveAside(self.gpa, full, held_copy);
                 continue;
             }
-            if (entry.kind == .file) try put_back.keepCopy(self.gpa, held_copy, entry.bytes);
-            if (before.?.kind == .file) try put_back.writeWhole(self.gpa, full, before.?.bytes);
+            if (entry.kind == .file) {
+                try put_back.keepCopy(self.gpa, held_copy, entry.bytes);
+            } else if (before.?.kind == .file) {
+                // A directory where a profile file belongs goes to the held folder whole, so the file can come back.
+                _ = try put_back.moveAsideIfNotFile(self.gpa, full, held_copy);
+            }
+            // The person's bytes and mode both come back (`observe.Entry.mode`).
+            if (before.?.kind == .file) try put_back.writeFileAs(self.gpa, full, before.?.bytes, before.?.mode);
         }
         for (accepted.entries) |entry| {
             if (findEntry(now.entries, entry.rel) != null or entry.kind != .file) continue;
             const full = try std.Io.Dir.path.join(arena, &.{ root, entry.rel });
-            try put_back.writeWhole(self.gpa, full, entry.bytes);
+            try put_back.writeFileAs(self.gpa, full, entry.bytes, entry.mode);
         }
         return first orelse try put_back.heldPath(arena, self.record_folder, self.held_sequence, "agents");
     }

@@ -82,6 +82,16 @@ pub fn moveAside(alloc: std.mem.Allocator, from: []const u8, path: []const u8) !
     try std.Io.Dir.renameAbsolute(from, path, io_mod.getIo());
 }
 
+/// Moves what is at `path` to the held copy `held` when it is neither a file nor a link, such as a directory the agent
+/// put where a control file belongs: no file can be renamed over it, and the held folder keeps it whole. Returns
+/// whether it moved anything.
+pub fn moveAsideIfNotFile(alloc: std.mem.Allocator, path: []const u8, held: []const u8) !bool {
+    const stat = observe.lstat(path) orelse return false;
+    if (stat.kind == .file or stat.kind == .sym_link) return false;
+    try moveAside(alloc, path, held);
+    return true;
+}
+
 /// Removes the oldest held copies until at most `keep` are left, with a trace line for each. Names start with their UTC
 /// stamp and a fixed-width sequence (`heldPath`), so name order is age order.
 fn trimHeld(alloc: std.mem.Allocator, folder: []const u8, keep: usize) void {
@@ -710,4 +720,27 @@ test "a put-back writes the accepted bytes and mode over a file the agent left w
     try std.testing.expectEqual(std.Io.File.Kind.file, observe.lstat(settings).?.kind);
     try std.testing.expectEqual(@as(u32, record.private_file_mode), observe.modeOf((try tmp.dir.statFile(io, "settings.json", .{})).permissions));
     try std.testing.expectEqualStrings("elsewhere", try tmp.dir.readFile(io, "target.json", &buffer));
+}
+
+test "a directory where a control file belongs is moved aside whole, and a file or a link stays for the write" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const settings = try std.Io.Dir.path.join(alloc, &.{ root, "settings.json" });
+    defer alloc.free(settings);
+    const held = try heldPath(alloc, root, 1, "settings.json");
+    defer alloc.free(held);
+    try tmp.dir.createDirPath(io, "settings.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json/inside", .data = "agent" });
+    try std.testing.expect(try moveAsideIfNotFile(alloc, settings, held));
+    try std.testing.expect(observe.lstat(settings) == null);
+    var buffer: [16]u8 = undefined;
+    var moved = try std.Io.Dir.cwd().openDir(io, held, .{});
+    defer moved.close(io);
+    try std.testing.expectEqualStrings("agent", try moved.readFile(io, "inside", &buffer));
+    try writeFileAs(alloc, settings, "{}", 0o640);
+    try std.testing.expect(!try moveAsideIfNotFile(alloc, settings, held));
 }

@@ -13,6 +13,9 @@ pub const StatKey = struct {
     mtime: std.Io.Timestamp,
     ctime: std.Io.Timestamp,
     kind: std.Io.File.Kind,
+    /// A `chmod` moves only the change time, which Linux takes from a clock of a few milliseconds' steps: a mode
+    /// changed within one step of fx's last look keeps every other field, so the mode itself is part of the key.
+    mode: u32 = 0,
 };
 
 pub const EntryKind = enum { file, link, other };
@@ -25,9 +28,9 @@ pub const Entry = struct {
     /// A file's bytes or a link's target. Empty for `other`.
     bytes: []const u8,
     stat: StatKey,
-    /// The permission bits of a single control file (settings, trust, MCP, sandbox), also one fx cannot read: who can
-    /// read and write it is part of what the person accepted. Null for a tree's entries, and for a record written
-    /// before fx kept it, which leaves the mode unjudged.
+    /// The permission bits of a control file, also one fx cannot read: a single file (settings, trust, MCP, sandbox) or
+    /// an agent profile's file. Who can read, write, and run it is part of what the person accepted. Null for folders,
+    /// links, and mod links, and for a record written before fx kept it, which leaves the mode unjudged.
     mode: ?u32 = null,
 };
 
@@ -63,7 +66,7 @@ pub const Observation = struct {
 };
 
 pub fn statKey(stat: std.Io.File.Stat) StatKey {
-    return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime, .kind = stat.kind };
+    return .{ .inode = stat.inode, .size = stat.size, .mtime = stat.mtime, .ctime = stat.ctime, .kind = stat.kind, .mode = modeOf(stat.permissions) };
 }
 
 /// The stat of `path` without following a link, or null when nothing is there.
@@ -152,15 +155,15 @@ pub fn modeOf(permissions: std.Io.File.Permissions) u32 {
     return @intCast(permissions.toMode() & 0o7777);
 }
 
-/// Whether going from mode `before` to `after` gives the person's file up: the owner can no longer read it, so fx
-/// cannot read what it holds, or the group or others can now write it, so another account can change it. Other mode
-/// changes only take access away, or change nothing a loader relies on.
+/// Whether going from mode `before` to `after` is a change the person did not accept: the mode gives someone a bit
+/// it did not have (another account may now write or read the file, or run it), or the owner can no longer read it,
+/// so fx cannot read what it holds. A mode that only takes other bits away, as the settings store's private write
+/// does, is taken as it is.
 pub fn modeWidens(before: u32, after: u32) bool {
     const owner_read: u32 = 0o400;
-    const others_write: u32 = 0o022;
     const lost_owner_read = before & owner_read != 0 and after & owner_read == 0;
-    const gained_others_write = (after & ~before) & others_write != 0;
-    return lost_owner_read or gained_others_write;
+    const gained = after & ~before & 0o7777 != 0;
+    return lost_owner_read or gained;
 }
 
 /// Whether an entry of `now` has a known mode that widens the known mode of its entry in `accepted` (`modeWidens`).
@@ -210,7 +213,10 @@ fn readProfiles(arena: std.mem.Allocator, root: []const u8, entries: *std.ArrayL
         if (try readEntry(arena, root, name)) |folder| try entries.append(arena, folder);
         for (items.profile_files) |file_name| {
             const rel = try std.Io.Dir.path.join(arena, &.{ name, file_name });
-            if (try readEntry(arena, root, rel)) |entry| try entries.append(arena, entry);
+            const found = (try readEntryWithStat(arena, root, rel)) orelse continue;
+            var entry = found.entry;
+            if (found.stat.kind == .file) entry.mode = modeOf(found.stat.permissions);
+            try entries.append(arena, entry);
         }
     }
     return true;

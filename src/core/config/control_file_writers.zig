@@ -59,6 +59,12 @@ const TestHome = struct {
     env: std.process.Environ.Map,
 
     fn start(alloc: std.mem.Allocator, settings: []const u8) !*TestHome {
+        return startWith(alloc, settings, null);
+    }
+
+    /// `start`, with `~/.fx/agents/x/profile.json` holding `profile` when it is given; then both files have mode 0640,
+    /// a mode fx never writes itself, before the guard starts.
+    fn startWith(alloc: std.mem.Allocator, settings: []const u8, profile: ?[]const u8) !*TestHome {
         const self = try alloc.create(TestHome);
         errdefer alloc.destroy(self);
         self.tmp = std.testing.tmpDir(.{});
@@ -66,6 +72,12 @@ const TestHome = struct {
         const io = io_mod.getIo();
         try self.tmp.dir.createDirPath(io, "home/.fx");
         try self.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = settings });
+        if (profile) |text| {
+            try self.tmp.dir.createDirPath(io, "home/.fx/agents/x");
+            try self.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/agents/x/profile.json", .data = text });
+            try self.tmp.dir.setFilePermissions(io, "home/.fx/agents/x/profile.json", .fromMode(0o640), .{});
+            try self.tmp.dir.setFilePermissions(io, "home/.fx/settings.json", .fromMode(0o640), .{});
+        }
         self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
         errdefer alloc.free(self.home);
         self.env = std.process.Environ.Map.init(alloc);
@@ -150,6 +162,64 @@ test "the agent's chmod of settings.json is put back: the person's mode and byte
         // Back as the person had it: the next check finds nothing to do.
         try std.testing.expectEqual(@as(usize, 0), control_files.check(arena, .after_step).notices.len);
     }
+}
+
+test "the agent's exec bit on settings.json and its chmod 666 of an agent profile are put back, with the put-back notice" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const accepted = "{\"theme\":\"dark\"}";
+    const profile = "{\"description\":\"x\",\"tools\":[\"shell\"]}";
+    const Case = struct { path: []const u8, mode: std.Io.File.Permissions };
+    for ([_]Case{
+        .{ .path = "home/.fx/settings.json", .mode = .fromMode(0o751) },
+        .{ .path = "home/.fx/agents/x/profile.json", .mode = .fromMode(0o666) },
+    }) |case| {
+        const home = try TestHome.startWith(alloc, accepted, profile);
+        defer home.finish(alloc);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expectEqual(@as(usize, 0), control_files.check(arena, .turn_start).notices.len);
+
+        control_files.noteAgentStep();
+        try home.tmp.dir.setFilePermissions(io, case.path, case.mode, .{});
+        control_files.noteAgentStepEnd();
+        const put = control_files.check(arena, .after_step);
+
+        try std.testing.expectEqual(@as(usize, 1), put.notices.len);
+        try std.testing.expectEqual(control_files.NoticeAction.put_back, put.notices[0].action);
+        const mode_after = (try home.tmp.dir.statFile(io, case.path, .{})).permissions.toMode() & 0o777;
+        try std.testing.expectEqual(@as(@TypeOf(mode_after), 0o640), mode_after);
+        try std.testing.expectEqual(@as(usize, 0), control_files.check(arena, .after_step).notices.len);
+    }
+}
+
+test "a directory the agent puts where settings.json belongs is moved into the held folder, and the person's file comes back" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const accepted = "{\"theme\":\"dark\"}";
+    const home = try TestHome.start(alloc, accepted);
+    defer home.finish(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    _ = control_files.check(arena, .turn_start);
+
+    control_files.noteAgentStep();
+    try home.tmp.dir.deleteFile(io, "home/.fx/settings.json");
+    try home.tmp.dir.createDirPath(io, "home/.fx/settings.json");
+    try home.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json/inside", .data = "agent" });
+    control_files.noteAgentStepEnd();
+    const put = control_files.check(arena, .after_step);
+
+    try std.testing.expectEqual(@as(usize, 1), put.notices.len);
+    try std.testing.expectEqual(control_files.NoticeAction.put_back, put.notices[0].action);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(accepted, try home.readSettings(&buffer));
+    // The held copy is the agent's directory, with what it held.
+    var held = try std.Io.Dir.cwd().openDir(io, put.notices[0].held_copy.?, .{});
+    defer held.close(io);
+    try std.testing.expectEqualStrings("agent", try held.readFile(io, "inside", &buffer));
 }
 
 test "a settings put-back makes no file of the settings store's: no settings.lock and no backup" {
