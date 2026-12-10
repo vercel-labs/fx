@@ -4549,6 +4549,53 @@ describe("MCP login", () => {
     expect(screen).not.toContain("Log out");
   }, 90_000);
 
+  // From #5370's deep review: a sign-in in the shell saved its login, then gave the server fresh flags, which
+  // forgot the saved login's digest. Its first refresh then took its own saved login for another fx's, and a
+  // logout in another fx did not stop it from saving a refreshed login again.
+  async function shellSignedIn() {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    const storePath = join(root.home, ".fx", "mcp-credentials", "credentials-v3.json");
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("call", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "after login" } }),
+      fakeGatewayFinalText("Call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp login fixture");
+    await tui.waitForText("Signed in to fixture.", 20_000);
+    expect(readFileSync(storePath, "utf8")).toContain(ACCESS_INITIAL);
+    await tui.waitForComposer(10_000);
+    return { root, env, storePath };
+  }
+
+  test.skipIf(!tmuxAvailable())("a login made in the shell refreshes as its own when its token stops working", async () => {
+    const { storePath } = await shellSignedIn();
+    auth.validTokens.delete(ACCESS_INITIAL);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("Call done.", 20_000);
+    expect(auth.refreshes).toBe(1);
+    expect(readFileSync(storePath, "utf8")).toContain(ACCESS_REFRESHED);
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("a login made in the shell stays logged out after another fx logs out of it", async () => {
+    const { root, env, storePath } = await shellSignedIn();
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    expect(readFileSync(storePath, "utf8")).not.toContain(ACCESS_INITIAL);
+    auth.validTokens.delete(ACCESS_INITIAL);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("Call done.", 20_000);
+    // The shell signs out too: it refreshes nothing, and no login comes back to the store.
+    expect(auth.refreshes).toBe(0);
+    expect(readFileSync(storePath, "utf8")).not.toContain(ACCESS_REFRESHED);
+  }, 90_000);
+
   // A login that asked for more access still works for what it had, so when it drops later, that is news:
   // the transcript says so once, as for any other drop.
   test.skipIf(!tmuxAvailable())("a login that asked for more access and then drops says so once", async () => {

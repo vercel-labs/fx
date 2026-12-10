@@ -204,8 +204,8 @@ const FirstConnect = enum { not_started, under_way, over };
 
 /// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
 /// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when a sign-in
-/// check made its flags new while it ran or it joined a shared owner that ran it; only idle waits for one.
+/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when it joined a
+/// shared owner that ran it; only idle waits for one.
 /// A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
 /// (`request.reconnectDelay`).
 fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
@@ -1917,8 +1917,7 @@ pub const Runtime = struct {
         switch (how) {
             .accepted, .unchecked => {
                 if (how == .unchecked) debug_trace.logf("mcp", "MCP login kept server={s} reason=the check request didn't show whether the server takes the token", .{name});
-                try r.saveCredential(i);
-                r.setLoginFlags(i, .{ .signed_in = true });
+                try r.saveSignedIn(i);
                 r.endLogin(i);
                 r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
@@ -2294,8 +2293,7 @@ pub const Runtime = struct {
                 // The engine holds the new tokens, unsaved. The server hasn't
                 // taken them yet: it is asked, and its answer ends the sign-in.
                 const l = r.loginFor(i) orelse {
-                    try r.saveCredential(i);
-                    r.setLoginFlags(i, .{ .signed_in = true });
+                    try r.saveSignedIn(i);
                     return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
@@ -3490,9 +3488,6 @@ pub const Runtime = struct {
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
     }
 
-    /// The flags of a server whose saved login another fx removed: signed out
-    /// after a logout, and needing a login, for the reason recorded, after a
-    /// drop (`dropped_logins`), as that fx says it.
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
     /// connect attempts since fx loaded its config did, so `first_connect` and `attempts` stay: a check
     /// that runs while it connects is no first attempt, and one that keeps failing keeps its note.
@@ -3503,6 +3498,18 @@ pub const Runtime = struct {
         r.flags[i] = flags;
     }
 
+    /// Server `i` signed in with the tokens the engine holds: its flags say so first, and then the
+    /// login is saved, so the save's own record stays. `tried` names the login this fx saved, which
+    /// a refresh, a logout, and a drop tell from another fx's by it, and `not_saved` says a save
+    /// failed. Both start as they were, for a save that can't write or finds no tokens to save.
+    fn saveSignedIn(r: *Runtime, i: usize) !void {
+        r.setLoginFlags(i, .{ .signed_in = true, .tried = r.flags[i].tried, .not_saved = r.flags[i].not_saved });
+        try r.saveCredential(i);
+    }
+
+    /// The flags of a server whose saved login another fx removed: signed out
+    /// after a logout, and needing a login, for the reason recorded, after a
+    /// drop (`dropped_logins`), as that fx says it.
     fn flagsAfterLoginGone(record: ?dropped_logins.Record) Flags {
         var flags: Flags = .{};
         const gone = record orelse return flags;
@@ -3810,7 +3817,7 @@ test "only a server's first connect attempt since fx loaded its config counts, a
 }
 
 test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
-    // Its flags were made new while it ran, as a sign-in check does, or it joined a shared owner that ran it.
+    // As when it joined a shared owner that ran it.
     for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
         var first: FirstConnect = .not_started;
         try std.testing.expect(!noteFirstConnect(&first, seen));
