@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const durable_model = @import("../../shared/durable_model.zig");
+const model_provider = @import("../../config/model_provider.zig");
 const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -105,7 +106,8 @@ pub const Agent = struct {
     /// its result with it.
     request_fixed_tokens: ?usize = null,
     /// A request size limit learned from a provider rejection, kept for later
-    /// requests to the same model in this conversation. Plain value state.
+    /// requests to the same provider and model (`model_provider.routeKey`)
+    /// in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
     /// The images this conversation's model took and the ones a provider
     /// refused, which later requests leave out. Kept through a compaction,
@@ -295,23 +297,24 @@ pub const Agent = struct {
         return .{ .text = text, .entries_hash = self.toolbox_menu.entries_hash };
     }
 
-    /// Returns the learned request size limit for `model`, if any.
-    pub fn requestByteLimit(self: *const Agent, model: []const u8) ?usize {
+    /// Returns the learned request size limit for `route`
+    /// (`model_provider.routeKey`), if any.
+    pub fn requestByteLimit(self: *const Agent, route: []const u8) ?usize {
         const state = self.request_byte_limit orelse return null;
-        if (!std.mem.eql(u8, state.modelSlice(), model)) return null;
+        if (!std.mem.eql(u8, state.routeSlice(), route)) return null;
         return state.bytes;
     }
 
-    /// Lowers the learned limit for `model` to `bytes`. A limit learned for
-    /// another model is replaced, and an unmatchable model id is ignored.
-    pub fn lowerRequestByteLimit(self: *Agent, model: []const u8, bytes: usize) void {
-        if (model.len == 0 or model.len > max_request_calibration_model_bytes) {
-            debug_trace.logf("agent", "request size limit not learned: unmatchable model id len={d}", .{model.len});
+    /// Lowers the learned limit for `route` to `bytes`. A limit learned for
+    /// another route is replaced, and an unmatchable route is ignored.
+    pub fn lowerRequestByteLimit(self: *Agent, route: []const u8, bytes: usize) void {
+        if (route.len == 0 or route.len > model_provider.max_route_key_bytes) {
+            debug_trace.logf("agent", "request size limit not learned: unmatchable route len={d}", .{route.len});
             return;
         }
-        const limit = if (self.requestByteLimit(model)) |current| @min(current, bytes) else bytes;
-        var state = RequestByteLimitState{ .model_len = model.len, .bytes = limit };
-        @memcpy(state.model[0..model.len], model);
+        const limit = if (self.requestByteLimit(route)) |current| @min(current, bytes) else bytes;
+        var state = RequestByteLimitState{ .route_len = route.len, .bytes = limit };
+        @memcpy(state.route[0..route.len], route);
         self.request_byte_limit = state;
     }
 
@@ -484,12 +487,12 @@ pub const RequestedCompaction = struct {
 };
 
 pub const RequestByteLimitState = struct {
-    model: [max_request_calibration_model_bytes]u8 = undefined,
-    model_len: usize = 0,
+    route: [model_provider.max_route_key_bytes]u8 = undefined,
+    route_len: usize = 0,
     bytes: usize = 0,
 
-    pub fn modelSlice(self: *const RequestByteLimitState) []const u8 {
-        return self.model[0..self.model_len];
+    pub fn routeSlice(self: *const RequestByteLimitState) []const u8 {
+        return self.route[0..self.route_len];
     }
 };
 
@@ -529,8 +532,9 @@ test "request calibration keeps a model id of 300 and 1024 bytes and refuses 102
     const too_long = text_utils.repeat("m", 1025);
     agent.storeRequestTokenCalibration(too_long, cost);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
-    agent.lowerRequestByteLimit(too_long, 4000);
-    try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long));
+    const too_long_route = text_utils.repeat("m", model_provider.max_route_key_bytes + 1);
+    agent.lowerRequestByteLimit(too_long_route, 4000);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long_route));
 }
 
 test "Agent request token calibration survives startTurn and dies with cleared history" {
@@ -1028,7 +1032,7 @@ test "Agent request size limit only lowers, follows the model, and dies with cle
     try std.testing.expectEqual(@as(?usize, 7000), agent.requestByteLimit("other/model"));
     try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit("fixture/model"));
 
-    agent.lowerRequestByteLimit(text_utils.repeat("x", max_request_calibration_model_bytes + 1), 10);
+    agent.lowerRequestByteLimit(text_utils.repeat("x", model_provider.max_route_key_bytes + 1), 10);
     try std.testing.expectEqual(@as(?usize, 7000), agent.requestByteLimit("other/model"));
 
     agent.clearHistory(alloc);

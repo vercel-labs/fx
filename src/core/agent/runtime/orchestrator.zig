@@ -6852,12 +6852,6 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         agent_stream_provider.isContextOverflow(failure);
 }
 
-/// One provider and model a step sends to: the provider's label, a zero
-/// byte, and the model. Allocated in `arena`.
-fn routeKey(arena: Allocator, provider: model_provider.ProviderId, model: []const u8) Allocator.Error![]const u8 {
-    return std.mem.concat(arena, u8, &.{ provider.label(), "\x00", model });
-}
-
 fn containsRoute(routes: []const []const u8, route: []const u8) bool {
     for (routes) |sent| if (std.mem.eql(u8, sent, route)) return true;
     return false;
@@ -6879,16 +6873,16 @@ test "a step keeps its image retries apart for each provider and model" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const first = try routeKey(arena, .gateway, "openai/gpt-5.5");
-    const picked = try routeKey(arena, .gateway, "openai/gpt-5-mini");
-    const same_model_elsewhere = try routeKey(arena, .codex, "openai/gpt-5.5");
+    const first = try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5");
+    const picked = try model_provider.routeKey(arena, .gateway, "openai/gpt-5-mini");
+    const same_model_elsewhere = try model_provider.routeKey(arena, .codex, "openai/gpt-5.5");
     try std.testing.expect(!std.mem.eql(u8, first, picked));
     try std.testing.expect(!std.mem.eql(u8, first, same_model_elsewhere));
-    try std.testing.expect(std.mem.eql(u8, first, try routeKey(arena, .gateway, "openai/gpt-5.5")));
+    try std.testing.expect(std.mem.eql(u8, first, try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5")));
 
     // A switch back to a route keeps the resend it already had.
     const resent = [_][]const u8{ first, picked };
-    try std.testing.expect(containsRoute(&resent, try routeKey(arena, .gateway, "openai/gpt-5.5")));
+    try std.testing.expect(containsRoute(&resent, try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5")));
     try std.testing.expect(!containsRoute(&resent, same_model_elsewhere));
 
     // A size refusal on one model leaves another model's retries unbounded by it.
@@ -6897,8 +6891,8 @@ test "a step keeps its image retries apart for each provider and model" {
     try std.testing.expectEqual(@as(?usize, null), SizeRefusal.imagesOn(refusal, picked));
     try std.testing.expectEqual(@as(?usize, null), SizeRefusal.imagesOn(null, first));
     const too_large: agent_stream_provider.Failure = .{ .kind = .request_too_large };
-    try std.testing.expect(shouldRetryWithFewerImages(too_large, 2, SizeRefusal.imagesOn(refusal, picked), true, false));
-    try std.testing.expect(!shouldRetryWithFewerImages(too_large, 2, SizeRefusal.imagesOn(refusal, first), true, false));
+    try std.testing.expect(shouldRetryWithFewerImages(too_large, .{ .images_sent = 2, .images_last_refused = SizeRefusal.imagesOn(refusal, picked) }));
+    try std.testing.expect(!shouldRetryWithFewerImages(too_large, .{ .images_sent = 2, .images_last_refused = SizeRefusal.imagesOn(refusal, first) }));
 }
 
 test "context overflow recovery is typed safe and bounded" {
@@ -6947,23 +6941,27 @@ test "context overflow recovery is typed safe and bounded" {
     }));
 }
 
+/// What decides whether a size rejection goes again with fewer images.
+const FewerImagesRetry = struct {
+    images_sent: usize,
+    /// The images the last request this route refused for its size carried.
+    images_last_refused: ?usize = null,
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    cancelled: bool = false,
+};
+
 /// A size rejection is retried without compaction while the rejected request
 /// carried images, and fewer than the request refused before it, if any.
 /// Each retry lowers the learned limit below the size just refused, which
 /// only leaving out more images can meet, so the count falls with every
 /// retry and the retries end. Anything else falls through to context
 /// overflow recovery.
-fn shouldRetryWithFewerImages(
-    failure: agent_stream_provider.Failure,
-    images_sent: usize,
-    images_last_refused: ?usize,
-    replay_safe: bool,
-    cancelled: bool,
-) bool {
-    const fewer = if (images_last_refused) |last| images_sent < last else true;
-    return !cancelled and
-        replay_safe and
-        images_sent > 0 and
+fn shouldRetryWithFewerImages(failure: agent_stream_provider.Failure, retry: FewerImagesRetry) bool {
+    const fewer = if (retry.images_last_refused) |last| retry.images_sent < last else true;
+    return !retry.cancelled and
+        retry.replay_safe and
+        retry.images_sent > 0 and
         fewer and
         failure.kind == .request_too_large;
 }
@@ -7214,13 +7212,12 @@ test "size rejections retry with fewer images only while images remain" {
         .{ .failure = too_large, .cancelled = true, .expected = false },
         .{ .failure = overflow_text, .expected = false },
     };
-    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRetryWithFewerImages(
-        case.failure,
-        case.images_sent,
-        case.images_last_refused,
-        case.replay_safe,
-        case.cancelled,
-    ));
+    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRetryWithFewerImages(case.failure, .{
+        .images_sent = case.images_sent,
+        .images_last_refused = case.images_last_refused,
+        .replay_safe = case.replay_safe,
+        .cancelled = case.cancelled,
+    }));
     try std.testing.expectEqual(@as(usize, 30_000), loweredRequestByteLimit(40_000));
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
@@ -11439,6 +11436,8 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
+            // What this conversation learned for this provider and model.
+            const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
             // Images a provider refused stay out of every later request.
             const refused = try request_image_budget.withholdRefused(
                 overlay_arena,
@@ -11459,7 +11458,7 @@ fn processQueuedPromptLoop(
             const past_limit = try request_image_budget.withholdImagesPastLimit(
                 overlay_arena,
                 request_data.messages,
-                request_image_budget.largestRequestBytes(agent.requestByteLimit(gateway_model)),
+                request_image_budget.largestRequestBytes(agent.requestByteLimit(attempt_route)),
                 job.agent_settings.max_tool_result_bytes,
             );
             if (past_limit.withheld > 0) {
@@ -11470,7 +11469,7 @@ fn processQueuedPromptLoop(
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
             const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
-                agent.requestByteLimit(gateway_model),
+                agent.requestByteLimit(attempt_route),
                 deps.agent_stream_provider.max_request_bytes,
             ) };
             // A build that sees the cancel ends the step at the attempt's
@@ -12353,16 +12352,14 @@ fn processQueuedPromptLoop(
                 // A size rejection with images aboard retries with a lower
                 // limit, which leaves out the oldest images instead of
                 // compacting the conversation.
-                const attempt_route = try routeKey(arena, job.provider, gateway_model);
-                if (request_cost_for_attempt) |rejected| if (shouldRetryWithFewerImages(
-                    failure,
-                    request_images_for_attempt,
-                    SizeRefusal.imagesOn(request_images_last_refused, attempt_route),
-                    attemptReplaySafe(&stream_ctx),
-                    config.cancel_flag.load(.seq_cst),
-                )) {
+                if (request_cost_for_attempt) |rejected| if (shouldRetryWithFewerImages(failure, .{
+                    .images_sent = request_images_for_attempt,
+                    .images_last_refused = SizeRefusal.imagesOn(request_images_last_refused, attempt_route),
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
                     const limit = loweredRequestByteLimit(rejected.serialized_bytes);
-                    agent.lowerRequestByteLimit(gateway_model, limit);
+                    agent.lowerRequestByteLimit(attempt_route, limit);
                     request_images_last_refused = .{ .route = attempt_route, .images = request_images_for_attempt };
                     request_size_retries += 1;
                     debug_trace.eventf("images", "request_size_retry", step_ctx, "model={s} rejected_bytes={d} images_sent={d} limit_bytes={d} retry={d}", .{
@@ -12621,8 +12618,7 @@ fn processQueuedPromptLoop(
                     });
                     images_refused_in_step = &.{};
                 }
-                const untried = try agent.image_refusals.untried(overlay_arena, gateway_model, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
-                const attempt_route = try routeKey(arena, job.provider, gateway_model);
+                const untried = try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
                 if (shouldResendWithoutUntriedImages(failure, .{
                     .untried_images = untried.len,
                     .already_resent = containsRoute(image_refusal_resent_routes.items, attempt_route),
@@ -13175,7 +13171,7 @@ fn processQueuedPromptLoop(
             }
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
-                agent.image_refusals.noteAccepted(gateway_model, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
             }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;
