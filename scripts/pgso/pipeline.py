@@ -2241,7 +2241,8 @@ def _refine_cold_pre_minsize(
                     hot_called_extra_round = [
                         fn
                         for fn in extra_hot_round
-                        if cand_callers_of.get(fn, set()) & hot_or_startup
+                        if fn in protected
+                        or (cand_callers_of.get(fn, set()) & hot_or_startup)
                     ]
                     unmark_targets: set[str] = set()
                     callee_hops = min(attempt + 1, 4)
@@ -2375,7 +2376,9 @@ def _refine_cold_pre_minsize(
                 for callee in callees:
                     callers_of.setdefault(callee, set()).add(caller)
             hot_called_extra = [
-                fn for fn in extra_hot if callers_of.get(fn, set()) & hot_or_startup
+                fn
+                for fn in extra_hot
+                if fn in protected or (callers_of.get(fn, set()) & hot_or_startup)
             ]
             if hot_called_extra:
                 raise PgsoError(
