@@ -4465,8 +4465,7 @@ test "semantic notice renders every tone and resets before following content" {
         try grid.feed(feed.items);
         const following = grid.cellAt(1, 14).?;
         try std.testing.expectEqual(@as(u21, 'Z'), following.codepoint);
-        try std.testing.expect(following.style.fg.eql(.default));
-        try std.testing.expect(following.style.bg.eql(.default));
+        try std.testing.expect(following.style.eql(.{}));
     }
 }
 
@@ -6228,6 +6227,12 @@ const left_out_styles = [_]LeftOutStyle{
     .{ .open = "\x1b[31m", .end = "\x1b[39m" },
     .{ .open = "\x1b[1m", .end = "\x1b[22m" },
     .{ .open = "\x1b[1;31m", .end = "\x1b[0m" },
+    .{ .open = "\x1b[2m", .end = "\x1b[22m" },
+    .{ .open = "\x1b[3m", .end = "\x1b[23m" },
+    .{ .open = "\x1b[4m", .end = "\x1b[24m" },
+    .{ .open = "\x1b[7m", .end = "\x1b[27m" },
+    .{ .open = "\x1b[9m", .end = "\x1b[29m" },
+    .{ .open = "\x1b[48;5;17m", .end = "\x1b[49m" },
 };
 
 /// Fails unless `rendered`, a tool row's rows, leaves no style, color, or
@@ -6248,6 +6253,23 @@ fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "expectNextEntryPlain fails when any style, color, or link stays open for the next entry" {
+    // From #5308's review: pins the helper itself, as the expectPlainMarker
+    // test does, so a check that reads only some of the style's fields
+    // fails here.
+    const alloc = std.testing.allocator;
+    try expectNextEntryPlain(alloc, "ab\n", 4);
+    for ([_][]const u8{
+        "\x1b[1m",  "\x1b[2m",       "\x1b[3m",                           "\x1b[4m", "\x1b[7m", "\x1b[9m",
+        "\x1b[31m", "\x1b[48;5;17m", "\x1b]8;;https://example.com\x1b\\",
+    }) |open| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(open)});
+        const rendered = try std.mem.concat(alloc, u8, &.{ "ab", open, "\n" });
+        defer alloc.free(rendered);
+        try std.testing.expectError(error.TestUnexpectedResult, expectNextEntryPlain(alloc, rendered, 4));
+    }
 }
 
 test "a left-out wide character's style and link ends end its row, also when they finish the text" {
@@ -9328,8 +9350,7 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
                 }
                 if (cell.codepoint == 'Z') {
                     following_entry_found = true;
-                    try std.testing.expect(cell.style.bg.eql(.default));
-                    try std.testing.expect(cell.style.fg.eql(.default));
+                    try std.testing.expect(cell.style.eql(.{}));
                 }
             }
         }
