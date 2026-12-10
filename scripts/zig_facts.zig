@@ -838,10 +838,11 @@ const max_joined = 256;
 /// and no field is this long, so a longer name can never become one.
 const max_name_bytes = 1024;
 
-/// The most bytes the `++` joins of one file build, counted for each name a
-/// join tries, kept or not. A graph of `++` whose names grow at each step
-/// could build without end, so a file that needs more has an error: the
-/// check neither stalls on it nor misses a name in it.
+/// The most bytes the `++` joins of one file build: each name a join tries
+/// counts its bytes and one more, and a name too long to keep counts one.
+/// A graph of `++` whose names grow at each step could build without end,
+/// so a file that needs more has an error: the check neither stalls on it
+/// nor misses a name in it.
 const max_joined_bytes = 16 << 20;
 
 const FieldError = Allocator.Error || error{TooManyNames};
@@ -1070,9 +1071,10 @@ fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         each: for (joined.items) |first| for (values) |last| {
             const length = first.len + last.len;
-            walk.built += @min(length, max_name_bytes) + 1;
+            const kept = length <= max_name_bytes;
+            walk.built += if (kept) length + 1 else 1;
             if (walk.built > max_joined_bytes) return error.TooManyNames;
-            if (length > max_name_bytes) continue;
+            if (!kept) continue;
             text.clearRetainingCapacity();
             try text.appendSlice(gpa, first);
             try text.appendSlice(gpa, last);

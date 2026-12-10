@@ -2252,6 +2252,10 @@ class ConstantWalkTests(unittest.TestCase):
             + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
             + '    _ = @field(w, "agent_turn_settings");\n'
             + "}\n"
+            # Two names that double their length at each step, past it.
+            + 'const d0 = if (c) "a" else "b";\n'
+            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 17))
+            + "fn g(w: anytype) void {\n    _ = @field(w, d16);\n}\n"
         )
         repo = Repo(self)
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
