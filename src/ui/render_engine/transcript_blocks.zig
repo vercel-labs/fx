@@ -4640,7 +4640,7 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     try std.testing.expectEqual(@as(u21, 'O'), link_cell.codepoint);
     try std.testing.expect(link_cell.style.hyperlink_id != 0);
     try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(link_cell.style.hyperlink_id).?);
-    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 31).?.style.hyperlink_id);
+    try std.testing.expect(grid.cellAt(1, 31).?.style.eql(.{}));
     try expectUnderlinedExactlyWhereLinked(&grid);
 
     var narrow_grid = try vt_emulator.Grid.init(alloc, 9, 16);
@@ -5434,7 +5434,7 @@ test "a notice link stops before escaped outside bytes" {
     try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
     try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
     try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
-    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 32).?.style.hyperlink_id);
+    try std.testing.expect(grid.cellAt(1, 32).?.style.eql(.{}));
     try expectLinkedText(alloc, &grid, "https://evil.example", "https://evil.example");
     try expectUnderlinedExactlyWhereLinked(&grid);
 }
@@ -7325,7 +7325,7 @@ test "full tool status paints its continuation prefix unstyled before replaying 
     while (row <= row_count) : (row += 1) {
         const rail = grid.cellAt(row, 1).?;
         try std.testing.expectEqual(@as(u21, '│'), rail.codepoint);
-        try std.testing.expect(rail.style.fg.eql(.default));
+        try std.testing.expect(rail.style.eql(.{}));
         try std.testing.expect(grid.cellAt(row, 3).?.style.fg.eql(.{ .indexed = 250 }));
     }
     var last: std.ArrayList(u8) = .empty;
@@ -7360,7 +7360,7 @@ test "full tool status reopens a bounded style on every continuation row" {
     while (row <= rows) : (row += 1) {
         const rail = grid.cellAt(row, 1).?;
         try std.testing.expectEqual(@as(u21, '│'), rail.codepoint);
-        try std.testing.expect(rail.style.fg.eql(.default));
+        try std.testing.expect(rail.style.eql(.{}));
         try std.testing.expect(grid.cellAt(row, 3).?.style.fg.eql(.{ .indexed = 250 }));
     }
 }

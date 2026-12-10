@@ -352,7 +352,8 @@ test "clipped image badge closes OSC 8 before following cells" {
     const following_cell = grid.cellAt(1, 2).?;
     try std.testing.expectEqual(@as(u21, '['), badge_cell.codepoint);
     try std.testing.expect(badge_cell.style.hyperlink_id != 0);
-    try std.testing.expectEqual(@as(u32, 0), following_cell.style.hyperlink_id);
+    try std.testing.expectEqual(@as(u21, 'Z'), following_cell.codepoint);
+    try std.testing.expect(following_cell.style.eql(.{}));
 }
 
 test "footer tiny widths clip prefixes and suppress content units" {
