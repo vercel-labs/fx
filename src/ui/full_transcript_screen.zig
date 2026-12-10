@@ -1600,6 +1600,9 @@ test "a page boundary inside a stored result's character changes none of its row
         "\u{1f469}\u{200d}\u{1f4bb}",
         "e\u{301}",
         "日",
+        // FXC-3696: a run of marks longer than the carry, which at one
+        // column the row drops with the `?` it draws for the character.
+        "日" ++ text_utils.repeat("\u{301}", 30),
     };
     for (characters) |character| for (1..character.len) |cut| {
         // The first page ends `cut` bytes into the character. One line of x
@@ -1630,6 +1633,28 @@ test "a page boundary inside a stored result's character changes none of its row
             }
         }
     };
+}
+
+test "a character drawn as ? takes its marks off the next piece of its text, not off a new text" {
+    // FXC-3696: the rows dropped the marks after a `?` only within one call,
+    // so marks that a page edge put on the next page drew with the `?`.
+    const alloc = std.testing.allocator;
+    const marks = text_utils.repeat("\u{301}", 30);
+    for ([_]bool{ true, false }) |same_text| {
+        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        walker.beginText();
+        _ = try walker.appendTextPiece("日" ++ marks[0..10], "");
+        if (same_text) {
+            _ = try walker.appendTextPiece("", "");
+            _ = try walker.appendTextPiece(marks[10..] ++ "x", "");
+        } else {
+            _ = try walker.appendWithSoftWrapPrefix(marks[10..] ++ "x", "");
+        }
+        const rows = try walker.toOwnedSlice();
+        defer alloc.free(rows);
+        try std.testing.expectEqualStrings(if (same_text) "?x" else "?" ++ marks[10..] ++ "x", rows);
+    }
 }
 
 test "stored result projection preserves line breaks" {
@@ -4267,6 +4292,10 @@ const ProjectionRowWalker = struct {
     row: u32 = 0,
     col: u16 = 1,
     row_has_bytes: bool = false,
+    /// The last piece of the text ended with a character the row drew as
+    /// `?`, so the zero-width marks that start the next piece are that
+    /// character's, and go with it, as in one piece (FXC-3696).
+    drops_marks: bool = false,
     window: ?Window = null,
     build_checkpoint: ?*BuildCheckpoint = null,
     max_output_bytes: usize = std.math.maxInt(usize),
@@ -4448,12 +4477,36 @@ const ProjectionRowWalker = struct {
         return self.appendWithSoftWrapPrefix(bytes, "");
     }
 
+    /// Appends `bytes` as a text of its own. Returns false once the armed
+    /// window is fully captured.
     fn appendWithSoftWrapPrefix(
         self: *ProjectionRowWalker,
         bytes: []const u8,
         soft_wrap_prefix: []const u8,
     ) !bool {
+        self.beginText();
+        return self.appendTextPiece(bytes, soft_wrap_prefix);
+    }
+
+    /// Starts a text that comes in pieces (`appendTextPiece`).
+    fn beginText(self: *ProjectionRowWalker) void {
+        self.drops_marks = false;
+    }
+
+    /// Appends `bytes`, the next piece of the text the walker is in, cut
+    /// between two characters. Returns false once the armed window is fully
+    /// captured.
+    fn appendTextPiece(
+        self: *ProjectionRowWalker,
+        bytes: []const u8,
+        soft_wrap_prefix: []const u8,
+    ) !bool {
         var index: usize = 0;
+        if (self.drops_marks) {
+            index = transcript_blocks.marksRunEnd(bytes, 0);
+            // The marks go on into the next piece only when they fill this one.
+            self.drops_marks = index == bytes.len;
+        }
         while (index < bytes.len) {
             try build_checkpoint.tick(self.build_checkpoint);
             if (self.windowFilled()) return false;
@@ -4515,6 +4568,7 @@ const ProjectionRowWalker = struct {
             self.row_has_bytes = true;
             if (width > 0) self.col +|= @intCast(width);
             index = drawn.end;
+            self.drops_marks = drawn.replaced and drawn.end == bytes.len;
         }
         return !self.windowFilled();
     }
@@ -5217,7 +5271,10 @@ test "a paged command record measures a character that comes in pieces as one ch
     defer text.deinit(alloc);
     while (text.items.len <= command_record_exact_bytes) try text.appendSlice(
         alloc,
-        "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 ",
+        "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 " ++
+            // FXC-3696: a run of marks longer than the carry after a wide
+            // character, and after a character that fits.
+            "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " ",
     );
     const plain = transcript_blocks.Styles{
         .system_notice_label_style = "",
@@ -5877,18 +5934,21 @@ fn appendStoredResultContent(
     source.terminal_safe.line_suffix = styles.reset_style;
     var carry: UnitCarry = .{};
     defer carry.deinit(alloc);
+    // The pages are pieces of one text, so a character drawn as `?` at the
+    // end of one takes its marks off the start of the next.
+    walker.beginText();
     while (source.hasMore()) {
         const page = try source.readNextPage(alloc);
         defer alloc.free(page);
         var encoded: std.Io.Writer.Allocating = .init(alloc);
         defer encoded.deinit();
         try source.appendPage(&encoded.writer, page);
-        if (!try walker.appendWithSoftWrapPrefix(try carry.take(alloc, encoded.written()), styled_prefix)) return false;
+        if (!try walker.appendTextPiece(try carry.take(alloc, encoded.written()), styled_prefix)) return false;
     }
     var tail: std.Io.Writer.Allocating = .init(alloc);
     defer tail.deinit();
     try source.appendTail(&tail);
-    return walker.appendWithSoftWrapPrefix(try carry.finish(alloc, tail.written()), styled_prefix);
+    return walker.appendTextPiece(try carry.finish(alloc, tail.written()), styled_prefix);
 }
 
 fn styledSecondaryLinePrefix(

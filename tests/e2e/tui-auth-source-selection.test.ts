@@ -2879,6 +2879,63 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a typed team search draws no C1 control and still searches with it",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-search-c1-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startDynamicFakeGateway(() => {
+      const requests = gateway!.requests;
+      const team = requests[requests.length - 1]?.headers.get("x-vercel-ai-gateway-team");
+      if (requests.length > 1 && team === "team_456") return fakeGatewayFinalText("TEAM_SEARCH_RESPONSE");
+      return new Response(JSON.stringify({ error: { message: requests.length === 1 ? "token expired" : "not allowed for this team" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Answer on the team I search for.");
+    await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    // One key at a time, as a person types, so no key reaches fx as a paste.
+    for (const key of Array.from("Oth\u0085\u009b")) await session.sendLiteralText(key);
+    // The search draws the letters alone, but searches with every byte typed,
+    // so no team holds the two controls.
+    await session.waitForPane(
+      (pane) => pane.includes("Vercel team · Search: Oth\n") && pane.includes("No matching Vercel teams"),
+      TIMEOUT,
+    );
+    const drawn = (await session.capturePaneGrid()).join("\n");
+    expect(drawn).not.toContain("\u0085");
+    expect(drawn).not.toContain("\u009b");
+
+    // Each control is one character of the search: two deletes take them out.
+    await session.sendKeys("BSpace");
+    await session.sendKeys("BSpace");
+    await session.waitForPane(
+      (pane) => pane.includes("Vercel team · Search: Oth\n") && pane.includes("› Other Team"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Enter");
+    await session.waitForText("TEAM_SEARCH_RESPONSE", TIMEOUT);
+    expect(gateway.requests[gateway.requests.length - 1]!.headers.get("x-vercel-ai-gateway-team")).toBe("team_456");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+tmuxTest(
   "closing the team choice after a sign-in keeps the team of the saved login",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-sign-in-closed-keeps-team-"));
@@ -5157,6 +5214,80 @@ for (const key of ["Enter", "Escape"] as const) {
     60_000,
   );
 }
+
+// Ctrl+C on that sign-in arms the exit, as on the sign-in alone, and keeps
+// the search help holds in the composer under it (R3.8).
+tmuxTest(
+  "Ctrl+C on a sign-in that opens over help arms the exit and keeps help's search",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-ctrl-c-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    gateway = startFakeGateway([
+      () => new Response(JSON.stringify({ error: { message: "token expired" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+    ]);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Answer after I sign in again.");
+    await arrived;
+    await session.sendText("/help");
+    await session.waitForText("Commands ", TIMEOUT);
+    await session.sendLiteral("mod");
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ mod"), TIMEOUT);
+    releaseRefresh();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+
+    // It also ends the request that waits for the sign-in, and the picker
+    // stays, as on the sign-in alone.
+    await session.sendKeys("C-c");
+    await waitForTrace(tracePath, "ctrl_c_exit_hint_armed");
+    const armed = await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+    expect(armed).toContain("Vercel team · Search:");
+    expect(armed.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+
+    // Esc goes back to the picker's setup step, the next one closes it, and
+    // help is there with its search.
+    await session.sendKeys("Escape");
+    await session.waitForPane((text) => !text.includes("Vercel team · Search:") && text.includes("Credential source"), TIMEOUT);
+    await session.sendKeys("Escape");
+    const help = await session.waitForPane(
+      (text) => !text.includes("Credential source") && text.includes("/model"),
+      TIMEOUT,
+    );
+    expect(help.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("draft cleared reason=ctrl_c");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
 
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",

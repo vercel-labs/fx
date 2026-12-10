@@ -8,7 +8,7 @@ const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const image_data = @import("../../images/image_data.zig");
-const durable_model = @import("../../shared/durable_model.zig");
+const model_provider = @import("../../config/model_provider.zig");
 const utf8PrefixLength = @import("../../config/context_limits.zig").utf8PrefixLength;
 
 const Allocator = std.mem.Allocator;
@@ -238,13 +238,13 @@ pub fn imageKeys(arena: Allocator, messages: []const ChatMessage) Allocator.Erro
     return keys.items;
 }
 
-/// What one conversation learned about its images: the ones its model took
-/// in the last request that succeeded, and the ones a provider refused.
-/// Plain value state with no allocation.
+/// What one conversation learned about its images: the ones its provider and
+/// model (`model_provider.routeKey`) took in the last request that succeeded,
+/// and the ones a provider refused. Plain value state with no allocation.
 pub const ImageRefusals = struct {
-    model: [durable_model.max_bytes]u8 = undefined,
-    /// 0 when nothing was accepted, or the model id was too long to keep.
-    model_len: usize = 0,
+    route: [model_provider.max_route_key_bytes]u8 = undefined,
+    /// 0 when nothing was accepted, or the route was too long to keep.
+    route_len: usize = 0,
     accepted: [default_max_request_images]u64 = undefined,
     accepted_len: usize = 0,
     refused: [max_refused_images]u64 = undefined,
@@ -258,16 +258,16 @@ pub const ImageRefusals = struct {
         return std.mem.findScalar(u64, self.refused[0..self.refused_len], key) != null;
     }
 
-    /// Records the images a request to `model` carried when it succeeded.
+    /// Records the images a request to `route` carried when it succeeded.
     /// A request with more images than fit keeps the first ones.
-    pub fn noteAccepted(self: *ImageRefusals, model: []const u8, keys: []const u64) void {
-        if (model.len > self.model.len) {
-            self.model_len = 0;
+    pub fn noteAccepted(self: *ImageRefusals, route: []const u8, keys: []const u64) void {
+        if (route.len > self.route.len) {
+            self.route_len = 0;
             self.accepted_len = 0;
             return;
         }
-        @memcpy(self.model[0..model.len], model);
-        self.model_len = model.len;
+        @memcpy(self.route[0..route.len], route);
+        self.route_len = route.len;
         self.accepted_len = @min(keys.len, self.accepted.len);
         @memcpy(self.accepted[0..self.accepted_len], keys[0..self.accepted_len]);
     }
@@ -284,11 +284,11 @@ pub const ImageRefusals = struct {
         }
     }
 
-    /// The keys among `keys` that `model` has not taken in the last request
-    /// that succeeded: every key when that request went to another model.
-    /// Returned keys are allocated in `arena`.
-    pub fn untried(self: *const ImageRefusals, arena: Allocator, model: []const u8, keys: []const u64) Allocator.Error![]const u64 {
-        const accepted: []const u64 = if (self.model_len > 0 and std.mem.eql(u8, self.model[0..self.model_len], model))
+    /// The keys among `keys` that `route` has not taken in the last request
+    /// that succeeded: every key when that request went to another provider
+    /// or model. Returned keys are allocated in `arena`.
+    pub fn untried(self: *const ImageRefusals, arena: Allocator, route: []const u8, keys: []const u64) Allocator.Error![]const u64 {
+        const accepted: []const u64 = if (self.route_len > 0 and std.mem.eql(u8, self.route[0..self.route_len], route))
             self.accepted[0..self.accepted_len]
         else
             &.{};
@@ -398,8 +398,12 @@ test "a conversation knows which images its model took, and keeps the newest ref
     // Another model has taken none of them.
     try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, try refusals.untried(arena, "b/model", &.{ 1, 2, 3 }));
     // A model id too long to keep forgets what was taken.
-    refusals.noteAccepted(&@as([durable_model.max_bytes + 1]u8, @splat('m')), &.{1});
+    refusals.noteAccepted(&@as([model_provider.max_route_key_bytes + 1]u8, @splat('m')), &.{1});
     try std.testing.expectEqualSlices(u64, &.{1}, try refusals.untried(arena, "a/model", &.{1}));
+    // Another provider that names the same model has taken none of them.
+    refusals.noteAccepted(try model_provider.routeKey(arena, .gateway, "a/model"), &.{ 1, 2 });
+    try std.testing.expectEqualSlices(u64, &.{}, try refusals.untried(arena, try model_provider.routeKey(arena, .gateway, "a/model"), &.{ 1, 2 }));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, try refusals.untried(arena, try model_provider.routeKey(arena, .codex, "a/model"), &.{ 1, 2 }));
 
     refusals.noteRefused(&.{ 7, 7 });
     try std.testing.expectEqual(@as(usize, 1), refusals.refused_len);

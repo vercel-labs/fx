@@ -137,7 +137,7 @@ pub const Fact = enum {
     /// continues from (`requestCheckpoint`).
     checkpoints,
     /// The saved history, which a read visits turn by turn
-    /// (`visitHistory`). A journal folds its events into the session's
+    /// (`visitHistoryWithHeld`). A journal folds its events into the session's
     /// history when it opens, and keeps no history a read visits.
     saved_history,
     /// Each reply's usage.

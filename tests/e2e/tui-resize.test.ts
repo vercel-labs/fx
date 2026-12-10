@@ -5601,8 +5601,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // their own, which the transcript's retint does not map, so after
       // /theme those ticks' cells kept the old colors; such a code span
       // inside a heading kept its old background. An italic heading and a
-      // code span leave the pacer over several ticks; the trace's whole
-      // restores show it.
+      // code span leave the pacer over several ticks; the trace's restores
+      // of the log show it.
       const words = numberedWords("PACE", 40);
       const cases = [
         {
@@ -5613,7 +5613,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5628,7 +5628,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5643,7 +5643,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { bg: "#664422", bold: true } },
           ],
           markdown: `\`${words}\`\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "", bg: "2;17;34;51", bold: true },
             { fg: "", bg: "2;34;68;102", bold: true },
@@ -5658,7 +5658,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
           ],
           markdown: `## *Heading \`${words}\`*\n\n`,
-          restore: "[pacer] restore_whole_escape count=2 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
             { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
@@ -5724,7 +5724,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
           }
         }
-        // Later ticks opened with the slots' whole escapes, so the span did
+        // Later ticks opened with the restore log's replay, so the span did
         // cross ticks.
         expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
         expect(session.isPaneAlive()).toBe(true);
