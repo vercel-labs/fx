@@ -1,0 +1,1 @@
+{"rules":[{"command":"zig build*","runner":"remote"},{"command":"ls*","runner":"local"}]}

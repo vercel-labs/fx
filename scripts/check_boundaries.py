@@ -441,7 +441,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/mods/mod_pins.zig", "collectDetached"),
     ("src/core/notifications/sound.zig", "startDetachedWaiter"),
     ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
-    ("src/core/runner/vercel/test_server.zig", "start"),
     ("src/core/session/session_adapter.zig", "close"),
     ("src/core/session/session_adapter.zig", "crashSession"),
     ("src/core/session/session_adapter.zig", "dropImport"),

@@ -10,7 +10,6 @@ const child_env = @import("../child_env/child_env.zig");
 const contract = @import("managed_execution_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const execution_router = @import("router.zig");
-const sandbox_launch = @import("../runner/runner.zig");
 const io_mod = @import("../shared/io.zig");
 const process_tree = @import("process_tree.zig");
 const types = @import("../shared/types.zig");
@@ -103,9 +102,6 @@ pub const StartCapturedInput = struct {
     cwd: []const u8,
     environment: command_environment.Environment,
     authority: command_admission.CommandExecutionAuthority,
-    /// The provider launch of a placed command, from the policy. Borrowed for
-    /// the call; the entry keeps its own copy. Null for a local command.
-    sandbox: ?*const sandbox_launch.Launch = null,
     max_output_bytes: usize,
     timeout_ms: ?usize,
     command_artifact_dir: ?[]const u8,
@@ -239,7 +235,7 @@ test "only a placed command leaves the host's timeout and force-stop notes" {
     try std.testing.expectEqual(@as(?HostNote, null), forceStopNote(.local));
     try std.testing.expectEqual(@as(?HostNote, null), timeoutNote(.remote, null));
     try std.testing.expectEqual(HostNote{ .timed_out = 1000 }, timeoutNote(.remote, 1000).?);
-    try std.testing.expectEqual(HostNote.force_stopped, forceStopNote(.isolated).?);
+    try std.testing.expectEqual(HostNote.force_stopped, forceStopNote(.remote).?);
 }
 
 test "a host note goes only to a result that reports the command's end" {
@@ -525,7 +521,7 @@ const Entry = struct {
             try owned.dupe(u8, path)
         else
             null;
-        const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
+        const command_ctx = try entryCommandContext(input, command, cwd, environment);
         const authority = rebindAuthority(input.authority, command_ctx);
         var route = try execution_router.prepareAuthorizedRoute(
             owned,
@@ -2375,11 +2371,8 @@ pub fn admittedFingerprint(
 }
 
 /// The context an entry runs with. A placed command keeps the placement that
-/// admission approved, and its launch is copied into `owned`, because the entry
-/// outlives the request that admitted it. A placed command without a launch
-/// keeps its placement, so the router refuses it instead of running it here.
+/// admission approved.
 fn entryCommandContext(
-    owned: Allocator,
     input: StartCapturedInput,
     command: []const u8,
     cwd: []const u8,
@@ -2395,19 +2388,7 @@ fn entryCommandContext(
     const approved = admittedFingerprint(input.authority);
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
-    if (approved.placement_profile) |name| {
-        command_ctx.placement_profile = try owned.dupe(u8, name);
-    }
-    if (comptime !host_target.is_wasm) {
-        if (input.sandbox) |source| command_ctx.sandbox = try dupeLaunch(owned, source);
-    }
     return command_ctx;
-}
-
-fn dupeLaunch(alloc: Allocator, source: *const sandbox_launch.Launch) !*const sandbox_launch.Launch {
-    const copy = try alloc.create(sandbox_launch.Launch);
-    copy.* = try sandbox_launch.duplicateLaunch(source, alloc);
-    return copy;
 }
 
 fn rebindAuthority(
@@ -4238,105 +4219,6 @@ test "caller defer releases reserved TTY admission once and concurrent reservati
         try std.testing.expectEqual(@as(usize, 0), runtime.pending_admissions);
         try std.testing.expect(runtime.hasRunningExecution());
     }
-}
-
-test "a managed rebuild keeps a placed command's placement, profile, and launch" {
-    var owned_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer owned_state.deinit();
-    const owned = owned_state.allocator();
-
-    const provider = [_][]const u8{"/opt/fx/vercel.sh"};
-    const provider_args = [_][]const u8{ "--scope", "team" };
-    const env = [_][]const u8{"CI_TOKEN_1"};
-    const media_args = [_][]const u8{"--gpu"};
-    const profiles = [_]sandbox_launch.Profile{.{ .name = "media", .args = &media_args }};
-    const launch_value: sandbox_launch.Launch = .{
-        .provider = &provider,
-        .provider_args = &provider_args,
-        .state_dir = "/Users/example/.fx/sandbox/state",
-        .workspace_root = "/Users/example/repo",
-        .env = &env,
-        .profiles = &profiles,
-        .grace_ms = 2500,
-    };
-    const admitted: command_admission.CommandContext = .{
-        .command = "convert a b",
-        .resolved_cwd = "/Users/example/repo",
-        .target_os = builtin.target.os.tag,
-        .placement = .isolated,
-        .placement_profile = "media",
-        .sandbox = &launch_value,
-    };
-    const authority: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{
-        .fingerprint = .init(admitted),
-        .source = .yolo,
-    } };
-    const input: StartCapturedInput = .{
-        .execution_id = "placed",
-        .command = "convert a b",
-        .cwd = "/Users/example/repo",
-        .environment = .legacy,
-        .authority = authority,
-        .sandbox = &launch_value,
-        .max_output_bytes = 1024,
-        .timeout_ms = null,
-        .command_artifact_dir = null,
-    };
-
-    const rebuilt = try entryCommandContext(owned, input, input.command, input.cwd, input.environment);
-    try std.testing.expectEqual(command_environment.Placement.isolated, rebuilt.placement);
-    try std.testing.expectEqualStrings("media", rebuilt.placement_profile.?);
-    const run = rebuilt.sandbox orelse return error.TestExpectedLaunch;
-    try std.testing.expect(run != &launch_value);
-    try std.testing.expectEqualStrings("/opt/fx/vercel.sh", run.provider[0]);
-    try std.testing.expectEqualStrings("team", run.provider_args[1]);
-    try std.testing.expectEqualStrings("/Users/example/.fx/sandbox/state", run.state_dir);
-    try std.testing.expectEqualStrings("/Users/example/repo", run.workspace_root);
-    try std.testing.expectEqualStrings("CI_TOKEN_1", run.env[0]);
-    try std.testing.expectEqualStrings("media", run.profiles[0].name);
-    try std.testing.expectEqualStrings("--gpu", run.profiles[0].args[0]);
-    try std.testing.expectEqual(@as(u32, 2500), run.grace_ms);
-
-    // The rebuilt context matches the admitted fingerprint, so the route keeps the
-    // placement and runs the provider invocation.
-    try std.testing.expect(admittedFingerprint(authority).matches(rebuilt));
-    const route = try execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt));
-    try std.testing.expect(route == .approved_shell);
-    const run_command = route.approved_shell.run_command orelse return error.TestExpectedInvocation;
-    try std.testing.expect(std.mem.find(u8, run_command, "--profile media --gpu -- 'convert a b'") != null);
-}
-
-test "a managed rebuild without a launch refuses a placed command instead of running it here" {
-    var owned_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer owned_state.deinit();
-    const owned = owned_state.allocator();
-    const admitted: command_admission.CommandContext = .{
-        .command = "zig build test",
-        .resolved_cwd = "/Users/example/repo",
-        .target_os = builtin.target.os.tag,
-        .placement = .remote,
-    };
-    const authority: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{
-        .fingerprint = .init(admitted),
-        .source = .yolo,
-    } };
-    const input: StartCapturedInput = .{
-        .execution_id = "placed-no-launch",
-        .command = "zig build test",
-        .cwd = "/Users/example/repo",
-        .environment = .legacy,
-        .authority = authority,
-        .max_output_bytes = 1024,
-        .timeout_ms = null,
-        .command_artifact_dir = null,
-    };
-    const rebuilt = try entryCommandContext(owned, input, input.command, input.cwd, input.environment);
-    try std.testing.expectEqual(command_environment.Placement.remote, rebuilt.placement);
-    try std.testing.expect(rebuilt.sandbox == null);
-    try std.testing.expectError(
-        error.SandboxUnavailable,
-        execution_router.prepareAuthorizedRoute(owned, rebuilt, rebindAuthority(authority, rebuilt)),
-    );
 }
 
 test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new root" {

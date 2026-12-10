@@ -35,20 +35,14 @@ pub const Environment = union(enum) {
     }
 };
 
-/// Where an admitted command runs: this machine, the kept remote
-/// sandbox, or a fresh isolated sandbox. A grant binds it, so a grant for one
-/// placement never approves another.
+/// Where an admitted command runs: this machine, or the remote sandbox. A grant
+/// binds it, so a grant for one placement never approves another.
 pub const Placement = types.CommandPlacement;
 
 const permission_identity_prefix = "@fx-terminal-env:";
 const tty_permission_identity_prefix = "@fx-shell-mode:tty:";
 const placement_permission_identity_prefix = "@fx-placement:";
 const remote_placement_tag = "remote:";
-const isolated_placement_tag = "isolated/";
-/// The name of the default profile, which every isolated run without a profile uses.
-pub const default_profile_name = "default";
-/// The longest profile name fx accepts. The error texts that name the rule use it too.
-pub const max_profile_name_len: usize = 40;
 
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
@@ -81,17 +75,10 @@ pub fn ttyPermissionCommandIdentity(
 }
 
 /// Which project a placed command runs in. A grant names the project, so it
-/// never covers another project, and a grant made before a project exists does
-/// not cover a run after setup (spec A1). `setup` is a remote run whose project is
-/// not set up yet. `provider` is a third-party provider, which names no project.
+/// never covers another project.
 pub const Destination = union(enum) {
     project: []const u8,
-    setup,
-    provider,
 };
-
-const setup_destination_text = "setup";
-const provider_destination_text = "provider";
 
 /// Writes a project id so it holds no `:`. Letters, digits, `_` and `-` stay as
 /// they are; every other byte becomes `%xx`, so the id stays readable to a
@@ -108,12 +95,10 @@ fn writeProjectId(writer: *std.Io.Writer, id: []const u8) !void {
 
 /// Binds a permission identity to its placement and destination. A local command
 /// keeps the identity it had before placements existed, so saved grants still
-/// match it. An isolated command names its profile, and a null profile means
-/// `default`, so the two bind the same grant. The caller owns the returned slice.
+/// match it. The caller owns the returned slice.
 pub fn placementPermissionCommandIdentity(
     alloc: std.mem.Allocator,
     placement: Placement,
-    profile: ?[]const u8,
     destination: Destination,
     identity: []const u8,
 ) ![]u8 {
@@ -123,38 +108,21 @@ pub fn placementPermissionCommandIdentity(
     defer text.deinit();
     switch (destination) {
         .project => |id| try writeProjectId(&text.writer, id),
-        .setup => try text.writer.writeAll(setup_destination_text),
-        .provider => try text.writer.writeAll(provider_destination_text),
     }
-    const destination_text = text.written();
-    return switch (placement) {
-        .local => unreachable,
-        .remote => alloc.print(
-            placement_permission_identity_prefix ++ remote_placement_tag ++ "{s}:{s}",
-            .{ destination_text, identity },
-        ),
-        .isolated => alloc.print(
-            placement_permission_identity_prefix ++ isolated_placement_tag ++ "{s}:{s}:{s}",
-            .{ profile orelse default_profile_name, destination_text, identity },
-        ),
-    };
+    return alloc.print(
+        placement_permission_identity_prefix ++ remote_placement_tag ++ "{s}:{s}",
+        .{ text.written(), identity },
+    );
 }
 
 /// Removes the prefix that `placementPermissionCommandIdentity` writes: the
-/// placement, the profile of an isolated run, and the destination. An unknown
-/// placement name, a profile name outside `a-z 0-9 _ -`, or a missing destination
-/// leaves the identity unchanged.
+/// placement and the destination. An unknown placement name or a missing
+/// destination leaves the identity unchanged.
 fn withoutPlacement(identity: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, identity, placement_permission_identity_prefix)) return identity;
     const rest = identity[placement_permission_identity_prefix.len..];
     if (std.mem.startsWith(u8, rest, remote_placement_tag)) {
         return withoutDestination(rest[remote_placement_tag.len..], identity);
-    }
-    if (std.mem.startsWith(u8, rest, isolated_placement_tag)) {
-        const after_tag = rest[isolated_placement_tag.len..];
-        const name_end = std.mem.findScalar(u8, after_tag, ':') orelse return identity;
-        if (!isProfileName(after_tag[0..name_end])) return identity;
-        return withoutDestination(after_tag[name_end + 1 ..], identity);
     }
     return identity;
 }
@@ -164,19 +132,6 @@ fn withoutPlacement(identity: []const u8) []const u8 {
 fn withoutDestination(text: []const u8, unchanged: []const u8) []const u8 {
     const end = std.mem.findScalar(u8, text, ':') orelse return unchanged;
     return text[end + 1 ..];
-}
-
-/// A profile name is 1 to 40 characters of `a-z`, `0-9`, `_`, and `-`.
-pub fn isProfileName(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_profile_name_len) return false;
-    for (name) |byte| {
-        const allowed = (byte >= 'a' and byte <= 'z') or
-            (byte >= '0' and byte <= '9') or
-            byte == '_' or
-            byte == '-';
-        if (!allowed) return false;
-    }
-    return true;
 }
 
 fn formatPermissionCommandIdentity(
@@ -251,18 +206,6 @@ pub const Host = enum {
     workspace_clean,
 };
 
-test "a profile name is 1 to max_profile_name_len characters of a-z, 0-9, _ or -, and default names the default profile" {
-    const longest: [max_profile_name_len]u8 = @splat('a');
-    const too_long: [max_profile_name_len + 1]u8 = @splat('a');
-    try std.testing.expect(isProfileName(&longest));
-    try std.testing.expect(!isProfileName(&too_long));
-    try std.testing.expect(!isProfileName(""));
-    try std.testing.expect(!isProfileName("Work"));
-    try std.testing.expect(isProfileName("ok_-9"));
-    try std.testing.expect(isProfileName(default_profile_name));
-    try std.testing.expectEqualStrings("default", default_profile_name);
-}
-
 test "command environment equality includes explicit shell identity" {
     try std.testing.expect((Environment{ .legacy = {} }).eql(.legacy));
     try std.testing.expect((Environment{ .workspace_clean = {} }).eql(.workspace_clean));
@@ -276,106 +219,4 @@ test "explicit profiles require their selected shell route" {
     try std.testing.expect((Environment{ .clean = "/bin/zsh" }).requiresShellRoute());
     try std.testing.expect((Environment{ .user = "/bin/zsh" }).requiresShellRoute());
     try std.testing.expect(!(Environment{ .workspace_clean = {} }).requiresShellRoute());
-}
-
-test "explicit permission identities bind profile and exact shell" {
-    const alloc = std.testing.allocator;
-    const command = "printf 'a::b'";
-    const clean = try permissionCommandIdentity(alloc, .{ .clean = "/bin/zsh" }, command);
-    defer alloc.free(clean);
-    const user = try permissionCommandIdentity(alloc, .{ .user = "/bin/zsh" }, command);
-    defer alloc.free(user);
-    const other_shell = try permissionCommandIdentity(alloc, .{ .clean = "/opt/bin::zsh" }, command);
-    defer alloc.free(other_shell);
-
-    try std.testing.expect(!std.mem.eql(u8, clean, user));
-    try std.testing.expect(!std.mem.eql(u8, clean, other_shell));
-    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(clean));
-    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(other_shell));
-
-    const tty = try ttyPermissionCommandIdentity(
-        alloc,
-        .{ .clean = "/bin/zsh" },
-        command,
-    );
-    defer alloc.free(tty);
-    try std.testing.expect(isExplicitPermissionCommandIdentity(tty));
-    try std.testing.expect(!std.mem.eql(u8, clean, tty));
-    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(tty));
-
-    const legacy = try permissionCommandIdentity(alloc, .legacy, command);
-    defer alloc.free(legacy);
-    try std.testing.expectEqualStrings(command, legacy);
-    try std.testing.expectEqualStrings(command, commandFromPermissionIdentity(legacy));
-}
-
-test "placement identities keep local grants and separate sandbox grants" {
-    const alloc = std.testing.allocator;
-    const base = try permissionCommandIdentity(alloc, .legacy, "zig build test");
-    defer alloc.free(base);
-    const project: Destination = .{ .project = "prj_1" };
-    const local = try placementPermissionCommandIdentity(alloc, .local, null, project, base);
-    defer alloc.free(local);
-    const remote = try placementPermissionCommandIdentity(alloc, .remote, null, project, base);
-    defer alloc.free(remote);
-    const isolated = try placementPermissionCommandIdentity(alloc, .isolated, null, project, base);
-    defer alloc.free(isolated);
-
-    try std.testing.expectEqualStrings(base, local);
-    try std.testing.expect(!std.mem.eql(u8, local, remote));
-    try std.testing.expect(!std.mem.eql(u8, local, isolated));
-    try std.testing.expect(!std.mem.eql(u8, remote, isolated));
-    try std.testing.expect(isExplicitPermissionCommandIdentity(remote));
-    try std.testing.expect(isExplicitPermissionCommandIdentity(isolated));
-    try std.testing.expectEqualStrings("@fx-placement:remote:prj_1:zig build test", remote);
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(remote));
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(isolated));
-
-    const tty = try ttyPermissionCommandIdentity(alloc, .{ .clean = "/bin/zsh" }, "python3");
-    defer alloc.free(tty);
-    const tty_isolated = try placementPermissionCommandIdentity(alloc, .isolated, "media", project, tty);
-    defer alloc.free(tty_isolated);
-    try std.testing.expectEqualStrings("python3", commandFromPermissionIdentity(tty_isolated));
-
-    const media = try placementPermissionCommandIdentity(alloc, .isolated, "media", project, base);
-    defer alloc.free(media);
-    const open = try placementPermissionCommandIdentity(alloc, .isolated, "open", project, base);
-    defer alloc.free(open);
-    const isolated_default = try placementPermissionCommandIdentity(alloc, .isolated, "default", project, base);
-    defer alloc.free(isolated_default);
-
-    try std.testing.expectEqualStrings("@fx-placement:isolated/media:prj_1:zig build test", media);
-    try std.testing.expect(!std.mem.eql(u8, media, open));
-    try std.testing.expectEqualStrings(isolated, isolated_default);
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(media));
-
-    // A grant for one project never covers another project, and a grant made
-    // before setup (`setup`) never covers the run after it.
-    const other_project = try placementPermissionCommandIdentity(alloc, .remote, null, .{ .project = "prj_2" }, base);
-    defer alloc.free(other_project);
-    const before_setup = try placementPermissionCommandIdentity(alloc, .remote, null, .setup, base);
-    defer alloc.free(before_setup);
-    const provider = try placementPermissionCommandIdentity(alloc, .remote, null, .provider, base);
-    defer alloc.free(provider);
-    try std.testing.expect(!std.mem.eql(u8, remote, other_project));
-    try std.testing.expect(!std.mem.eql(u8, remote, before_setup));
-    try std.testing.expect(!std.mem.eql(u8, remote, provider));
-    try std.testing.expectEqualStrings("@fx-placement:remote:setup:zig build test", before_setup);
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(before_setup));
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(provider));
-
-    // A project id with a colon or a space cannot end the destination early.
-    const odd = try placementPermissionCommandIdentity(alloc, .remote, null, .{ .project = "a:b c" }, base);
-    defer alloc.free(odd);
-    try std.testing.expectEqualStrings("@fx-placement:remote:a%3ab%20c:zig build test", odd);
-    try std.testing.expectEqualStrings("zig build test", commandFromPermissionIdentity(odd));
-    try std.testing.expectEqualStrings(
-        "@fx-placement:isolated/Bad Name:ls",
-        commandFromPermissionIdentity("@fx-placement:isolated/Bad Name:ls"),
-    );
-
-    try std.testing.expectEqualStrings(
-        "@fx-placement:elsewhere:ls",
-        commandFromPermissionIdentity("@fx-placement:elsewhere:ls"),
-    );
 }

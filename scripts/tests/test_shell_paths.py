@@ -157,30 +157,6 @@ class ShellPathTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("ACCEPTED: all 1 steps are a behavior of Spec", result.stdout)
 
-    def test_the_sandbox_daemon_runs_a_job_in_a_folder_named_dash(self) -> None:
-        # cd -- - goes to $OLDPWD, so the daemon must enter ./- for a job
-        # whose cwd is -.
-        spool = self.root / "spool"
-        spool.mkdir()
-        (self.root / "-").mkdir()
-        (self.root / "elsewhere").mkdir()
-        (spool / "job-1.cwd").write_text("-\n")
-        (spool / "job-1.cmd").write_text("pwd > ../spool/job-1.out\n")
-        errors = self.root / "daemon.err"
-        with errors.open("w") as stderr:
-            daemon = subprocess.Popen(
-                ["sh", str(TLA / "drivers" / "sandbox" / "sandbox-daemon.sh"), str(spool)],
-                cwd=self.root, env={**self.env, "OLDPWD": str(self.root / "elsewhere")},
-                stdout=subprocess.DEVNULL, stderr=stderr,
-            )
-        try:
-            status = wait_for_content(spool / "job-1.status", time.monotonic() + 20)
-        finally:
-            daemon.terminate()
-            daemon.wait(timeout=10)
-        self.assertEqual("0", status.strip(), errors.read_text())
-        self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
-
     def test_crash_reports_are_copied_into_a_folder_whose_name_starts_with_a_dash(self) -> None:
         reports = self.root / "home" / "Library" / "Logs" / "DiagnosticReports"
         reports.mkdir(parents=True)

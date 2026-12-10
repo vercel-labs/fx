@@ -115,8 +115,6 @@ VERIFICATION_E2E_TESTS = (
     "doctor.test.ts",
     "theme-cli.test.ts",
     "tui-custom-connection-errors.test.ts",
-    "sandbox-provider.test.ts",
-    "runner.test.ts",
     "mcp-shared.test.ts",
     "google-provider.test.ts",
     "google-sign-in.test.ts",

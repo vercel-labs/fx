@@ -45,7 +45,6 @@
   "src/core/permissions/direct_command.zig": 1,
   "src/core/rex_rule/installer.zig": 1,
   "src/core/rex_rule/rex_cli.zig": 2,
-  "src/core/runner/vercel/stream.zig": 1,
   "src/core/session/session_adapter.zig": 2,
   "src/core/session/session_persistence.zig": 3,
   "src/core/session/session_title_generation.zig": 2,

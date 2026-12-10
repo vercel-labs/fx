@@ -38,8 +38,8 @@ pub const ToolActionInput = struct {
     command_placement: ?types.CommandPlacement = null,
 };
 
-/// Formats a command action label with its non-local placement suffix (`"on remote"`,
-/// `"on isolated"`). Local or unplaced runs keep `base_label` unchanged.
+/// Formats a command action label with its non-local placement suffix (`"on remote"`).
+/// Local or unplaced runs keep `base_label` unchanged.
 /// Returned slices either borrow `base_label` or live in `alloc`.
 pub fn formatCommandPlacementLabel(
     alloc: Allocator,
@@ -2881,10 +2881,6 @@ test "tool presentation preserves plain action fallbacks" {
     const remote_label = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = shell_call, .command_placement = .remote });
     defer alloc.free(remote_label);
     try std.testing.expectEqualStrings("Running on remote uname -a", remote_label);
-
-    const isolated_label = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = shell_call, .command_placement = .isolated });
-    defer alloc.free(isolated_label);
-    try std.testing.expectEqualStrings("Running on isolated uname -a", isolated_label);
 
     const local_label = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = shell_call, .command_placement = .local });
     defer alloc.free(local_label);

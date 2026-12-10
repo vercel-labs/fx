@@ -293,14 +293,14 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertLess(elapsed, 1.0, f"took {elapsed:.2f} s")
 
     def test_overlapping_filters_share_a_shard(self) -> None:
-        # "core.runner." is a substring of "core.runner.vercel.stream.test.",
-        # and "main." of "core.runner.runner_main.test.", so they must share
+        # "core.runner." is a substring of "core.runner.stream.test.",
+        # and "main." of "core.runner.main.test.", so they must share
         # a shard.
         files = {
             "core/runner/journal": 50,
-            "core/runner/vercel/stream": 50,
+            "core/runner/stream": 50,
             "main": 40,
-            "core/runner/runner_main": 40,
+            "core/runner/main": 40,
             "ui/footer/composer": 45,
             "core/app/app": 45,
         }
@@ -312,8 +312,8 @@ class UnitTestShardTests(unittest.TestCase):
         def shard(namespace: str) -> int:
             return shard_of[shards.group_of(namespace)]
 
-        self.assertEqual(shard("core/runner/journal"), shard("core/runner/vercel/stream"))
-        self.assertEqual(shard("main"), shard("core/runner/runner_main"))
+        self.assertEqual(shard("core/runner/journal"), shard("core/runner/stream"))
+        self.assertEqual(shard("main"), shard("core/runner/main"))
         filters_by_shard = [[shards.filter_of(g) for g in shard] for shard in plan]
         for namespace in files:
             with self.subTest(namespace):
