@@ -2272,7 +2272,7 @@ describe("mods change a running fx", () => {
     test.skipIf(!tmuxAvailable())(`a ${signal} that cuts the exit before it is done still says the prompt that had not started was not sent`, async () => {
       // The exit holds while it gives the terminal back, before its waits, and the signal cuts it there. A SIGINT
       // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (R3.8).
-      const f = fixture(body => completion(body.model, "locked reply"));
+      const f = fixture(answerKeepTurn(body => completion(body.model, "locked reply")));
       const tracePath = join(f.home, "fx-trace.log");
       const heldPath = join(f.home, "shutdown.held");
       const releasePath = join(f.home, "shutdown.release");
@@ -2616,7 +2616,57 @@ describe("mods change a running fx", () => {
     JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
   const MCP_RELOADING = "loading the changed config…";
   const MCP_RELOAD_SKIPPED = "The MCP config is still loading, so this prompt uses the servers fx had.";
-  const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
+  /** The trace from byte `from` on: what the test's own steps did, after the launch's. */
+  const traceSince = (tracePath: string, from: number) => readFileSync(tracePath, "utf8").slice(from);
+  const reloadsApplied = (tracePath: string, from = 0) => (traceSince(tracePath, from).match(/MCP config reload applied outcome=\w+/g) ?? []);
+  const RELOAD_LOADED = "MCP config reload applied outcome=loaded";
+  const RELOAD_CANCELLED = "MCP config reload applied outcome=cancelled";
+
+  /**
+   * Waits until every MCP reload that started has applied. The launch's "keep" turn starts one that waits about 8 s
+   * on the locked pins; the test's own steps start after it, so each reload the test counts is its own.
+   */
+  async function waitForReloadsSettled(tracePath: string): Promise<number> {
+    const counts = () => {
+      const trace = readFileSync(tracePath, "utf8");
+      return { started: trace.split("MCP config reload started").length - 1, applied: trace.split("MCP config reload applied outcome=").length - 1 };
+    };
+    expect(await waitForCondition(() => counts().started > 0 && counts().started === counts().applied, TIMEOUT_MS)).toBe(true);
+    return readFileSync(tracePath, "utf8").length;
+  }
+
+  /** The guard's question about a change to `~/.fx/mcp.json` that the test made while no turn ran. */
+  const MCP_QUESTION = "Keep the change to the file ~/.fx/mcp.json?";
+
+  // The prompt of a turn that only runs the guard's check, and the reply its turn gets, with the turn's number.
+  const CHECK_PROMPT = "run the control-file check";
+  const CHECKED_REPLY = "ran the control-file check";
+
+  // `answerKeepTurn`, and the nth turn of `keepMcpChange` or `runCheckTurn` gets `CHECKED_REPLY n`, so the test's own
+  // replies count only its own prompts.
+  function answerGuardTurns(respond: (body: any) => Response | Promise<Response>): (body: any) => Response | Promise<Response> {
+    let checks = 0;
+    return answerKeepTurn(body => {
+      const users = (Array.isArray(body.messages) ? body.messages : []).filter((m: any) => m.role === "user");
+      return JSON.stringify(users.at(-1) ?? "").includes(CHECK_PROMPT) ? completion(body.model, `${CHECKED_REPLY} ${++checks}`) : respond(body);
+    });
+  }
+
+  /** Turn `n` of its own, so the guard's check at its start plans a change the test made to a control file. */
+  async function runCheckTurn(session: TmuxSession, n: number): Promise<void> {
+    await session.sendText(CHECK_PROMPT);
+    await session.waitForReplyAndTurnEnd(`${CHECKED_REPLY} ${n}`, TIMEOUT_MS);
+  }
+
+  /**
+   * The test's write to `~/.fx/mcp.json` is the person's, and no agent process runs, so it is held until the next
+   * turn start asks about it: check turn `n` asks, and the test keeps the change. The keep starts the reload.
+   */
+  async function keepMcpChange(session: TmuxSession, n: number): Promise<void> {
+    await session.sendText(CHECK_PROMPT);
+    await keepOutsideChange(session, MCP_QUESTION, `${CHECKED_REPLY} ${n}`);
+    await session.waitForReplyAndTurnEnd(`${CHECKED_REPLY} ${n}`, TIMEOUT_MS);
+  }
 
   /** Types `text` and presses Enter, then types `zq`; returns how long the keys after Enter took to show in the composer. */
   async function msUntilTypingShows(session: TmuxSession, text: string): Promise<number> {
@@ -2633,14 +2683,14 @@ describe("mods change a running fx", () => {
     const prompt = "prompt under locked pins";
     let releaseFirst: (() => void) | null = null;
     let replies = 0;
-    const f = fixture(body => {
+    const f = fixture(answerGuardTurns(body => {
       const text = `mcp reload reply ${++replies}`;
       // The prompt's reply waits until the test lets it go, so its turn runs while the reload reads the config.
       if (releaseFirst === null && JSON.stringify(body.messages).includes(prompt)) {
         return new Promise<Response>(resolve => { releaseFirst = () => resolve(completion(body.model, text)); });
       }
       return completion(body.model, text);
-    });
+    }));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2648,7 +2698,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
       const first = f.requests.length;
 
       // Before, the submit read the config on the terminal's thread, and the keys showed about 8 s later.
@@ -2657,9 +2711,10 @@ describe("mods change a running fx", () => {
       await session.sendKeys("BSpace");
 
       // The prompt waits, typing live; at the limit it goes with the servers fx had, and says so.
+      expect(await waitForCondition(() => traceSince(tracePath, mark).includes("event=pending_prompt_mcp_reload_skipped"), TIMEOUT_MS)).toBe(true);
       expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
       expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
-      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));
+      const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(traceSince(tracePath, mark));
       expect(skipped).not.toBeNull();
       expect(Number(skipped![1])).toBeGreaterThanOrEqual(5000);
       expect(Number(skipped![1])).toBeLessThan(7500);
@@ -2668,19 +2723,19 @@ describe("mods change a running fx", () => {
 
       // The turn runs. Once the pins are free, the reload reads the config, and waits for the turn to end.
       held.locks.release();
-      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
-      expect(reloadsApplied(tracePath)).toEqual([]);
+      expect(await waitForCondition(() => traceSince(tracePath, mark).includes("MCP config reload read; it changes the host once no turn runs"), TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([]);
       releaseFirst!();
       await session.waitForReplyAndTurnEnd("mcp reload reply 1", TIMEOUT_MS);
 
-      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded"]);
+      expect(await waitForCondition(() => reloadsApplied(tracePath, mark).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED]);
       // The next prompt has the change, with no wait and no notice.
       const second = f.requests.length;
       await session.sendText("prompt after the reload");
       await session.waitForReplyAndTurnEnd("mcp reload reply 2", TIMEOUT_MS);
       expect(sentSince(f, second)).toContain("second-srv");
-      expect(readFileSync(tracePath, "utf8").match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
+      expect(traceSince(tracePath, mark).match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv"));
       expect(menu).toContain("first-srv");
@@ -2695,7 +2750,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("/mcp opens at once while a changed config waits on mod pin locks, says it loads, then shows the change, and exit stops a waiting reload at once", async () => {
-    const f = fixture(body => completion(body.model, "unused"));
+    const f = fixture(answerGuardTurns(body => completion(body.model, "unused")));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2703,7 +2758,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
 
       // Before, the menu opened only after the reload, about 8 s later.
       await session.sendLiteral("/mcp");
@@ -2722,6 +2781,7 @@ describe("mods change a running fx", () => {
 
       // A reload that still waits on the pins at exit is cancelled, and its pin wait ends at once.
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv", "third-srv"));
+      await keepMcpChange(session, 2);
       await session.sendText("/mcp");
       expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
       await closeMenu(session);
@@ -2729,9 +2789,11 @@ describe("mods change a running fx", () => {
       await session.sendText("/quit");
       expect(await waitForCondition(() => !session.isAlive(), 15_000)).toBe(true);
       expect(Date.now() - quit).toBeLessThan(3000);
-      const trace = readFileSync(tracePath, "utf8");
+      const trace = traceSince(tracePath, mark);
       expect(trace).toContain("event=mcp_reload_cancel");
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=cancelled"]);
+      // The first change loads; the second check turn's prompt reloads while the guard still holds the change, which
+      // reads nothing and keeps the servers; the reload the keep started is cancelled at exit.
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED, RELOAD_LOADED, RELOAD_CANCELLED]);
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
@@ -2743,7 +2805,7 @@ describe("mods change a running fx", () => {
   // that wait is still in what the reload loads, so the stamp fx keeps must be of the profile it read: then the next
   // check sees the removal and loads it, and the removed server is not left callable.
   test.skipIf(!tmuxAvailable())("a profile server another session removes while a changed config waits on mod pin locks goes at the next check", async () => {
-    const f = fixture(body => completion(body.model, "unused"));
+    const f = fixture(answerGuardTurns(body => completion(body.model, "unused")));
     const tracePath = join(f.home, "fx-trace.log");
     const mcpPath = join(f.home, ".fx", "mcp.json");
     writeFileSync(mcpPath, mcpServersJson("first-srv"));
@@ -2751,7 +2813,11 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
+      await waitForReloadsSettled(tracePath);
       writeFileSync(mcpPath, mcpServersJson("first-srv", "second-srv"));
+      // The keep starts the reload of the changed config, which waits on the locked pins.
+      await keepMcpChange(session, 1);
+      const mark = readFileSync(tracePath, "utf8").length;
       await session.sendText("/mcp");
       expect(await waitForPane(session, p => p.includes(MCP_RELOADING), 15_000)).toContain(MCP_RELOADING);
       // Closed, so no check runs while the reload waits.
@@ -2759,13 +2825,17 @@ describe("mods change a running fx", () => {
       // `fx mcp remove first-srv` in another session, while the reload waits on the pins.
       writeFileSync(mcpPath, mcpServersJson("second-srv"));
       held.locks.release();
-      expect(await waitForCondition(() => reloadsApplied(tracePath).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(await waitForCondition(() => reloadsApplied(tracePath, mark).length === 1, TIMEOUT_MS)).toBe(true);
+      expect(reloadsApplied(tracePath, mark)).toEqual([RELOAD_LOADED]);
 
+      // The removal only takes access away, so the guard's next check, at a turn's start, takes it at once, and the
+      // reload after it drops the server.
+      await runCheckTurn(session, 2);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv") && !p.includes("first-srv") && !p.includes(MCP_RELOADING), TIMEOUT_MS);
       expect(menu).toContain("second-srv");
       expect(menu).not.toContain("first-srv");
-      expect(reloadsApplied(tracePath)).toEqual(["MCP config reload applied outcome=loaded", "MCP config reload applied outcome=loaded"]);
+      expect(reloadsApplied(tracePath, mark).every(line => line === RELOAD_LOADED)).toBe(true);
       await closeMenu(session);
     } finally {
       held?.locks.release();
