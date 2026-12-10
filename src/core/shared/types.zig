@@ -312,10 +312,14 @@ pub const McpPermission = struct {
     /// `{server byte length}:{server}{tool}`; empty when the host does not
     /// know the server and tool.
     identity: []const u8 = "",
-    /// No other tool the host lists has `name`, and no other trusted server
-    /// that could have a tool of that name has a list fx has not read: one
-    /// whose list is not loaded, failed, needs a login, or is held.
+    /// No other tool the host lists has `name` as its alias or its
+    /// permission name, and no trusted server that could have a tool of that
+    /// name has a list fx has not read: one whose list is not loaded, failed,
+    /// needs a login, or is held. An allow that names `name` stands only then.
     unique: bool = false,
+    /// The same as `unique`, for `alias`. False when the host has no catalog
+    /// or the catalog does not list the tool.
+    alias_unique: bool = false,
 };
 
 /// Where an admitted shell command runs: on this machine (`local`), in the

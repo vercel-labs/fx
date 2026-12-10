@@ -89,7 +89,7 @@ pub const Engine = struct {
 
         for (hooks) |hook| {
             const on_name = hookMatches(hook, ev.name, ev.match_value);
-            const on_alt = !on_name and if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
+            const on_alt = if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
             if (!on_name and !on_alt) continue;
             if (cancel) |flag| {
                 if (flag.load(.acquire)) {
@@ -160,8 +160,9 @@ pub const Engine = struct {
                 .timed_out => failure(.timed_out, null, ""),
                 .cancelled => failure(.cancelled, null, ""),
             };
-            // A hook that matched only a name another tool could have can deny or ask, but not allow.
-            const result = if (on_alt and !ev.alt_allows) withoutAllow(given) else given;
+            // A hook can always deny or ask, but it allows only through a name it matched that no other tool could have.
+            const allows = (on_name and ev.match_allows) or (on_alt and ev.alt_allows);
+            const result = if (allows) given else withoutAllow(given);
 
             const elapsed = finished -| started;
             try results.append(arena, .{
@@ -321,15 +322,20 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
 }
 
-test "a hook that matches only the second name fires, and its allow stands only when that name is one tool's" {
+test "a hook that matches either name fires, and its allow stands only through a name that is one tool's" {
     const alloc = std.testing.allocator;
     const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
     const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
     const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"mcp_files_read_page\",\"hooks\":[{\"type\":\"command\",\"command\":[\"by-name\"]}]}]}}";
-    for ([_]struct { stdout: []const u8, alt_allows: bool, decision: answer.Decision }{
-        .{ .stdout = allow, .alt_allows = true, .decision = .allow },
-        .{ .stdout = allow, .alt_allows = false, .decision = .proceed },
-        .{ .stdout = deny, .alt_allows = false, .decision = .deny },
+    for ([_]struct { stdout: []const u8, match_value: []const u8, alt: ?[]const u8, match_allows: bool = true, alt_allows: bool, decision: answer.Decision }{
+        // A hashed alias with the permission name as the second name.
+        .{ .stdout = allow, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = true, .decision = .allow },
+        .{ .stdout = allow, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = false, .decision = .proceed },
+        .{ .stdout = deny, .match_value = "mcp_files_read_page_1ab767d02ee36b6a", .alt = "mcp_files_read_page", .alt_allows = false, .decision = .deny },
+        // A plain alias that is also another tool's permission name (#48).
+        .{ .stdout = allow, .match_value = "mcp_files_read_page", .alt = null, .match_allows = false, .alt_allows = false, .decision = .proceed },
+        .{ .stdout = deny, .match_value = "mcp_files_read_page", .alt = null, .match_allows = false, .alt_allows = false, .decision = .deny },
+        .{ .stdout = allow, .match_value = "mcp_files_read_page", .alt = null, .alt_allows = false, .decision = .allow },
     }) |case| {
         const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
         var file = try config.parse(alloc, text, .{ .layer = .profile });
@@ -342,8 +348,9 @@ test "a hook that matches only the second name fires, and its allow stands only 
         const ev: event.Event = .{
             .name = .pre_tool_use,
             .scope = testScope(),
-            .match_value = "mcp_files_read_page_1ab767d02ee36b6a",
-            .alt_match_value = "mcp_files_read_page",
+            .match_value = case.match_value,
+            .alt_match_value = case.alt,
+            .match_allows = case.match_allows,
             .alt_allows = case.alt_allows,
         };
         try std.testing.expect(runner.wantsEvent(hooks, ev));

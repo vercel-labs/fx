@@ -728,7 +728,8 @@ pub const Catalog = struct {
 
     /// What the catalog knows of the tool alias `name` names, for its permission checks: its permission name
     /// (`tool_names.permissionNameOf`) from its server and its own name, never from `name`, its exact identity, and
-    /// whether that name is only its own (`types.McpPermission.unique`). A list that could hold `name` and does not
+    /// whether each of its two names is only its own (`nameUniqueLocked`): `types.McpPermission.unique` for the
+    /// permission name, `alias_unique` for the alias. A list that could hold `name` and does not
     /// is read again first, unless its server failed or needs a login, so no lookup waits on a server that is down.
     /// The lists fx never read of the other servers that could have a tool of that name load too, so the answer
     /// does not depend on which lists loaded before. A trusted server that could have such a tool and whose list fx
@@ -752,7 +753,8 @@ pub const Catalog = struct {
             break :found .{ .name = permission_name, .identity = identity };
         };
         for (c.currentServers()) |s| {
-            if (s.held != null or !tool_names.matchesServer(own.name, s.name)) continue;
+            if (s.held != null) continue;
+            if (!tool_names.matchesServer(own.name, s.name) and !tool_names.matchesServer(name, s.name)) continue;
             if (!c.listUntried(s.name)) continue;
             c.refresh(s.name, null) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         }
@@ -762,13 +764,14 @@ pub const Catalog = struct {
             .name = own.name,
             .alias = try alloc.dupe(u8, name),
             .identity = own.identity,
-            .unique = c.permissionNameUniqueLocked(own.name),
+            .unique = c.nameUniqueLocked(own.name),
+            .alias_unique = c.nameUniqueLocked(name),
         } };
     }
 
-    /// Of `names`, the permission names fx would not take as one tool's, so an allow that names one exactly asks:
-    /// a name a listed tool has that is not only its own (`permissionNameUniqueLocked`), or a name no listed tool
-    /// has that two trusted servers could have. Borrowed from `names`; the slice is owned by `alloc`.
+    /// Of `names`, the names fx would not take as one tool's, so an allow that names one exactly asks: a name a
+    /// listed tool has as its alias or permission name that is not only its own (`nameUniqueLocked`), or a name no
+    /// listed tool has that two trusted servers could have. Borrowed from `names`; the slice is owned by `alloc`.
     pub fn sharedPermissionNames(c: *Catalog, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -781,29 +784,31 @@ pub const Catalog = struct {
             const listed = listed: {
                 for (c.lists, c.servers) |l, s| {
                     if (l.state != .loaded) continue;
-                    for (l.tools) |tool| if (tool_names.permissionNameIs(name, s.name, tool.original_name)) break :listed true;
+                    for (l.tools) |tool| if (namesTool(name, s.name, tool)) break :listed true;
                 }
                 break :listed false;
             };
-            const is_shared = if (listed) !c.permissionNameUniqueLocked(name) else tool_names.couldBeShared(name, servers);
+            const is_shared = if (listed) !c.nameUniqueLocked(name) else tool_names.couldBeShared(name, servers);
             if (is_shared) try shared.append(alloc, name);
         }
         return shared.toOwnedSlice(alloc);
     }
 
-    /// Whether only one tool could have permission name `permission_name`: one listed tool has it, and every other
-    /// trusted server that could have a tool of that name has a list fx read.
-    fn permissionNameUniqueLocked(c: *const Catalog, permission_name: []const u8) bool {
+    /// Whether `name` could name only one tool, the one rule every allow of an MCP tool keeps
+    /// (`permissions.mcpRuleDecision`, the saved session rules, the hooks): exactly one listed tool has `name` as its
+    /// alias or its permission name, and every trusted server that could have a tool of that name has a list fx
+    /// read. A server whose list is not loaded, failed, needs a login, or is held counts as a second owner.
+    fn nameUniqueLocked(c: *const Catalog, name: []const u8) bool {
         var holders: usize = 0;
         for (c.lists, c.servers) |l, s| {
             if (l.state == .loaded) {
                 for (l.tools) |tool| {
-                    if (tool_names.permissionNameIs(permission_name, s.name, tool.original_name)) holders += 1;
+                    if (namesTool(name, s.name, tool)) holders += 1;
                 }
                 continue;
             }
             if (!shapesNames(s)) continue;
-            if (tool_names.matchesServer(permission_name, s.name)) return false;
+            if (tool_names.matchesServer(name, s.name)) return false;
         }
         return holders == 1;
     }
@@ -1069,6 +1074,11 @@ test "a workspace server nobody approved, or one rejected, never shapes a truste
 }
 
 /// Whether `s` is trusted: every server but a workspace server nobody approved or the person rejected.
+/// Whether `name` is `tool`'s alias or its permission name.
+fn namesTool(name: []const u8, server: []const u8, tool: McpTool) bool {
+    return std.mem.eql(u8, tool.prefixed_name, name) or tool_names.permissionNameIs(name, server, tool.original_name);
+}
+
 fn shapesNames(s: config.Server) bool {
     const held = s.held orelse return true;
     return held != .waiting_for_approval and held != .rejected;

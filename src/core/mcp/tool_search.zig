@@ -68,7 +68,7 @@ pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, 
     if (permission_rules.rules.len == 0) return false;
     const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
     defer scratch.free(permission_name);
-    return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name, .unique = false });
+    return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name });
 }
 
 /// Whether a rule denies opening `tool` of `server_name`: a deny of
@@ -77,7 +77,7 @@ pub fn rulesDenyOpen(scratch: Allocator, permission_rules: types.PermissionRuleS
     if (permission_rules.rules.len == 0) return false;
     const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
     defer scratch.free(permission_name);
-    const names: permissions.McpNames = .{ .alias = tool.prefixed_name, .permission = permission_name, .unique = false };
+    const names: permissions.McpNames = .{ .alias = tool.prefixed_name, .permission = permission_name };
     return permissions.mcpRuleDecision(permission_rules, "mcp_select_tool", names) == .deny;
 }
 

@@ -152,7 +152,8 @@ pub const TurnHooks = struct {
 
     /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
     /// For an MCP tool, `mcp` holds its names: a matcher on its permission name fires too, but an allow from a hook
-    /// that matched only that name stands only when no other tool could have it (`hooks_engine.Event.alt_allows`).
+    /// through a name stands only when no other tool could have that name (`hooks_engine.Event.match_allows`,
+    /// `alt_allows`).
     fn dispatchWithInputDepth(
         self: *const TurnHooks,
         arena: std.mem.Allocator,
@@ -178,6 +179,8 @@ pub const TurnHooks = struct {
             .scope = self.scope(mode),
             .match_value = match_value,
             .alt_match_value = alt,
+            // An MCP tool whose names fx did not learn allows by no hook.
+            .match_allows = if (mcp) |permission| permission.alias_unique else !(match_value != null and types.isMcpToolName(match_value.?)),
             .alt_allows = if (mcp) |permission| permission.unique else true,
             .fields = fields,
             .updated_input_max_depth = updated_input_max_depth,

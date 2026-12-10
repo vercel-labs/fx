@@ -873,7 +873,7 @@ fn cloneWithoutDeniedMcp(
     defer kept.deinit(alloc);
     for (values) |name| {
         const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
-        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name, .unique = false })) continue;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);

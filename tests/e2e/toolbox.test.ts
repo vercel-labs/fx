@@ -1477,6 +1477,44 @@ describe("MCP tool names", () => {
     }
   }, 60_000);
 
+  test("an exact allow of mcp_files_read_page runs neither read_page, whose plain alias it is, nor read.page, whose permission name it is (#48)", async () => {
+    for (const first of ["mcp_files_read_page", hashedAlias("files", "read.page")]) {
+      const listed = listedRoot(["files"], { permission: { mcp_files_read_page: "allow" } });
+      serve(listed, "files", ["read_page", "read.page"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("first_48", "toolbox", { run: first, arguments: { text: "first" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Read the page."], "ask");
+      // The call needs a person's answer, which fx ask cannot get.
+      expect({ first, code: run.result.code }).toEqual({ first, code: 1 });
+      expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(calledTools(listed, "files")).toEqual([]);
+    }
+  }, 60_000);
+
+  test("an allow reaches a tool only through a name that is its own: an exact allow of a plain alias no other tool has runs it, and mcp_files_* runs read.page and write but asks for read_page (#48b)", async () => {
+    const exact = listedRoot(["files"], { permission: { mcp_files_write: "allow" } });
+    serve(exact, "files", ["write", "read_page", "read.page"]);
+    const ran = await askIn(exact, [
+      fakeGatewayToolCall("write_48b", "toolbox", { run: "mcp_files_write", arguments: { text: "write" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Write."], "ask");
+    expect(ran.result.code, ran.result.stderr).toBe(0);
+    expect(calledTools(exact, "files")).toEqual(["write"]);
+
+    const family = listedRoot(["files"], { permission: { "mcp_files_*": "allow" } });
+    serve(family, "files", ["write", "read_page", "read.page"]);
+    const run = await askIn(family, [
+      fakeGatewayToolCall("dotted_48b", "toolbox", { run: hashedAlias("files", "read.page"), arguments: { text: "dotted" } }),
+      () => fakeGatewayToolCall("write_48b", "toolbox", { run: "mcp_files_write", arguments: { text: "write" } }),
+      () => fakeGatewayToolCall("plain_48b", "toolbox", { run: "mcp_files_read_page", arguments: { text: "plain" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run the tools."], "ask");
+    expect(run.result.code).toBe(1);
+    expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(family, "files")).toEqual(["read.page", "write"]);
+  }, 60_000);
+
   test("an open of a tool its server listed after fx read the list is decided on that tool, so an open rule with its plain name stops it and shows no definition (#44)", async () => {
     const alias = hashedAlias("files", "read.page");
     const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });
