@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFile
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary, repetitions } from "../lib/context";
+import { psStateRuns } from "../../../e2e/tmux-helpers";
 import { fixture, save, writeProfile, type Fixture } from "./driver";
 import { pastRecords, traceOrder } from "./lock-trace";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
@@ -215,10 +216,11 @@ function processState(pid: number): string {
 /**
  * Pure: whether a stop sent to a process has landed, from its `ps` state. A
  * stopped process shows `T`. A stop never lands on a process that is exiting
- * (`E`), a zombie (`Z`), or gone, and until it lands the process still runs.
+ * (`E`), one that ended (`psStateRuns`: a zombie, or one its parent is
+ * reaping), or one that is gone, and until it lands the process still runs.
  */
 function stopLanded(state: string): "stopped" | "missed" | "pending" {
-  if (state === "" || state.startsWith("Z") || state.includes("E")) return "missed";
+  if (!psStateRuns(state) || state.includes("E")) return "missed";
   return state.startsWith("T") ? "stopped" : "pending";
 }
 
@@ -290,6 +292,8 @@ test("a stop counts only when it landed while the Keychain call still ran", () =
   expect(notInKeychainCall("T", false)).toBe("the call ended before the stop");
   // A stop sent to a child that had already ended its call.
   expect(notInKeychainCall("Z", true)).toBe('the stop missed (ps state "Z")');
+  // Or one that its parent was reaping, which Linux shows for a moment.
+  expect(notInKeychainCall("X", true)).toBe('the stop missed (ps state "X")');
   expect(notInKeychainCall("RE", true)).toBe('the stop missed (ps state "RE")');
   expect(notInKeychainCall("", false)).toBe('the stop missed (ps state "")');
   // Still running when the wait for the stop ran out.
