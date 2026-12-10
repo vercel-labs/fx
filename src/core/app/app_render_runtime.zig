@@ -589,10 +589,26 @@ pub fn Runtime(comptime App: type) type {
             return ui_render.themeModeLight();
         }
 
-        /// Leaving a light/dark pin, asks the terminal to report its mode, as
-        /// startup does when the theme is not pinned, so its changes apply.
+        /// Leaving a pin (light, dark, or off), learns the terminal's mode as
+        /// startup does when the theme is not pinned, without its probe that
+        /// waits: the switch draws in the applied theme's mode, and the
+        /// terminal's background (OSC 11) and its color-scheme report redraw
+        /// the theme when they differ (`applyThemeUpdate`). When fx never
+        /// learned the mode and the terminal answers neither, `COLORFGBG`
+        /// settles it, as startup takes it when its probe gets no answer
+        /// (`ui_render.environmentTerminalMode`). It waits for that answer, so
+        /// a stale `COLORFGBG`, as a tmux or ssh session started from a
+        /// terminal of the other mode keeps, draws no theme the terminal's
+        /// reply then changes. With nothing to read, it applies at once.
         fn watchTerminalMode(app: *App) void {
-            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return;
+            const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
+            if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) {
+                if (unanswered) |light| ui_render.noteTerminalMode(light);
+                return;
+            }
+            if (!app.terminal_input_runtime.terminal_theme_monitor.readBackground(unanswered)) {
+                if (unanswered) |light| ui_render.noteTerminalMode(light);
+            }
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
@@ -3411,6 +3427,200 @@ test "freeing the kept themes leaves a static theme on screen as it is" {
     Runtime(FakeApp).releaseAppliedThemes(&app);
     try std.testing.expect(ui_render.dim_style.ptr == terminal_colors.dim_style.ptr);
     try std.testing.expect(shared_theme.current().dim_style.ptr == terminal_colors.dim_style.ptr);
+}
+
+/// A terminal that counts the theme queries fx writes to it. Test helper.
+const ThemeQueryTerminal = struct {
+    notification_enables: u8 = 0,
+    scheme_queries: u8 = 0,
+
+    pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
+        self.notification_enables += 1;
+    }
+
+    pub fn requestThemeColorScheme(self: *ThemeQueryTerminal) !void {
+        self.scheme_queries += 1;
+    }
+};
+
+/// A transcript whose retint holds and that records, for each one, the mode
+/// of the theme it left and of the theme it drew. Test helper.
+const RetintRecordingShell = struct {
+    render_requests: RetintFailsApp.Shell.Requests = .{},
+    retints: [8]struct { from_light: bool, to_light: bool } = undefined,
+    retint_count: usize = 0,
+
+    pub fn setCommandOutputRenderPolicy(_: *RetintRecordingShell, _: anytype) void {}
+    pub fn retintEntriesForTheme(self: *RetintRecordingShell, _: std.mem.Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
+        if (self.retint_count < self.retints.len) self.retints[self.retint_count] = .{ .from_light = from.light, .to_light = to.light };
+        self.retint_count += 1;
+    }
+    pub fn redrawEntriesInActiveStyles(_: *RetintRecordingShell, _: std.mem.Allocator) !void {}
+    pub fn markTranscriptContentDirty(_: *RetintRecordingShell) void {}
+    pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
+};
+
+/// Answers the background read a switch out of a pinned theme starts, at
+/// `now_ms`: the fence, then `replies` (the background reply, a report, or
+/// none) with the second fence, then the query's deadline. Applies what
+/// settles, as the app does (`main.zig` `collectThemeFacts`). Test helper.
+fn finishPinExitRead(app: *PinExitTestApp, replies: []const u8) !void {
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    const fence = "\x1b[?1;2c";
+    try std.testing.expect((monitor.takeQueryRequest(0) orelse return error.TestUnexpectedResult) == .response_fence);
+    for (fence) |byte| _ = monitor.feed(byte, 1);
+    try std.testing.expect((monitor.takeQueryRequest(2) orelse return error.TestUnexpectedResult) == .background);
+    for (replies) |byte| _ = monitor.feed(byte, 3);
+    for (fence) |byte| _ = monitor.feed(byte, 3);
+    // Well past the query's deadline.
+    monitor.poll(10_000);
+    if (monitor.takeSettledUpdate()) |update| try Runtime(PinExitTestApp).applyThemeUpdate(app, update.light, update.rgb);
+}
+
+/// An app that keeps its themes as the terminal app does, with a terminal
+/// that counts what fx asks it and the monitor that reads its replies.
+const PinExitTestApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    shell: RetintRecordingShell = .{},
+    pacer: RetintFailsApp.Pacer = .{},
+    metrics: u8 = 0,
+    applied_themes: shared_theme.AppliedThemes = .{},
+    terminal: ThemeQueryTerminal = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+
+    /// Starts pinned to `pin` with the terminal's mode `learned`, or none,
+    /// in `env`, as a launch with the theme pinned does.
+    fn startPinned(env: *const std.process.Environ.Map, pin: shared_theme.Pin, learned: ?bool) PinExitTestApp {
+        io_mod.setEnvironMap(env);
+        ui_render.resetTerminalModeForTest();
+        if (learned) |light| ui_render.noteTerminalMode(light);
+        switch (pin) {
+            .off => ui_render.applyTheme(shared_theme.off(false), null),
+            .light, .dark => ui_render.initTheme(pin == .light, null),
+            .none => unreachable,
+        }
+        shared_theme.setSource(null, pin);
+        var app: PinExitTestApp = .{};
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        return app;
+    }
+
+    fn deinit(self: *PinExitTestApp) void {
+        Runtime(PinExitTestApp).releaseAppliedThemes(self);
+        self.terminal_input_runtime.deinit(self.alloc);
+        shared_theme.setSource(null, .none);
+        ui_render.resetTerminalModeForTest();
+        io_mod.resetEnvironForTest();
+    }
+};
+
+test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
+    // From FXC-3652: a launch with the theme pinned never learns the
+    // terminal's mode, so a switch out of the pin took the pinned theme's,
+    // and in a light terminal `/theme geist` showed geist's dark variant.
+    // From #5298's gate: COLORFGBG waits for the terminal, which may answer.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    const Case = struct { pin: shared_theme.Pin, colorfgbg: ?[]const u8, learned: ?bool, first: bool, light: bool };
+    for ([_]Case{
+        // A terminal that answers neither: COLORFGBG at the read's deadline.
+        .{ .pin = .off, .colorfgbg = "0;15", .learned = null, .first = false, .light = true },
+        .{ .pin = .dark, .colorfgbg = "0;15", .learned = null, .first = false, .light = true },
+        .{ .pin = .off, .colorfgbg = "15;0", .learned = null, .first = false, .light = false },
+        // A mode fx learned comes first.
+        .{ .pin = .off, .colorfgbg = "0;15", .learned = false, .first = false, .light = false },
+        .{ .pin = .dark, .colorfgbg = "15;0", .learned = true, .first = true, .light = true },
+        // With nothing to say, the pinned theme's mode stays the guess.
+        .{ .pin = .off, .colorfgbg = null, .learned = null, .first = false, .light = false },
+        .{ .pin = .light, .colorfgbg = null, .learned = null, .first = true, .light = true },
+    }) |case| {
+        errdefer std.debug.print("pin {t} COLORFGBG {?s} learned {?}\n", .{ case.pin, case.colorfgbg, case.learned });
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (case.colorfgbg) |value| try env.put("COLORFGBG", value);
+        var app = PinExitTestApp.startPinned(&env, case.pin, case.learned);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // It draws at once in the mode it has, and asks the terminal: its
+        // color-scheme report and its background.
+        try std.testing.expectEqual(case.first, shared_theme.current().light);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try finishPinExitRead(&app, "");
+        try std.testing.expectEqual(case.light, shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+    }
+}
+
+test "a switch out of a pinned theme in a dark terminal with a light COLORFGBG draws only the dark variant" {
+    // From #5298's gate: COLORFGBG said light, so the switch drew geist's
+    // light variant, and the terminal's dark reply then retinted it. In 256
+    // colors that retint cannot tell inline code from the slots that share
+    // its light color, so the code kept a wrong color.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    const Case = struct { name: []const u8, replies: []const u8 };
+    for ([_]Case{
+        .{ .name = "background reply", .replies = "\x1b]11;rgb:0000/0000/0000\x1b\\" },
+        .{ .name = "color-scheme report", .replies = "\x1b[?997;1n" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try finishPinExitRead(&app, case.replies);
+        try std.testing.expect(!shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // No retint ever drew the light variant. The reply's background can
+        // redraw the dark one again for its tint, which maps nothing.
+        try std.testing.expect(app.shell.retint_count >= 1);
+        for (app.shell.retints[0..@min(app.shell.retint_count, app.shell.retints.len)]) |retint| {
+            try std.testing.expect(!retint.to_light);
+        }
+    }
+}
+
+test "a switch out of a pinned theme follows the terminal's background reply, whatever COLORFGBG says" {
+    // A light terminal that answers OSC 11 but sends no color-scheme report.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]?[]const u8{ null, "15;0" }) |colorfgbg| {
+        errdefer std.debug.print("COLORFGBG {?s}\n", .{colorfgbg});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        if (colorfgbg) |value| try env.put("COLORFGBG", value);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expect(!shared_theme.current().light);
+        try finishPinExitRead(&app, "\x1b]11;rgb:ffff/ffff/ffff\x1b\\");
+        try std.testing.expect(shared_theme.current().light);
+        try std.testing.expectEqualStrings("geist", shared_theme.sourceName().?);
+        // The pinned theme's mode first, then the reply's.
+        try std.testing.expectEqual(@as(usize, 2), app.shell.retint_count);
+        try std.testing.expect(app.shell.retints[1].to_light);
+    }
 }
 
 test "pending prompt projection waits for a paintable terminal width" {

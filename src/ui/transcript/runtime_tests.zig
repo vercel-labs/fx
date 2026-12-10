@@ -11061,6 +11061,45 @@ test "a live switch from off keeps the close after each span, so the text after 
     }
 }
 
+test "a live switch from off to each shipped theme draws the cells a render in that theme draws" {
+    // From FXC-3652: `off` gives each slot its own bytes, so the switch's map
+    // takes every span to its slot's new escape, for every theme fx ships,
+    // in either mode and color depth.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` and [link c d](https://example.com/x) words\n";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var targets: std.ArrayList(shared_theme.Theme) = .empty;
+    try targets.appendSlice(arena.allocator(), &.{ shared_theme.fx_dark, shared_theme.fx_light });
+    for (shared_theme.named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try targets.append(arena.allocator(), try shared_theme.parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    for (targets.items, 0..) |target, index| {
+        errdefer std.debug.print("target {d}: {s} light={}\n", .{ index, target.name, target.light });
+        var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(target.light), target, markdown);
+        defer switched.deinit();
+        var drawn = try gridAfterLiveSwitch(alloc, target, target, markdown);
+        defer drawn.deinit();
+        var row: u16 = 1;
+        while (row <= 12) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 48) : (col += 1) {
+                const got = switched.cellAt(row, col).?;
+                const want = drawn.cellAt(row, col).?;
+                errdefer std.debug.print("row {d} col {d} '{u}': {any}, want '{u}' {any}\n", .{ row, col, got.codepoint, got.style, want.codepoint, want.style });
+                try std.testing.expectEqual(want.codepoint, got.codepoint);
+                try std.testing.expect(got.style.eql(want.style));
+            }
+        }
+    }
+}
+
 fn checkThemeRetintAllocationFailures(alloc: Allocator) !void {
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(48, 12, 8),
