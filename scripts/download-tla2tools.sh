@@ -11,8 +11,7 @@ if [ "$#" -ne 1 ]; then
   exit 2
 fi
 
-here=$(cd "$(dirname "$0")" && pwd)
-exec "$here/download-verified.sh" \
+exec "$(dirname -- "$0")/download-verified.sh" \
   https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
   936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 \
   "$1"
