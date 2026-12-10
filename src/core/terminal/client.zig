@@ -2581,19 +2581,15 @@ const terminal_name_file = "terminal.name";
 fn startTerminalOutput(fixture: *LiveTerminalFixture) void {
     if (comptime builtin.target.os.tag != .macos) return;
     const tiocstart: c_int = 0x2000746e; // _IO('t', 110)
+    // A failure here shows as the drain that does not end.
     var name_buffer: [64]u8 = undefined;
-    const name = fixture.tmp.dir.readFile(std.testing.io, terminal_name_file, &name_buffer) catch |err| {
-        std.debug.print("the terminal's name was not saved: {s}\n", .{@errorName(err)});
-        return;
-    };
+    const name = fixture.tmp.dir.readFile(std.testing.io, terminal_name_file, &name_buffer) catch return;
     var path_buffer: [64]u8 = undefined;
     const path = std.mem.printSentinel(&path_buffer, "{s}", .{std.mem.trimEnd(u8, name, "\n")}, 0) catch return;
     const fd = std.c.open(path, .{ .ACCMODE = .RDWR, .NOCTTY = true, .NONBLOCK = true, .CLOEXEC = true });
     if (fd < 0) return;
     defer _ = std.c.close(fd);
-    if (std.c.ioctl(fd, tiocstart, @as(c_int, 0)) != 0) {
-        std.debug.print("the terminal's output was not started again\n", .{});
-    }
+    _ = std.c.ioctl(fd, tiocstart, @as(c_int, 0));
 }
 
 fn writeLateScript(fixture: *LiveTerminalFixture) !void {
