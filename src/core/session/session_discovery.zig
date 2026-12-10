@@ -11,6 +11,7 @@ const migration = @import("session_migration.zig");
 const session_projection = @import("session_projection.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
 const session_replay = @import("session_replay.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const Allocator = std.mem.Allocator;
 
 const authority = @import("session_authority.zig");
@@ -207,13 +208,7 @@ fn classifyConversationCandidate(
             .updated_at_ms = if (history_len == 0 and !has_checkpoint)
                 metadata.updated_at_ms
             else
-                @max(
-                    metadata.updated_at_ms,
-                    std.math.cast(
-                        i64,
-                        @divFloor(event_stat.mtime.nanoseconds, std.time.ns_per_ms),
-                    ) orelse std.math.maxInt(i64),
-                ),
+                @max(metadata.updated_at_ms, io_mod.fileTimeMs(event_stat.mtime)),
             .conversation_language = session.ConversationLanguage.fromSlice(
                 metadata.conversation_language,
             ) catch return error.InvalidSessionFormat,
@@ -683,4 +678,40 @@ test "a session whose manifest has another schema version is unsupported" {
     });
     var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
     try std.testing.expectError(error.UnsupportedSessionSchema, classifyReadOnlyCandidate(alloc, &dir, id));
+}
+
+test "a session whose log has a time far in the past lists at its own time, not as the newest" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-discovery-mtime");
+    defer home.deinit(alloc, io);
+    const id = "11111111111111111111111111111111";
+    const private = std.Io.File.Permissions.fromMode(0o600);
+    try home.dir.writeFile(io, .{
+        .sub_path = "session.json",
+        .flags = .{ .permissions = private },
+        .data = "{\"schema_version\":4,\"id\":\"" ++ id ++ "\",\"created_at_ms\":1,\"updated_at_ms\":5000," ++
+            "\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\"," ++
+            "\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false," ++
+            "\"title\":null,\"subagent_child\":false}",
+    });
+    try home.dir.writeFile(io, .{
+        .sub_path = "events.jsonl",
+        .flags = .{ .permissions = private },
+        .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
+            "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
+            "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n",
+    });
+    var dir = io_mod.VerifiedDir{ .dir = home.dir };
+
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_past_ns);
+    var past = try classifyReadOnlyCandidate(alloc, &dir, id);
+    defer past.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), past.summary.history_len);
+    try std.testing.expectEqual(@as(i64, 5000), past.summary.updated_at_ms);
+
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_future_ns);
+    var future = try classifyReadOnlyCandidate(alloc, &dir, id);
+    defer future.deinit(alloc);
+    try std.testing.expectEqual(std.math.maxInt(i64), future.summary.updated_at_ms);
 }
