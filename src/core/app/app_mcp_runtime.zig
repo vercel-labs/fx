@@ -1,5 +1,4 @@
 const std = @import("std");
-const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -19,7 +18,6 @@ const mcp_status_words = @import("../mcp_host/status_words.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
 const wait = @import("../wait/wait.zig");
 const login_words = @import("../mcp_host/login_words.zig");
-const config_file = @import("../mcp_host/config_file.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_trust = @import("../hooks_host/trust.zig");
