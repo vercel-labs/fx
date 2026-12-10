@@ -4314,11 +4314,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 /// In `--json`, `--quiet` and `--stream-events` the answer does not share
 /// stderr's lines, so the line breaks the runtime sends before its text to
 /// end open answer text end no line here. A leading run of them is dropped,
-/// and only one is written when it ends fx's own open line on stderr.
+/// and only one is written when it ends fx's own open line on stderr. A text
+/// ends its own line with at most one, so no blank line follows it either.
 fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
     const rest = std.mem.trimStart(u8, text, "\n");
     if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
-    if (rest.len > 0) try ctx.writeStderr(rest);
+    const end = std.mem.trimEnd(u8, rest, "\n").len;
+    const kept = if (end < rest.len) rest[0 .. end + 1] else rest;
+    if (kept.len > 0) try ctx.writeStderr(kept);
 }
 
 fn discard_restarted_json_preview(ctx: *AskContext) void {
@@ -11717,9 +11720,9 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
         try std.testing.expectEqualStrings(
             "The reply reached the limit.\n" ++
                 "[notice] Unreadable reply · retrying (try 2)\n" ++
-                "↻ Restarted the answer\n\n" ++
+                "↻ Restarted the answer\n" ++
                 "[notice] Unreadable reply · retrying (try 3)\n" ++
-                "↻ Restarted the answer\n\n",
+                "↻ Restarted the answer\n",
             stderr_capture.bytes.items,
         );
     }
