@@ -3442,6 +3442,9 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
+      // The job copies the whole file to the clipboard after it names it (osascript on macOS), and fx refuses a
+      // /trace while the last one runs, so the next /trace waits for this job's notice.
+      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard/, TIMEOUT);
       expect(report.one("last_shutdown").status).toBe("unreadable");
       expect(report.all("transcript_entry").some((entry) => String(entry.text).includes("TRACE_FAULT_READY"))).toBe(true);
 
