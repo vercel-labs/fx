@@ -1697,11 +1697,13 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 
 /// Where the style or link that starts at `index` ends. A style is an SGR
 /// whose bytes between `ESC [` and `m` are parameter or intermediate bytes.
-/// A link is an OSC 8 that ends at its first BEL or `ESC \`, with UTF-8 text
-/// and no control (C0, DEL or C1) before it, as a link's address can hold
-/// text such as `Zürich`. So a BEL is only ever a link's own terminator, and
-/// no control inside an escape reaches the terminal. Null for any other
-/// escape, which then draws as text.
+/// A link is an OSC 8 that ends at its first BEL or `ESC \`, with text before
+/// it that the markdown parser takes for a link's address
+/// (`text_utils.isLinkAddressText`): UTF-8 such as `Zürich`, but no control
+/// and no character that draws nothing or turns text around. So a BEL is
+/// only ever a link's own terminator, no control inside an escape reaches the
+/// terminal, and a table keeps only a link that prose would make. Null for
+/// any other escape, which then draws as text.
 fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
     const end = display_width.ansiSequenceEnd(text, index);
     const sequence = text[index..end];
@@ -1711,12 +1713,7 @@ fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
     }
     if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
     const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
-    const body = sequence[2 .. sequence.len - terminator];
-    if (!std.unicode.utf8ValidateSlice(body)) return null;
-    var codepoints = std.unicode.Utf8View.initUnchecked(body).iterator();
-    while (codepoints.nextCodepoint()) |codepoint| {
-        if (codepoint < 0x20 or (codepoint >= 0x7f and codepoint <= 0x9f)) return null;
-    }
+    if (!text_utils.isLinkAddressText(sequence[2 .. sequence.len - terminator])) return null;
     return end;
 }
 
@@ -8972,6 +8969,39 @@ test "a table keeps a link whose address holds UTF-8 text, with either terminato
     defer alloc.free(out);
     try expectOnlyTableEscapes(out);
     try std.testing.expect(std.mem.find(u8, out, ";https://de.wikipedia.org/wiki/Zürich\x1b\\") != null);
+}
+
+// FXC-3745: a table draws a link as the reply's prose does, so a link whose
+// address holds a character that draws nothing or turns text around is text
+// there too, from the markdown parser or from a cell built by hand.
+test "a table draws a link whose address holds a character that draws nothing or turns text around as text" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}" }) |hidden| {
+        errdefer std.debug.print("hidden {f}\n", .{std.zig.fmtString(hidden)});
+        const source = try std.mem.replaceOwned(u8, alloc, "| Link |\n|---|\n| [x](https://a.example/{s}y) |\n| [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) |\n", "{s}", hidden);
+        defer alloc.free(source);
+        var parsed = try assistant_presentation.parseTablePayload(alloc, source);
+        defer parsed.deinit(alloc);
+        const out = try renderTableForTranscript(alloc, parsed, 80);
+        defer alloc.free(out);
+        try expectOnlyTableEscapes(out);
+        try std.testing.expect(std.mem.find(u8, out, "a.example/") != null);
+        try std.testing.expect(std.mem.find(u8, out, ";https://a.example/") == null);
+        // The good link beside it stays one, with its text's emoji sequence.
+        try std.testing.expect(std.mem.find(u8, out, ";https://example.com/dev\x1b\\") != null);
+        try std.testing.expect(std.mem.find(u8, out, "\u{1f469}\u{200d}\u{1f4bb} dev") != null);
+
+        const opener = try std.mem.replaceOwned(u8, alloc, "\x1b]8;;https://a.example/{s}y\x1b\\", "{s}", hidden);
+        defer alloc.free(opener);
+        const cell = try std.mem.concat(alloc, u8, &.{ opener, "x" });
+        defer alloc.free(cell);
+        var table = try tableOfCellsForTest(alloc, &.{ &.{"k"}, &.{cell} });
+        defer table.deinit(alloc);
+        const drawn = try renderTableForTranscript(alloc, table, 80);
+        defer alloc.free(drawn);
+        try expectOnlyTableEscapes(drawn);
+        try std.testing.expect(std.mem.find(u8, drawn, opener) == null);
+    }
 }
 
 /// `out` without escape sequences, as the screen shows it. Caller owns the result.

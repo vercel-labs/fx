@@ -2882,6 +2882,47 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+/// Whether `text` can be a link's address as fx writes it: UTF-8 with no
+/// control byte and no code point that `isNonPrintingCodepoint` names, such
+/// as a right-to-left override or a zero-width space. The reader sees only a
+/// link's text, so no part of its address may turn around or hide (FXC-3745).
+/// The markdown parser makes a link only of such an address, and a table
+/// keeps only such a link.
+pub fn isLinkAddressText(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte < 0x20 or byte == 0x7f) return false;
+        if (byte < 0x80) {
+            index += 1;
+            continue;
+        }
+        const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch return false;
+        if (index + sequence_len > text.len) return false;
+        const codepoint = display_width.decodeUtf8Sequence(text[index .. index + sequence_len]) catch return false;
+        if (isNonPrintingCodepoint(codepoint)) return false;
+        index += sequence_len;
+    }
+    return true;
+}
+
+test "a link's address is UTF-8 text with no control and no character that draws nothing or turns text around" {
+    for ([_][]const u8{ "https://example.com/a?b=c#d", "https://例え.jp/Zürich", "https://example.com/\u{1f600}", "mailto:dev@example.com", "" }) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(isLinkAddressText(address));
+    }
+    const refused = [_][]const u8{
+        "https://a/\x00",      "https://a/\x1b",      "https://a/\x7f",     "https://a/\u{85}",   "https://a/\u{9b}",
+        "https://a/\xff",      "https://a/\xc3",      "https://a/\u{61c}",  "https://a/\u{200b}", "https://a/\u{200d}",
+        "https://a/\u{200f}",  "https://a/\u{2028}",  "https://a/\u{202e}", "https://a/\u{2066}", "https://a/\u{feff}",
+        "https://a/\u{e0001}", "https://a/\u{e0100}",
+    };
+    for (refused) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(!isLinkAddressText(address));
+    }
+}
+
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
     // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
