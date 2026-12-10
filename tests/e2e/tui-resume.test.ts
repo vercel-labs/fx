@@ -460,7 +460,7 @@ for (const mode of ["job control", "own session", "ignored"] as const) {
           // list whose job stopped, so the exit marker follows fg.
           await tui.waitForPane(pane => pane.trimEnd().endsWith("STOP_SHELL>"), TIMEOUT);
           // The prompt also comes back when fx ends, so fx must be stopped.
-          const state = execFileSync("ps", ["-o", "stat=", "-p", readFileSync(pidFile, "utf8").trim()], { encoding: "utf8" }).trim();
+          const state = execFileSync("ps", ["-o", "stat=", "-p", readFileSync(pidFile, "utf8").trim()], { encoding: "utf8", timeout: 10_000 }).trim();
           expect(state.startsWith("T")).toBe(true);
           await tui.sendText(`fg; echo "__FX_EXIT_$?__"`);
         }
