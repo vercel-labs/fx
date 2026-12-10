@@ -585,7 +585,7 @@ fn clipSummary(
     // style stay, so the marker draws outside it.
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try transcript_blocks.appendStyleEnds(alloc, &ends, text[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, prefix, text[prefix.len..]);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
     const clipped = try std.mem.concat(alloc, u8, &.{ prefix, ends.items, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
@@ -11662,6 +11662,24 @@ test "clipSummary keeps the style ends right before its cut" {
         .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij", .plain = true },
         // A cut inside a styled run still draws the marker in its style.
         .{ .text = "\x1b[1mabcdefghij\x1b[22m", .plain = false },
+        // From #5168's deep review (FXC-3631): each style a cell draws, and a
+        // link, ends before the marker too, and an opener for the text the
+        // cut leaves out, right before the end, stays out with that text.
+        .{ .text = "\x1b[2mabcde\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[4mabcde\x1b[24mfghij", .plain = true },
+        .{ .text = "\x1b[7mabcde\x1b[27mfghij", .plain = true },
+        .{ .text = "\x1b[9mabcde\x1b[29mfghij", .plain = true },
+        .{ .text = "\x1b[48;5;75mabcde\x1b[49mfghij", .plain = true },
+        .{ .text = "\x1b]8;;file:///x\x1b\\abcde\x1b]8;;\x1b\\fghij", .plain = true },
+        .{ .text = "\x1b[1mabcde\x1b[38;5;75m\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[2;4;7;9;48;5;1mabcde\x1b]8;;file:///x\x1b\\\x1b[0mfghij\x1b]8;;\x1b\\", .plain = true },
+        // From #5258's deep review (FXC-3631): a line break or a tab moves
+        // the cursor as a character does, so the end after it is for the
+        // text after it, and the marker keeps the style.
+        .{ .text = "\x1b[1mabcde\x1b[4m\n\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\r\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\t\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\t\x1b[22mfghij", .plain = false },
     }) |case| {
         errdefer std.debug.print("text {any}\n", .{case.text});
         const clipped = try clipSummary(alloc, case.text, 6);
@@ -11671,9 +11689,18 @@ test "clipSummary keeps the style ends right before its cut" {
         try grid.feed(clipped);
         const marker = grid.cellAt(1, 6).?;
         try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
-        const style = marker.style;
-        try std.testing.expectEqual(case.plain, !style.flags.bold and !style.flags.italic and style.fg.eql(.default));
+        try std.testing.expectEqual(case.plain, marker.style.eql(.{}));
     }
+}
+
+test "clipSummary keeps no style end of its text when its cut draws nothing" {
+    // From #5168's deep review (FXC-3631): with no column drawn, the text
+    // opened no style for the reset to end, so it ended the row's own style,
+    // and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const clipped = try clipSummary(alloc, "\x1b[0m\u{6f22}ab", 2);
+    defer alloc.free(clipped);
+    try std.testing.expectEqualStrings("\u{2026}", clipped);
 }
 
 test "minimal tool groups keep instruction refresh neutral and denials visible" {

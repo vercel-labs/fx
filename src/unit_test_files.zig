@@ -123,6 +123,7 @@ test {
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
+    _ = @import("core/app/composer_menu.zig");
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
@@ -155,6 +156,7 @@ test {
     _ = @import("core/auth/dpop.zig");
     _ = @import("core/auth/gemini_api_key.zig");
     _ = @import("core/auth/google_oauth.zig");
+    _ = @import("core/auth/google_plan_pause.zig");
     _ = @import("core/auth/google_refresh.zig");
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/auth/grok_oauth.zig");
@@ -288,6 +290,7 @@ test {
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/image_route.zig");
+    _ = @import("core/images/still_image.zig");
     _ = @import("core/indexer/bounded_read.zig");
     _ = @import("core/indexer/git_config.zig");
     _ = @import("core/indexer/git_index.zig");
@@ -553,6 +556,7 @@ test {
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");
     _ = @import("core/shared/self_exe.zig");
+    _ = @import("core/shared/signal_disposition.zig");
     _ = @import("core/shared/sort_utils.zig");
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");

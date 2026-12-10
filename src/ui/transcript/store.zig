@@ -1073,6 +1073,46 @@ fn appendSemanticNoticeAtomicPinned(
     return entry_id;
 }
 
+/// Test only: appends a notice that keeps its pending-replacement pin, so
+/// its rows are never final, for tests of a rewrite of rows that are not
+/// final. No producer pins a notice.
+pub fn appendPinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, notice: types.SemanticNotice) !u32 {
+    if (!@import("builtin").is_test) @compileError("test only");
+    return appendSemanticNoticeAtomicPinned(self, alloc, notice, true);
+}
+
+/// Test only: rewrites the pinned notice `entry_id` in place with `notice`,
+/// clears its pin, and commits the rewrite as one mutation.
+pub fn replacePinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, entry_id: u32, notice: types.SemanticNotice) !void {
+    if (!@import("builtin").is_test) @compileError("test only");
+    try self.assertCanMutateTranscript();
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+    const index = for (shadow.notebook.entries.items, 0..) |entry, i| {
+        if (entry == .semantic_notice and entry.semantic_notice.id == entry_id) break i;
+    } else return error.MissingSemanticNotice;
+    var replaced = shadow.notebook.entries.items[index];
+    if (!replaced.semantic_notice.pending_replacement) return error.MissingNoticeReplacementPin;
+    const owned = try types.dupeSemanticNotice(alloc, notice);
+    shadow.notebook.entries.items[index] = .{ .semantic_notice = .{
+        .id = entry_id,
+        .created_at_ms = replaced.semantic_notice.created_at_ms,
+        .inline_hidden = replaced.semantic_notice.inline_hidden,
+        .topic = owned.topic,
+        .tone = owned.tone,
+        .body = owned.body,
+        .visibility = owned.visibility,
+        .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
+    } };
+    replaced.deinit(alloc);
+    try pruneOrphanedCommandState(&shadow, alloc);
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "test semantic notice replacement");
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "test_semantic_notice_replacement", .preserve_same_epoch);
+}
+
 pub fn writeRecordedTranscriptClassifiedAtomic(
     self: anytype,
     alloc: Allocator,
