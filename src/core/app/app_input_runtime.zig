@@ -4807,6 +4807,8 @@ const RoutingWorker = struct {
     submitted_question_count: usize = 0,
     question_submission_fails: bool = false,
     cancel_requested: bool = false,
+    /// What the last interactive cancel decided its line asks.
+    cancel_question: ?types.CancelQuestion = null,
     question_source: worker_runtime.QuestionPromptSource = .agent_question,
     admission_snapshot: worker_runtime.InteractiveAdmissionSnapshot = .open,
     queued_count: usize = 0,
@@ -4845,8 +4847,9 @@ const RoutingWorker = struct {
         self.cancel_requested = true;
     }
 
-    pub fn requestInteractiveCancel(self: *RoutingWorker) void {
+    pub fn requestInteractiveCancel(self: *RoutingWorker, question: types.CancelQuestion) void {
         self.cancel_requested = true;
+        self.cancel_question = question;
     }
 
     pub fn interactiveAdmissionSnapshot(self: *RoutingWorker) worker_runtime.InteractiveAdmissionSnapshot {
@@ -17771,6 +17774,8 @@ test "a cancel that stops a request fx is retrying does not ask what fx can do d
         defer rendered.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, rendered.bytes, "Cancelled") != null);
         try std.testing.expectEqual(case.asks, std.mem.find(u8, rendered.bytes, "What can fx do differently?") != null);
+        // The worker keeps the same decision for the turn's saved end.
+        try std.testing.expectEqual(@as(?types.CancelQuestion, if (case.asks) .ask else .none), app.agent().worker.cancel_question);
     }
 }
 

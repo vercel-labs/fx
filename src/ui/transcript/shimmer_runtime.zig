@@ -951,8 +951,7 @@ test "a wrapped activity label draws its indent and marker outside the text's re
             // The label's text has no dot, so the dots are the marker's.
             const plain = col <= 2 or cell.codepoint == '.';
             if (plain) {
-                try std.testing.expect(!cell.style.flags.reverse);
-                try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+                try std.testing.expect(cell.style.eql(.{}));
             } else {
                 // The row's own text keeps both.
                 text_cells += 1;
@@ -1053,6 +1052,53 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
         defer preview.deinit(alloc);
         try expectPlainMarker(alloc, preview.bytes, 10, 2);
     };
+}
+
+test "an activity cut keeps the ends of dim, underline, strike, a background, and a link before the marker" {
+    // From #5300's deep review: no test fed these through expectPlainMarker,
+    // so a helper that checked only reverse, bold, italic, and the
+    // foreground still passed every test.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const Style = struct { open: []const u8, end: []const u8 };
+    for ([_]Style{
+        .{ .open = "\x1b[2m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[4m", .end = "\x1b[24m" },
+        .{ .open = "\x1b[9m", .end = "\x1b[29m" },
+        .{ .open = "\x1b[48;5;17m", .end = "\x1b[49m" },
+        .{ .open = link, .end = "\x1b]8;;\x1b\\" },
+    }) |style| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(style.open)});
+        const one_row_label = try std.mem.concat(alloc, u8, &.{ "\u{25cf} ", style.open, "abcde", style.end, "fghij" });
+        defer alloc.free(one_row_label);
+        const one_row = try previewActivityRowLabel(alloc, one_row_label, 10);
+        defer one_row.deinit(alloc);
+        try expectPlainMarker(alloc, one_row.bytes, 10, 1);
+
+        const wrapped_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
+        defer alloc.free(wrapped_label);
+        for ([_]bool{ false, true }) |keeps_end| {
+            const wrapped = try wrappedStaticActivityLabel(alloc, wrapped_label, 10, 2, keeps_end);
+            defer wrapped.deinit(alloc);
+            try expectPlainMarker(alloc, wrapped.bytes, 10, 2);
+        }
+    }
+}
+
+test "expectPlainMarker fails for a marker in any style, color, or link" {
+    // From #5300's deep review: pins the helper itself, so a check that
+    // reads only some of the style's fields fails here.
+    const alloc = std.testing.allocator;
+    try expectPlainMarker(alloc, "ab...", 5, 1);
+    for ([_][]const u8{
+        "\x1b[1m",  "\x1b[2m",       "\x1b[3m",                           "\x1b[4m", "\x1b[7m", "\x1b[9m",
+        "\x1b[31m", "\x1b[48;5;17m", "\x1b]8;;https://example.com\x1b\\",
+    }) |open| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(open)});
+        const bytes = try std.mem.concat(alloc, u8, &.{ "ab", open, "..." });
+        defer alloc.free(bytes);
+        try std.testing.expectError(error.TestUnexpectedResult, expectPlainMarker(alloc, bytes, 5, 1));
+    }
 }
 
 test "an activity cut keeps no style end that comes after a tab" {

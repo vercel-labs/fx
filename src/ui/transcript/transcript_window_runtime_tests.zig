@@ -1122,6 +1122,43 @@ test "transcript window: a cycle read for a Ctrl+O that closed since stays only 
     try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
 }
 
+test "transcript window: an opening Ctrl+O whose joined cycle can't be read shows the held entries and does not ask again" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |damaged| {
+        var runtime = testRuntime(alloc);
+        defer runtime.deinit(alloc);
+        try runtime.enableTranscriptWindow(alloc, true);
+        try rawEntries(alloc, &runtime, &.{ "held one\n", "held two\n" });
+        try runtime.transcriptWindowResumed(alloc, false);
+        runtime.transcript_archive_available = true;
+        _ = runtime.requestFullTranscriptOpen();
+        try runtime.prewarmFullTranscriptPage(null, null);
+        try std.testing.expectEqual(@as(?u32, 1), runtime.transcript_archive_request);
+        // The read fails, or a damaged line hides the cycle.
+        if (damaged) runtime.damageTranscriptArchive() else runtime.failTranscriptArchive();
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+        try std.testing.expect(if (damaged) runtime.transcript_archive_damaged else runtime.transcript_archive_failed);
+        // Asking again reads the same log: the newest page shows what is
+        // held, and the next frame asks for nothing.
+        const held = try pageTexts(alloc, &runtime, .tail);
+        defer alloc.free(held);
+        try std.testing.expectEqualStrings("held one\nheld two\n", held);
+        try runtime.prewarmFullTranscriptPage(null, null);
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_request);
+        // Closing drops the page shown without the cycle, so the next open
+        // builds its page again and reads the cycle once more.
+        runtime.full_transcript_installed_page = .{
+            .source = .{ .request = .{ .content_revision = runtime.notebook.full_transcript_content_revision, .cols = runtime.layout.cols, .anchor = .tail }, .range = .{ .start = 0, .end = 0 } },
+            .projection = .{ .styles = .{}, .measurement_cols = null },
+            .measured_total_rows = 2,
+            .measurement_snapshot_ready = true,
+        };
+        runtime.closeFullTranscriptState();
+        try std.testing.expect(runtime.full_transcript_installed_page == null);
+        try std.testing.expectEqual(@as(?u32, null), runtime.transcript_archive_unread_back);
+    }
+}
+
 test "transcript window: the cycle Ctrl+O read moves with its transcript when another agent's takes the screen" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime(alloc);
