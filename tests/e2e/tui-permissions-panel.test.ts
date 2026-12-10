@@ -110,6 +110,30 @@ scenario("only a rule that names an MCP tool the way an older fx did shows a war
   );
 });
 
+// An exact allow of a permission name two configured servers could have
+// covers neither tool on its own, so the panel says fx asks for each.
+scenario("an exact allow of a permission name two MCP servers could have shows that fx will ask for each tool", async (profile) => {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const server = (index: number, tools: string[]) => {
+    const file = join(profile.root, `shared-tools-${index}.json`);
+    writeFileSync(file, JSON.stringify(tools));
+    return { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: file, FX_MCP_CALL_LOG: join(profile.root, `shared-calls-${index}.jsonl`) } };
+  };
+  writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server(0, ["b_c"]), a_b: server(1, ["c"]) } }));
+  profile.settings({ permission: { mcp_a_b_c: "allow" } });
+  const shell = await profile.launch({ width: 200, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
+    "The rule allow mcp_a_b_c names a permission name that more than one MCP tool could have, so it allows none of them on its own and fx will ask for each of these tools. To allow one tool, name it by the name toolbox search shows for it.",
+  );
+});
+
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {
   const shell = await profile.launch({ env: { FX_PERMISSION_MODE: "auto" } });
   const id = shell.current()!;

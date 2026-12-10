@@ -325,6 +325,47 @@ pub fn ruleNamesOlderAlias(name: []const u8, known: []const []const u8) bool {
     return true;
 }
 
+/// Whether two or more of `servers`, the trusted ones, could have a tool
+/// whose permission name is `name`, so an allow that names it exactly
+/// covers no one tool and fx asks.
+pub fn couldBeShared(name: []const u8, servers: []const []const u8) bool {
+    var owners: usize = 0;
+    for (servers) |server| {
+        if (matchesServer(name, server)) owners += 1;
+    }
+    return owners >= 2;
+}
+
+/// The names of the rules in `rules` that allow an MCP tool by one exact
+/// name, which a caller checks for a name more than one tool could have.
+/// Borrowed from `rules`; the slice is owned by `alloc`.
+pub fn exactAllowNames(alloc: Allocator, rules: core_types.PermissionRuleSet) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(alloc);
+    for (rules.rules) |rule| {
+        if (rule.action != .allow or !core_types.isMcpToolName(rule.permission)) continue;
+        if (std.mem.findScalar(u8, rule.permission, '*') != null or std.mem.findScalar(u8, rule.permission, '?') != null) continue;
+        try names.append(alloc, rule.permission);
+    }
+    return names.toOwnedSlice(alloc);
+}
+
+test "an exact allow is known to name a permission name two trusted servers could have" {
+    try std.testing.expect(couldBeShared("mcp_a_b_c", &.{ "a", "a_b" }));
+    try std.testing.expect(!couldBeShared("mcp_a_b_c", &.{ "a", "files" }));
+    try std.testing.expect(!couldBeShared("mcp_files_read_page", &.{"files"}));
+    var rules = [_]core_types.PermissionRule{
+        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_files_read"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .allow },
+    };
+    const names = try exactAllowNames(std.testing.allocator, .{ .rules = &rules });
+    defer std.testing.allocator.free(names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("mcp_a_b_c", names[0]);
+}
+
 /// Whether `name` has a shape that an fx before hashed aliases gave a tool and
 /// fx gives none now: an MCP name of 64 bytes that does not end in a hash, as
 /// a name cut short was, or one that ends in `_` and a number from 2, as a

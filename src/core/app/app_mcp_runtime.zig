@@ -333,6 +333,16 @@ pub const State = struct {
         return .{ .state = self, .host = h };
     }
 
+    /// Of `names`, the permission names fx would not take as one tool's
+    /// (`Catalog.sharedPermissionNames`), for the warning `/permissions`
+    /// gives about an exact allow of one. In `alloc`, which should be an
+    /// arena; empty when there is no host.
+    pub fn sharedPermissionNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.sharedPermissionNames(alloc, names);
+    }
+
     /// The permission names of the tools the catalog has listed, for the
     /// warnings `/permissions` gives about rules that name an MCP tool the way
     /// an older fx did. In `alloc`, which should be an arena; empty when there

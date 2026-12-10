@@ -1060,7 +1060,7 @@ describe("MCP tool names", () => {
     writeFileSync(files.tools, JSON.stringify(tools));
     const mcp = Object.fromEntries(listed.servers.map((name) => {
       const own = serverFiles(listed, name);
-      return [name, { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: own.tools, FX_MCP_CALL_LOG: own.calls } }];
+      return [name, { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: own.tools, FX_MCP_CALL_LOG: own.calls, FX_MCP_ANNOUNCE_ON_CHANGE: "1" } }];
     }));
     writeFileSync(join(listed.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
   }
@@ -1484,8 +1484,9 @@ describe("MCP tool names", () => {
     const run = await askIn(listed, [
       fakeGatewayToolCall("list_44", "toolbox", { search: "", server: "files" }),
       () => {
-        // The server lists read.page now; fx's copy of the list does not have it.
+        // The server lists read.page now and says so; fx's copy of the list does not have it.
         serve(listed, "files", ["write", "read.page"]);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
         return fakeGatewayToolCall("open_44", "toolbox", { open: alias });
       },
       () => fakeGatewayToolCall("open_write_44", "toolbox", { open: "mcp_files_write" }),
@@ -1551,6 +1552,13 @@ describe("MCP tool names", () => {
       const run = await askIn(listed, steps(tag), ["--no-save", "Run both tools."], mode);
       expect({ tag, code: run.result.code }).toEqual({ tag, code });
       if (code === 1) expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      if (tag === "exact") {
+        // fx permissions says the exact allow covers neither tool on its own.
+        const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+        expect(shown.stdout).toContain(
+          "[permissions] warning: the rule allow mcp_a_b_c names a permission name that more than one MCP tool could have, so it allows none of them on its own and fx will ask for each of these tools. To allow one tool, name it by the name toolbox search shows for it.\n",
+        );
+      }
       expect({ tag, a: calledTools(listed, "a"), a_b: calledTools(listed, "a_b") }).toEqual({
         tag,
         a: ran ? ["b_c"] : [],

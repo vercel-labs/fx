@@ -40,6 +40,7 @@ const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -365,6 +366,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -2849,6 +2852,24 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
             const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
             defer if (rules.rules.len > 0) alloc.free(rules.rules);
+            // An exact allow of an MCP tool is checked against the trusted configured servers; an MCP config fx
+            // can't read costs only that warning.
+            const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+                break :blk &.{};
+            } else &.{};
+            defer {
+                for (mcp_servers) |name| alloc.free(name);
+                if (mcp_servers.len > 0) alloc.free(mcp_servers);
+            }
+            const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
+            defer alloc.free(exact_allows);
+            var shared_names: std.ArrayList([]const u8) = .empty;
+            defer shared_names.deinit(alloc);
+            for (exact_allows) |name| {
+                if (mcp_tool_names.couldBeShared(name, mcp_servers)) try shared_names.append(alloc, name);
+            }
 
             const text = try (output_contracts.PermissionsSnapshot{
                 .workspace_root = startup.workspace_root,
@@ -2856,6 +2877,7 @@ fn runNonInteractiveWithDeps(
                 .grants = &.{},
                 .rules = rules,
                 .runtime_grants_available = false,
+                .mcp_shared_names = shared_names.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);

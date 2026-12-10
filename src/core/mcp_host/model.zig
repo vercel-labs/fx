@@ -766,6 +766,31 @@ pub const Catalog = struct {
         } };
     }
 
+    /// Of `names`, the permission names fx would not take as one tool's, so an allow that names one exactly asks:
+    /// a name a listed tool has that is not only its own (`permissionNameUniqueLocked`), or a name no listed tool
+    /// has that two trusted servers could have. Borrowed from `names`; the slice is owned by `alloc`.
+    pub fn sharedPermissionNames(c: *Catalog, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const trusted = try alloc.alloc([]const u8, c.servers.len);
+        defer alloc.free(trusted);
+        const servers = trustedServerNames(trusted, c.servers);
+        var shared: std.ArrayList([]const u8) = .empty;
+        errdefer shared.deinit(alloc);
+        for (names) |name| {
+            const listed = listed: {
+                for (c.lists, c.servers) |l, s| {
+                    if (l.state != .loaded) continue;
+                    for (l.tools) |tool| if (tool_names.permissionNameIs(name, s.name, tool.original_name)) break :listed true;
+                }
+                break :listed false;
+            };
+            const is_shared = if (listed) !c.permissionNameUniqueLocked(name) else tool_names.couldBeShared(name, servers);
+            if (is_shared) try shared.append(alloc, name);
+        }
+        return shared.toOwnedSlice(alloc);
+    }
+
     /// Whether only one tool could have permission name `permission_name`: one listed tool has it, and every other
     /// trusted server that could have a tool of that name has a list fx read.
     fn permissionNameUniqueLocked(c: *const Catalog, permission_name: []const u8) bool {
