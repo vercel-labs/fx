@@ -103,6 +103,27 @@ const out_of_credits_options = [_]types.QuestionOption{
     .{ .label = "Cancel this turn", .description = "Stop this request." },
 };
 
+/// A subagent's wait continues on its own pick, and no provider switch ends
+/// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
+/// out "Switch provider".
+const subagent_out_of_credits_options = [_]types.QuestionOption{
+    out_of_credits_options[0],
+    out_of_credits_options[1],
+    out_of_credits_options[3],
+};
+
+fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
+    return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
+}
+
+test "a subagent's out-of-credits picker offers no provider switch" {
+    for (outOfCreditsOptions(true)) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.label, "Switch provider"));
+    }
+    try std.testing.expectEqual(@as(usize, 3), outOfCreditsOptions(true).len);
+    try std.testing.expectEqualStrings("Switch provider", outOfCreditsOptions(false)[2].label);
+}
+
 /// The out-of-credits picker's choice for `label`, the option picked. Only a
 /// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
 fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
@@ -1634,9 +1655,10 @@ pub fn Bindings(comptime App: type) type {
         /// picker cancels.
         fn agentAskOutOfCredits(ctx: *anyopaque) !agent_runtime.OutOfCreditsChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             const entry = types.QuestionBatchEntry{
                 .question = "Out of credits. What should fx do?",
-                .options = &out_of_credits_options,
+                .options = outOfCreditsOptions(subagent),
             };
             const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
             defer if (answers) |owned| {

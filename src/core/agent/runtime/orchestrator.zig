@@ -813,6 +813,15 @@ const StepCancel = struct {
     step_ctx: TraceContext,
     stop_state: *CommonStopState,
     finish_trace: *PromptFinishTrace,
+    origin: runtime_config.TurnOrigin,
+
+    /// A provider switch ended the wait that just stopped: the prompt goes
+    /// back to the composer (`restorePromptAfterSwitch`). The caller ends the
+    /// turn as failed, since an interrupted turn's events, its restored prompt
+    /// among them, are dropped.
+    fn handBackIfSwitched(self: *const StepCancel, request_recovery: *const runtime_request_recovery.RequestRecovery) void {
+        if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
+    }
 
     /// Ends the step's request as cancelled before its reply came, and each
     /// call it shows as waiting to start, and returns the text it wrote, in
@@ -919,7 +928,8 @@ const StepCancel = struct {
     /// A request that waits for the person, such as for a sign-in or past a
     /// content filter's resends, takes no message in place: the message is
     /// the person's answer, so it ends the wait (`stopped`) and takes the
-    /// request's place.
+    /// request's place. A provider switch that ends such a wait hands the
+    /// prompt back (`handBackIfSwitched`).
     fn waitForResend(
         self: *const StepCancel,
         request_recovery: *runtime_request_recovery.RequestRecovery,
@@ -930,7 +940,11 @@ const StepCancel = struct {
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
-            if (request_recovery.budgetExhausted() or request_recovery.waitsForUser()) return .stopped;
+            if (request_recovery.budgetExhausted()) return .stopped;
+            if (request_recovery.waitsForUser()) {
+                self.handBackIfSwitched(request_recovery);
+                return .stopped;
+            }
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
             try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
             try runtime_assistant_stream.flushAssistantStream(stream_ctx);
@@ -6822,7 +6836,11 @@ fn waitForUser(
         const choice = try ask(deps.ctx);
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
         return switch (choice) {
-            .retry => if (try request_recovery.userContinue() != null) .resend else .cancelled,
+            // A switch that finished as the person chose retry wins: the
+            // resend would go to the provider they left.
+            .retry => if (request_recovery.takeEndForSwitch())
+                .provider_switched
+            else if (try request_recovery.userContinue() != null) .resend else .cancelled,
             .switch_model => .switch_model,
             // The request keeps waiting while the provider picker is open:
             // a switch ends it, and closing the picker leaves Enter and Esc.
@@ -7704,8 +7722,23 @@ fn restorePromptAfterTerminalFailure(
     job: QueuedPrompt,
     config: Config,
 ) void {
-    if (config.origin != .root) return;
     if (job.resumed.checkpoint != null) return;
+    handPromptBack(deps, job, config.origin);
+}
+
+/// A provider switch ended the request while it waited for the person. The
+/// request was built for the provider they left, so it never resends; the
+/// prompt goes back to the composer to send on the new one, also for a turn
+/// a relaunch resumed, since the person chose to leave its request.
+fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
+    debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
+    handPromptBack(deps, job, origin);
+}
+
+/// Puts the main conversation's prompt back in the composer and withdraws
+/// its accepted input. A subagent has no composer.
+fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
+    if (origin != .root) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -10780,6 +10813,7 @@ fn processQueuedPromptLoop(
             .step_ctx = step_ctx,
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
+            .origin = config.origin,
         };
         if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
             .steered => {},
@@ -11009,13 +11043,39 @@ fn processQueuedPromptLoop(
             );
             // Steering while it asks came before any reply, so it joins
             // this step.
-            if (try request_recovery.waitForSend() == null) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
-                .steered => {
-                    steering_joins_step = true;
-                    continue :agent_steps_loop;
-                },
-                .interrupted => return,
-            };
+            if (try request_recovery.waitForSend() == null) {
+                // A provider switch ends the turn as failed, so its prompt
+                // goes back to the composer; an interrupted turn's would be
+                // dropped with its other events (`tests/tla/recovery/Resume.tla`
+                // EndFail).
+                if (request_recovery.endedForSwitch()) {
+                    step_cancel.handBackIfSwitched(&request_recovery);
+                    request_recovery.endWithError();
+                    if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
+                        try runtime_interruption.persistFailedTurnOnce(
+                            deps,
+                            finalization,
+                            job,
+                            stream_ctx.interruption_source_or(""),
+                            &interrupted_persisted,
+                            step_ctx,
+                            within_turn_suffix.items,
+                            &stop_state.terminal_materializing,
+                        );
+                    } else {
+                        try finalization.finish(.failed, null, null);
+                    }
+                    finish_trace.finish("provider_switch");
+                    return;
+                }
+                switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                    .steered => {
+                        steering_joins_step = true;
+                        continue :agent_steps_loop;
+                    },
+                    .interrupted => return,
+                }
+            }
         }
 
         attempt: while (true) {
@@ -12585,7 +12645,7 @@ fn processQueuedPromptLoop(
                         // left, so it ends on its failure and the prompt goes
                         // back to the composer to send on the new one
                         // (`tests/tla/recovery/Resume.tla` EndFail).
-                        .provider_switched => restorePromptAfterTerminalFailure(deps, job, config),
+                        .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
                         .cancelled => {},
                     }
                 }
@@ -12937,6 +12997,11 @@ fn processQueuedPromptLoop(
                             reset_stream_for_next_attempt = true;
                             continue;
                         }
+                        // A provider switch ended the wait: the turn ends on
+                        // the block, as on a host that cannot ask, with the
+                        // prompt back (`handBackIfSwitched`). An interrupted
+                        // turn's restored prompt would be dropped.
+                        if (request_recovery.endedForSwitch()) break :retry;
                     }
                     if (request_recovery.budgetExhausted() and !config.cancel_flag.load(.seq_cst)) {
                         if (config.recovery_retry_budget_exhausted) |out| out.* = true;

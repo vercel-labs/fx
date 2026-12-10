@@ -3403,7 +3403,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
             }
-            if (agent.worker.recoveryContinueRequested()) return false;
+            // The status row may still show a wait the person answered.
+            if (agent.worker.recoveryAnswerUnread()) return false;
             if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
             if (comptime !@hasField(App, "shell")) return false;
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
@@ -3838,7 +3839,8 @@ test "a provider switch ends the main conversation's wait for an answer, and no 
     const Case = struct { waits: bool, continue_given: bool, subagent: bool, ends: bool };
     const cases = [_]Case{
         .{ .waits = true, .continue_given = false, .subagent = false, .ends = true },
-        // Nothing waits, or Enter already sent it again: no wait to end.
+        // Nothing waits, or Enter already sent it again, before the status
+        // row shows it: no wait to end.
         .{ .waits = false, .continue_given = false, .subagent = false, .ends = false },
         .{ .waits = true, .continue_given = true, .subagent = false, .ends = false },
         // A subagent's wait continues on its own pick (`ViewWaits.tla` ModelChosen).
@@ -3859,7 +3861,12 @@ test "a provider switch ends the main conversation's wait for an answer, and no 
                 .fast_mode = false,
             };
         }
-        if (case.continue_given) target.worker.requestRecoveryContinue();
+        if (case.continue_given) {
+            target.worker.requestRecoveryContinue();
+            // The worker took the answer and its resend is on the wire, but
+            // the status row has not shown the resend yet.
+            _ = target.worker.recovery_continue_requested.swap(false, .seq_cst);
+        }
 
         try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini");
 
@@ -4571,7 +4578,7 @@ const TestApp = struct {
                 return self.queued_prompts;
             }
 
-            pub fn recoveryContinueRequested(self: @This()) bool {
+            pub fn recoveryAnswerUnread(self: @This()) bool {
                 return self.continue_requested;
             }
 

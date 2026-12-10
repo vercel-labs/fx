@@ -586,6 +586,21 @@ pub const RequestRecovery = struct {
         return recovery.waitsForUser(&self.state);
     }
 
+    /// Takes a provider switch the person made while the request waits for
+    /// them: true when it ends the wait (`endedForSwitch`). A request that
+    /// waits only for time drops it, with a trace.
+    pub fn takeEndForSwitch(self: *RequestRecovery) bool {
+        const flag = self.end_flag orelse return false;
+        if (!flag.swap(false, .seq_cst)) return false;
+        if (self.waitsForUser()) {
+            debug_trace.eventf("recovery", "wait_ended", self.trace_ctx, "reason=provider_switch", .{});
+            self.ended_for_switch = true;
+            return true;
+        }
+        debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=wait reason=not_waiting_for_person", .{});
+        return false;
+    }
+
     /// Whether `waitForSend` ended the wait for the person because they
     /// switched provider.
     pub fn endedForSwitch(self: *const RequestRecovery) bool {
@@ -613,14 +628,7 @@ pub const RequestRecovery = struct {
         while (true) {
             if (self.cancel_flag.load(.seq_cst)) return null;
             if (self.budgetExhausted()) return null;
-            if (self.end_flag) |flag| if (flag.swap(false, .seq_cst)) {
-                if (self.waitsForUser()) {
-                    debug_trace.eventf("recovery", "wait_ended", self.trace_ctx, "reason=provider_switch", .{});
-                    self.ended_for_switch = true;
-                    return null;
-                }
-                debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=provider_switch origin=wait reason=not_waiting_for_person", .{});
-            };
+            if (self.takeEndForSwitch()) return null;
             if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
                 if (try self.deliverAnswer(.user_continue, "wait")) |send| return send;
             };

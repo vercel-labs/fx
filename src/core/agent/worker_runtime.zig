@@ -1071,6 +1071,11 @@ pub const WorkerRuntime = struct {
     /// their answer; the request's recovery reads and clears it
     /// (`RequestRecovery.end_flag`).
     recovery_end_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person answers a request that waits for them, and
+    /// cleared when the main loop shows the worker's next recovery status, so
+    /// a provider switch never reads an old wait on the status row while the
+    /// answer's resend is on the wire (`recoveryAnswerUnread`).
+    recovery_answer_unread: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while the request waits for a follow-up the parent may give
     /// (`noteChildWaiting`); the parent's next message takes it.
     parent_may_continue: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1571,6 +1576,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
 
@@ -1601,6 +1607,19 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    /// Whether the person answered a request that waited for them, and the
+    /// status row may still show that wait: its resend can be on the wire.
+    pub fn recoveryAnswerUnread(self: *const WorkerRuntime) bool {
+        return self.recovery_answer_unread.load(.seq_cst);
+    }
+
+    /// The main loop showed a recovery status the worker sent after the
+    /// person's answer, so the status row is current again.
+    pub fn noteRecoveryStatusShown(self: *WorkerRuntime) void {
+        self.recovery_answer_unread.store(false, .seq_cst);
     }
 
     pub fn cancellationStopsTurn(self: *WorkerRuntime) bool {
@@ -5096,6 +5115,23 @@ fn recoveryContinuationAdmission(
     queued_count: usize,
 ) bool {
     return queued_count == 0 and !processing;
+}
+
+test "an answer to a waiting request stays unread until the next recovery status shows" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    runtime.requestRecoveryContinue();
+    // The request takes the answer and resends before the screen shows it.
+    _ = runtime.recovery_continue_requested.swap(false, .seq_cst);
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+    runtime.noteRecoveryStatusShown();
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    // A picker's retry marks the turn as going on, as Enter does.
+    runtime.markBeganWork();
+    try std.testing.expect(runtime.recoveryAnswerUnread());
 }
 
 test "permission request ids continue from a relaunched process's count and never move back" {

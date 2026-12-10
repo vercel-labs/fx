@@ -2520,12 +2520,12 @@ const GATEWAY_NO_CREDIT_BODY = JSON.stringify({
   },
 });
 
-/// Starts fx on the Gateway with a saved Codex login, whose first request the
-/// Gateway answers with `failure`.
-async function startWaitingForProviderSwitch(prefix: string, failure: () => Response): Promise<void> {
+/// Starts fx on the Gateway with a saved Codex login, whose requests the
+/// Gateway answers with `failures`, one each.
+async function startWaitingForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
   home = mkdtempSync(join(tmpdir(), prefix));
   stderrPath = join(home, "stderr.log");
-  gateway = startFakeGateway([failure]);
+  gateway = startFakeGateway(failures);
   chatgptOauth = startFakeChatGptOAuth();
   writeSeededChatGptLogin(home);
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
@@ -2538,8 +2538,8 @@ async function startWaitingForProviderSwitch(prefix: string, failure: () => Resp
 
 /// Picks Codex in the open provider picker, then checks that the waiting
 /// request ended with `prompt` back in the composer, and that Enter sends it
-/// to Codex alone.
-async function switchToCodexAndSendAgain(prompt: string): Promise<void> {
+/// to Codex alone, after the `gatewayRequests` the wait came from.
+async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): Promise<void> {
   await session!.waitForPane(
     (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
     TIMEOUT,
@@ -2553,7 +2553,7 @@ async function switchToCodexAndSendAgain(prompt: string): Promise<void> {
   await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
   const scrollback = await session!.captureFullScrollback();
   expect(scrollback).not.toContain("Provider switching is unavailable");
-  expect(gateway!.requests).toHaveLength(1);
+  expect(gateway!.requests).toHaveLength(gatewayRequests);
   const codexRequests = chatgptOauth!.requests.filter((request) => request.path === "/chatgpt/responses");
   expect(codexRequests).toHaveLength(1);
   expect(JSON.stringify(codexRequests[0]!.body)).toContain(prompt);
@@ -2562,10 +2562,10 @@ async function switchToCodexAndSendAgain(prompt: string): Promise<void> {
 }
 
 tmuxTest("an AI Gateway 402 out of credits offers a provider switch that sends the prompt again on the new provider", async () => {
-  await startWaitingForProviderSwitch("fx-provider-no-credit-", () => new Response(GATEWAY_NO_CREDIT_BODY, {
+  await startWaitingForProviderSwitch("fx-provider-no-credit-", [() => new Response(GATEWAY_NO_CREDIT_BODY, {
     status: 402,
     headers: { "content-type": "application/json" },
-  }));
+  })]);
   const prompt = "Answer on whichever provider has credit.";
   await session!.sendText(prompt);
   const pane = await session!.waitForText("Out of credits. What should fx do?", TIMEOUT);
@@ -2579,15 +2579,26 @@ tmuxTest("an AI Gateway 402 out of credits offers a provider switch that sends t
 }, TIMEOUT * 2);
 
 tmuxTest("/provider switches while a refused request waits, without Esc, and the prompt comes back", async () => {
-  await startWaitingForProviderSwitch("fx-provider-refused-wait-", () => new Response(
+  await startWaitingForProviderSwitch("fx-provider-refused-wait-", [() => new Response(
     JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
     { status: 400, headers: { "content-type": "application/json" } },
-  ));
+  )]);
   const prompt = "Answer after the provider changes.";
   await session!.sendText(prompt);
   await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt);
+}, TIMEOUT * 2);
+
+tmuxTest("/provider during a content-filter wait puts the prompt back and sends it on the new provider", async () => {
+  // The first block and its three resends, then the wait for the person.
+  const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+  await startWaitingForProviderSwitch("fx-provider-filter-wait-", Array.from({ length: 4 }, () => blocked));
+  const prompt = "Answer after the filter blocks it.";
+  await session!.sendText(prompt);
+  await session!.waitForText("rephrase", TIMEOUT);
+  await session!.sendText("/provider");
+  await switchToCodexAndSendAgain(prompt, 4);
 }, TIMEOUT * 2);
 
 tmuxTest(
