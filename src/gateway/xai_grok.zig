@@ -279,7 +279,7 @@ fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLease) !
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| .{
-            .authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes}),
+            .authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes}),
             .account_id = direct.account_id,
             .include_subscription_headers = true,
         },
@@ -944,6 +944,16 @@ test "xAI Grok agent stream closes a silent body as stalled so recovery restarts
 fn ignoreTestChunk(_: *anyopaque, _: []const u8) void {}
 fn ignoreTestEvent(_: *anyopaque, _: stream_provider.Event) void {}
 fn admitTestRequest(_: *anyopaque) !void {}
+
+test "Grok request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription, .account_id = "acct_grok_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
+}
 
 test "host-managed Grok request auth omits bearer and subscription headers" {
     var headers = try requestAuthHeaders(std.testing.allocator, .host_managed);

@@ -109,6 +109,12 @@ pub const State = struct {
     /// does any state folded or snapshotted from it.
     open_inputs: std.ArrayList(OpenInput) = .empty,
     inputs_known: bool = true,
+    /// Where a read of the subagent report lines may start: a line before
+    /// which no work this fx started is open and no report is owed, so
+    /// folding the report lines from it gives what folding them from line 1
+    /// gives (D115). The host sets it; no line does, and snapshots keep it.
+    /// Null reads from line 1.
+    reports_from: ?ReportsFrom = null,
     /// The newest id an `input_accepted` line gave, while `inputs_known`.
     /// Ids only grow, and a settle names an accepted one, which keeps the
     /// list equal to a scan of the whole log.
@@ -294,6 +300,9 @@ pub const State = struct {
             a.last_seq == b.last_seq;
     }
 };
+
+/// A line of the log: its byte offset and seq (`session.Cursor`).
+pub const ReportsFrom = struct { offset: u64, seq: u64 };
 
 const setting_fields = .{ "prefs", "title", "permissions", "usage", "workspace", "language", "client_prompt", "tool_identities", "moved_files", "compaction_records", "v1_source" };
 
@@ -527,6 +536,9 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
         }
         try out.appendSlice(gpa, "]}");
     } else try out.appendSlice(gpa, ",\"open_inputs_unknown\":true");
+    // Written only when set; an older fx ignores it, and a snapshot without
+    // it reads the report lines from line 1 (D115).
+    if (state.reports_from) |from| try out.print(gpa, ",\"reports_from\":[{d},{d}]", .{ from.seq, from.offset });
     try out.append(gpa, '}');
 }
 
@@ -544,7 +556,14 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
 /// `continued` reads 0 until the caller counts them (D111). Without open
 /// inputs, `inputs_unknown` says the fold that wrote it gave up on them, so
 /// counting them from the lines before it gives no more (D114).
-pub const DecodedState = struct { state: State, counts_continued: bool, inputs_unknown: bool = false };
+pub const DecodedState = struct {
+    state: State,
+    counts_continued: bool,
+    inputs_unknown: bool = false,
+    /// The snapshot named a place for the report lines in a shape this fx
+    /// can't read, so the state has none (D115).
+    reports_from_unreadable: bool = false,
+};
 
 /// Rebuilds a State from a snapshot's `state` object, and says whether the
 /// snapshot held `continued`. `arena` holds only parsing scratch; the result
@@ -580,6 +599,14 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
         }
     } else state.inputs_known = false;
     const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
+    // Only a cache: a place in any other shape is dropped, and the open
+    // reads the report lines from line 1 (D115, FXC-3593). Every other
+    // field keeps its strict rule.
+    var reports_from_unreadable = false;
+    if (f.raw("reports_from")) |raw_from| {
+        state.reports_from = try decodeReportsFrom(arena, raw_from);
+        reports_from_unreadable = state.reports_from == null;
+    }
     for (try schema.rawElements(arena, try f.rawReq("children"))) |raw_child| {
         const c = try schema.Fields.parseObject(arena, raw_child);
         const id = try gpa.dupe(u8, try c.req([]const u8, "id"));
@@ -605,7 +632,21 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
     if (state.continued > ended) return error.BadBody;
     if (state.last_turn > schema.max_turn) return error.BadBody;
-    return .{ .state = state, .counts_continued = continued != null, .inputs_unknown = inputs_unknown };
+    return .{ .state = state, .counts_continued = continued != null, .inputs_unknown = inputs_unknown, .reports_from_unreadable = reports_from_unreadable };
+}
+
+/// A snapshot's `reports_from`, `[seq, offset]` with `seq` at least 2, or
+/// null for any other shape.
+fn decodeReportsFrom(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?ReportsFrom {
+    const numbers = schema.rawElements(arena, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (numbers.len != 2) return null;
+    const seq = std.fmt.parseInt(u64, numbers[0], 10) catch return null;
+    const offset = std.fmt.parseInt(u64, numbers[1], 10) catch return null;
+    if (seq < 2) return null;
+    return .{ .offset = offset, .seq = seq };
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +928,42 @@ test "snapshot state round trips" {
     try testing.expect(decoded.eql(&state));
     try testing.expectEqualStrings("null", decoded.usage.?);
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
+}
+
+test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115, FXC-3593)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var state: State = .{ .last_turn = 1, .committed = 1, .reports_from = .{ .offset = 120, .seq = 7 } };
+    defer state.deinit(testing.allocator);
+    var out: std.ArrayList(u8) = .empty;
+    try encodeState(a, &out, &state);
+    const kept = "\"reports_from\":[7,120]";
+    try testing.expect(std.mem.find(u8, out.items, kept) != null);
+    {
+        var decoded = try decodeSnapshotState(testing.allocator, a, out.items);
+        defer decoded.state.deinit(testing.allocator);
+        try testing.expectEqual(ReportsFrom{ .offset = 120, .seq = 7 }, decoded.state.reports_from.?);
+        try testing.expect(!decoded.reports_from_unreadable);
+    }
+    for ([_][]const u8{ "[1,0]", "[2]", "[-1,0]", "[18446744073709551616,0]", "\"bad\"", "null", "{}", "[2,0,0]", "[2.5,0]", "[\"2\",0]", "[]" }) |shape| {
+        const edited = try std.mem.replaceOwned(u8, a, out.items, kept, try a.print("\"reports_from\":{s}", .{shape}));
+        var decoded = try decodeSnapshotState(testing.allocator, a, edited);
+        defer decoded.state.deinit(testing.allocator);
+        try testing.expectEqual(@as(?ReportsFrom, null), decoded.state.reports_from);
+        try testing.expect(decoded.reports_from_unreadable);
+        try testing.expectEqual(@as(u64, 1), decoded.state.committed);
+    }
+    // A bad shape in any other field still makes the snapshot damaged.
+    for ([_][2][]const u8{
+        .{ "\"committed\":1", "\"committed\":-1" },
+        .{ "\"last_turn\":1", "\"last_turn\":\"one\"" },
+        .{ "\"children\":[]", "\"children\":{}" },
+    }) |edit| {
+        try testing.expect(std.mem.find(u8, out.items, edit[0]) != null);
+        const edited = try std.mem.replaceOwned(u8, a, out.items, edit[0], edit[1]);
+        try testing.expectError(error.BadBody, decodeSnapshotState(testing.allocator, a, edited));
+    }
 }
 
 test "a snapshot an older fx wrote, without open_turn_cancelling, reads as unmarked" {

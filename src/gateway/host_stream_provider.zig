@@ -283,6 +283,7 @@ pub fn openPost(
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
+    try refuseOnceCancelled(request.cancel_flag, request.cooperative_pulse);
     try request.admission.admit();
     request.delivery.markPossiblySent();
     const handle = try transport.open("POST", endpoint, headers_json.writer.buffered(), payload);
@@ -336,7 +337,7 @@ pub fn getBounded(
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    try refuseOnceCancelled(cancel_flag, cooperative_pulse);
     const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
     if (handle < 0) return error.HostStreamFailed;
     defer transport.close(handle);
@@ -663,6 +664,18 @@ fn buildRequest(
     return context.build_fn(alloc, request);
 }
 
+/// The check every request through the host makes before it opens. A
+/// one-thread host learns of a cancel, such as the browser terminal's
+/// `abort()`, only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So the pulse runs here first, and no
+/// request leaves after a cancel, as `net_proxy.open` holds every request
+/// once a close saved the turns (`tests/tla/recovery/HeadlessClose.tla`
+/// NoStepAfterClose).
+fn refuseOnceCancelled(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?stream_provider.CooperativePulse) !void {
+    try pulse(cooperative_pulse);
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+}
+
 fn pulse(value: ?stream_provider.CooperativePulse) !void {
     if (value) |callback| try callback.pulse();
 }
@@ -896,6 +909,20 @@ test "an error body read through the host is wiped as it grows, over the limit t
     }
 }
 
+test "a host stream reader wipes the chunk it read, which quotes the key, at deinit" {
+    const chunk = "data: {\"error\":{\"message\":\"refused SECRET_MARK\"}}\n\n";
+    var fake = ErrorBodyTransport{ .body = chunk };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var reader: HostStreamReader = undefined;
+    reader.init(fake.transport(), 1, &cancel_flag, null, null);
+    const read = try reader.interface.peek(chunk.len);
+    // The chunk landed in the reader's own buffer, so only deinit can wipe it.
+    try std.testing.expect(std.mem.find(u8, &reader.buffer, "SECRET_MARK") != null);
+    try std.testing.expectEqualStrings(chunk, read);
+    reader.deinit();
+    try std.testing.expect(std.mem.allEqual(u8, &reader.buffer, 0));
+}
+
 /// A host that answers one GET as a test scripts it.
 const ScriptedGet = struct {
     pending_statuses: usize = 0,
@@ -953,14 +980,17 @@ const ScriptedGet = struct {
     }
 };
 
-/// Counts pulses, and sets `cancel_flag` on the first when one is given.
+/// Counts pulses, and sets `cancel_flag` on pulse number `cancel_at` when a
+/// flag is given.
 const CountingPulse = struct {
     count: usize = 0,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    cancel_at: usize = 1,
 
     fn run(raw: *anyopaque) anyerror!void {
         const self: *CountingPulse = @ptrCast(@alignCast(raw));
         self.count += 1;
+        if (self.count != self.cancel_at) return;
         if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
     }
 
@@ -990,8 +1020,8 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqualStrings("GET", host.method);
     try std.testing.expectEqualStrings("[{\"name\":\"authorization\",\"value\":\"Bearer test-key\"}]", host.headers);
     try std.testing.expectEqual(@as(usize, 0), host.body_len);
-    // Two pending statuses and one read with nothing ready.
-    try std.testing.expectEqual(@as(usize, 3), pulses.count);
+    // One before the open, two pending statuses, and one read with nothing ready.
+    try std.testing.expectEqual(@as(usize, 4), pulses.count);
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
 
@@ -1001,13 +1031,19 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         name: []const u8,
         host: ScriptedGet,
         cancelled_before: bool = false,
-        cancel_on_pulse: bool = false,
+        /// The pulse that cancels, counted from 1; 0 for none.
+        cancel_on_pulse: usize = 0,
         expired: bool = false,
         expected: anyerror,
+
+        fn opens(self: @This()) usize {
+            return if (self.cancelled_before or self.cancel_on_pulse == 1) 0 else 1;
+        }
     };
     const cases = [_]Case{
         .{ .name = "cancelled before the request", .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
-        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .name = "cancelled in the pulse before the request", .host = .{}, .cancel_on_pulse = 1, .expected = error.Cancelled },
+        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = 2, .expected = error.Cancelled },
         .{ .name = "a failed status", .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
         .{ .name = "a status the host cancelled", .host = .{ .status_result = -2 }, .expected = error.Cancelled },
         .{ .name = "past its deadline", .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
@@ -1016,7 +1052,7 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var host = case.host;
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
-        var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
+        var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse > 0) &cancel_flag else null, .cancel_at = case.cancel_on_pulse };
         const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
         try std.testing.expectError(case.expected, getBounded(
             std.testing.allocator,
@@ -1030,7 +1066,30 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         ));
         // A request that was sent is always closed, once.
         try std.testing.expectEqual(host.opens, host.closes);
-        try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
+        try std.testing.expectEqual(case.opens(), host.opens);
+    }
+}
+
+test "FXC-3457: a model request through the host pulses first and never opens once that pulse cancelled" {
+    for ([_]bool{ false, true }) |cancel_in_pulse| {
+        errdefer std.debug.print("failed case: cancel_in_pulse={}\n", .{cancel_in_pulse});
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+        defer fake.deinit();
+        // The browser terminal's pulse is where it learns of `abort()`.
+        var pulses: CountingPulse = .{ .cancel_flag = if (cancel_in_pulse) &fake.cancel_flag else null };
+        var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+        request.cooperative_pulse = pulses.callback();
+        const opened = openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}");
+        if (cancel_in_pulse) {
+            try std.testing.expectError(error.Cancelled, opened);
+            try std.testing.expectEqual(@as(usize, 0), fake.calls);
+            try std.testing.expect(fake.delivery.load() != .possibly_sent);
+        } else {
+            const value = try opened;
+            fake.transport().close(value.handle);
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        }
+        try std.testing.expectEqual(@as(usize, 1), pulses.count);
     }
 }
 

@@ -1045,17 +1045,6 @@ fn isTurnCancellation(entry: TranscriptEntry) bool {
     return entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation;
 }
 
-/// Appends a semantic notice the producer intends to replace in place later.
-/// The entry carries a pending-replacement pin; replaceSemanticNoticeAtomic
-/// requires that pin, and the finished replacement clears it.
-pub fn appendReplaceableSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    notice: types.SemanticNotice,
-) !u32 {
-    return appendSemanticNoticeAtomicPinned(self, alloc, notice, true);
-}
-
 fn appendSemanticNoticeAtomicPinned(
     self: anytype,
     alloc: Allocator,
@@ -1093,42 +1082,32 @@ fn appendSemanticNoticeAtomicPinned(
     return entry_id;
 }
 
-fn semanticNoticeIndex(self: anytype, entry_id: u32) ?usize {
-    for (self.notebook.entries.items, 0..) |entry, index| {
-        if (entry == .semantic_notice and entry.semantic_notice.id == entry_id) return index;
-    }
-    return null;
+/// Test only: appends a notice that keeps its pending-replacement pin, so
+/// its rows are never final, for tests of a rewrite of rows that are not
+/// final. No producer pins a notice.
+pub fn appendPinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, notice: types.SemanticNotice) !u32 {
+    if (!@import("builtin").is_test) @compileError("test only");
+    return appendSemanticNoticeAtomicPinned(self, alloc, notice, true);
 }
 
-pub fn replaceSemanticNoticeAtomic(
-    self: anytype,
-    alloc: Allocator,
-    entry_id: u32,
-    notice: types.SemanticNotice,
-) !bool {
-    std.debug.assert(notice.body.len > 0);
-    if (semanticNoticeIndex(self, entry_id) == null) return false;
+/// Test only: rewrites the pinned notice `entry_id` in place with `notice`,
+/// clears its pin, and commits the rewrite as one mutation.
+pub fn replacePinnedSemanticNoticeForTest(self: anytype, alloc: Allocator, entry_id: u32, notice: types.SemanticNotice) !void {
+    if (!@import("builtin").is_test) @compileError("test only");
     try self.assertCanMutateTranscript();
-
     var shadow = try cloneMutationState(self, alloc);
     defer shadow.deinit(alloc);
-    const entry_index = semanticNoticeIndex(&shadow, entry_id) orelse return false;
-    // In-place replacement requires the producer-owned pin, mirroring the
-    // raw-bytes lifecycle pin: an unpinned notice is immutable history and
-    // may already be released into terminal scrollback.
-    if (!shadow.notebook.entries.items[entry_index].semantic_notice.pending_replacement) {
-        return error.MissingNoticeReplacementPin;
-    }
-    const created_at_ms = shadow.notebook.entries.items[entry_index].semantic_notice.created_at_ms;
+    const index = for (shadow.notebook.entries.items, 0..) |entry, i| {
+        if (entry == .semantic_notice and entry.semantic_notice.id == entry_id) break i;
+    } else return error.MissingSemanticNotice;
+    var replaced = shadow.notebook.entries.items[index];
+    if (!replaced.semantic_notice.pending_replacement) return error.MissingNoticeReplacementPin;
     const owned = try types.dupeSemanticNotice(alloc, notice);
-    var handed_off = false;
-    errdefer if (!handed_off) types.freeSemanticNotice(alloc, owned);
-    var previous = shadow.notebook.entries.items[entry_index];
-    derived.noteAt(&shadow.notebook, entry_index);
-    shadow.notebook.entries.items[entry_index] = .{ .semantic_notice = .{
+    derived.noteAt(&shadow.notebook, index);
+    shadow.notebook.entries.items[index] = .{ .semantic_notice = .{
         .id = entry_id,
-        .created_at_ms = created_at_ms,
-        .inline_hidden = previous.semantic_notice.inline_hidden,
+        .created_at_ms = replaced.semantic_notice.created_at_ms,
+        .inline_hidden = replaced.semantic_notice.inline_hidden,
         .topic = owned.topic,
         .tone = owned.tone,
         .body = owned.body,
@@ -1136,25 +1115,12 @@ pub fn replaceSemanticNoticeAtomic(
         .detail = owned.detail,
         .detail_visibility = owned.detail_visibility,
     } };
-    handed_off = true;
-    previous.deinit(alloc);
-
+    replaced.deinit(alloc);
     try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "semantic notice replacement",
-    );
+    try rebuildTranscriptCacheFromEntries(&shadow, alloc, "test semantic notice replacement");
     shadow.recomputeCursorFromTranscript();
     requestTranscriptPaint(&shadow);
-    try commitAuthoritativeRecordedMutationState(
-        self,
-        &shadow,
-        alloc,
-        "atomic_semantic_notice_replacement",
-        .preserve_same_epoch,
-    );
-    return true;
+    try commitAuthoritativeRecordedMutationState(self, &shadow, alloc, "test_semantic_notice_replacement", .preserve_same_epoch);
 }
 
 pub fn writeRecordedTranscriptClassifiedAtomic(

@@ -553,6 +553,7 @@ pub const shell = ToolSpec{
     .captured_command_action = "run",
     .captured_command_fn = shell_impl.isCapturedCommand,
     .infer_action_fn = shell_impl.inferAction,
+    .input_rules = shell_impl.input_rules,
     .process_local_fn = shell_impl.isProcessLocal,
     .reads_only_fn = shell_impl.readsOnly,
     .irreversible_fn = shell_impl.isIrreversible,
@@ -605,6 +606,7 @@ pub const monitor = blk: {
     spec.captured_command_action = "start";
     spec.captured_command_fn = monitor_impl.isCapturedCommand;
     spec.infer_action_fn = null;
+    spec.input_rules = .{};
     spec.process_local_fn = monitor_impl.isProcessLocal;
     spec.reads_only_fn = monitor_impl.readsOnly;
     spec.irreversible_fn = monitor_impl.isIrreversible;
@@ -1881,4 +1883,36 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
         try std.testing.expect(found);
     }
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
+}
+
+/// Runs intake's validate-then-repair on one call of a real built-in tool.
+fn intakeRepair(arena: std.mem.Allocator, tool: ToolSpec, arguments_json: []const u8) !@import("../core/tool_repair/tool_repair.zig").Outcome {
+    return @import("../core/tooling/tool_input_repair.zig").validateThenRepair(arena, tool, .{ .allocator = arena }, arguments_json);
+}
+
+test "intake keeps every call a built-in tool accepts, even where its schema is stricter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // read_tool_result reads a bare string as one search; "[0]" and "null"
+    // are searches, not an array or a missing value.
+    for ([_][]const u8{ "{\"search\":\"[0]\"}", "{\"search\":\"null\"}", "{\"search\":\"none\"}" }) |arguments| {
+        try std.testing.expect(try intakeRepair(arena, read_tool_result, arguments) == .valid);
+    }
+}
+
+test "intake uses a repair only when the tool accepts the repaired call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Agents are names, so "[1]" is no list of them.
+    try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
+}
+
+test "intake unwraps a shell cwd written as a link to itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
+    try std.testing.expect(outcome == .repaired);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
 }

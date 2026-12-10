@@ -164,5 +164,11 @@
     "old": "    /\\ phase' = IF again THEN [phase EXCEPT ![s] = \"idle\"] ELSE phase\n",
     "new": "    /\\ phase' = phase\n",
     "invariant": "GaveUpTakesDemand"
+  },
+  {
+    "description": "A server that gave up starts a whole new round of tries for each demand, so one that stays down is retried in a loop",
+    "old": "    /\\ attempts' = IF again THEN [attempts EXCEPT ![s] = MaxAttempts - 1] ELSE attempts\n",
+    "new": "    /\\ attempts' = IF again THEN [attempts EXCEPT ![s] = 0] ELSE attempts\n",
+    "invariant": "GaveUpTakesDemand"
   }
 ]
