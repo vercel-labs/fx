@@ -965,9 +965,9 @@ test "a wrapped activity label draws its indent and marker outside the text's re
 }
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
-/// `rows`, and checks that every cell of the omission marker is plain: not
-/// bold, italic, or in reverse video, and in the default foreground. The
-/// labels that use it have no dot of their own.
+/// `rows`, and checks that every cell of the omission marker is plain: no
+/// style, both colors the default, and no link. The labels that use it have
+/// no dot of their own.
 fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, rows: u16) !void {
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
     defer alloc.free(fed);
@@ -982,10 +982,7 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
             const cell = grid.cellAt(row, col).?;
             if (cell.codepoint != '.') continue;
             dots += 1;
-            try std.testing.expect(!cell.style.flags.reverse);
-            try std.testing.expect(!cell.style.flags.bold);
-            try std.testing.expect(!cell.style.flags.italic);
-            try std.testing.expect(cell.style.fg.eql(.default));
+            try std.testing.expect(cell.style.eql(.{}));
         }
     }
     try std.testing.expect(dots > 0);
