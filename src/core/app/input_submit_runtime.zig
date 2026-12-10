@@ -19,6 +19,7 @@ const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 
 const submission_state = @import("../session/submission_state.zig");
+const composer_menu = @import("composer_menu.zig");
 const wait = @import("../wait/wait.zig");
 pub const PendingPhase = submission_state.PendingPhase;
 const PendingPhaseError = submission_state.PendingPhaseError;
@@ -282,19 +283,21 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Sends the `fx "<prompt>"` prompt once the first frame is on screen,
         /// through the same path as typing it and pressing Enter. The prompt
-        /// belongs to the first instance, so it waits while another is shown.
+        /// belongs to the first instance, so it waits while another is shown,
+        /// and while a menu holds the composer as its search box (D112).
         pub fn collectLaunchPromptFacts(app: *App, max_prompt_history: usize) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             const agent = agents.screenAgentOf(app);
             const prompt = agent.submission.launch_prompt orelse return;
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             // Typed input waits out a live session switch; so does this.
-            var picker_open = false;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.pending_live_session_policy != null) return;
-                picker_open = agent.session_persistence.session_picker.active;
             }
-            const step = submission_state.launchPromptStep(agent.submission.launch_prompt_waits, picker_open);
+            // Menus that hold the composer include the picker the launch
+            // opened, and the agent list Ctrl+X opens in its place.
+            const menu_holds_composer = composer_menu.Menus(App).active(app, agent) != null;
+            const step = submission_state.launchPromptStep(agent.submission.launch_prompt_waits, menu_holds_composer);
             if (step == .wait) return;
             agent.submission.launch_prompt = null;
             agent.submission.launch_prompt_waits = false;
