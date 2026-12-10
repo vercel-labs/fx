@@ -306,12 +306,30 @@ fn wrappedStaticActivityLabel(
             remaining = "";
         } else {
             var chunk = display_width.wrapCutIgnoringAnsi(remaining, available);
-            if (chunk.len == 0) {
-                const unit = display_width.displayUnitAt(remaining, 0);
-                chunk = remaining[0..unit.byte_len];
+            if (display_width.visibleWidthIgnoringAnsi(chunk) == 0) {
+                // A row that would end at a break before it draws a cell,
+                // such as at a tab, which draws none, takes the sequences
+                // and zero-width characters before its first cell with the
+                // text after them, so no row is empty.
+                const first_cell = link_rows.rowFirstCell(remaining, 0, remaining.len);
+                const rest = remaining[first_cell..];
+                var more = display_width.wrapCutIgnoringAnsi(rest, available);
+                if (more.len == 0 and rest.len > 0) more = rest[0..display_width.displayUnitAt(rest, 0).byte_len];
+                chunk = remaining[0 .. first_cell + more.len];
             }
             try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, row.len - remaining.len);
             remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
+            if (remaining.len > 0 and display_width.visibleWidthIgnoringAnsi(remaining) == 0) {
+                // What the label holds after the break draws no cell, so it
+                // starts no row: the styles it ends end on this row, and a
+                // link it closes closes here.
+                const through = row[0 .. row.len - remaining.len];
+                try transcript_blocks.appendStyleEnds(alloc, &out, through, remaining);
+                if (transcript_blocks.linkOpenAfter(out.items) and !transcript_blocks.linkOpenAfter(row)) {
+                    try out.appendSlice(alloc, transcript_blocks.link_close);
+                }
+                remaining = "";
+            }
         }
         row_count += 1;
         first = false;
@@ -913,6 +931,45 @@ test "a wrapped activity label that starts with a wide character fits every row 
     const four = try wrappedStaticActivityLabel(alloc, "\u{6f22} \u{5b57}\u{6f22} dd", 4, 3, false);
     defer four.deinit(alloc);
     try std.testing.expectEqualStrings("\u{6f22}\n \u{5b57}\n ...", four.bytes);
+}
+
+// From FXC-3741: at 1 column a wrapped label broke at a tab, which draws no
+// cell, before the row drew one, and an empty row came first; and what the
+// label held after its last break, a tab, a zero-width joiner, or only
+// sequences, started a row that drew nothing.
+test "a wrapped activity label at 1 column writes no row that draws nothing" {
+    const alloc = std.testing.allocator;
+    const Case = struct { label: []const u8, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .label = "\x1b[0m\t\x1b[4mde\x1b[22m", .drawn = "de" },
+        .{ .label = "abc\x1b]8;id=k1;https://a.example\x1b\\  \u{200d}\t", .drawn = "abc" },
+        .{ .label = "a  \x1b[1m\x1b]8;id=k1;https://a.example\x1b\\\t\nmore", .drawn = "a" },
+        .{ .label = "\x1b]8;id=k1;https://a.example\x1b\\a  \x1b]8;;\x07\x1b[0m\n", .drawn = "a" },
+        // A tab and a character too wide for the row: only the marker draws.
+        .{ .label = "\t\u{4e2d}\r", .drawn = "." },
+        .{ .label = "ab cd", .drawn = "abcd" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |keep_end| {
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, 1, 16, keep_end);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f}, keep_end={}: {f}\n", .{ std.zig.fmtString(case.label), keep_end, std.zig.fmtString(wrapped.bytes) });
+        var rows = std.mem.splitScalar(u8, wrapped.bytes, '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| {
+            count += 1;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) == 1);
+        }
+        try std.testing.expectEqual(case.drawn.len, count);
+
+        const fed = try std.mem.replaceOwned(u8, alloc, wrapped.bytes, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 1, 20);
+        defer grid.deinit();
+        try grid.feed(fed);
+        for (case.drawn, 1..) |byte, row| {
+            try std.testing.expectEqual(@as(u21, byte), grid.cellAt(@intCast(row), 1).?.codepoint);
+        }
+    };
 }
 
 test "a last activity row that draws only its marker keeps the row above's style and link out of it" {
