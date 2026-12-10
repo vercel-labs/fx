@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
@@ -972,7 +973,10 @@ fn fittedCopyFor(
         .refuse => return error.ImageTooLarge,
         .fit => {},
     }
-    if (try writeFittedCopy(alloc, dir, source_name, image_id, source, budget)) |copy| return copy;
+    // A libfx kernel session keeps its images in memory and never captures
+    // a file, so its builds leave the PNG decoder out.
+    const copy = if (comptime build_options.libfx_kernel) null else try writeFittedCopy(alloc, dir, source_name, image_id, source, budget);
+    if (copy) |fitted| return fitted;
     if (source.size_bytes > max_image_bytes) return error.ImageTooLarge;
     return null;
 }
