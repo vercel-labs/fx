@@ -82,8 +82,6 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const control_files = @import("../control_files/control_files.zig");
-const control_file_writers = @import("../config/control_file_writers.zig");
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -4357,11 +4355,6 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     const args = try alloc.alloc([]const u8, rest.len);
     defer alloc.free(args);
     for (rest, args) |r, *a| a.* = r;
-    // `list` shows what a run that starts now uses, so it takes the control-file guard's view as `fx ask` does: a
-    // server from a change the guard holds is marked held, never listed as one fx starts.
-    const lists = args.len > 0 and std.mem.eql(u8, args[0], "list");
-    if (lists) control_files.start(std.heap.c_allocator, .ask, control_file_writers.writers(), null);
-    defer if (lists) control_files.stop();
     var out_buffer: [1024]u8 = undefined;
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
