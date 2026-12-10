@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("../config/experiments.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -40,6 +41,7 @@ fn selectBackendLabel(uses_keychain: bool) []const u8 {
 /// the caller then reads the key itself.
 pub fn storeInteractive() host.SecretStoreWriteError!bool {
     if (comptime host_target.is_wasm) return false;
+    if (!experiments.on(.google)) return false;
     if (!usesKeychain()) return false;
     native_keychain.storeGeminiApiKeyInteractive() catch |err| return writeFailed("keychain_interactive", err);
     return true;
@@ -47,6 +49,7 @@ pub fn storeInteractive() host.SecretStoreWriteError!bool {
 
 pub fn presence() host.SecretStorePresence {
     if (comptime host_target.is_wasm) return .missing;
+    if (!experiments.on(.google)) return .missing;
     if (usesKeychain()) {
         return native_keychain.geminiApiKeyPresence() catch .unavailable;
     }
@@ -56,6 +59,7 @@ pub fn presence() host.SecretStorePresence {
 /// Caller owns the returned slice and must zero and free it with `secret.zeroAndFree`.
 pub fn load(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
     if (comptime host_target.is_wasm) return null;
+    if (!experiments.on(.google)) return null;
     if (usesKeychain()) {
         return native_keychain.loadGeminiApiKey(alloc) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -68,6 +72,10 @@ pub fn load(alloc: Allocator) host.SecretStoreLoadError!?[]u8 {
 
 pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
     if (comptime host_target.is_wasm) return error.StoredKeyWriteFailed;
+    if (!experiments.on(.google)) {
+        debug_trace.logf("auth", "Gemini API key not saved: experimental.google is off", .{});
+        return error.StoredKeyWriteFailed;
+    }
     // A pasted key often carries a newline or spaces; loads trim the same way,
     // so a key that is only whitespace would save but never load.
     const key = std.mem.trim(u8, value, " \t\r\n");
@@ -81,6 +89,10 @@ pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void
 
 pub fn delete(alloc: Allocator) host.SecretStoreWriteError!bool {
     if (comptime host_target.is_wasm) return false;
+    if (!experiments.on(.google)) {
+        debug_trace.logf("auth", "saved Gemini API key kept: experimental.google is off", .{});
+        return false;
+    }
     if (usesKeychain()) {
         return native_keychain.deleteGeminiApiKey(alloc) catch |err| return writeFailed("keychain_delete", err);
     }
@@ -290,6 +302,32 @@ test "gemini key saves, loads, checks presence, and deletes with FX_DISABLE_KEYC
     try std.testing.expectEqual(host.SecretStorePresence.missing, presence());
     try std.testing.expect((try load(alloc)) == null);
     try std.testing.expect(!(try delete(alloc)));
+}
+
+test "with the google experiment off, a saved gemini key is not read, replaced, or deleted" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try TestEnv.install(alloc, home);
+    defer env.deinit();
+
+    const written = "AIza-gemini-kept-key";
+    try save(alloc, written);
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+
+    try std.testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try std.testing.expect((try load(alloc)) == null);
+    try std.testing.expect(!(try storeInteractive()));
+    try std.testing.expectError(error.StoredKeyWriteFailed, save(alloc, "AIza-other-key"));
+    try std.testing.expect(!(try delete(alloc)));
+
+    experiments.forceForTest(.google, true);
+    const kept = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
+    defer secret.zeroAndFree(alloc, kept);
+    try std.testing.expectEqualStrings(written, kept);
 }
 
 test "gemini key file refusal stays distinguishable from absence" {

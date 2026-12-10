@@ -18,6 +18,7 @@ const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
+const experiments = @import("../config/experiments.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
@@ -323,6 +324,7 @@ fn storageBackend() StorageBackend {
 
 pub fn presence() host.SecretStorePresence {
     if (comptime host_target.is_wasm) return .missing;
+    if (!experiments.on(.google)) return .missing;
     return switch (storageBackend()) {
         .macos_keychain => native_keychain.googleSessionPresence() catch .unavailable,
         .profile_file => session_presence.profileFile(auth_file_name, max_record_bytes),
@@ -422,6 +424,7 @@ pub const Mutation = struct {
 /// Caller owns the returned `Record` and frees it with `deinit`.
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
+    if (!experiments.on(.google)) return null;
     return switch (storageBackend()) {
         .macos_keychain => loadKeychain(alloc, native_keychain_backend),
         .profile_file => loadProfileFile(alloc),
@@ -484,6 +487,7 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
 /// holding both. Caller frees with `deinit`.
 pub fn beginMutation(alloc: Allocator) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
+    if (!experiments.on(.google)) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
     return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
 }
@@ -492,6 +496,10 @@ pub fn beginMutation(alloc: Allocator) !Mutation {
 /// creating `~/.fx` when the profile folder does not exist yet.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
+    if (!experiments.on(.google)) {
+        debug_trace.logf("auth", "saved Google login kept: experimental.google is off", .{});
+        return null;
+    }
     const backend = storageBackend();
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
     return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, native_keychain_backend);
