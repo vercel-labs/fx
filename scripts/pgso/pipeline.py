@@ -128,7 +128,7 @@ USE_POST_PREP_FLAGS = (
     "-passes=default<O2>,mergefunc",
 )
 
-COLD_PRE_MINSIZE_MAX_ROUNDS = 8
+COLD_PRE_MINSIZE_MAX_ROUNDS = 10
 
 # Each outliner input first goes through `ir_size.py expand-constant-exprs`,
 # `ir_size.py swap-compares`, and `ir_size.py widen-constants`, and each
@@ -2265,6 +2265,21 @@ def _refine_cold_pre_minsize(
                             )
                             & unmarkable_cold
                         )
+                    if not unmark_targets:
+                        for fn in (*hot_called_extra_round, *missing_hot_round):
+                            for caller in (
+                                cand_callers_of.get(fn, set())
+                                | prep_callers_of.get(fn, set())
+                            ):
+                                unmark_targets |= (
+                                    expand_hash_warning_cone(
+                                        caller,
+                                        prep_callees,
+                                        prep_insns,
+                                        hops=1,
+                                    )
+                                    & unmarkable_cold
+                                )
                     if unmark_targets:
                         pinned_unmarked |= unmark_targets
                         for target in unmark_targets:
