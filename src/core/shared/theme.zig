@@ -325,6 +325,17 @@ pub fn styleSlot(theme: Theme, index: usize) []const u8 {
     return styleSlotPtr(&copy, index).*;
 }
 
+/// Whether `escape` is the whole escape of one of `theme`'s slots. An
+/// empty one is none, though a slot that a theme leaves out is empty.
+pub fn hasSlotEscape(theme: Theme, escape: []const u8) bool {
+    if (escape.len == 0) return false;
+    var copy = theme;
+    for (0..style_slot_count) |index| {
+        if (std.mem.eql(u8, styleSlotPtr(&copy, index).*, escape)) return true;
+    }
+    return false;
+}
+
 /// Keep field dispatch out of callers' loops so each slot does not expand
 /// another copy of their bodies.
 noinline fn styleSlotPtr(theme: *Theme, index: usize) *[]const u8 {
@@ -1998,6 +2009,16 @@ test "every theme slot is populated" {
             }
         }
     }
+}
+
+test "hasSlotEscape finds a slot's whole escape, a syntax slot's too, and no part of one" {
+    var theme = fx_dark;
+    theme.heading_open = "\x1b[1;38;2;255;0;0m";
+    theme.syntax.keyword_style = "\x1b[3;38;2;1;2;3m";
+    try std.testing.expect(hasSlotEscape(theme, "\x1b[1;38;2;255;0;0m"));
+    try std.testing.expect(hasSlotEscape(theme, "\x1b[3;38;2;1;2;3m"));
+    try std.testing.expect(!hasSlotEscape(theme, "\x1b[38;2;255;0;0m"));
+    try std.testing.expect(!hasSlotEscape(theme, ""));
 }
 
 test "builtin themes pin the historical fx palette bytes" {
