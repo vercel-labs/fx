@@ -865,7 +865,9 @@ pub const WorkerEvent = union(enum) {
     restore_failed_prompt: []u8,
 };
 
-pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent);
+/// Each event a push adds wakes the app's loop when it sleeps armed
+/// (`loop_wake.zig`), from this one place, so no push can skip the wake.
+pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent, loop_wake.notify);
 
 pub const WorkerEventBatch = struct {
     /// The taken list; the events from `start` on are the batch, and the
@@ -1643,7 +1645,6 @@ pub const WorkerRuntime = struct {
         var tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
         errdefer tool_transition.deinit(alloc);
         self.worker_events.appendAssumeCapacity(event);
-        loop_wake.notify();
         // A turn's phase is published from the provider's admission of its
         // request on (`ProviderAdmission` in runtime/orchestrator.zig), so the
         // turn no longer waits to start.
@@ -1703,7 +1704,6 @@ pub const WorkerRuntime = struct {
             });
             return error.TurnFinalizationDeliveryFailed;
         };
-        loop_wake.notify();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -2768,7 +2768,6 @@ pub const WorkerRuntime = struct {
         }
         try self.worker_events.ensureUnusedCapacity(alloc, event_count);
         for (events[0..event_count]) |event| self.worker_events.appendAssumeCapacity(event);
-        if (event_count > 0) loop_wake.notify();
         alloc.free(events);
 
         // One stable pass takes this turn's prompts and keeps the rest in
@@ -3567,7 +3566,6 @@ pub const WorkerRuntime = struct {
                 try self.worker_events.append(alloc, .{ .begin_prompt = begin });
             }
         }
-        loop_wake.notify();
 
         var job = self.queued_prompts.orderedRemove(0);
         if (transfer_history) self.queued_history = &.{};
@@ -4326,7 +4324,6 @@ pub const WorkerRuntime = struct {
         defer self.history_publication_response = .idle;
         self.worker_events.appendAssumeCapacity(owned_event);
         owns_event = false;
-        loop_wake.notify();
         self.worker_cond.broadcast(io_mod.getIo());
 
         while (self.history_publication_response == .waiting and !self.worker_stop_requested) {
@@ -4959,7 +4956,6 @@ pub const WorkerRuntime = struct {
             debug_trace.eventf("host", "agent_event_queued", .{}, "agent={s} kind={s}", .{ agent, traceKind(.question_requested) });
         }
         owns_pending_question = false;
-        loop_wake.notify();
         self.worker_cond.broadcast(io_mod.getIo());
 
         _ = self.question_waits.fetchAdd(1, .release);
@@ -12017,18 +12013,20 @@ fn countLoopWakeForTest() void {
     _ = loop_wakes_for_test.fetchAdd(1, .acq_rel);
 }
 
-test "an event a worker queues wakes the app's loop, once until the loop clears" {
+test "an event a worker queues wakes an armed app loop, once per arm, and a running loop never" {
     const alloc = std.testing.allocator;
     var runtime: WorkerRuntime = .{};
     defer runtime.deinit(alloc);
-    loop_wake.set(countLoopWakeForTest);
-    defer loop_wake.set(null);
+    defer loop_wake.disarm();
     loop_wakes_for_test.store(0, .release);
-    loop_wake.clear();
+    loop_wake.disarm();
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try std.testing.expectEqual(@as(u32, 0), loop_wakes_for_test.load(.acquire));
+    loop_wake.arm(countLoopWakeForTest);
     try runtime.pushEvent(alloc, .clear_route_recovery_status);
     try runtime.pushEvent(alloc, .clear_route_recovery_status);
     try std.testing.expectEqual(@as(u32, 1), loop_wakes_for_test.load(.acquire));
-    loop_wake.clear();
+    loop_wake.arm(countLoopWakeForTest);
     try runtime.pushTurnFinished(alloc, .{ .turn_id = 1, .outcome = .completed });
     try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
 }

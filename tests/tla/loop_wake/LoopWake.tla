@@ -1,141 +1,180 @@
 ------------------------------ MODULE LoopWake ------------------------------
 (***************************************************************************)
 (* How a worker's event wakes the app's event loop                          *)
-(* (`src/core/agent/loop_wake.zig`, called from `src/core/agent/            *)
-(* worker_runtime.zig` after each event it queues, and cleared by the loop  *)
-(* in `src/main.zig` `loopCollectFacts` before it reads any queue).          *)
+(* (`src/core/agent/loop_wake.zig`; the worker's event queue calls `notify` *)
+(* after each event it adds, `src/core/agent/event_queue.zig` on_push, and  *)
+(* the loop arms in `src/main.zig` `armedPollTimeout`).                    *)
 (*                                                                          *)
-(* A worker queues an event, then swaps the `owed` flag to true; only the   *)
-(* swap that found it false writes one byte to the loop's wake pipe. The   *)
-(* loop clears the flag, reads (drains) the queues, and polls the pipe. A  *)
-(* poll with no byte sleeps until a timeout or another wake, such as a     *)
-(* key. The flag keeps a burst of events to one write each loop pass.      *)
+(* Each pass the loop drains the queues, then picks its poll: a short one  *)
+(* at the active rate, whose next pass drains again anyway, or a long      *)
+(* sleep. Before a long sleep it arms the wake, then reads the queues once *)
+(* more: an event found there makes the poll return at once. A worker      *)
+(* queues its event, then swaps the arm off; only the swap that found it   *)
+(* on writes one byte to the loop's wake pipe. A poll sleeps until a byte, *)
+(* a timeout, or another wake such as a key.                               *)
 (*                                                                          *)
-(* EveryEventDrawn: whenever the loop polls with an event in the queue, a   *)
-(* wake is still to come, so the event never waits for a timeout.           *)
-(* Mutants: "clear_after_drain" clears the flag after the drain, so a push *)
-(* between the drain and the clear finds the flag set and writes nothing;  *)
-(* "wake_before_enqueue" swaps and writes before it queues; "no_wake" is   *)
-(* fx before this change, whose workers never wake the loop.               *)
+(* EveryEventDrawn: whenever the loop sleeps long with an event queued, a  *)
+(* wake is still to come, so the event never waits for the timeout.        *)
+(* OneWakePerArm: each byte spends one arm that an event took, so a loop  *)
+(* that runs at its active rate, which never arms, gets no stream of wakes.*)
+(*                                                                          *)
+(* Mutants: "recheck_before_arm" reads the queues before it arms;          *)
+(* "no_recheck" never reads them after the arm; "wake_before_enqueue"      *)
+(* wakes before it queues; these lose a wake. "always_wake" writes on      *)
+(* every event, armed or not (this change's first form, which woke a       *)
+(* running turn's loop thousands of times a second). "no_wake" is fx       *)
+(* before this change, whose workers never wake the loop.                  *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Integers, FiniteSets
 
 CONSTANTS Workers, MaxPushes, Mutant
 
-ASSUME Mutant \in {"none", "clear_after_drain", "wake_before_enqueue", "no_wake"}
+ASSUME Mutant \in {"none", "recheck_before_arm", "no_recheck", "wake_before_enqueue", "always_wake", "no_wake"}
 
 VARIABLES
     queue,          \* events queued and not yet drained
-    owed,           \* the flag: a wake is owed since the loop last cleared
+    armed,          \* the loop's wake is armed
     pipe,           \* a byte waits in the wake pipe
+    long,           \* the loop's poll is a long sleep
     wpc,            \* each worker's step in its push
-    pending_write,  \* a worker's swap found the flag false: its write is due
+    pending_write,  \* a worker's swap took the arm: its write is due
     lpc,            \* the loop's step
-    pushed          \* events pushed so far
+    pushed,         \* events pushed so far
+    credit          \* arms that are on or were taken, less the bytes written
 
-vars == <<queue, owed, pipe, wpc, pending_write, lpc, pushed>>
+vars == <<queue, armed, pipe, long, wpc, pending_write, lpc, pushed, credit>>
 
-\* The loop's order of steps in one pass.
-LoopNext(step) ==
-    IF Mutant = "clear_after_drain"
-    THEN CASE step = "drain" -> "clear" [] step = "clear" -> "poll" [] step = "poll" -> "drain"
-    ELSE CASE step = "clear" -> "drain" [] step = "drain" -> "poll" [] step = "poll" -> "clear"
-LoopFirst == IF Mutant = "clear_after_drain" THEN "drain" ELSE "clear"
-
-\* A worker's order of steps in one push.
-PushFirst == IF Mutant = "wake_before_enqueue" THEN "swap" ELSE "enqueue"
+PushFirst == IF Mutant = "wake_before_enqueue" THEN "notify" ELSE "enqueue"
 PushNext(step) ==
     IF Mutant = "wake_before_enqueue"
-    THEN CASE step = "swap" -> "write" [] step = "write" -> "enqueue" [] step = "enqueue" -> "idle"
-    ELSE CASE step = "enqueue" -> "swap" [] step = "swap" -> "write" [] step = "write" -> "idle"
+    THEN CASE step = "notify" -> "write" [] step = "write" -> "enqueue" [] step = "enqueue" -> "idle"
+    ELSE CASE step = "enqueue" -> "notify" [] step = "notify" -> "write" [] step = "write" -> "idle"
 
 TypeOK ==
     /\ queue \in 0..MaxPushes
-    /\ owed \in BOOLEAN
+    /\ armed \in BOOLEAN
     /\ pipe \in BOOLEAN
-    /\ wpc \in [Workers -> {"idle", "enqueue", "swap", "write"}]
+    /\ long \in BOOLEAN
+    /\ wpc \in [Workers -> {"idle", "enqueue", "notify", "write"}]
     /\ pending_write \in [Workers -> BOOLEAN]
-    /\ lpc \in {"clear", "drain", "poll"}
+    /\ lpc \in {"drain", "decide", "arm", "recheck", "poll"}
     /\ pushed \in 0..MaxPushes
+    /\ credit \in -MaxPushes..(Cardinality(Workers) + 1)
 
 Init ==
     /\ queue = 0
-    /\ owed = FALSE
+    /\ armed = FALSE
     /\ pipe = FALSE
+    /\ long = FALSE
     /\ wpc = [w \in Workers |-> "idle"]
     /\ pending_write = [w \in Workers |-> FALSE]
-    /\ lpc = LoopFirst
+    /\ lpc = "drain"
     /\ pushed = 0
+    /\ credit = 0
 
 StartPush(w) ==
     /\ wpc[w] = "idle" /\ pushed < MaxPushes
     /\ pushed' = pushed + 1
     /\ wpc' = [wpc EXCEPT ![w] = PushFirst]
-    /\ UNCHANGED <<queue, owed, pipe, pending_write, lpc>>
+    /\ UNCHANGED <<queue, armed, pipe, long, pending_write, lpc, credit>>
 
 Enqueue(w) ==
     /\ wpc[w] = "enqueue"
     /\ queue' = queue + 1
     /\ wpc' = [wpc EXCEPT ![w] = PushNext("enqueue")]
-    /\ UNCHANGED <<owed, pipe, pending_write, lpc, pushed>>
+    /\ UNCHANGED <<armed, pipe, long, pending_write, lpc, pushed, credit>>
 
-\* `owed.swap(true)`: only the swap that found it false owes a write.
-Swap(w) ==
-    /\ wpc[w] = "swap"
-    /\ IF Mutant = "no_wake"
-       THEN UNCHANGED <<owed, pending_write>>
-       ELSE /\ owed' = TRUE
-            /\ pending_write' = [pending_write EXCEPT ![w] = ~owed]
-    /\ wpc' = [wpc EXCEPT ![w] = PushNext("swap")]
-    /\ UNCHANGED <<queue, pipe, lpc, pushed>>
+\* `armed.swap(false)`: only the swap that found it on owes a write.
+Notify(w) ==
+    /\ wpc[w] = "notify"
+    /\ CASE Mutant = "no_wake" -> UNCHANGED <<armed, pending_write>>
+         [] Mutant = "always_wake" -> /\ pending_write' = [pending_write EXCEPT ![w] = TRUE]
+                                      /\ UNCHANGED armed
+         [] OTHER -> /\ armed' = FALSE
+                     /\ pending_write' = [pending_write EXCEPT ![w] = armed]
+    /\ wpc' = [wpc EXCEPT ![w] = PushNext("notify")]
+    /\ UNCHANGED <<queue, pipe, long, lpc, pushed, credit>>
 
 Write(w) ==
     /\ wpc[w] = "write"
     /\ pipe' = (pipe \/ pending_write[w])
+    /\ credit' = IF pending_write[w] /\ credit > -MaxPushes THEN credit - 1 ELSE credit
     /\ pending_write' = [pending_write EXCEPT ![w] = FALSE]
     /\ wpc' = [wpc EXCEPT ![w] = PushNext("write")]
-    /\ UNCHANGED <<queue, owed, lpc, pushed>>
-
-Clear ==
-    /\ lpc = "clear"
-    /\ owed' = FALSE
-    /\ lpc' = LoopNext("clear")
-    /\ UNCHANGED <<queue, pipe, wpc, pending_write, pushed>>
+    /\ UNCHANGED <<queue, armed, long, lpc, pushed>>
 
 \* The loop takes every queued event and draws it.
 Drain ==
     /\ lpc = "drain"
     /\ queue' = 0
-    /\ lpc' = LoopNext("drain")
-    /\ UNCHANGED <<owed, pipe, wpc, pending_write, pushed>>
+    /\ lpc' = "decide"
+    /\ UNCHANGED <<armed, pipe, long, wpc, pending_write, pushed, credit>>
+
+\* The facts pick a short poll at the active rate, or a long sleep.
+DecideShort ==
+    /\ lpc = "decide"
+    /\ long' = FALSE
+    /\ lpc' = "poll"
+    /\ UNCHANGED <<queue, armed, pipe, wpc, pending_write, pushed, credit>>
+
+DecideLong ==
+    /\ lpc = "decide"
+    /\ long' = TRUE
+    /\ lpc' = IF Mutant = "recheck_before_arm" THEN "recheck" ELSE "arm"
+    /\ UNCHANGED <<queue, armed, pipe, wpc, pending_write, pushed, credit>>
+
+Arm ==
+    /\ lpc = "arm"
+    /\ armed' = TRUE
+    \* A new arm adds one credit; arming again while the arm is still on adds
+    \* none, since no event took the first.
+    /\ credit' = IF armed THEN credit ELSE credit + 1
+    /\ lpc' = IF Mutant \in {"recheck_before_arm", "no_recheck"} THEN "poll" ELSE "recheck"
+    /\ UNCHANGED <<queue, pipe, long, wpc, pending_write, pushed>>
+
+\* An event found here makes the poll return at once, and the loop disarms.
+Recheck ==
+    /\ lpc = "recheck"
+    /\ IF queue > 0
+       THEN /\ long' = FALSE
+            /\ armed' = FALSE
+            /\ credit' = IF armed THEN credit - 1 ELSE credit
+            /\ lpc' = "poll"
+       ELSE /\ UNCHANGED <<long, armed, credit>>
+            /\ lpc' = IF Mutant = "recheck_before_arm" THEN "arm" ELSE "poll"
+    /\ UNCHANGED <<queue, pipe, wpc, pending_write, pushed>>
 
 \* A byte in the pipe wakes the poll, which reads every byte.
 WakeByPipe ==
     /\ lpc = "poll" /\ pipe
     /\ pipe' = FALSE
-    /\ lpc' = LoopNext("poll")
-    /\ UNCHANGED <<queue, owed, wpc, pending_write, pushed>>
+    /\ lpc' = "drain"
+    /\ UNCHANGED <<queue, armed, long, wpc, pending_write, pushed, credit>>
 
-\* The poll times out (the idle safety poll), or a key or a resize wakes it.
+\* The poll times out, or a key or a resize wakes it.
 WakeOtherwise ==
     /\ lpc = "poll"
-    /\ lpc' = LoopNext("poll")
-    /\ UNCHANGED <<queue, owed, pipe, wpc, pending_write, pushed>>
+    /\ lpc' = "drain"
+    /\ UNCHANGED <<queue, armed, pipe, long, wpc, pending_write, pushed, credit>>
 
 Next ==
-    \/ \E w \in Workers : StartPush(w) \/ Enqueue(w) \/ Swap(w) \/ Write(w)
-    \/ Clear \/ Drain \/ WakeByPipe \/ WakeOtherwise
+    \/ \E w \in Workers : StartPush(w) \/ Enqueue(w) \/ Notify(w) \/ Write(w)
+    \/ Drain \/ DecideShort \/ DecideLong \/ Arm \/ Recheck \/ WakeByPipe \/ WakeOtherwise
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 \* A wake still to come: a byte in the pipe, a write that is due, or a worker
-\* about to swap a flag that is clear.
+\* about to take an arm that is on.
 WakeComing ==
     \/ pipe
     \/ \E w \in Workers : pending_write[w]
-    \/ (~owed /\ \E w \in Workers : wpc[w] = "swap")
+    \/ (armed /\ \E w \in Workers : wpc[w] = "notify")
 
-\* No event waits for a timeout when no other wake comes.
-EveryEventDrawn == (lpc = "poll" /\ queue > 0) => WakeComing
+\* No event waits for the long sleep's timeout when no other wake comes.
+EveryEventDrawn == (lpc = "poll" /\ long /\ queue > 0) => WakeComing
+
+\* Each byte spends one arm that an event took, so a running turn, whose
+\* loop never arms, gets no stream of wakes.
+OneWakePerArm == credit >= 0
 =============================================================================
