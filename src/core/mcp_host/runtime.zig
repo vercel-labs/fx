@@ -3501,9 +3501,10 @@ pub const Runtime = struct {
     /// Server `i` signed in with the tokens the engine holds: its flags say so first, and then the
     /// login is saved, so the save's own record stays. `tried` names the login this fx saved, which
     /// a refresh, a logout, and a drop tell from another fx's by it, and `not_saved` says a save
-    /// failed. Both start as they were, for a save that can't write or finds no tokens to save.
+    /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
+    /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
-        r.setLoginFlags(i, .{ .signed_in = true, .tried = r.flags[i].tried, .not_saved = r.flags[i].not_saved });
+        r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
     }
 
