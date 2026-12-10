@@ -3,6 +3,36 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
 const configured_provider = @import("configured_provider.zig");
+const durable_model = @import("../shared/durable_model.zig");
+
+/// The most bytes `routeKey` makes for a model id fx keeps
+/// (`durable_model.max_bytes`).
+pub const max_route_key_bytes = configured_provider.max_id_bytes + 1 + durable_model.max_bytes;
+
+/// One provider and model fx sends to, as a key: the provider's label, a
+/// zero byte, and the model. Two providers that name the same model get two
+/// keys. Allocated in `alloc`, which owns the result.
+pub fn routeKey(alloc: std.mem.Allocator, provider: ProviderId, model: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.mem.concat(alloc, u8, &.{ provider.label(), "\x00", model });
+}
+
+test "a route key tells providers that name the same model apart" {
+    const alloc = std.testing.allocator;
+    const gateway = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(gateway);
+    const codex = try routeKey(alloc, .codex, "openai/gpt-5.5");
+    defer alloc.free(codex);
+    const again = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(again);
+    try std.testing.expect(!std.mem.eql(u8, gateway, codex));
+    try std.testing.expectEqualStrings(gateway, again);
+    var longest: ProviderId = .{ .configured = .{ .len = configured_provider.max_id_bytes } };
+    @memset(&longest.configured.bytes, 'p');
+    const model: [durable_model.max_bytes]u8 = @splat('m');
+    const widest = try routeKey(alloc, longest, &model);
+    defer alloc.free(widest);
+    try std.testing.expectEqual(max_route_key_bytes, widest.len);
+}
 
 pub const ProviderId = union(enum) {
     gateway,
