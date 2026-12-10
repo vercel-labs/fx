@@ -16,6 +16,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const DroppedPrompts = app_session_runtime.DroppedPrompts;
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -3760,6 +3761,24 @@ pub fn Runtime(comptime App: type) type {
                 dropped += input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, &child.agent, "shutdown");
             }
             return dropped;
+        }
+
+        /// Closes every open agent's queue for the exit and counts the prompts the person typed that it held, in
+        /// one step for each (`WorkerRuntime.closeQueueForExit`), by what becomes of them: a subagent's leave with
+        /// it, and an instance's that its session log does not keep cannot come back. An instance's that the log
+        /// keeps come back when its session is reopened, so the exit does not count them. Runs as the exit begins,
+        /// with `discardChildSubmissions`, so a cut says them too (R3.8).
+        pub fn closeQueuesForExit(app: *App) app_lifecycle.ExitPrompts {
+            var prompts: app_lifecycle.ExitPrompts = .{};
+            if (firstOpen(app)) prompts.unsaved += app.main_agent.worker.closeQueueForExit().unrecorded;
+            for (app.child_agents.items) |child| {
+                const pending = child.agent.worker.closeQueueForExit();
+                switch (child.agent.role) {
+                    .subagent => prompts.subagent += pending.total(),
+                    .instance => prompts.unsaved += pending.unrecorded,
+                }
+            }
+            return prompts;
         }
 
         /// Stops every child agent and closes its session, each in its own

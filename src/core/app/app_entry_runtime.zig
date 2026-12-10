@@ -363,7 +363,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
-            if (app_lifecycle.claimExitLines()) writeUnsentPrompts(deps, shutdown.unsent_prompts);
+            if (app_lifecycle.claimExitLines()) writeUnsentPrompts(deps, shutdown.dropped_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -483,7 +483,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
     const writes_last_words = cooperative or app_lifecycle.claimExitLines();
-    if (writes_last_words) writeUnsentPrompts(deps, shutdown.unsent_prompts);
+    if (writes_last_words) writeUnsentPrompts(deps, shutdown.dropped_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -566,11 +566,11 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     return .returned;
 }
 
-/// Says how many prompts the exit dropped before they started, on the resume
-/// line's stream and before it, so none is dropped in silence (R3.8).
-fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
-    var buffer: [96]u8 = undefined;
-    const text = app_lifecycle.unsentPromptsLine(&buffer, count) orelse return;
+/// Says which prompts the exit dropped, on the resume line's stream and
+/// before it, so none is dropped in silence (R3.8).
+fn writeUnsentPrompts(deps: RunDeps, prompts: app_lifecycle.ExitPrompts) void {
+    var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
+    const text = app_lifecycle.unsentPromptsLine(&buffer, prompts) orelse return;
     // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
     deps.write_stdout(deps.stdout_ctx, text) catch {};
 }
@@ -1149,8 +1149,8 @@ const TestCapture = struct {
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
-    /// The prompts `TestApp`'s shutdown says it dropped before they started.
-    unsent_prompts: usize = 0,
+    /// The prompts `TestApp`'s shutdown says it dropped.
+    dropped_prompts: app_lifecycle.ExitPrompts = .{},
     shutdown_failure: ?anyerror = null,
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
@@ -1332,7 +1332,7 @@ const TestApp = struct {
             _ = std.c.raise(std.posix.SIG.INT);
         }
         self.deinit();
-        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure, .unsent_prompts = active_capture.?.unsent_prompts };
+        return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure, .dropped_prompts = active_capture.?.dropped_prompts };
     }
 
     pub fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
@@ -1905,20 +1905,26 @@ test "app entry never relaunches without a validated handoff" {
     );
 }
 
-test "app entry says how many prompts had not started, before the resume line" {
+test "app entry says which prompts the exit dropped, before the resume line" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { count: usize, handoff: ?[]const u8, stdout: []const u8 }{
-        .{ .count = 1, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
-        .{ .count = 3, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
+    const cases = [_]struct { prompts: app_lifecycle.ExitPrompts, handoff: ?[]const u8, stdout: []const u8 }{
+        .{ .prompts = .{ .unsent = 1 }, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
+        .{ .prompts = .{ .unsent = 3 }, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
         // A session with no saved turn has no resume line, and the prompt still is not dropped in silence.
-        .{ .count = 1, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
-        .{ .count = 0, .handoff = "session-123", .stdout = "Resume this session with:\nfx --resume session-123\n" },
+        .{ .prompts = .{ .unsent = 1 }, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
+        .{ .prompts = .{}, .handoff = "session-123", .stdout = "Resume this session with:\nfx --resume session-123\n" },
+        // The queued prompts no session keeps, an instance's and a subagent's, are said too, before the resume line.
+        .{
+            .prompts = .{ .unsaved = 1, .subagent = 2 },
+            .handoff = "session-123",
+            .stdout = "1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent.\nResume this session with:\nfx --resume session-123\n",
+        },
     };
     for (cases) |case| {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.resume_handoff_id = case.handoff;
-        capture.unsent_prompts = case.count;
+        capture.dropped_prompts = case.prompts;
 
         const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
 

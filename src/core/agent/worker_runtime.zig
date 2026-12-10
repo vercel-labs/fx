@@ -1107,6 +1107,11 @@ pub const WorkerRuntime = struct {
     handed_off_turn_id: u64 = 0,
     /// When true, queued work will not start.
     turn_start_held: bool = false,
+    /// Set once by `closeQueueForExit`: no queued prompt starts or joins the
+    /// running turn from then on, so every prompt the exit counted stays
+    /// unsent. The worker waits until the exit stops it. Guarded by
+    /// `worker_mutex`.
+    exit_queue_closed: bool = false,
     /// Set once by a host that applies each `finish_prompt` this worker
     /// pushes, and then calls `acknowledgeFinishCommitted` (the app's worker
     /// threads). While a finished turn's commit is unacknowledged, mail, or a
@@ -2040,7 +2045,7 @@ pub const WorkerRuntime = struct {
     pub fn takeQueuedPromptForTurn(self: *WorkerRuntime, alloc: std.mem.Allocator, turn_id: u64) ?QueuedPrompt {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested) return null;
+        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested or self.exit_queue_closed) return null;
         const prompt = self.queued_prompts.orderedRemove(0);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2598,7 +2603,7 @@ pub const WorkerRuntime = struct {
     pub fn hasPendingPlainSteering(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested) return false;
+        if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested or self.exit_queue_closed) return false;
         var pending = false;
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != self.active_turn_id) continue;
@@ -2642,7 +2647,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         const cancel_requested = self.worker_cancel_requested.load(.seq_cst);
-        if (!self.worker_processing or self.active_turn_id != turn_id) {
+        if (!self.worker_processing or self.active_turn_id != turn_id or self.exit_queue_closed) {
             return if (kind == .cancelled and cancel_requested) .interrupt else .none;
         }
 
@@ -3392,7 +3397,7 @@ pub const WorkerRuntime = struct {
             // Leftover steering is not work: with only that queued, wait on.
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
-            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.session_transition_held or
+            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.session_transition_held or self.exit_queue_closed or
                 gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -3416,7 +3421,7 @@ pub const WorkerRuntime = struct {
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
-                self.queued_context_compaction == null) or self.turn_start_held or
+                self.queued_context_compaction == null) or self.turn_start_held or self.exit_queue_closed or
                 self.session_transition_held or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -3473,7 +3478,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if (self.queued_prompts.items.len == 0 or
-            self.turn_start_held or self.session_transition_held or
+            self.turn_start_held or self.session_transition_held or self.exit_queue_closed or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
             self.stopsForRestart())
         {
@@ -3487,7 +3492,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if ((self.queued_prompts.items.len == 0 and
-            self.queued_context_compaction == null) or self.turn_start_held or
+            self.queued_context_compaction == null) or self.turn_start_held or self.exit_queue_closed or
             self.session_transition_held or self.worker_stop_requested or
             self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
@@ -3525,7 +3530,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn takeNextPromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?QueuedPrompt {
-        if (self.worker_stop_requested or self.queued_prompts.items.len == 0) return null;
+        if (self.worker_stop_requested or self.exit_queue_closed or self.queued_prompts.items.len == 0) return null;
 
         const queued = self.queued_prompts.items[0];
         const transfer_history = self.queued_prompts.items.len == 1;
@@ -3992,6 +3997,16 @@ pub const WorkerRuntime = struct {
     pub fn countPendingUserPrompts(self: *WorkerRuntime) PendingUserPrompts {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
+    }
+
+    /// The exit's count of this worker's queue (`countPendingUserPrompts`), taken in the same step that closes the
+    /// queue: from here no queued prompt starts or joins the running turn, so none counted is sent after (R3.8).
+    pub fn closeQueueForExit(self: *WorkerRuntime) PendingUserPrompts {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.exit_queue_closed = true;
+        debug_trace.logf("worker", "queue closed for exit queued={d}", .{self.queued_prompts.items.len});
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
@@ -7460,6 +7475,29 @@ test "a subagent's continuation of a turn a restart stopped still queues while t
     continued.resumed.stop = .yielded;
     try runtime.admitInteractivePrompt(alloc, continued);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+test "the exit's count closes the queue: no steering joins the running turn and no queued prompt starts" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer the turn", "model")));
+    const queued = runtime.queuedPromptCount();
+    try std.testing.expect(queued > 0);
+
+    const counted = runtime.closeQueueForExit();
+
+    try std.testing.expectEqual(queued, counted.total());
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .model)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .finalizing)) == .none);
+    try std.testing.expect(runtime.takeQueuedPromptForTurn(alloc, 42) == null);
+    try std.testing.expect((try runtime.tryTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
+    // The exit's stop then ends the worker's wait, which starts nothing.
+    runtime.requestStop();
+    try std.testing.expect((try runtime.waitAndTakeNextPrompt(alloc)) == null);
+    try std.testing.expectEqual(queued, runtime.queuedPromptCount());
 }
 
 test "direct steering applies at the boundary without cancellation and seals before teardown" {

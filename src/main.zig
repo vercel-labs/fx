@@ -1440,12 +1440,14 @@ const App = struct {
         // A cut from here on, also one while the terminal is given back,
         // ends with this line.
         keepCutResumeLine(main_agent);
-        // Counted now, so every end of the exit, a cut too, says how many
-        // prompts had not started (R3.8). No worker takes them from here on:
-        // only the event loop, which the exit ended, sends a waiting prompt.
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+        // Counted now, so every end of the exit, a cut too, says which
+        // prompts it drops (R3.8). None starts from here on: only the event
+        // loop, which the exit ended, sends a waiting prompt, and each
+        // worker's queue closes as it is counted.
+        var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
+        dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
-        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
+        app_lifecycle.noteExitUnsentPrompts(dropped_prompts);
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1562,7 +1564,7 @@ const App = struct {
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
-        return .{ .handoff = resume_handoff, .failure = shutdown_failure, .unsent_prompts = unsent_prompts };
+        return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
 
     pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
@@ -8848,6 +8850,37 @@ test "exit counts the prompts that no worker had of every instance and subagent"
     try std.testing.expect(second.agent.submission.pending == null);
     try std.testing.expectEqual(@as(usize, 0), second.agent.submission.held.items.len);
     try std.testing.expect(subagent.agent.submission.pending == null);
+}
+
+test "exit counts the queued prompts that leave with it, every subagent's and each instance's no session keeps, and closes each queue" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    // A recorded prompt comes back with its session, so the exit does not count it.
+    try giveTestQueuedPrompts(&app.main_agent, 1, true);
+    try giveTestQueuedPrompts(&app.main_agent, 1, false);
+    const second = try addTestInstanceAgent(&app, "second");
+    try giveTestQueuedPrompts(&second.agent, 1, true);
+    try giveTestQueuedPrompts(&second.agent, 2, false);
+    const subagent = try addTestChildAgent(&app, "child-1");
+    try giveTestQueuedPrompts(&subagent.agent, 1, true);
+    try giveTestQueuedPrompts(&subagent.agent, 1, false);
+
+    const prompts = App.AgentsAppRuntime.closeQueuesForExit(&app);
+
+    try std.testing.expectEqual(app_lifecycle.ExitPrompts{ .unsaved = 3, .subagent = 2 }, prompts);
+    // No queued prompt starts after the count, though each queue still holds its prompts.
+    for ([_]*agents.Agent{ &app.main_agent, &second.agent, &subagent.agent }) |agent| {
+        try std.testing.expect(agent.worker.queued_prompts.items.len > 0);
+        try std.testing.expect(agent.worker.takeQueuedPromptForTurn(std.heap.c_allocator, 99) == null);
+    }
+    var buffer: [app_lifecycle.exit_prompts_line_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "3 queued prompts were not sent. They were not saved, so they cannot come back. 2 queued subagent prompts were not sent.\n",
+        app_lifecycle.unsentPromptsLine(&buffer, prompts).?,
+    );
 }
 
 /// Hands back a PNG in a temp folder, as osascript leaves one.
