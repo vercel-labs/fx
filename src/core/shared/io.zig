@@ -30,11 +30,13 @@ var global_raw_environ: ?RawEnviron = null;
 var global_libc_environ: bool = false;
 
 /// The `async_limit` of every process Io: the native binary's and the Node
-/// addon's. fx starts its own tasks with `io.concurrent`, and they count
-/// against the capacity that limits `io.async`. Once fx holds that many
-/// tasks, std runs each `io.async` call inline, so `HostName.connect` tries a
-/// host's addresses one at a time and waits on an unreachable address
-/// instead of returning the reachable one.
+/// addon's. std's default, one less than the CPU count, lets only that many
+/// `io.async` calls run on workers, and runs each one past it inline on its
+/// caller. `HostName.connect` starts one `io.async` for each address, so with
+/// a low limit it tries a host's addresses one at a time and waits on an
+/// unreachable address instead of returning the reachable one; on 2 CPUs it
+/// does so with nothing else running. fx's own `io.concurrent` tasks count
+/// against the same limit.
 pub const process_async_limit: std.Io.Limit = .unlimited;
 
 pub fn setIo(zio: std.Io) void {
