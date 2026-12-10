@@ -14,8 +14,7 @@
     "tui-render-lab.test.ts": "The suite validates render-lab infrastructure and owns separate native opt-in scenarios.",
     "tui-render-live-stress.test.ts": "The suite requires a real model credential and explicit live stress opt-in.",
     "web-fetch-live.test.ts": "The suite requires explicit live-network opt-in.",
-    "web-search-live.test.ts": "The suite requires a real model credential and live provider responses.",
-    "zig-build.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior."
+    "web-search-live.test.ts": "The suite requires a real model credential and live provider responses."
   },
   "defaults": {
     "cwd": "tests/e2e",
