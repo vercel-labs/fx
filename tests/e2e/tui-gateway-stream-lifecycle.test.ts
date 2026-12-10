@@ -19,7 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { solidGif } from "./fixtures/image-encoding";
+import { solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
@@ -2304,6 +2304,89 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT);
+
+  test("a retry after the request without its new image was refused too sends the image again and keeps it", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-retry-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    // The provider refuses the turn's second and third requests for a reason
+    // that is not the image: with the image, and again without it.
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    let completions = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" }),
+      refusal(),
+      refusal(),
+      fakeGatewayFinalText("RETRY_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      completions += 1;
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-retry-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the image in this folder.");
+    await session.waitForText("The provider rejected this request", TIMEOUT);
+    expect(completions).toBe(3);
+    const requests = refusingGateway.requests.map((request) => request.body);
+    expect(requests.map(pngsIn)).toEqual([0, 1, 0]);
+
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("RETRY_TURN_DONE", TIMEOUT);
+    // The resend without the image was refused too, so the image was not the
+    // cause: the retry sends it again, with no note in its place.
+    const retry = refusingGateway.requests[3]!.body;
+    expect(pngsIn(retry)).toBe(1);
+    expect(retry).not.toContain("not sent: the provider refused a request that carried it.");
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    const later = refusingGateway.requests[4]!.body;
+    expect(pngsIn(later)).toBe(1);
+    expect(later).not.toContain("not sent: the provider refused a request that carried it.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("a gif the provider refuses breaks no later turn of the session", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
