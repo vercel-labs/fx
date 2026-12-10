@@ -85,6 +85,7 @@ const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
+const InstructionReadCheck = @import("instruction_read_check.zig").InstructionReadCheck;
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
 const resend_strategy = @import("resend_strategy.zig");
@@ -4058,6 +4059,7 @@ fn lateTargetResolution(
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
     stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
     const stale = staleLateTargetResolution(stale_freshness);
@@ -4088,6 +4090,7 @@ fn lateTargetResolution(
         context_delivery_state,
         resolved_candidate,
         instructions,
+        read_check,
     )) {
         debug_trace.eventf(
             "tool",
@@ -4246,6 +4249,7 @@ fn queueAttachedFolderRules(
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !void {
     if (images.len == 0 and attached.isEmpty()) return;
     const targets = try std.mem.concat(arena, context_contract.ApplicableTarget, &.{
@@ -4263,6 +4267,7 @@ fn queueAttachedFolderRules(
         .omission_summary = attached.omission_summary,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -4338,6 +4343,7 @@ fn candidateHasApplicableContextDelta(
     context_delivery_state: *const context_contract.DeliveryState,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
         .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
@@ -4352,6 +4358,7 @@ fn candidateHasApplicableContextDelta(
         .evaluated_endpoints = context_delivery_state.evaluated_endpoints.items,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -10661,6 +10668,13 @@ fn processQueuedPromptLoop(
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
     var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
+    // The permission policy decides each rule file outside the workspace that a selection would load.
+    var instruction_read_check: InstructionReadCheck = .{
+        .deps = deps,
+        .arena = arena,
+        .captured_permission_mode = job.permission_mode,
+        .local_grants = &local_grants,
+    };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -10675,6 +10689,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         &pending_context_notes,
         &instruction_filter_state,
+        &instruction_read_check,
     );
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
@@ -14323,6 +14338,7 @@ fn processQueuedPromptLoop(
                 .remind_sources = remind_sources.items,
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
+                .outside_read_policy = instruction_read_check.policy(),
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -14366,6 +14382,7 @@ fn processQueuedPromptLoop(
                             &context_delivery_state,
                             candidate,
                             &instruction_filter_state,
+                            &instruction_read_check,
                         ) catch |err| {
                             if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                             return settleFailedContextGate(
@@ -15529,6 +15546,7 @@ fn processQueuedPromptLoop(
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
                     &instruction_filter_state,
+                    &instruction_read_check,
                     call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(

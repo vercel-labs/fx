@@ -309,6 +309,14 @@ function createScopedImageFixture(root: ReturnType<typeof createIsolatedRoot>) {
   return { imagePath, rootRule, nestedRule, siblingRule };
 }
 
+// A copy inside the test's workspace: the fixture itself sits in fx's own
+// checkout, whose AGENTS.md fx would add for an image from that repository.
+function workspaceImage(root: ReturnType<typeof createIsolatedRoot>): string {
+  const imagePath = join(root.workspace, "placeholder-logo.png");
+  copyFileSync(IMAGE_PATH, imagePath);
+  return imagePath;
+}
+
 function writeMarkedImage(imagePath: string, marker: string) {
   copyFileSync(IMAGE_PATH, imagePath);
   writeFileSync(
@@ -2286,7 +2294,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Describe the attached image.",
           ],
           {
@@ -2734,7 +2742,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {
@@ -2790,7 +2798,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {
@@ -2843,7 +2851,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {

@@ -676,6 +676,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
@@ -1114,6 +1115,25 @@ fn requestToolPermission(
         mode,
         grants,
     );
+}
+
+/// A child loads a rule file outside the workspace only when its parent's
+/// live authority does not refuse the read and admission then allows it, as
+/// for a `read_file` the child itself calls.
+fn instructionReadAllowed(
+    raw: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+) !bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = admissionContext(context, &.{}, null);
+    const call = try tool_admission.instructionReadCall(arena, path);
+    const target_kind = try tool_admission.permissionTargetKindForCallWithRegistry(tool_ctx.tool_registry, arena, call);
+    const live = try context.turn.liveToolAuthorityProvider().resolve(arena, call, tool_ctx.workspace_root, path, target_kind);
+    if (live.decision == .deny or live.decision == .unavailable) return false;
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live.authority), arena, path, mode, grants);
 }
 
 fn requestPreparedFileMutationPermission(
