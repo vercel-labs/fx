@@ -25,7 +25,6 @@ const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
-const terminal_contracts = @import("../terminal/contracts.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -242,12 +241,6 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
-/// A launch in a terminal larger than fx's grids hold (`ui_terminal.layoutFromSize`).
-const terminal_too_large_message = std.fmt.comptimePrint(
-    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows.\n",
-    .{ terminal_contracts.max_render_cells, ui_terminal.max_side },
-);
-
 /// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
     // This thread is the main loop's: the only one besides agents' workers
@@ -268,7 +261,7 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             return .returned;
         },
         error.TerminalTooLarge => {
-            writeStderr(deps, terminal_too_large_message);
+            writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
         },
         error.RecordingStartFailed,
@@ -2047,7 +2040,7 @@ test "a launch in a terminal fx cannot draw says what fits and ends as the too-s
         .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
-            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows.\n",
+            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
         },
     };
     for (cases) |case| {

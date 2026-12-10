@@ -94,10 +94,22 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     return layoutFromSize(ws.row, ws.col, footer_rows);
 }
 
-/// The most rows or columns fx draws. The frame's loops count one past the
-/// last row or column in a `u16` (`frame_surface.FrameSurface.initFromShadow`),
-/// so neither may reach `maxInt(u16)`.
+/// The most rows or columns fx draws. The frame's layout and its loops both
+/// reach one past the last row or column in a `u16`, so neither may be
+/// `maxInt(u16)`. At 65,535 rows, a launch and the Ctrl+O screen overflow first
+/// in `frame_layout.rectFromTopHeight` (`top + height_rows - 1`), and a live
+/// resize in the main view in `frame_surface.FrameSurface.initFromShadow`
+/// (`while (row <= surface.rows) : (row += 1)`). The TUI's 5-row minimum and
+/// the cell cap keep its columns far below this bound; `fx ask` has no row
+/// minimum, so at 1 to 4 rows only this bound refuses 65,535 columns.
 pub const max_side: u16 = std.math.maxInt(u16) - 1;
+
+/// What fx says when it starts in a terminal that `layoutFromSize` refuses as
+/// too large: the TUI at launch, and `fx ask` before its first request.
+pub const too_large_message = std.fmt.comptimePrint(
+    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows or columns.\n",
+    .{ contracts.max_render_cells, max_side },
+);
 
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
     if (rows <= footer_rows) return error.TerminalTooSmall;

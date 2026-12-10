@@ -1102,6 +1102,34 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading fallback.txt");
   }, TIMEOUT);
 
+  test.skipIf(!tmuxAvailable())(
+    "fx ask in a terminal past the render cell cap says what fits, ends with 1, and sends no request",
+    async () => {
+      const root = createShortRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("This answer is never asked for.")]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      // 512 x 513 is 262,656 cells, past the 262,144 that fx's grids hold.
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Say hi."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        stderrPath,
+        width: 512,
+        height: 513,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_1__", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe(
+        "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",
+      );
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TIMEOUT,
+  );
+
   // A failed call's row says why only when the turn ended on it, as in the
   // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
   test.skipIf(!tmuxAvailable())(
