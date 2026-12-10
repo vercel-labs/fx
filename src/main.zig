@@ -17119,6 +17119,7 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
     const test_session_adapter = @import("core/session/session_adapter.zig");
     const Case = struct {
         name: []const u8,
+        draft: []const u8 = "use $de",
         agent_list_open: bool,
         esc_hid_list: bool = false,
         restored: []const u8,
@@ -17131,6 +17132,8 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         .{ .name = "agent list over the draft", .agent_list_open = true, .restored = "restored prompt", .list_start = null },
         .{ .name = "restored $ word at the cursor", .agent_list_open = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
         .{ .name = "Esc hid the draft's list", .agent_list_open = true, .esc_hid_list = true, .restored = "restored prompt", .list_start = null },
+        .{ .name = "empty composer, restored $ word", .draft = "", .agent_list_open = false, .restored = "run $de", .list_start = "run ".len },
+        .{ .name = "Esc hid the draft's list, restored $ word", .agent_list_open = false, .esc_hid_list = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -17181,9 +17184,14 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
 
-        try sendTerminalBytes(&app, "use $de");
-        try std.testing.expect(app.skills.menu.active);
-        if (case.esc_hid_list) try sendTerminalBytes(&app, "\x1b[27u");
+        if (case.draft.len > 0) {
+            try sendTerminalBytes(&app, case.draft);
+            try std.testing.expect(app.skills.menu.active);
+        }
+        if (case.esc_hid_list) {
+            try sendTerminalBytes(&app, "\x1b[27u");
+            try std.testing.expect(!app.skills.menu.active);
+        }
         if (case.agent_list_open) {
             try sendTerminalBytes(&app, "\x18");
             try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
@@ -17195,7 +17203,8 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
 
         errdefer std.debug.print("case={s} composer=\"{s}\" cursor={d}\n", .{ case.name, app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor });
         const text = app.input_runtime.edit_state.input.items;
-        const expected_text = try std.mem.concat(alloc, u8, &.{ "use $de\n\n", case.restored });
+        const separator: []const u8 = if (case.draft.len > 0) "\n\n" else "";
+        const expected_text = try std.mem.concat(alloc, u8, &.{ case.draft, separator, case.restored });
         defer alloc.free(expected_text);
         try std.testing.expectEqualStrings(expected_text, text);
         try std.testing.expectEqual(text.len, app.input_runtime.edit_state.cursor);
@@ -17205,6 +17214,143 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
         try std.testing.expectEqual(case.list_start, shown_start);
         try std.testing.expectEqual(case.list_start != null, menu.active);
     }
+}
+
+/// Fails unless the `$` list shows on screen for the `$` word that starts at
+/// `start`, or shows nowhere when `start` is null.
+fn expectSkillListAt(app: *App, start: ?usize) !void {
+    const menu = &app.skills.menu;
+    const text = app.input_runtime.edit_state.input.items;
+    const shown_start: ?usize = if (menu.active and app.skills.menuVisible(text)) (if (menu.target) |target| target.start else null) else null;
+    try std.testing.expectEqual(start, shown_start);
+    try std.testing.expectEqual(start != null, menu.active);
+}
+
+const demo_skills = [_]skill_runtime.Skill{.{
+    .name = "demo",
+    .description = "demo",
+    .path = "/tmp/demo/SKILL.md",
+    .source = .workspace_shared,
+}};
+
+test "a failed or launch prompt that fx puts in the composer opens the $ list of its $ word at the cursor" {
+    const alloc = std.testing.allocator;
+    const Source = enum { failed_prompt, launch_prompt };
+    const Case = struct {
+        source: Source,
+        prompt: []const u8,
+        // Where the `$` word of the list shown starts, or null when none shows.
+        list_start: ?usize,
+    };
+    const cases = [_]Case{
+        .{ .source = .failed_prompt, .prompt = "run $de", .list_start = "run ".len },
+        .{ .source = .failed_prompt, .prompt = "run it", .list_start = null },
+        .{ .source = .launch_prompt, .prompt = "run $de", .list_start = "run ".len },
+    };
+    for (cases) |case| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        app.skills.items = @constCast(&demo_skills);
+        defer app.skills.items = &.{};
+
+        switch (case.source) {
+            .failed_prompt => try failPromptOnScreen(&app, case.prompt),
+            // `fx --resume <prompt>` whose picker closed and opened no
+            // session (D112): the prompt waits in the composer, unsent.
+            .launch_prompt => {
+                app.main_agent.submission.launch_prompt = try alloc.dupe(u8, case.prompt);
+                app.main_agent.submission.launch_prompt_waits = true;
+                try App.InputSubmitRuntime.collectLaunchPromptFacts(&app, max_prompt_history);
+            },
+        }
+
+        errdefer std.debug.print("source={t} composer=\"{s}\"\n", .{ case.source, app.input_runtime.edit_state.input.items });
+        try std.testing.expectEqualStrings(case.prompt, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(case.prompt.len, app.input_runtime.edit_state.cursor);
+        try expectSkillListAt(&app, case.list_start);
+    }
+}
+
+test "a failed prompt that closes a model picker over a $ draft gives the draft back with its $ list, unless Esc hid it" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |esc_hid_list| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        app.skills.items = @constCast(&demo_skills);
+        defer app.skills.items = &.{};
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        if (esc_hid_list) {
+            try sendTerminalBytes(&app, "\x1b[27u");
+            try std.testing.expect(!app.skills.menu.active);
+        }
+        // The worker asks for a model, so the picker sets the draft aside.
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+        try handlers.open_model_picker(handlers.ctx);
+        try std.testing.expect(app.input_runtime.model_picker_draft != null);
+        try std.testing.expect(!app.skills.menu.active);
+
+        try failPromptOnScreen(&app, "failed prompt");
+
+        errdefer std.debug.print("esc_hid_list={} composer=\"{s}\"\n", .{ esc_hid_list, app.input_runtime.edit_state.input.items });
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+        try expectSkillListAt(&app, if (esc_hid_list) null else "use ".len);
+    }
+}
+
+test "a forked prompt that ends in a $ word opens its $ list in the composer" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try test_session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const sid = blk: {
+        var model = "test-model".*;
+        const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer writer.close();
+        try writer.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("run $de") },
+            .assistant = @constCast("done"),
+        } }, types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, writer.id());
+    };
+    defer alloc.free(sid);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.deinit();
+    app.workspace_root = try alloc.dupe(u8, home);
+    const persistence = &app.main_agent.session_persistence;
+    persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+    app.skills.items = @constCast(&demo_skills);
+    defer app.skills.items = &.{};
+
+    try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
+    try std.testing.expect(persistence.fork_menu.active());
+    try sendTerminalBytes(&app, "\r");
+
+    errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
+    try std.testing.expect(!persistence.fork_menu.active());
+    try std.testing.expect(!std.mem.eql(u8, sid, persistence.v2.?.id()));
+    try std.testing.expectEqualStrings("run $de", app.input_runtime.edit_state.input.items);
+    try expectSkillListAt(&app, "run ".len);
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {

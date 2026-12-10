@@ -2679,6 +2679,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            syncSkillListToDraft(app);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -3885,12 +3886,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Another draft is in the composer: the agent's on screen after a
-        /// switch, the one the agent list gives back, or a draft that
-        /// restored prompts joined. A `$` list open for the text before it
-        /// closes, because its range is in that text, and this draft's own
-        /// `$` word at the cursor opens its list, unless Esc or a recall hid
-        /// it for this draft or a menu searches with the composer. A
-        /// `/skills` list is left to its own close.
+        /// switch, the one the agent list gives back, a draft that restored
+        /// prompts joined, or a prompt fx puts back: a failed one, a forked
+        /// one, or the launch's, and the draft a menu gave back for it. A `$`
+        /// list open for the text before it closes, because its range is in
+        /// that text, and this draft's own `$` word at the cursor opens its
+        /// list, unless Esc or a recall hid it for this draft or a menu
+        /// searches with the composer. A `/skills` list is left to its own
+        /// close.
         pub fn syncSkillListToDraft(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) {
