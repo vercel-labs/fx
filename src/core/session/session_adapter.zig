@@ -12040,6 +12040,150 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     try testing.expect(std.mem.find(u8, shown.lines.items[0], "user=after") != null);
 }
 
+/// Log events for the split-turn tests: a prompt, a reply, a turn end, and
+/// a compaction line, in the store's item format.
+const SplitEvents = struct {
+    fn user(a: Allocator, text: []const u8) !sm.Event {
+        return .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = text } }) } };
+    }
+    fn answer(a: Allocator, text: []const u8) !sm.Event {
+        return .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = text } }) } };
+    }
+    fn end(a: Allocator) !sm.Event {
+        return .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    }
+    fn compacted(a: Allocator, count: u32) !sm.Event {
+        return .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "summary" }, .removed_turn_count = 0, .compaction_count = count }) };
+    }
+};
+
+test "a split turn whose start a damaged line hides leaves nothing of its cycle when the turn is still open there" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const E = SplitEvents;
+    const Case = struct { id: []const u8, events: []const sm.Event, open: bool, second_marker: ?[]const u8 = null };
+    const cases = [_]Case{
+        // The log ends inside the split turn, as a killed fx leaves it.
+        .{ .id = "1786460757753-split-open-at-end", .events = &.{ .turn_started, try E.user(a, "DAMAGE_ME split"), try E.compacted(a, 1), try E.answer(a, "partial") }, .open = true },
+        // A second compaction inside the same turn ends the cycle first.
+        .{ .id = "1786460757753-split-second-compaction", .events = &.{ .turn_started, try E.user(a, "DAMAGE_ME split"), try E.compacted(a, 1), try E.answer(a, "between"), try E.compacted(a, 2), try E.answer(a, "after"), try E.end(a), .turn_committed }, .open = false },
+        // A damaged line inside the split turn hides where it ends.
+        .{ .id = "1786460757753-split-damaged-before-end", .events = &.{ .turn_started, try E.user(a, "DAMAGE_ME split"), try E.compacted(a, 1), try E.answer(a, "DAMAGE_TOO"), try E.end(a), .turn_committed, .turn_started, try E.user(a, "after"), try E.answer(a, "after answer"), try E.end(a), .turn_committed }, .open = false, .second_marker = "DAMAGE_TOO" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.id});
+        if (case.open) try importOpenTurn(&t, case.id, case.events) else try importTurn(&t, case.id, case.events);
+        // A forward read stops at a damaged line, so find the compaction first.
+        const at = try compactionCursorAt(&t, a, case.id, 1);
+        try damageLineWith(&t, case.id, "DAMAGE_ME");
+        if (case.second_marker) |marker| try damageLineWith(&t, case.id, marker);
+        const src: Source = .{ .store = &t.store, .id = case.id };
+        const start = try src.cycleStart(at);
+        try testing.expect(start.hidden);
+        try testing.expect(start.at == null);
+        // Ctrl+O shows nothing of the cycle, says a line is damaged, and
+        // does not fail.
+        var shown: TurnLines = .{};
+        defer shown.deinit();
+        try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+        try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
+    }
+}
+
+/// fx's history in memory for `visitHistoryWithHeld`: one turn per prompt,
+/// each with the reply `held` so a test tells it from a replayed one, and a
+/// compacted summary for a null prompt. Allocated in `a`.
+fn heldTurns(a: Allocator, prompts: []const ?[]const u8) ![]types.HistoryTurn {
+    const turns = try a.alloc(types.HistoryTurn, prompts.len);
+    for (turns, prompts) |*slot, prompt| slot.* = if (prompt) |text|
+        .{ .assistant = .{ .user = .{ .text = @constCast(text) }, .assistant = @constCast("held") } }
+    else
+        .{ .compacted_summary = .{ .summary = @constCast("one"), .removed_turn_count = 1, .compaction_count = 1 } };
+    return turns;
+}
+
+fn expectTurnLines(shown: *const TurnLines, want: []const []const u8) !void {
+    try testing.expectEqual(want.len, shown.lines.items.len);
+    for (shown.lines.items, want) |line, expected| try testing.expectEqualStrings(expected, line);
+}
+
+test "the whole history with the turns in memory shows each turn once, before and after a compaction" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const Case = struct {
+        prompts: []const []const u8,
+        compact_after_first: bool = false,
+        held: []const ?[]const u8,
+        damaged: bool,
+        want: []const []const u8,
+    };
+    const cases = [_]Case{
+        // No damage: the log alone, as before.
+        .{ .prompts = &.{ "one", "two" }, .held = &.{ "one", "two" }, .damaged = false, .want = &.{ "assistant user=one reply=done", "assistant user=two reply=done" } },
+        // Damage in the second turn: the first from the log, the rest from memory.
+        .{ .prompts = &.{ "one", "DAMAGE_ME two", "three" }, .held = &.{ "one", "DAMAGE_ME two", "three" }, .damaged = true, .want = &.{ "assistant user=one reply=done", "assistant user=DAMAGE_ME two reply=held", "assistant user=three reply=held" } },
+        // Damage in the first turn: the log hands on none, so all of memory.
+        .{ .prompts = &.{ "DAMAGE_ME one", "two" }, .held = &.{ "DAMAGE_ME one", "two" }, .damaged = true, .want = &.{ "assistant user=DAMAGE_ME one reply=held", "assistant user=two reply=held" } },
+        // After a compaction, memory's summary slot has no turn number and
+        // shows nothing; the kept turns after the damage follow.
+        .{ .prompts = &.{ "one", "DAMAGE_ME two", "three" }, .compact_after_first = true, .held = &.{ null, "DAMAGE_ME two", "three" }, .damaged = true, .want = &.{ "assistant user=one reply=done", "assistant user=DAMAGE_ME two reply=held", "assistant user=three reply=held" } },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        for (case.prompts, 0..) |prompt, n| {
+            try commitPlainTurn(s, prompt);
+            if (case.compact_after_first and n == 0) try s.commitCompaction(.{ .summary = @constCast("one"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        }
+        try testing.expectEqual(case.held.len, s.turn_numbers.items.len);
+        if (case.damaged) try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        var shown: TurnLines = .{};
+        defer shown.deinit();
+        try testing.expectEqual(case.damaged, try s.visitHistoryWithHeld(testing.allocator, try heldTurns(a, case.held), &shown));
+        try expectTurnLines(&shown, case.want);
+    }
+}
+
+test "the whole history with turns in memory it can't number adds them only when the log handed on none" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    // Memory holds one turn fewer than the session numbered.
+    const held = try heldTurns(a, &.{ "x", "y" });
+    const Case = struct { prompts: []const []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        // The log handed on a turn: memory could repeat it, so it is left out.
+        .{ .prompts = &.{ "one", "DAMAGE_ME two", "three" }, .want = &.{"assistant user=one reply=done"} },
+        // The log handed on none: memory can't repeat a turn.
+        .{ .prompts = &.{ "DAMAGE_ME one", "two", "three" }, .want = &.{ "assistant user=x reply=held", "assistant user=y reply=held" } },
+    };
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        for (case.prompts) |prompt| try commitPlainTurn(s, prompt);
+        try damageLineWith(&t, s.id(), "DAMAGE_ME");
+        var shown: TurnLines = .{};
+        defer shown.deinit();
+        try testing.expect(try s.visitHistoryWithHeld(testing.allocator, held, &shown));
+        try expectTurnLines(&shown, case.want);
+    }
+}
+
 test "a damaged line right before a compaction that splits no turn leaves the cycle's start at the compaction" {
     var t: TestHome = undefined;
     try t.init();

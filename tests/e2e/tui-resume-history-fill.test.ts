@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, frameFacts, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, exitStatus, frameFacts, measureResizes, owedFrameTails, paintedRead, resumeWithLiveTurn } from "./resume-fill-harness";
 import { tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -27,6 +27,26 @@ function expectFacts(result: Awaited<ReturnType<typeof resumeWithLiveTurn>>, lin
   expect({ shown: result.frames.shown, hidden: result.frames.hidden, first_hidden: result.frames.first_hidden })
     .toEqual({ shown: true, hidden: 0, first_hidden: "" });
 }
+
+describe("the harness reads fx's exit status only once the relay wrote it whole", () => {
+  test("an exit file that holds no whole status yet is no status, never a clean exit", () => {
+    const folder = mkdtempSync(join(tmpdir(), "fx-exit-status-"));
+    try {
+      const exitFile = join(folder, "exit");
+      expect(exitStatus(exitFile)).toBeUndefined();
+      for (const partial of ["", "-", " ", "1\n2"]) {
+        writeFileSync(exitFile, partial);
+        expect({ partial, status: exitStatus(exitFile) }).toEqual({ partial, status: undefined });
+      }
+      for (const [text, status] of [["0", 0], ["1", 1], ["130", 130], ["-2", -2]] as const) {
+        writeFileSync(exitFile, text);
+        expect(exitStatus(exitFile)).toBe(status);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("the harness reads only what fx traces after the stop", () => {
   // A refused write and its commit from before the stop must not satisfy the
@@ -585,6 +605,21 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     });
     expect(result.quit).toMatchObject({ ended: true, owed_at_quit: true, status: 0, stderr: "", frames_while_owed: 0 });
     expect(result.quit!.seconds_to_end).toBeLessThan(2);
+  }, TIMEOUT * 4);
+
+  test.skipIf(!Bun.which("python3"))("Ctrl+Z while a terminal that reads nothing is owed a redraw: fx stops at once and redraws after it continues", async () => {
+    // fx runs under job control, as under a login shell, and the terminal
+    // never reads before fx stops. Ctrl+Z still stops it at once: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566, FXC-3570).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { suspend: true },
+    });
+    expect(result.suspend).toMatchObject({ owed_at_suspend: true, resumed_before_continue: false, ended: true, status: 0, stderr: "" });
+    expect(result.suspend!.seconds_to_stop).toBeLessThan(2);
   }, TIMEOUT * 4);
 
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {

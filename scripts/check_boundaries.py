@@ -148,28 +148,15 @@ class Scan:
 
 
 @dataclass(frozen=True)
-class CallScan:
-    """No call above the first top-level test of the files of `sources`, a
-    folder or a list of files, is one that `matches` names. Zig's own parser
-    reads the calls, so a call that zig fmt splits over lines, or that holds
-    a comment, is still one call. The files and folders `allowed`, each of
-    which must be in the tree, may hold them, and so may each function that
-    `allowed_in` names with its file."""
-
-    sources: str | tuple[str, ...]
-    matches: Callable[[zig_facts.Call], bool]
-    message: str
-    allowed: tuple[str, ...] = ()
-    allowed_in: tuple[tuple[str, str], ...] = ()
-
-
-@dataclass(frozen=True)
 class DoorScan:
     """Outside the top-level tests of the files of `sources`, a folder or a
     list of files, no call is one that `matches` names and no line of their
-    code holds one of `patterns`, but in the files and folders `allowed` and
-    in the functions that `allowed_in` names with their file. A line belongs
-    to the innermost function that holds it. Zig's own parser reads the calls
+    code holds one of `patterns`, but in the files and folders `allowed`, in
+    the functions that `allowed_in` names with their file, and in the
+    top-level declarations that `allowed_decls` names with their file, such
+    as a test's fixture struct after the file's first test, whose methods'
+    names other functions of the file share. A line belongs to the innermost
+    function that holds it. Zig's own parser reads the calls
     and the functions, so a call that zig fmt splits over lines is one call;
     a pattern reads one line of the code view (see Scan)."""
 
@@ -179,6 +166,7 @@ class DoorScan:
     message: str
     allowed: tuple[str, ...] = ()
     allowed_in: tuple[tuple[str, str], ...] = ()
+    allowed_decls: tuple[tuple[str, str], ...] = ()
     # A pattern that binds a local name to what the rule guards, and the
     # patterns that write through such a name, with NAME in its place. A
     # name holds from its line to the end of the function that binds it.
@@ -417,11 +405,13 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
-    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhenCloseComesFirst"),
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    # A test helper after the file's first test, from #5119, which merged after
+    # this rule began to read code below a file's first test (#5335).
+    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
@@ -477,7 +467,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/shared/testing_listener.zig", "start"),
     ("src/core/shared/testing_signal_storm.zig", "start"),
     ("src/core/shared/testing_threads.zig", "spawn"),
-    ("src/core/skills/skill_runtime.zig", "start"),
     ("src/core/subagent/approval_registry.zig", "expectChangeEndsWait"),
     ("src/core/subagent/managed_owner.zig", "startSlot"),
     ("src/core/subagent/managed_owner.zig", "testCancellationJoin"),
@@ -508,7 +497,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/gateway/client.zig", "expectDirectLoopbackCancellation"),
     ("src/gateway/client.zig", "expectWalkAwayStopsStalledTlsSetup"),
     ("src/gateway/client.zig", "readWatchedBody"),
-    ("src/gateway/client.zig", "spawn_gateway_cancel_watcher"),
     ("src/gateway/client.zig", "start"),
     ("src/gateway/configured_transport.zig", "start"),
     ("src/gateway/google_gemini.zig", "start"),
@@ -527,8 +515,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/tools/shell/shell.zig", "caseNamesForgottenTerminal"),
     ("src/tools/shell/shell.zig", "caseWideWindow"),
     ("src/tools/web/http_fetch.zig", "start"),
-    ("src/ui/transcript/full_transcript_worker.zig", "schedule"),
-    ("src/ui/transcript/full_transcript_worker.zig", "start"),
     ("src/usage/usage.zig", "maybeStartLocked"),
 )
 
@@ -593,7 +579,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -746,9 +732,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
     ),
     "request-door": (
-        CallScan(
+        DoorScan(
             "src",
             opens_socket,
+            (),
             "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
             "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
             "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests and connections there, not with "
@@ -768,12 +755,19 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 # engine opens a socket.
                 "src/mcp/host.zig",
             ),
+            # Test fixtures after their file's first test.
+            allowed_decls=(
+                ("src/gateway/client.zig", "RequestOpenProbe"),
+                ("src/gateway/client.zig", "StuckLookupOpen"),
+                ("src/mcp/io/http.zig", "bypassingRequest"),
+            ),
         ),
     ),
     "session-log-writer": (
-        CallScan(
+        DoorScan(
             "src",
             appends_session_log,
+            (),
             "Only Session.writeHeld appends to a session's log: once a close reached the session, Session.admit refuses every "
             "end of a turn that did not complete, so the turn stays open for the next launch "
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
@@ -796,14 +790,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
     ),
     "worker-wait": (
-        CallScan(
+        DoorScan(
             "src",
             waits_on_worker_condition,
+            (),
             "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
             "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
             "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
             "Wait there:",
             allowed_in=WORKER_WAIT_DOOR,
+            # Test helpers after their file's first test.
+            allowed_decls=(
+                ("src/core/agent/worker_runtime.zig", "waitForPermissionsInLine"),
+                ("src/core/subagent/managed_owner.zig", "waitForStopRequest"),
+                ("src/core/subagent/tool_host.zig", "FixtureRelease"),
+                ("src/core/subagent/tool_host.zig", "waitForBlockedOnUser"),
+            ),
         ),
     ),
     "tmux-door": (
@@ -1283,30 +1285,6 @@ def view_of(view: str, facts: zig_facts.Facts, text: str) -> bytes:
     raise CheckError(f"{facts.path}: no {view} view")
 
 
-def call_scan(tree: Tree, rule: CallScan) -> list[str]:
-    found = []
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    for path, _ in rule.allowed_in:
-        tree.need(path)
-    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
-    tree.load(sources, calls=True)
-    for source in sources:
-        facts = tree.facts_of(source, calls=True)
-        end = facts.tests[0][0] - 1 if facts.tests else None
-        hits = sorted(
-            {
-                call.line
-                for call in facts.calls or ()
-                if (end is None or call.line <= end) and (source, call.function) not in rule.allowed_in and rule.matches(call)
-            }
-        )
-        if hits:
-            lines = zig_text.lines(tree.text(source))
-            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
-    return found
-
-
 def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable[tuple[int, int, str]]) -> set[int]:
     """The lines that write through a name `rule.alias` binds, from the
     binding to the end of the function that holds it."""
@@ -1326,15 +1304,19 @@ def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable
 
 def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
+    # A rule that reads only calls needs no code view, which costs most of a
+    # scan of all of src/ in time and memory (#5335's review).
+    code = bool(patterns) or rule.alias is not None
     found = []
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
-    for path, _ in rule.allowed_in:
+    for path, _ in (*rule.allowed_in, *rule.allowed_decls):
         tree.need(path)
     sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
-    tree.load(sources, code=True, calls=True)
+    tree.load(sources, code=code, calls=True)
     for source in sources:
-        facts = tree.facts_of(source, code=True, calls=True)
+        facts = tree.facts_of(source, code=code, calls=True)
+        listed = [(first, last) for first, last, is_test, _public, name in facts.decls if not is_test and (source, name) in rule.allowed_decls]
 
         def innermost(number: int) -> str:
             holding = [(first, name) for first, last, name in facts.functions or () if first <= number <= last]
@@ -1343,12 +1325,16 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
         def in_test(number: int) -> bool:
             return any(first <= number <= last for first, last, _ in facts.tests)
 
+        def allowed_here(number: int) -> bool:
+            return (source, innermost(number)) in rule.allowed_in or any(first <= number <= last for first, last in listed)
+
         hits = {call.line for call in facts.calls or () if rule.matches(call)}
-        code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
-        hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
-        if rule.alias is not None:
-            hits |= alias_write_lines(rule, code_lines, facts.functions or ())
-        hits = {number for number in hits if not in_test(number) and (source, innermost(number)) not in rule.allowed_in}
+        if code:
+            code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
+            hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
+            if rule.alias is not None:
+                hits |= alias_write_lines(rule, code_lines, facts.functions or ())
+        hits = {number for number in hits if not in_test(number) and not allowed_here(number)}
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
@@ -1437,8 +1423,6 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken += [(rule.message, direct), (rule.step_message, one_step)]
         elif isinstance(rule, NameFrontDoor):
             broken.append((rule.message, name_front_door(tree, rule)))
-        elif isinstance(rule, CallScan):
-            broken.append((rule.message, call_scan(tree, rule)))
         elif isinstance(rule, DoorScan):
             broken.append((rule.message, door_scan(tree, rule)))
         elif isinstance(rule, StartDoor):

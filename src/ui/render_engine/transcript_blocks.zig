@@ -4412,8 +4412,7 @@ test "semantic notice renders every tone and resets before following content" {
         try grid.feed(feed.items);
         const following = grid.cellAt(1, 14).?;
         try std.testing.expectEqual(@as(u21, 'Z'), following.codepoint);
-        try std.testing.expect(following.style.fg.eql(.default));
-        try std.testing.expect(following.style.bg.eql(.default));
+        try std.testing.expect(following.style.eql(.{}));
     }
 }
 
@@ -4606,10 +4605,9 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
         }
     }
     try std.testing.expectEqualStrings("Openfeedback form", linked_text.items);
-    try std.testing.expectEqual(@as(u32, 0), narrow_grid.current_style.hyperlink_id);
     // Each row a link wraps onto is underlined too, and nothing after it.
     try expectUnderlinedExactlyWhereLinked(&narrow_grid);
-    try std.testing.expect(!narrow_grid.current_style.flags.underline);
+    try std.testing.expect(narrow_grid.current_style.eql(.{}));
 }
 
 const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
@@ -6115,6 +6113,12 @@ const left_out_styles = [_]LeftOutStyle{
     .{ .open = "\x1b[31m", .end = "\x1b[39m" },
     .{ .open = "\x1b[1m", .end = "\x1b[22m" },
     .{ .open = "\x1b[1;31m", .end = "\x1b[0m" },
+    .{ .open = "\x1b[2m", .end = "\x1b[22m" },
+    .{ .open = "\x1b[3m", .end = "\x1b[23m" },
+    .{ .open = "\x1b[4m", .end = "\x1b[24m" },
+    .{ .open = "\x1b[7m", .end = "\x1b[27m" },
+    .{ .open = "\x1b[9m", .end = "\x1b[29m" },
+    .{ .open = "\x1b[48;5;17m", .end = "\x1b[49m" },
 };
 
 /// Fails unless `rendered`, a tool row's rows, leaves no style, color, or
@@ -6135,6 +6139,23 @@ fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "expectNextEntryPlain fails when any style, color, or link stays open for the next entry" {
+    // From #5308's review: pins the helper itself, as the expectPlainMarker
+    // test does, so a check that reads only some of the style's fields
+    // fails here.
+    const alloc = std.testing.allocator;
+    try expectNextEntryPlain(alloc, "ab\n", 4);
+    for ([_][]const u8{
+        "\x1b[1m",  "\x1b[2m",       "\x1b[3m",                           "\x1b[4m", "\x1b[7m", "\x1b[9m",
+        "\x1b[31m", "\x1b[48;5;17m", "\x1b]8;;https://example.com\x1b\\",
+    }) |open| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(open)});
+        const rendered = try std.mem.concat(alloc, u8, &.{ "ab", open, "\n" });
+        defer alloc.free(rendered);
+        try std.testing.expectError(error.TestUnexpectedResult, expectNextEntryPlain(alloc, rendered, 4));
+    }
 }
 
 test "a left-out wide character's style and link ends end its row, also when they finish the text" {
@@ -6920,9 +6941,12 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     var ruled_grid = try vt_emulator.Grid.init(alloc, 6, 24);
     defer ruled_grid.deinit();
     try ruled_grid.feed(ruled);
-    try ruled_grid.feed("z");
+    // The next entry's first character, which nothing in the block draws:
+    // the panel's header draws the language, zig, dim.
+    try ruled_grid.feed("Z");
 
     var ruled_wide_rune: ?vt_emulator.Cell = null;
+    var ruled_next: ?vt_emulator.Cell = null;
     var row: u16 = 1;
     while (row <= 24) : (row += 1) {
         var col: u16 = 1;
@@ -6932,10 +6956,12 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
             if (cell.codepoint == '\u{2508}' or cell.codepoint == ' ') {
                 try std.testing.expect(cell.style.fg.eql(.default));
             }
-            if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+            if (cell.codepoint == 'Z') ruled_next = cell;
         }
     }
     try std.testing.expect(ruled_wide_rune != null);
+    try std.testing.expect(ruled_next != null);
+    try std.testing.expect(ruled_next.?.style.eql(.{}));
     try std.testing.expect(ruled_wide_rune.?.style.fg.eql(.{ .indexed = 245 }));
 
     const unboxed = try renderCodeBlockForTranscript(alloc, block, 1);
@@ -6943,16 +6969,19 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     var unboxed_grid = try vt_emulator.Grid.init(alloc, 1, 24);
     defer unboxed_grid.deinit();
     try unboxed_grid.feed(unboxed);
-    try unboxed_grid.feed("z");
+    try unboxed_grid.feed("Z");
 
     var unboxed_fallback: ?vt_emulator.Cell = null;
+    var unboxed_next: ?vt_emulator.Cell = null;
     row = 1;
     while (row <= 24) : (row += 1) {
         const cell = unboxed_grid.cellAt(row, 1).?;
         if (cell.codepoint == '?') unboxed_fallback = cell;
-        if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+        if (cell.codepoint == 'Z') unboxed_next = cell;
     }
     try std.testing.expect(unboxed_fallback != null);
+    try std.testing.expect(unboxed_next != null);
+    try std.testing.expect(unboxed_next.?.style.eql(.{}));
     try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
 }
 
@@ -9215,8 +9244,7 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
                 }
                 if (cell.codepoint == 'Z') {
                     following_entry_found = true;
-                    try std.testing.expect(cell.style.bg.eql(.default));
-                    try std.testing.expect(cell.style.fg.eql(.default));
+                    try std.testing.expect(cell.style.eql(.{}));
                 }
             }
         }

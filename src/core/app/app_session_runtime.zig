@@ -2988,6 +2988,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         staged_attachments.clearRetainingCapacity();
                     }
+                    if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
                     if (comptime @hasField(App, "shell")) {
                         app.shell.render_requests.request(.footer);
                     }

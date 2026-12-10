@@ -1096,13 +1096,19 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
         defer one_row.deinit(alloc);
         try expectPlainMarker(alloc, one_row.bytes, 10, 1);
 
-        const wrapped_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
-        defer alloc.free(wrapped_label);
-        for ([_]bool{ false, true }) |keeps_end| {
+        // A style on the second row reaches the marker only in the cut that
+        // drops the label's end, and one that ends on the first row only in
+        // the cut that keeps it (#5308's review), so both labels take both cuts.
+        const second_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
+        defer alloc.free(second_row_label);
+        const first_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
+        defer alloc.free(first_row_label);
+        for ([_][]const u8{ second_row_label, first_row_label }) |wrapped_label| for ([_]bool{ false, true }) |keeps_end| {
+            errdefer std.debug.print("label \"{f}\" keeps_end={}\n", .{ std.zig.fmtString(wrapped_label), keeps_end });
             const wrapped = try wrappedStaticActivityLabel(alloc, wrapped_label, 10, 2, keeps_end);
             defer wrapped.deinit(alloc);
             try expectPlainMarker(alloc, wrapped.bytes, 10, 2);
-        }
+        };
     }
 }
 
