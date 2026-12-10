@@ -4127,6 +4127,36 @@ test "every attribute with the longest foreground and background writes exactly 
     try std.testing.expectEqualStrings(want[0 .. want.len - background_open.len], opens[0..sgr.writeOpens(opens[0 .. opens.len - 1])]);
 }
 
+test "a paced block restores every shipped theme slot in either color depth, padded ones whole" {
+    // From FXC-3660: a slot that shares its color with earlier slots now
+    // takes as many leading zeros as fit, so its escape grows; the restore
+    // after a block boundary still draws it, and writes a one-SGR slot with
+    // its own bytes, which the transcript's retint maps.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (shared_theme.named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                const theme = try shared_theme.parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor });
+                shared_theme.activate(theme);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const escape = shared_theme.styleSlot(theme, index);
+                    if (escape.len == 0) continue;
+                    var buf: [SgrState.max_opens_bytes]u8 = undefined;
+                    const restore = buf[0..stateAfter(escape).writeRestore(&buf)];
+                    errdefer std.debug.print("{s} light={} truecolor={} slot {d}: {f} restores as {f}\n", .{ named.name, light, truecolor, index, std.ascii.hexEscape(escape, .lower), std.ascii.hexEscape(restore, .lower) });
+                    try expectRestoreDrawsAsOriginal(alloc, escape, restore);
+                    const one_sgr = std.mem.findScalar(u8, escape, 'm').? == escape.len - 1;
+                    if (one_sgr) try std.testing.expect(std.mem.find(u8, restore, escape) != null);
+                }
+            }
+        }
+    }
+}
+
 test "a slot escape of max_slot_escape_bytes retints its background on a live flip, and a longer one keeps the old one" {
     // From #5182's review and ship gate. A loaded theme gives no slot an
     // escape longer than `max_slot_escape_bytes`, so the tracker keeps no

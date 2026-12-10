@@ -251,6 +251,47 @@ test "switching between two themes of the same variant maps their colors" {
     try std.testing.expectEqual(@as(usize, 0), tokens(shared_theme.fx_dark, shared_theme.fx_dark, &buf).len);
 }
 
+test "a live switch between shipped themes maps each slot a theme sets to its own new escape, in 256 colors too" {
+    // From FXC-3660: in 256 colors a shipped theme drew several slots in one
+    // escape, so the first of them decided the new color of all.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]bool{ true, false }) |truecolor| {
+        var themes: std.ArrayList(Theme) = .empty;
+        for ([_]bool{ false, true }) |light| {
+            try themes.append(alloc, shared_theme.off(light));
+            for (shared_theme.named_themes) |named| {
+                try themes.append(alloc, try shared_theme.parse(alloc, named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+        // Shipped theme files keep the builtin's name, so a pair is told
+        // apart by its place in the list.
+        for (themes.items, 0..) |from, from_index| {
+            for (themes.items, 0..) |to, to_index| {
+                if (from_index == to_index) continue;
+                var buf: [max_tokens]Token = undefined;
+                const map = tokens(from, to, &buf);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const old = shared_theme.styleSlot(from, index);
+                    // An empty slot has no escape to map, and slots a file
+                    // leaves to the builtin share its bytes.
+                    if (old.len == 0) continue;
+                    if (!from.palette_only and std.mem.eql(u8, old, shared_theme.styleSlot(shared_theme.builtin(from.light), index))) continue;
+                    errdefer std.debug.print("truecolor={} theme {d} -> {d}: slot {d}\n", .{ truecolor, from_index, to_index, index });
+                    try std.testing.expectEqualStrings(shared_theme.styleSlot(to, index), mapped(old, map) orelse old);
+                }
+            }
+        }
+    }
+    // The terminal's mode flips geist from light to dark in 256 colors:
+    // inline code takes dark's inline code color, not another slot's.
+    const light = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(true), .{ .truecolor = false });
+    const dark = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var buf: [max_tokens]Token = undefined;
+    try std.testing.expectEqualStrings(dark.inline_code_open, mapped(light.inline_code_open, tokens(light, dark, &buf)).?);
+}
+
 test "a loaded theme that kept a builtin name still retints on a flip" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
