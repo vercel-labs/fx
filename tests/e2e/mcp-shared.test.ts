@@ -716,7 +716,7 @@ describe("shared MCP servers", () => {
     for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
   }, 60_000);
 
-  test.skipIf(!tmuxAvailable())("a session whose reload finds the shared server already ready never counts its restart on the activity row", async () => {
+  test.skipIf(!tmuxAvailable())("a session whose reload finds the shared server already ready never counts its restart, nor says it keeps failing, on the status line", async () => {
     const root = createRoot("ready-join");
     const a = await openMcpList(root, idleGateway());
     await a.waitForText(/fixture +ready · 1 tool/, 20_000);
@@ -728,7 +728,7 @@ describe("shared MCP servers", () => {
     for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire)]) cleanupPids.add(pid);
 
     // Another server joins the profile. Each of its starts takes 1.5 s, so a restart's connect lasts well past the
-    // row's 300 ms grace. The first session's reload starts it in the owner.
+    // status line's 250 ms refresh. The first session's reload starts it in the owner.
     const slowWire = join(root.root, "slow-wire.jsonl");
     const profile = JSON.parse(readFileSync(root.profile, "utf8"));
     profile.mcp.slow = {
@@ -753,12 +753,13 @@ describe("shared MCP servers", () => {
     const startsBefore = serverStarts(slowWire).length;
     process.kill(serverPids(slowWire).at(-1)!, "SIGKILL");
     // The owner starts it again. Until that start is ready, as the first session's list says, the second session's
-    // screen never shows the row: its first attempt was over when it found the server ready.
+    // status line counts nothing: its first attempt was over when it found the server ready. Nor does it say the
+    // server keeps failing: an attempt made it ready.
     const shown: string[] = [];
     const deadline = Date.now() + 30_000;
     for (;;) {
       const pane = await b.capturePane();
-      if (pane.includes("Connecting")) shown.push(pane);
+      if (pane.includes("MCP: connecting") || pane.includes("keeps failing")) shown.push(pane);
       if (serverStarts(slowWire).length > startsBefore && /slow +ready · 1 tool/.test(await a.capturePane())) break;
       if (Date.now() > deadline) throw new Error(`the server's next start was not ready in 30 s\n${await a.capturePane()}`);
     }
