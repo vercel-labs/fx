@@ -3823,7 +3823,7 @@ pub fn Runtime(comptime App: type) type {
         /// run's turn context once the slot thread frees it.
         /// How each child's commands stop: as a cooperative host ends, or at
         /// the process's exit.
-        pub const ChildStop = enum { cooperative, force };
+        const ChildStop = enum { cooperative, force };
 
         pub fn stopChildren(app: *App, comptime mode: ChildStop) void {
             requestChildrenStop(app, mode);
@@ -4466,6 +4466,21 @@ pub fn Runtime(comptime App: type) type {
             from.session_persistence.resume_handoff_intent = .none;
             to.session_persistence.resume_handoff_intent = intent;
             debug_trace.logf("host", "resume_intent_moved reason=unsaved_instance intent={s}", .{@tagName(intent)});
+        }
+
+        /// The agent whose close names the session to resume once
+        /// `liftResumeIntent` ran, as the exit's own close finds it: main
+        /// when it holds the request, else the instance that holds it, in
+        /// the order `shutdownChildren` closes them. Null when none holds it.
+        pub fn resumeIntentHolder(app: *App) ?*AppAgent {
+            if (app.main_agent.session_persistence.resume_handoff_intent != .none) return &app.main_agent;
+            var index = app.child_agents.items.len;
+            while (index > 0) {
+                index -= 1;
+                const agent = &app.child_agents.items[index].agent;
+                if (agent.role == .instance and agent.session_persistence.resume_handoff_intent != .none) return agent;
+            }
+            return null;
         }
 
         fn noteResumeCandidate(agent: *AppAgent, holder: *?*AppAgent, saved: *?*AppAgent) void {

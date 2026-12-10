@@ -1649,8 +1649,11 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForText("first answer", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/quit");
-      await session.waitForText("PR7_STATUS=", TIMEOUT);
-      expect(await session.captureFullScrollback()).toContain("PR7_STATUS=0");
+      // The shell's own line, at a line's start: the typed command holds the
+      // same words, and when the pane wraps it before them, as a longer path
+      // to fx does, a plain match would not wait for fx to end.
+      await session.waitForText(/^PR7_STATUS=\d+$/m, TIMEOUT);
+      expect(await session.captureFullScrollback()).toMatch(/^PR7_STATUS=0$/m);
       expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
     } finally {
       cleanStuckExit(run);

@@ -1429,23 +1429,30 @@ const App = struct {
         self.mcp.cancelReload();
         // Failed startups (no TTY, too small) never earn a shutdown report.
         const was_interactive = self.holdsTerminal();
+        // The exit's last words are a fact of its start, so all they depend
+        // on is decided here, before the closer can see the exit
+        // (`tests/tla/tui_close/TuiClose.tla` LastWords). The resume request
+        // moves from a subagent's screen to its instance, and from an
+        // instance that saved nothing to one that saved a turn.
+        AgentsAppRuntime.liftResumeIntent(self);
+        // Counted now, so every end of the exit, a cut too, says how many
+        // prompts had not started (R3.8). No worker takes them from here on:
+        // only the event loop, which the exit ended, sends a waiting prompt.
+        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
+            AgentsAppRuntime.discardChildSubmissions(self);
+        var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
         // and the turn this exit did not finish stays open for the next
         // launch (`closer.beginExit`, `tests/tla/tui_close/TuiClose.tla`
         // KeyExit, ExitWithinBudget, SessionResumable). Nothing below joins a
         // thread that can wait past it, and nothing is freed: the process
-        // ends next.
-        app_lifecycle.beginExit();
-        // A cut from here on, also one while the terminal is given back,
-        // ends with this line.
-        keepCutResumeLine(main_agent);
-        // Counted now, so every end of the exit, a cut too, says how many
-        // prompts had not started (R3.8). No worker takes them from here on:
-        // only the event loop, which the exit ended, sends a waiting prompt.
-        const unsent_prompts = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
-            AgentsAppRuntime.discardChildSubmissions(self);
-        app_lifecycle.noteExitUnsentPrompts(unsent_prompts);
+        // ends next. A cut from here on, also one while the terminal is given
+        // back, ends with these words.
+        app_lifecycle.beginExit(.{
+            .unsent_prompts = unsent_prompts,
+            .resume_line = self.exitResumeLine(&resume_line_buffer),
+        });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
         if (comptime !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
@@ -1507,8 +1514,6 @@ const App = struct {
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
         self.model_cache.dropHeldModelQuery("shutdown");
-        // Quitting from a subagent's screen resumes its instance.
-        AgentsAppRuntime.liftResumeIntent(self);
         shutdown_trace.begin("children_close");
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
@@ -1745,13 +1750,15 @@ const App = struct {
         );
     }
 
-    /// Keeps the resume line a cut of the exit writes: main's saved
-    /// session's, as its own close would name, in fx's own theme, as the exit
-    /// prints it once it released a named one (`releaseAppliedThemes`).
-    fn keepCutResumeLine(agent: *agents.Agent) void {
-        var buffer: [512]u8 = undefined;
-        const id = SessionAppRuntime.exitResumeSessionId(agent) orelse return;
-        app_lifecycle.keepExitResumeLine(ui_render.formatOwnResumeHandoff(&buffer, id) catch return);
+    /// The resume line a cut of the exit writes, formatted into `buffer`:
+    /// the saved session of the instance that holds the resume request, as
+    /// its own close would name it, in fx's own theme, as the exit prints it
+    /// once it released a named one (`releaseAppliedThemes`). Null when that
+    /// close would name none.
+    fn exitResumeLine(self: *App, buffer: []u8) ?[]const u8 {
+        const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
+        const id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null;
+        return ui_render.formatOwnResumeHandoff(buffer, id) catch null;
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit

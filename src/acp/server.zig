@@ -1612,7 +1612,7 @@ fn closeOnEndOfInput() noreturn {
     // A close signal can come with the end of the input. Only one of the two
     // closes and ends fx: when the signal came first, this waits, and the
     // closer ends fx by it (`tests/tla/recovery/HeadlessClose.tla` OneEnd).
-    closer.claimClose(null);
+    closer.claimClose();
     const saved = closer.saveAndStop();
     debug_trace.logf("acp", "event=closing cause=end_of_input records_saved={d} turn=left_open", .{saved});
     std.c._exit(0);
@@ -7800,7 +7800,7 @@ test "a session/cancel after a close was taken neither marks nor cancels the tur
     state.active_prompt = &prompt;
     closer.resetForTest();
     defer closer.resetForTest();
-    closer.claimClose(std.posix.SIG.TERM);
+    closer.claimClose();
     try std.testing.expect(!handleUserCancel(&state));
     const session = &state.active_session.?;
     try std.testing.expect(!session.cancel_intent.load(.seq_cst));
@@ -7841,7 +7841,7 @@ test "a session/cancel request after a close was taken gets an error that fx is 
     };
     closer.resetForTest();
     defer closer.resetForTest();
-    closer.claimClose(std.posix.SIG.TERM);
+    closer.claimClose();
     var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session\"}}");
     defer jsonrpc.freeMessage(alloc, &msg);
     try dispatch(&state, alloc, &msg);
