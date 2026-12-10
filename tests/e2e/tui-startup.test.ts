@@ -1494,6 +1494,10 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           // report says light before any OSC 11 reply.
           { name: "off, dark terminal", start: "off", terminal: { colorFgBg: "15;0" }, heading: true },
           { name: "off, light pane", start: "off", terminal: { paneBackground: "#ffffff" }, heading: true },
+          // From #5298's gate: a dark terminal whose COLORFGBG still says
+          // light, as a tmux or ssh session started from a light terminal
+          // keeps it. The terminal's own reply wins.
+          { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
         ]) {
           const key = JSON.stringify([scenario.terminal, scenario.heading]);
           if (!references.has(key)) references.set(key, (await afterSwitch("geist", scenario.terminal, scenario.heading)).escapes);
