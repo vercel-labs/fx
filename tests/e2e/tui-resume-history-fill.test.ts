@@ -390,13 +390,14 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
 
   test("a progress report split across writes counts once, at the time of the write that finishes it", () => {
     // Writes at 1, 2, 3 and 4 ms after the tape's start: a report finished
-    // at 2 ms, one split from 2 to 3 ms, and one whole at 4 ms.
+    // at 2 ms, one split from 2 to 3 ms, and one whole at 4 ms. The frames
+    // and a cut frame's cleanup around them are not reports.
     const report = `${PROGRESS_REPORT}1;50\x1b\\`;
     const records = [
-      record(1, Buffer.from(`x${report.slice(0, 2)}`)),
-      record(1, Buffer.from(`${report.slice(2)}y${report.slice(0, 4)}`)),
-      record(1, Buffer.from(`${report.slice(4)}`)),
-      record(1, Buffer.from(`z${report}`)),
+      record(1, Buffer.from(`${SYNC_START}x${report.slice(0, 2)}`)),
+      record(1, Buffer.from(`${report.slice(2)}${SYNC_END}y${report.slice(0, 4)}`)),
+      record(1, Buffer.from(`${report.slice(4)}${RECOVERY_START}${SYNC_END}`)),
+      record(1, Buffer.from(`${SYNC_START}z${report}${SYNC_END}`)),
     ];
     withTape(records, (tape) => {
       expect(progressSent(tape, TAPE_START_MS, TAPE_START_MS + 4)).toBe(3);
