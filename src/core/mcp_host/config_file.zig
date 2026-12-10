@@ -8,6 +8,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 const json_depth = @import("../shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
@@ -116,17 +117,23 @@ pub const Refusal = union(enum) {
     entry: project_config.EntryProblem,
     /// The profile has a key that looks like a misspelling of its servers key.
     misspelled: project_config.MisspelledKey,
+    /// The file, written back, would be larger than `max_read_bytes`, so fx
+    /// could no longer read it. An edit writes the whole file indented, so
+    /// even a remove can make a compact file larger.
+    too_large,
 };
 
 /// Whether adding `name` to `file`, which held `before` and would hold `after`,
-/// is refused: the profile's servers key looks misspelled, or the reader would
-/// skip the new entry. Null for a file the reader loads the entry from. It runs
-/// the reader on the text as it will be written, so the rules stay the reader's.
+/// is refused: the profile's servers key looks misspelled, the reader would
+/// skip the new entry, or `after` is larger than `read` takes. Null for a file
+/// the reader loads the entry from. It runs the reader on the text as it will
+/// be written, so the rules stay the reader's.
 fn refusalOf(alloc: Allocator, file: File, before: ?[]const u8, after: []const u8, name: []const u8) Allocator.Error!?Refusal {
     if (file == .profile) {
         if (try misspelledIn(alloc, file, before)) |key| return .{ .misspelled = key };
     }
     if (try project_config.entryProblemIn(alloc, file == .profile, after, name)) |problem| return .{ .entry = problem };
+    if (after.len > max_read_bytes) return .too_large;
     return null;
 }
 
@@ -163,15 +170,20 @@ pub fn update(alloc: Allocator, profile_path: []const u8, file: File, path: []co
                 if (removed.url) |u| alloc.free(u);
                 return .{ .refused = .{ .misspelled = key } };
             }
+            if (removed.text.len > max_read_bytes) {
+                if (removed.url) |u| alloc.free(u);
+                return .{ .refused = .too_large };
+            }
             try write(alloc, file, path, removed.text);
             return .{ .removed = removed.url };
         },
     }
 }
 
-/// The most of an MCP config file `read` takes; a larger one fails with
-/// StreamTooLong.
-pub const max_read_bytes: usize = 1024 * 1024;
+/// The most of an MCP config file `read` takes, and the most an edit writes:
+/// a file of exactly this size is read, and a larger one fails with
+/// StreamTooLong. It is the `.mcp.json` reader's own limit.
+pub const max_read_bytes: usize = workspace_config.max_config_bytes;
 
 /// The file's text, or null when it doesn't exist; owned by `alloc`. A path
 /// that isn't a regular file, such as a fifo, fails with DurablePathUnsafe
@@ -182,7 +194,8 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
         else => return err,
     };
     defer f.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &f, max_read_bytes);
+    // readFileToEnd refuses a file of its limit or more.
+    return try io_mod.readFileToEnd(alloc, &f, max_read_bytes + 1);
 }
 
 const profile_lock_deadline_ms: u64 = 2_000;
@@ -521,6 +534,30 @@ test "read returns a file's text, follows a symlink, and refuses a fifo without 
     try testing.expectError(error.DurablePathUnsafe, read(alloc, fifo));
 }
 
+test "read takes a file of exactly max_read_bytes and refuses one byte more" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const data = try alloc.alloc(u8, max_read_bytes + 1);
+    defer alloc.free(data);
+    @memset(data, ' ');
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "limit.json", .data = data[0..max_read_bytes] });
+    const at_limit = try std.Io.Dir.path.join(alloc, &.{ root, "limit.json" });
+    defer alloc.free(at_limit);
+    const text = (try read(alloc, at_limit)).?;
+    defer alloc.free(text);
+    try testing.expectEqual(max_read_bytes, text.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "over.json", .data = data });
+    const over = try std.Io.Dir.path.join(alloc, &.{ root, "over.json" });
+    defer alloc.free(over);
+    try testing.expectError(error.StreamTooLong, read(alloc, over));
+}
+
 test "the profile is replaced durably: a held descriptor keeps the old file, the new one is private, and nothing else is left" {
     if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
@@ -628,7 +665,7 @@ fn refusedEntry(updated: Updated) !project_config.EntryProblem {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
             .entry => |problem| return problem,
-            .misspelled => {},
+            .misspelled, .too_large => {},
         },
         else => {},
     }
@@ -640,7 +677,7 @@ fn refusedKey(updated: Updated) !project_config.MisspelledKey {
     switch (updated) {
         .refused => |refusal| switch (refusal) {
             .misspelled => |key| return key,
-            .entry => {},
+            .entry, .too_large => {},
         },
         else => {},
     }
@@ -675,6 +712,54 @@ test "update writes what the reader loads, and a refused change writes nothing" 
     const after = (try read(alloc, profile)).?;
     defer alloc.free(after);
     try testing.expectEqualStrings(before, after);
+}
+
+test "update edits a file of exactly max_read_bytes, and refuses an edit that would make it larger" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
+    defer alloc.free(profile);
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    defer alloc.free(project);
+    const head = "{\"mcpServers\":{\"a\":{\"command\":\"x\"}},\"pad\":\"";
+    const full = try alloc.alloc(u8, max_read_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len .. full.len - 2], 'x');
+    @memcpy(full[full.len - 2 ..], "\"}");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = full });
+
+    const grown = try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } });
+    try testing.expect(grown == .refused and grown.refused == .too_large);
+    const same = (try read(alloc, project)).?;
+    defer alloc.free(same);
+    try testing.expectEqualStrings(full, same);
+
+    switch (try update(alloc, profile, .project, project, .{ .remove = "a" })) {
+        .removed => |url| try testing.expect(url == null),
+        else => return error.TestUnexpectedResult,
+    }
+    const smaller = (try read(alloc, project)).?;
+    defer alloc.free(smaller);
+    try testing.expect(smaller.len < max_read_bytes);
+
+    // Written back indented, a compact file under the limit grows past it, so
+    // even a remove is refused and writes nothing.
+    var compact: std.ArrayList(u8) = .empty;
+    defer compact.deinit(alloc);
+    try compact.appendSlice(alloc, "{\"mcpServers\":{\"a\":{\"command\":\"x\"},\"b\":{\"command\":\"x\"}},\"pad\":[0");
+    while (compact.items.len < max_read_bytes / 2) try compact.appendSlice(alloc, ",0");
+    try compact.appendSlice(alloc, "]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = compact.items });
+    const kept = try update(alloc, profile, .project, project, .{ .remove = "a" });
+    try testing.expect(kept == .refused and kept.refused == .too_large);
+    const unchanged = (try read(alloc, project)).?;
+    defer alloc.free(unchanged);
+    try testing.expectEqualStrings(compact.items, unchanged);
 }
 
 test "update never rewrites a profile whose servers key looks misspelled, and reads every key to find it" {
@@ -808,7 +893,6 @@ fn writeTempFile(tmp: *testing.TmpDir, sub_path: []const u8, text: []const u8) !
 /// as loaded: the loader says why in a note, and `add` saves such a server.
 fn runtimeLoads(a: Allocator, file: File, text: []const u8, name: []const u8) !bool {
     const builtin_mcp = @import("../../builtins/mcp.zig");
-    const workspace_config = @import("../mcp/workspace_config.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
