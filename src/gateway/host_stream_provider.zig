@@ -664,16 +664,12 @@ fn buildRequest(
     return context.build_fn(alloc, request);
 }
 
-/// The check every request through the host makes before it opens. A
-/// one-thread host learns of a cancel, such as the browser terminal's
-/// `abort()`, only in its pulse, and a host call such as a workspace
-/// `shell.run` waits with no pulse. So the pulse runs here first, and no
-/// request leaves after a cancel, as `net_proxy.open` holds every request
-/// once a close saved the turns (`tests/tla/recovery/HeadlessClose.tla`
-/// NoStepAfterClose).
+/// The check every request through the host makes before it opens, so no
+/// request leaves after a cancel the pulse learns of, as `net_proxy.open`
+/// holds every request once a close saved the turns
+/// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
 fn refuseOnceCancelled(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?stream_provider.CooperativePulse) !void {
-    try pulse(cooperative_pulse);
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (try stream_provider.cancelledAfterPulse(cancel_flag, cooperative_pulse)) return error.Cancelled;
 }
 
 fn pulse(value: ?stream_provider.CooperativePulse) !void {

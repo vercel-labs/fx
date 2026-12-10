@@ -47,17 +47,25 @@ pub fn outerChat(environment: ?*const std.process.Environ.Map) ?[]const u8 {
 }
 
 /// The ID of the session a folder names, for `--resume <folder>`. The folder
-/// must sit directly in `sessions_v2_root`. Both paths are resolved first, so
-/// a symlink or `..` that leaves that folder is refused. The caller owns the ID.
+/// must sit directly in `sessions_v2_root` and be a folder, not a link to
+/// one. Its `..` parts are resolved first, and links above it are followed,
+/// so a path that leaves that folder is refused. The caller owns the ID.
 pub fn sessionIdFromFolder(alloc: Allocator, sessions_v2_root: []const u8, folder: []const u8) error{ NotSessionFolder, OutOfMemory }![]u8 {
     const root = io_mod.realpathAlloc(alloc, sessions_v2_root) catch |err| return mapRealpathError(err);
     defer alloc.free(root);
-    const real = io_mod.realpathAlloc(alloc, folder) catch |err| return mapRealpathError(err);
-    defer alloc.free(real);
-    const parent = std.Io.Dir.path.dirname(real) orelse return error.NotSessionFolder;
+    // The folder's own name is the session's. Only the folders above it may
+    // be links: a link in its place names another folder, which the store
+    // refuses to open as a session (D67), so it is not followed.
+    const named = try std.Io.Dir.path.resolve(alloc, &.{folder});
+    defer alloc.free(named);
+    const above = std.Io.Dir.path.dirname(named) orelse return error.NotSessionFolder;
+    const parent = io_mod.realpathAlloc(alloc, above) catch |err| return mapRealpathError(err);
+    defer alloc.free(parent);
     if (!std.mem.eql(u8, parent, root)) return error.NotSessionFolder;
-    const id = std.Io.Dir.path.basename(real);
+    const id = std.Io.Dir.path.basename(named);
     validateSessionId(id) catch return error.NotSessionFolder;
+    const st = std.Io.Dir.cwd().statFile(io_mod.getIo(), named, .{ .follow_symlinks = false }) catch return error.NotSessionFolder;
+    if (st.kind != .directory) return error.NotSessionFolder;
     return alloc.dupe(u8, id);
 }
 
@@ -238,6 +246,9 @@ test "a folder that is not a session folder in the profile is refused" {
         error.AccessDenied => return error.SkipZigTest,
         else => return err,
     };
+    // A link to another session's folder names that folder, not a session
+    // of its own: the store refuses to open a linked session folder (D67).
+    try tmp.dir.symLink(io_mod.getIo(), "session-123", "sessions/v2/alias-123", .{ .is_directory = true });
 
     const v2 = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "sessions/v2");
     defer alloc.free(v2);
@@ -253,6 +264,8 @@ test "a folder that is not a session folder in the profile is refused" {
     defer alloc.free(dotdot);
     const missing = try alloc.print("{s}/missing-123", .{v2});
     defer alloc.free(missing);
+    const alias = try alloc.print("{s}/alias-123", .{v2});
+    defer alloc.free(alias);
 
     try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, v2));
     try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, sibling));
@@ -261,4 +274,5 @@ test "a folder that is not a session folder in the profile is refused" {
     try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, dotdot));
     try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, missing));
     try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, bad_name));
+    try std.testing.expectError(error.NotSessionFolder, sessionIdFromFolder(alloc, v2, alias));
 }

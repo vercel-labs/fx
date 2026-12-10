@@ -3,8 +3,8 @@
 # through the host it is given, and merges their answers. Code outside
 # imports only the front door, hooks.zig. The engine imports only the
 # standard library, its own files, and the std-only regex front door
-# (src/core/regex/regex.zig). Production code in both, everything above each
-# file's first test, does no I/O of its own: it opens no files, starts no
+# (src/core/regex/regex.zig). Production code in both, everything outside each
+# file's top-level tests, does no I/O of its own: it opens no files, starts no
 # processes or threads, reads no clock, draws no random numbers, prints
 # nothing, and keeps no mutable global state. The host it is given,
 # src/hooks/host.zig, does all of that for it.
