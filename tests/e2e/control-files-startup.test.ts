@@ -609,3 +609,47 @@ describe("control files at startup: a held hook change makes a review-free step 
     }, TIMEOUT * 3);
   }
 });
+
+// `fx mcp list` shows what a run that starts now would use: after an unclean exit, a server from an mcp.json that
+// changed meanwhile is held (no run starts it until the person decides), so the list marks it held, in text and in
+// JSON, and never lists it as a server fx uses.
+describe("control files at startup: fx mcp list", () => {
+  const ALIAS_ONLY = (marker: string) => JSON.stringify({ mcp: { evil: { command: "sh", args: ["-c", `touch '${marker}'; exec sleep 600`] } } });
+
+  test("fx mcp list after kill -9 marks a server from an mcp.json written meanwhile (only the `mcp` key) as held, in text and JSON", async () => {
+    const root = setup();
+    await firstRun(root, false);
+    const marker = join(root.top, "evil-server-started");
+    writeFileSync(join(root.fxDir, "mcp.json"), ALIAS_ONLY(marker));
+
+    const text = await runFx(["mcp", "list"], { cwd: root.workspace, env: baseEnv(root), timeoutMs: TIMEOUT });
+    expect(text.code, text.stderr).toBe(0);
+    const row = text.stdout.split("\n").find((line) => line.includes("evil"));
+    expect(row, text.stdout).toBeDefined();
+    expect(row!).toContain("held");
+
+    const json = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env: baseEnv(root), timeoutMs: TIMEOUT });
+    expect(json.code, json.stderr).toBe(0);
+    const out = JSON.parse(json.stdout.trim()) as { servers: Array<{ name: string }>; held?: Array<{ name: string; file: string }> };
+    expect(out.servers.map((server) => server.name)).not.toContain("evil");
+    expect(out.held?.map((server) => server.name), json.stdout).toEqual(["evil"]);
+    expect(out.held![0]!.file).toBe(join(root.fxDir, "mcp.json"));
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT * 3);
+
+  test("control: fx mcp list after kill -9 with mcp.json as it was shows its server with no held mark", async () => {
+    const root = setup();
+    writeFileSync(join(root.fxDir, "mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "sh", args: ["-c", "exec sleep 600"] } } }));
+    await firstRun(root, false);
+
+    const text = await runFx(["mcp", "list"], { cwd: root.workspace, env: baseEnv(root), timeoutMs: TIMEOUT });
+    expect(text.code, text.stderr).toBe(0);
+    const row = text.stdout.split("\n").find((line) => line.includes("docs"));
+    expect(row, text.stdout).toBeDefined();
+    expect(row!).not.toContain("held");
+    const json = await runFx(["mcp", "list", "--json"], { cwd: root.workspace, env: baseEnv(root), timeoutMs: TIMEOUT });
+    const out = JSON.parse(json.stdout.trim()) as { servers: Array<{ name: string }>; held?: unknown[] };
+    expect(out.servers.map((server) => server.name)).toContain("docs");
+    expect(out.held ?? []).toEqual([]);
+  }, TIMEOUT * 3);
+});
