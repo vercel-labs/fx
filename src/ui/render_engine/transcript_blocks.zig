@@ -1226,13 +1226,29 @@ pub const UnitOnRow = struct {
 /// `?` takes the character's place in its style and link, and its zero-width
 /// marks go with it; a mark is never ASCII, so a line break or a tab after it
 /// stays. `markUnfitCharacters` and the full transcript's rows draw one so.
+/// Nothing draws at 0 columns, so there every character stays as it is, as
+/// `markUnfitCharacters` keeps the text then.
 pub fn unitOnRow(text: []const u8, index: usize, unit: display_width.DisplayUnit, cols: u16) UnitOnRow {
     const unit_end = index + unit.byte_len;
-    if (unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
+    if (cols == 0 or unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
     const marks_end = display_width.zeroWidthMarksEnd(text, unit_end);
     var end = unit_end;
     while (end < marks_end and text[end] >= 0x80) end += 1;
     return .{ .bytes = "?", .cell_width = 1, .end = end, .replaced = true };
+}
+
+test "a row draws a character wider than it as ? and keeps every character at 0 columns" {
+    const text = "日\u{301}x";
+    const unit = display_width.displayUnitAt(text, 0);
+    const one = unitOnRow(text, 0, unit, 1);
+    try std.testing.expectEqualStrings("?", one.bytes);
+    try std.testing.expectEqual("日\u{301}".len, one.end);
+    const two = unitOnRow(text, 0, unit, 2);
+    try std.testing.expectEqualStrings("日", two.bytes);
+    const none = unitOnRow(text, 0, unit, 0);
+    try std.testing.expectEqualStrings("日", none.bytes);
+    try std.testing.expectEqual(@as(usize, 2), none.cell_width);
+    try std.testing.expect(!none.replaced);
 }
 
 /// Reflows logical diff rows for the current terminal width. The caller owns
