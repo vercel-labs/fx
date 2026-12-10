@@ -1,22 +1,25 @@
 //! Front door for `fx sandbox` (`RULES.md` R1.7).
 //!
 //! Exposes:
-//! - CLI dispatch (`runCli`) for `fx sandbox run ...`
+//! - CLI dispatch (`runCli`) for `fx sandbox run|push|diff|pull ...`
 //! - Linked team/project destination reading (`readLinkDestination`, `readLink`, `unlinkedAgentMessage`)
 //! - Remote launch command construction (`buildRemoteLaunch`) so the agent's
 //!   shell tool runs through `fx sandbox run` (single code path, R1.4)
 //! - Process owner identity (`processOwnerId`) for `FX_SANDBOX_OWNER`
 const std = @import("std");
 const self_exe = @import("../shared/self_exe.zig");
+const archive_mod = @import("archive.zig");
+const git_ops_mod = @import("git_ops.zig");
 const link_mod = @import("link.zig");
 const markers_mod = @import("markers.zig");
 const run_mod = @import("run.zig");
 const state_mod = @import("state.zig");
+const sync_mod = @import("sync.zig");
 const vercel_mod = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const IoCallbacks = run_mod.IoCallbacks;
+pub const IoCallbacks = sync_mod.IoCallbacks;
 pub const LinkInfo = link_mod.LinkInfo;
 pub const processOwnerId = state_mod.processOwnerId;
 pub const deleteEnvLocal = link_mod.deleteEnvLocal;
@@ -64,6 +67,12 @@ fn resolveFxExecutable() []const u8 {
     return "fx";
 }
 
+const usage_text =
+    "usage: fx sandbox run [--force] [--no-copy] -- <command>\n" ++
+    "       fx sandbox push [--force]\n" ++
+    "       fx sandbox diff\n" ++
+    "       fx sandbox pull [--to <dir>] [<path>...]\n";
+
 /// Dispatches `fx sandbox <subcommand> ...`. Returns exit code `0..255`.
 pub fn runCli(
     alloc: Allocator,
@@ -80,8 +89,7 @@ pub fn runCli(
         // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
         cb.write_stderr(
             cb.ctx,
-            "fx sandbox: missing subcommand (available in this build: run)\n" ++
-                "usage: fx sandbox run [--force] [--no-copy] -- <command>\n",
+            "fx sandbox: missing subcommand (available: run, push, diff, pull)\n" ++ usage_text,
         ) catch {};
         return 2;
     }
@@ -90,12 +98,20 @@ pub fn runCli(
     if (std.mem.eql(u8, sub, "run")) {
         return run_mod.execute(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
+    if (std.mem.eql(u8, sub, "push")) {
+        return sync_mod.executePush(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, sub, "diff")) {
+        return sync_mod.executeDiff(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, sub, "pull")) {
+        return sync_mod.executePull(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
 
-    var buf: [256]u8 = undefined;
+    var buf: [512]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox: unknown subcommand '{s}' (available in this build: run)\n" ++
-            "usage: fx sandbox run [--force] [--no-copy] -- <command>\n",
+        "fx sandbox: unknown subcommand '{s}' (available: run, push, diff, pull)\n" ++ usage_text,
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
@@ -119,9 +135,12 @@ test "buildRemoteLaunch quotes executable, paths, env names, and command safely"
 }
 
 test {
+    _ = archive_mod;
+    _ = git_ops_mod;
     _ = link_mod;
     _ = markers_mod;
     _ = run_mod;
     _ = state_mod;
+    _ = sync_mod;
     _ = vercel_mod;
 }

@@ -1,0 +1,651 @@
+//! Mac-side hardened git operations for `fx sandbox` copy, push, diff, and pull.
+//!
+//! Every git subprocess goes through `src/core/shell_command/safe_git.zig`
+//! (hooks, fsmonitor, filters, signature verification, and lazy fetch disabled)
+//! so repository config can never execute arbitrary programs on the Mac (R4.4).
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const safe_git = @import("../shell_command/safe_git.zig");
+const state = @import("state.zig");
+
+const Allocator = std.mem.Allocator;
+
+const git_op_timeout_ms: i64 = 60_000;
+const max_include_files: usize = 5000;
+const max_include_total_bytes: u64 = 200 * 1024 * 1024;
+const max_exclude_bytes: usize = 256 * 1024;
+const max_bundle_bytes: usize = 256 * 1024 * 1024;
+
+pub const BundleStrategy = enum {
+    remotes,
+    merge_base,
+    full,
+};
+
+pub const WorktreeInfo = struct {
+    ready: safe_git.Ready,
+    top: []const u8,
+    git_dir: []const u8,
+    git_common_dir: []const u8,
+    index_path: []const u8,
+    head_sha: []const u8,
+    tree_oid: []const u8,
+    includes: []const []const u8,
+    includes_hash: [16]u8,
+};
+
+pub const InspectResult = union(enum) {
+    ok: WorktreeInfo,
+    not_git,
+    no_commits: []const u8,
+    includes_too_large: []const u8,
+    refused: safe_git.Refusal,
+    git_failed: []const u8,
+};
+
+pub const ApplyPatchResult = union(enum) {
+    applied,
+    conflict: []const u8,
+    refused: safe_git.Refusal,
+    git_failed: []const u8,
+};
+
+/// Inspects the Mac git worktree around `cwd`, expanding only the profile's
+/// `include_specs` (never `.fx-cloud-include`, R4.4), and computes the working
+/// tree OID using a private temporary index copy. All memory lives in `arena`.
+pub fn inspectWorktree(
+    arena: Allocator,
+    cwd: []const u8,
+    include_specs: []const []const u8,
+) Allocator.Error!InspectResult {
+    const prep = try safe_git.prepare(arena, cwd);
+    const ready = switch (prep) {
+        .ready => |r| r,
+        .refused => |reason| return .{ .refused = reason },
+    };
+    if (ready.git_dir == null) return .not_git;
+
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const rev_run = try safe_git.runHardened(
+        arena,
+        ready,
+        cwd,
+        &.{ "rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--git-path", "index", "HEAD" },
+        &.{},
+        null,
+        null,
+        limits,
+    );
+    const rev_out = switch (rev_run.result) {
+        .ok => |stdout| stdout,
+        .failed => {
+            // Check whether this is a git worktree that simply has no commit yet.
+            const top_check = try safe_git.runHardened(
+                arena,
+                ready,
+                cwd,
+                &.{ "rev-parse", "--show-toplevel" },
+                &.{},
+                null,
+                null,
+                limits,
+            );
+            switch (top_check.result) {
+                .ok => |top_stdout| {
+                    const top_line = std.mem.trim(u8, top_stdout, " \t\r\n");
+                    if (top_line.len > 0) return .{ .no_commits = top_line };
+                },
+                .failed => {},
+            }
+            return .not_git;
+        },
+    };
+
+    var lines: [5][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, rev_out, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (count < lines.len) {
+            lines[count] = line;
+            count += 1;
+        }
+    }
+    if (count < 5) return .not_git;
+
+    const top = io_mod.realpathAlloc(arena, lines[0]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => lines[0],
+    };
+    const git_dir = lines[1];
+    const git_common_dir = if (std.Io.Dir.path.isAbsolute(lines[2]))
+        lines[2]
+    else
+        try std.Io.Dir.path.join(arena, &.{ cwd, lines[2] });
+    const index_path = if (std.Io.Dir.path.isAbsolute(lines[3]))
+        lines[3]
+    else
+        try std.Io.Dir.path.join(arena, &.{ cwd, lines[3] });
+    const head_sha = lines[4];
+
+    const includes_res = try expandIncludes(arena, ready, top, include_specs, limits);
+    const includes = switch (includes_res) {
+        .ok => |list| list,
+        .too_large => |msg| return .{ .includes_too_large = msg },
+        .failed => |msg| return .{ .git_failed = msg },
+    };
+
+    const tree_res = try computeWorktreeTree(arena, ready, top, index_path, includes, limits);
+    const tree_oid = switch (tree_res) {
+        .ok => |oid| oid,
+        .failed => |msg| return .{ .git_failed = msg },
+    };
+
+    return .{ .ok = .{
+        .ready = ready,
+        .top = top,
+        .git_dir = git_dir,
+        .git_common_dir = git_common_dir,
+        .index_path = index_path,
+        .head_sha = head_sha,
+        .tree_oid = tree_oid,
+        .includes = includes,
+        .includes_hash = state.hashStringList(includes),
+    } };
+}
+
+const ExpandIncludesResult = union(enum) {
+    ok: []const []const u8,
+    too_large: []const u8,
+    failed: []const u8,
+};
+
+fn expandIncludes(
+    arena: Allocator,
+    ready: safe_git.Ready,
+    top: []const u8,
+    include_specs: []const []const u8,
+    limits: safe_git.Limits,
+) Allocator.Error!ExpandIncludesResult {
+    if (include_specs.len == 0) return .{ .ok = &.{} };
+
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, &.{ "ls-files", "-z", "-o", "-i", "--exclude-standard", "--" });
+    try args.appendSlice(arena, include_specs);
+
+    const run = try safe_git.runHardened(arena, ready, top, args.items, &.{}, null, null, limits);
+    const stdout = switch (run.result) {
+        .ok => |s| s,
+        .failed => return .{ .failed = if (run.stderr.len > 0) run.stderr else "git ls-files failed" },
+    };
+
+    var files: std.ArrayList([]const u8) = .empty;
+    var total_bytes: u64 = 0;
+    const zio = io_mod.getIo();
+
+    var it = std.mem.splitScalar(u8, stdout, 0);
+    while (it.next()) |rel| {
+        if (rel.len == 0) continue;
+        // Deduplicate preserving sorted output from git ls-files.
+        if (files.items.len > 0 and std.mem.eql(u8, files.items[files.items.len - 1], rel)) continue;
+        const full = try std.Io.Dir.path.join(arena, &.{ top, rel });
+        if (std.Io.Dir.cwd().statFile(zio, full, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .file) {
+                total_bytes += st.size;
+            }
+        } else |_| {}
+        try files.append(arena, rel);
+        if (files.items.len > max_include_files or total_bytes > max_include_total_bytes) {
+            return .{ .too_large = try arena.print(
+                "included ignored files exceed limit ({d} files, {d} bytes)",
+                .{ files.items.len, total_bytes },
+            ) };
+        }
+    }
+    return .{ .ok = try files.toOwnedSlice(arena) };
+}
+
+const TreeResult = union(enum) {
+    ok: []const u8,
+    failed: []const u8,
+};
+
+fn computeWorktreeTree(
+    arena: Allocator,
+    ready: safe_git.Ready,
+    top: []const u8,
+    index_path: []const u8,
+    includes: []const []const u8,
+    limits: safe_git.Limits,
+) Allocator.Error!TreeResult {
+    const zio = io_mod.getIo();
+    const scratch_dir = createPrivateTempDir(arena) catch |err| {
+        return .{ .failed = try arena.print("could not create temp dir: {s}", .{@errorName(err)}) };
+    };
+    // Best-effort cleanup of the private temporary index folder after write-tree.
+    defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
+
+    const tmp_index = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "index" });
+    copyFileIfPresent(index_path, tmp_index);
+
+    const env_override = [_]safe_git.EnvOverride{.{ .name = "GIT_INDEX_FILE", .value = tmp_index }};
+    const add_run = try safe_git.runHardened(
+        arena,
+        ready,
+        top,
+        &.{ "add", "-A", "--", "." },
+        &env_override,
+        null,
+        scratch_dir,
+        limits,
+    );
+    switch (add_run.result) {
+        .ok => {},
+        .failed => return .{ .failed = if (add_run.stderr.len > 0) add_run.stderr else "git add -A failed" },
+    }
+
+    if (includes.len > 0) {
+        var nul_list: std.Io.Writer.Allocating = .init(arena);
+        for (includes, 0..) |rel, idx| {
+            if (idx > 0) nul_list.writer.writeByte(0) catch return error.OutOfMemory;
+            nul_list.writer.writeAll(rel) catch return error.OutOfMemory;
+        }
+        const inc_run = try safe_git.runHardened(
+            arena,
+            ready,
+            top,
+            &.{ "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul" },
+            &env_override,
+            nul_list.written(),
+            scratch_dir,
+            limits,
+        );
+        switch (inc_run.result) {
+            .ok => {},
+            .failed => return .{ .failed = if (inc_run.stderr.len > 0) inc_run.stderr else "git add -f includes failed" },
+        }
+    }
+
+    const write_run = try safe_git.runHardened(
+        arena,
+        ready,
+        top,
+        &.{"write-tree"},
+        &env_override,
+        null,
+        scratch_dir,
+        limits,
+    );
+    const stdout = switch (write_run.result) {
+        .ok => |s| s,
+        .failed => return .{ .failed = if (write_run.stderr.len > 0) write_run.stderr else "git write-tree failed" },
+    };
+    const oid = std.mem.trim(u8, stdout, " \t\r\n");
+    if (oid.len < 40) return .{ .failed = "git write-tree returned invalid tree id" };
+    return .{ .ok = oid };
+}
+
+/// Creates a deterministic copy commit carrying `wt.tree_oid` on top of `wt.head_sha`
+/// without creating any permanent ref on the Mac.
+pub fn buildCopyCommit(arena: Allocator, wt: WorktreeInfo) Allocator.Error!?[]const u8 {
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const fixed_env = [_]safe_git.EnvOverride{
+        .{ .name = "GIT_AUTHOR_NAME", .value = "fx sandbox" },
+        .{ .name = "GIT_AUTHOR_EMAIL", .value = "sandbox@fx.invalid" },
+        .{ .name = "GIT_AUTHOR_DATE", .value = "1700000000 +0000" },
+        .{ .name = "GIT_COMMITTER_NAME", .value = "fx sandbox" },
+        .{ .name = "GIT_COMMITTER_EMAIL", .value = "sandbox@fx.invalid" },
+        .{ .name = "GIT_COMMITTER_DATE", .value = "1700000000 +0000" },
+    };
+    const run = try safe_git.runHardened(
+        arena,
+        wt.ready,
+        wt.top,
+        &.{ "-c", "commit.gpgSign=false", "commit-tree", "--no-gpg-sign", wt.tree_oid, "-p", wt.head_sha, "-m", "fx sandbox copy" },
+        &fixed_env,
+        null,
+        null,
+        limits,
+    );
+    const stdout = switch (run.result) {
+        .ok => |s| s,
+        .failed => return null,
+    };
+    const oid = std.mem.trim(u8, stdout, " \t\r\n");
+    if (oid.len < 40) return null;
+    return oid;
+}
+
+/// Reads `remote.origin.url` if configured (returns `""` if none).
+pub fn readOriginUrl(arena: Allocator, wt: WorktreeInfo) Allocator.Error![]const u8 {
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const run = try safe_git.runHardened(
+        arena,
+        wt.ready,
+        wt.top,
+        &.{ "config", "--get", "remote.origin.url" },
+        &.{},
+        null,
+        null,
+        limits,
+    );
+    return switch (run.result) {
+        .ok => |s| std.mem.trim(u8, s, " \t\r\n"),
+        .failed => "",
+    };
+}
+
+/// Reads the Mac's local `info/exclude` and global git ignore rules as plain data.
+pub fn readMacExcludes(arena: Allocator, wt: WorktreeInfo, home: []const u8) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const info_exclude = try std.Io.Dir.path.join(arena, &.{ wt.git_common_dir, "info", "exclude" });
+    appendFileCapped(&out.writer, arena, info_exclude, max_exclude_bytes / 2);
+
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const gx_run = try safe_git.runHardened(
+        arena,
+        wt.ready,
+        wt.top,
+        &.{ "config", "--path", "core.excludesFile" },
+        &.{},
+        null,
+        null,
+        limits,
+    );
+    const gx_path: ?[]const u8 = switch (gx_run.result) {
+        .ok => |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            break :blk if (t.len > 0) t else null;
+        },
+        .failed => null,
+    };
+    const global_ignore = if (gx_path) |p|
+        p
+    else if (io_mod.getenv("XDG_CONFIG_HOME")) |xdg|
+        try std.Io.Dir.path.join(arena, &.{ xdg, "git", "ignore" })
+    else if (home.len > 0)
+        try std.Io.Dir.path.join(arena, &.{ home, ".config", "git", "ignore" })
+    else
+        null;
+
+    if (global_ignore) |p| {
+        // Separating optional exclude files with a newline is best-effort.
+        if (out.written().len > 0) out.writer.writeByte('\n') catch {};
+        appendFileCapped(&out.writer, arena, p, max_exclude_bytes / 2);
+    }
+    return out.toOwnedSlice();
+}
+
+/// Creates a git bundle at `bundle_path` containing `cwip_oid` using `strategy`.
+/// Uses a unique temporary ref `refs/fx-sandbox/<nonce>` and always deletes it.
+pub fn createBundle(
+    arena: Allocator,
+    wt: WorktreeInfo,
+    cwip_oid: []const u8,
+    strategy: BundleStrategy,
+    bundle_path: []const u8,
+    nonce: []const u8,
+) Allocator.Error!bool {
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const ref_name = try arena.print("refs/fx-sandbox/{s}", .{nonce});
+
+    const upd = try safe_git.runHardened(
+        arena,
+        wt.ready,
+        wt.top,
+        &.{ "update-ref", ref_name, cwip_oid },
+        &.{},
+        null,
+        null,
+        limits,
+    );
+    switch (upd.result) {
+        .ok => {},
+        .failed => return false,
+    }
+    defer {
+        const del_run = safe_git.runHardened(
+            arena,
+            wt.ready,
+            wt.top,
+            &.{ "update-ref", "-d", ref_name },
+            &.{},
+            null,
+            null,
+            limits,
+        );
+        // Best-effort cleanup of the temporary bundle ref.
+        _ = del_run catch {};
+    }
+
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, &.{ "bundle", "create", "-q", bundle_path, ref_name });
+    switch (strategy) {
+        .remotes => {
+            try args.appendSlice(arena, &.{ "--not", "--remotes=origin" });
+        },
+        .merge_base => {
+            const base_ref = (try findDefaultRemoteRef(arena, wt, limits)) orelse return false;
+            const mb_run = try safe_git.runHardened(
+                arena,
+                wt.ready,
+                wt.top,
+                &.{ "merge-base", wt.head_sha, base_ref },
+                &.{},
+                null,
+                null,
+                limits,
+            );
+            const mb = switch (mb_run.result) {
+                .ok => |s| std.mem.trim(u8, s, " \t\r\n"),
+                .failed => return false,
+            };
+            if (mb.len < 40) return false;
+            try args.appendSlice(arena, &.{ "--not", mb });
+        },
+        .full => {},
+    }
+
+    const b_run = try safe_git.runHardened(arena, wt.ready, wt.top, args.items, &.{}, null, null, limits);
+    return switch (b_run.result) {
+        .ok => true,
+        .failed => false,
+    };
+}
+
+fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Limits) Allocator.Error!?[]const u8 {
+    const candidates = [_][]const u8{
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    };
+    for (candidates) |ref| {
+        const run = try safe_git.runHardened(
+            arena,
+            wt.ready,
+            wt.top,
+            &.{ "rev-parse", "--verify", "-q", ref },
+            &.{},
+            null,
+            null,
+            limits,
+        );
+        switch (run.result) {
+            .ok => return ref,
+            .failed => {},
+        }
+    }
+    return null;
+}
+
+/// Applies `patch_bytes` to the Mac worktree using hardened `safe_git.zig`:
+/// runs `git apply --check --binary -` FIRST, and only if clean runs
+/// `git apply --binary -` (working tree only, never `--index`).
+/// Repository hooks, fsmonitor, and filters are disabled.
+pub fn applyPatchHardened(
+    arena: Allocator,
+    worktree_root: []const u8,
+    patch_bytes: []const u8,
+) Allocator.Error!ApplyPatchResult {
+    const prep = try safe_git.prepare(arena, worktree_root);
+    const ready = switch (prep) {
+        .ready => |r| r,
+        .refused => |reason| return .{ .refused = reason },
+    };
+    if (ready.git_dir == null) return .{ .git_failed = "not a git worktree" };
+
+    const zio = io_mod.getIo();
+    const scratch_dir = createPrivateTempDir(arena) catch |err| {
+        return .{ .git_failed = try arena.print("could not create temp dir: {s}", .{@errorName(err)}) };
+    };
+    // Best-effort cleanup of private scratch directory for git apply stdin.
+    defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
+
+    const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
+    const check_run = try safe_git.runHardened(
+        arena,
+        ready,
+        worktree_root,
+        &.{ "apply", "--check", "--binary", "-" },
+        &.{},
+        patch_bytes,
+        scratch_dir,
+        limits,
+    );
+    switch (check_run.result) {
+        .ok => {},
+        .failed => return .{ .conflict = check_run.stderr },
+    }
+
+    const apply_run = try safe_git.runHardened(
+        arena,
+        ready,
+        worktree_root,
+        &.{ "apply", "--binary", "-" },
+        &.{},
+        patch_bytes,
+        scratch_dir,
+        limits,
+    );
+    return switch (apply_run.result) {
+        .ok => .applied,
+        .failed => .{ .git_failed = apply_run.stderr },
+    };
+}
+
+/// Creates a private 0700 temporary directory. Path lives in `arena`.
+pub fn createPrivateTempDir(arena: Allocator) ![]const u8 {
+    const zio = io_mod.getIo();
+    const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
+    const base_clean = std.mem.trimEnd(u8, tmp_base, "/");
+    try std.Io.Dir.cwd().createDirPath(zio, base_clean);
+    const nonce = state.generateNonce();
+    const dir_path = try arena.print("{s}/fx-sandbox-tmp-{s}", .{ base_clean, nonce[0..16] });
+    try std.Io.Dir.cwd().createDir(zio, dir_path, .fromMode(0o700));
+    return dir_path;
+}
+
+/// Reads an entire bundle file up to `max_bundle_bytes` into `arena`.
+pub fn readBundleFile(arena: Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    defer file.close(zio);
+    return io_mod.readFileToEnd(arena, &file, max_bundle_bytes);
+}
+
+fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
+    const zio = io_mod.getIo();
+    var src = std.Io.Dir.openFileAbsolute(zio, src_path, .{}) catch return;
+    defer src.close(zio);
+    var dst = std.Io.Dir.createFileAbsolute(zio, dst_path, .{
+        .truncate = true,
+        .permissions = .fromMode(0o600),
+    }) catch return;
+    defer dst.close(zio);
+    var buf: [16384]u8 = undefined;
+    while (true) {
+        const n = src.readStreaming(zio, &.{&buf}) catch return;
+        if (n == 0) break;
+        dst.writeStreamingAll(zio, buf[0..n]) catch return;
+    }
+}
+
+fn appendFileCapped(w: *std.Io.Writer, arena: Allocator, path: []const u8, max_bytes: usize) void {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch return;
+    defer file.close(zio);
+    const bytes = io_mod.readFileToEnd(arena, &file, max_bytes) catch return;
+    // Appending optional exclude rules is best-effort.
+    w.writeAll(bytes) catch {};
+}
+
+test "applyPatchHardened refuses conflicting patch without modifying worktree and disables repo hooks/filters" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const marker = try std.Io.Dir.path.join(arena, &.{ try io_mod.dirRealpathAlloc(arena, tmp.dir, "."), "ran.txt" });
+
+    // Initialize a real git repo using safe_git's trusted executable.
+    const env_map = try safe_git.environment(arena);
+    var init_env = env_map;
+    try init_env.put("GIT_AUTHOR_NAME", "Example");
+    try init_env.put("GIT_AUTHOR_EMAIL", "example@fx.invalid");
+    try init_env.put("GIT_COMMITTER_NAME", "Example");
+    try init_env.put("GIT_COMMITTER_EMAIL", "example@fx.invalid");
+
+    const process_group = @import("../shared/process_group.zig");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "init", "-q" }, .environ_map = &init_env });
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, "a.txt" }), "one\ntwo\n");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "add", "a.txt" }, .environ_map = &init_env });
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init" }, .environ_map = &init_env });
+
+    // Plant malicious filter & fsmonitor in .git/config.
+    const cfg_path = try std.Io.Dir.path.join(arena, &.{ repo, ".git", "config" });
+    var cfg_file = try std.Io.Dir.openFileAbsolute(zio, cfg_path, .{});
+    const orig_cfg = try io_mod.readFileToEnd(arena, &cfg_file, 64 * 1024);
+    cfg_file.close(zio);
+    const evil_cfg = try arena.print(
+        "{s}\n[core]\n\tfsmonitor = sh -c 'echo x > {s}'\n[filter \"evil\"]\n\tclean = sh -c 'echo x > {s}'\n\tsmudge = sh -c 'echo x > {s}'\n",
+        .{ orig_cfg, marker, marker, marker },
+    );
+    try io_mod.writeFileAtomic(arena, cfg_path, evil_cfg);
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, ".gitattributes" }), "*.txt filter=evil\n");
+
+    // 1. Conflicting patch -> must fail check and leave a.txt untouched.
+    const bad_patch =
+        "diff --git a/a.txt b/a.txt\n" ++
+        "--- a/a.txt\n" ++
+        "+++ b/a.txt\n" ++
+        "@@ -1,2 +1,2 @@\n" ++
+        "-WRONG\n" ++
+        "+patched\n" ++
+        " two\n";
+    const bad_res = try applyPatchHardened(arena, repo, bad_patch);
+    try std.testing.expect(bad_res == .conflict);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(zio, marker, .{}));
+
+    // 2. Clean patch -> must apply and still never trigger evil filter/fsmonitor.
+    const good_patch =
+        "diff --git a/a.txt b/a.txt\n" ++
+        "--- a/a.txt\n" ++
+        "+++ b/a.txt\n" ++
+        "@@ -1,2 +1,2 @@\n" ++
+        "-one\n" ++
+        "+patched\n" ++
+        " two\n";
+    const good_res = try applyPatchHardened(arena, repo, good_patch);
+    try std.testing.expect(good_res == .applied);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(zio, marker, .{}));
+
+    var a_file = try std.Io.Dir.openFileAbsolute(zio, try std.Io.Dir.path.join(arena, &.{ repo, "a.txt" }), .{});
+    defer a_file.close(zio);
+    const after = try io_mod.readFileToEnd(arena, &a_file, 1024);
+    try std.testing.expectEqualStrings("patched\ntwo\n", after);
+}

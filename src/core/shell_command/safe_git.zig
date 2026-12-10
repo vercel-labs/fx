@@ -177,6 +177,45 @@ fn stoppedBy(limits: Limits) Refusal {
     return .timed_out;
 }
 
+pub const EnvOverride = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const HardenedRun = struct {
+    result: Outcome,
+    stderr: []const u8 = "",
+};
+
+/// Runs one hardened git command in `cwd` using `ready` (all repository hooks,
+/// fsmonitor, filters, signature verification, and lazy fetch disabled). Used
+/// by `src/core/sandbox/git_ops.zig` for local worktree bundling and `pull`
+/// patch application (`git apply --check` / `git apply`). Memory belongs to `arena`.
+pub fn runHardened(
+    arena: Allocator,
+    ready: Ready,
+    cwd: []const u8,
+    args: []const []const u8,
+    extra_env: []const EnvOverride,
+    input: ?[]const u8,
+    scratch_dir: ?[]const u8,
+    limits: Limits,
+) Allocator.Error!HardenedRun {
+    var env = try environment(arena);
+    try blockLazyFetch(&env);
+    for (extra_env) |kv| {
+        try env.put(kv.name, kv.value);
+    }
+    var argv: std.ArrayList([]const u8) = .empty;
+    try appendCapturePrelude(arena, &argv, ready);
+    try argv.appendSlice(arena, args);
+    const bounded = try runBoundedWithStderr(arena, argv.items, cwd, &env, input, scratch_dir, limits);
+    return .{
+        .result = bounded.result,
+        .stderr = bounded.stderr,
+    };
+}
+
 /// Appends the trusted executable, the global options and `-c` overrides that
 /// turn off repository programs, then `subcommand` with its own safety flags.
 /// Callers append the remaining arguments. Formatted overrides are allocated

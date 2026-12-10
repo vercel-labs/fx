@@ -15,6 +15,15 @@ pub const state_key_len: usize = 16;
 pub const box_name_len: usize = 4 + 12; // "fxs-" + 12 hex chars
 const max_box_json_bytes: usize = 64 * 1024;
 const max_host_id_bytes: usize = 64;
+pub const CopiedRecord = struct {
+    version: u32 = 1,
+    generation: u64 = 0,
+    sha: []const u8,
+    tree: []const u8,
+    includes_hash: []const u8 = "",
+};
+
+const max_copied_json_bytes: usize = 64 * 1024;
 
 pub const BoxRecord = struct {
     version: u32 = 1,
@@ -301,6 +310,86 @@ pub fn writeBoxRecord(alloc: Allocator, state_dir: *io_mod.VerifiedDir, record: 
     try text_utils.writeJsonCompact(record.helper_sha, w);
     try w.writeAll("}\n");
     try io_mod.durableReplaceVerified(alloc, state_dir, "box.json", out.written());
+}
+
+/// Reads `copied.json` from `state_dir`, returning `null` if absent or malformed.
+/// Returned slices live in `arena`.
+pub fn readCopiedRecord(arena: Allocator, state_dir: *io_mod.VerifiedDir) Allocator.Error!?CopiedRecord {
+    const zio = io_mod.getIo();
+    var file = io_mod.openExistingReadOnlyRegularFile(state_dir.dir, "copied.json", .no_follow) catch return null;
+    defer file.close(zio);
+    const text = io_mod.readFileToEnd(arena, &file, max_copied_json_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return parseCopiedJson(arena, text);
+}
+
+/// Pure parser for `copied.json`. Returned slices live in `arena`.
+pub fn parseCopiedJson(arena: Allocator, text: []const u8) Allocator.Error!?CopiedRecord {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const obj = switch (root) {
+        .object => |fields| fields,
+        else => return null,
+    };
+    const gen_raw = switch (obj.get("generation") orelse return null) {
+        .integer => |n| if (n >= 0) n else return null,
+        else => return null,
+    };
+    const sha = switch (obj.get("sha") orelse return null) {
+        .string => |s| if (s.len > 0) s else return null,
+        else => return null,
+    };
+    const tree = switch (obj.get("tree") orelse return null) {
+        .string => |s| if (s.len > 0) s else return null,
+        else => return null,
+    };
+    const includes_hash = if (obj.get("includes_hash")) |v| switch (v) {
+        .string => |s| s,
+        else => "",
+    } else "";
+    return .{
+        .generation = @intCast(gen_raw),
+        .sha = try arena.dupe(u8, sha),
+        .tree = try arena.dupe(u8, tree),
+        .includes_hash = try arena.dupe(u8, includes_hash),
+    };
+}
+
+/// Writes `copied.json` atomically into `state_dir`.
+pub fn writeCopiedRecord(alloc: Allocator, state_dir: *io_mod.VerifiedDir, record: CopiedRecord) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.print("{{\"version\":1,\"generation\":{d},\"sha\":", .{record.generation});
+    try text_utils.writeJsonCompact(record.sha, w);
+    try w.writeAll(",\"tree\":");
+    try text_utils.writeJsonCompact(record.tree, w);
+    try w.writeAll(",\"includes_hash\":");
+    try text_utils.writeJsonCompact(record.includes_hash, w);
+    try w.writeAll("}\n");
+    try io_mod.durableReplaceVerified(alloc, state_dir, "copied.json", out.written());
+}
+
+/// Removes `copied.json` from `state_dir` if present.
+pub fn forgetCopiedRecord(state_dir: *io_mod.VerifiedDir) void {
+    // Missing copied.json is already forgotten; other errors only force a copy check on next run.
+    state_dir.dir.deleteFile(io_mod.getIo(), "copied.json") catch {};
+}
+
+/// Computes a 16-hex-char digest of a list of included paths.
+pub fn hashStringList(items: []const []const u8) [16]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (items) |item| {
+        hasher.update(item);
+        hasher.update("\x00");
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return hexLower(8, digest[0..8]);
 }
 
 /// Checks whether `root` is inside a git worktree by looking for `.git` up the

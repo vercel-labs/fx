@@ -38,5 +38,8 @@ ProviderRun provider-run-mutant-lost-as-125 ExitTruth
 ProviderRun provider-run-mutant-grace-short NoOrphanAfterStop
 ProviderRun provider-run-mutant-no-remote-lock TreeStableDuringRun
 ProviderRun provider-run-mutant-skip-link-check NoCallWithoutLink
+ProviderRun provider-run-mutant-no-dirty-check NoSandboxWorkLost
+ProviderRun provider-run-mutant-pull-loses-mac-edit NoLostLocalEdit
+ProviderRun provider-run-mutant-force-keeps-dirty ForceDiscardsDirty
 ProviderRun provider-run-simulate simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

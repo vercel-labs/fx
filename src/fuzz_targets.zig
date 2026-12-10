@@ -145,6 +145,7 @@ test {
     _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/sandbox/archive.zig");
     _ = @import("core/sandbox/link.zig");
     _ = @import("core/sandbox/markers.zig");
     _ = @import("core/input/paste_framing.zig");
