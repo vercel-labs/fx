@@ -132,6 +132,40 @@ test "catalog GET fails cleanly on a status outside the HTTP range" {
     }
 }
 
+test "a catalog GET cancelled before it opens never reaches the host" {
+    // No caller has a pulse to give this door (FXC-3625): each fetch runs
+    // outside a turn, so the flag it checks here is the whole check.
+    const FakeTransport = struct {
+        opens: usize = 0,
+
+        fn open(raw: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.opens += 1;
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, _: *u16) i32 {
+            return -1;
+        }
+        fn next(_: ?*anyopaque, _: i32, _: []u8) i32 {
+            return -1;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+    };
+    var fake: FakeTransport = .{};
+    const transport: host_stream.Transport = .{
+        .context = &fake,
+        .open_fn = FakeTransport.open,
+        .status_fn = FakeTransport.status,
+        .next_fn = FakeTransport.next,
+        .close_fn = FakeTransport.close,
+    };
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    const result = try get(std.testing.allocator, transport, "https://example.invalid/v1/models", &.{}, &cancel_flag, 1024);
+    try std.testing.expect(result == .failure);
+    try std.testing.expectEqual(model_catalog.FailureCategory.cancellation, result.failure.category);
+    try std.testing.expectEqual(@as(usize, 0), fake.opens);
+}
+
 test "catalog sends an fx login team as teamId and other teams in the team header" {
     const credentials = @import("../core/auth/credentials.zig");
     const RecordingTransport = struct {
