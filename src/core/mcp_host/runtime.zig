@@ -2717,9 +2717,16 @@ pub const Runtime = struct {
             epoch.* = .init(if (f) |i| r.tools_epochs[i].load(.acquire) else 0);
         }
 
+        // A sign-in the reload ends is said once the statuses no longer hold its server, also when the reload
+        // fails after it: the shell says it, and `/trace` then reads the statuses.
+        var ended: std.ArrayList(EndedSignIn) = .empty;
+        defer {
+            for (ended.items) |*e| r.signInEnded(.{ .sign_in_failed = .{ .server = e.server, .reason = e.reason() } }, .{ .host = .config_changed });
+            ended.deinit(r.gpa);
+        }
         for (r.resolved.engine_server) |i| if (to[i] == null) {
             dropped = true;
-            r.dropServer(i, next.servers);
+            r.dropServer(i, next.servers, &ended);
         };
         try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
         errdefer r.pin_tracker.rollback(r.gpa);
@@ -2735,6 +2742,7 @@ pub const Runtime = struct {
         r.flags = flags;
         r.ids = ids;
         r.tools_epochs = epochs;
+        r.publishLocked();
         r.mutex.unlock(r.io);
         // Other threads read the epochs only under `mutex`.
         r.gpa.free(old_flags);
@@ -2779,7 +2787,19 @@ pub const Runtime = struct {
     /// replaced. Its calls end, as they may have run; a tool list asked of it
     /// is asked again of whatever has its name now; its sign-in, logout,
     /// refresh, and URL questions end. `next` is the servers after the reload.
-    fn dropServer(r: *Runtime, i: usize, next: []const config.Server) void {
+    /// A sign-in that a reload ended, kept until the reload has replaced the statuses. `server` is the old
+    /// server's name, which `arena` keeps until `deinit`.
+    const EndedSignIn = struct {
+        server: []const u8,
+        words: [320]u8 = undefined,
+        len: usize = 0,
+
+        fn reason(e: *const EndedSignIn) []const u8 {
+            return e.words[0..e.len];
+        }
+    };
+
+    fn dropServer(r: *Runtime, i: usize, next: []const config.Server, ended: *std.ArrayList(EndedSignIn)) void {
         const name = r.resolved.servers[i].name;
         const successor: ?config.Server = for (next) |s| {
             if (std.mem.eql(u8, s.name, name)) break s;
@@ -2797,12 +2817,16 @@ pub const Runtime = struct {
         }
         r.requeueToolWaiters(i);
         if (r.loginFor(i) != null) {
-            var buf: [320]u8 = undefined;
-            const reason = if (successor != null and successor.?.held == null)
-                fmt_rt.bufPrint(&buf, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch "the MCP config changed before the browser came back"
+            var end: EndedSignIn = .{ .server = name };
+            const again: ?[]const u8 = if (successor != null and successor.?.held == null)
+                fmt_rt.bufPrint(&end.words, "the MCP config changed before the browser came back; run /mcp login {s} again", .{name}) catch null
             else
-                "the MCP config changed before the browser came back";
-            r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
+                null;
+            const reason = again orelse "the MCP config changed before the browser came back";
+            if (again == null) @memcpy(end.words[0..reason.len], reason);
+            end.len = reason.len;
+            // Out of memory, it is said now, before the statuses change.
+            ended.append(r.gpa, end) catch r.signInEnded(.{ .sign_in_failed = .{ .server = name, .reason = reason } }, .{ .host = .config_changed });
             r.endLogin(i);
         }
         var k: usize = 0;
@@ -2952,6 +2976,38 @@ pub const Runtime = struct {
 
     /// Rebuilds the status snapshot from the engine.
     fn publish(r: *Runtime) Allocator.Error!void {
+        var next = try r.snapshotNow();
+        r.mutex.lockUncancelable(r.io);
+        defer r.mutex.unlock(r.io);
+        r.installSnapshot(&next);
+    }
+
+    /// `publish` while the caller holds `mutex`, as a reload does when it replaces the server list: the statuses
+    /// change in the same step, so no reader sees a status of a server the config no longer has, or misses one it
+    /// added. Nothing `snapshotNow` reads takes `mutex`. Out of memory, the snapshot is left empty until the next
+    /// publish, which is never a server that is gone.
+    fn publishLocked(r: *Runtime) void {
+        var next = r.snapshotNow() catch |err| {
+            debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+            r.snapshot_arena.deinit();
+            r.snapshot_arena = .init(r.gpa);
+            r.snapshot = &.{};
+            return;
+        };
+        r.installSnapshot(&next);
+    }
+
+    const Snapshot = struct { arena: std.heap.ArenaAllocator, statuses: []Status };
+
+    /// Puts `next` in place of the snapshot; the caller holds `mutex`.
+    fn installSnapshot(r: *Runtime, next: *Snapshot) void {
+        r.snapshot_arena.deinit();
+        r.snapshot_arena = next.arena;
+        r.snapshot = next.statuses;
+    }
+
+    /// The servers' statuses as the owner sees them now, in an arena of their own. Owner thread only.
+    fn snapshotNow(r: *Runtime) Allocator.Error!Snapshot {
         var next_arena: std.heap.ArenaAllocator = .init(r.gpa);
         errdefer next_arena.deinit();
         const a = next_arena.allocator();
@@ -3020,11 +3076,7 @@ pub const Runtime = struct {
             }
             if (r.instructionsOf(s.name)) |t| o.instructions = try a.dupe(u8, t);
         }
-        r.mutex.lockUncancelable(r.io);
-        defer r.mutex.unlock(r.io);
-        r.snapshot_arena.deinit();
-        r.snapshot_arena = next_arena;
-        r.snapshot = out;
+        return .{ .arena = next_arena, .statuses = out };
     }
 
     fn waitMs(r: *const Runtime) u32 {
@@ -5179,7 +5231,7 @@ test "a call past the most calls its server's engine takes fails at once as Serv
     try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
 }
 
-test "the /mcp menu's rows pair each status with its own server's target, also between a reload's new server list and the owner's next publish" {
+test "the /mcp menu's rows pair each status with its own server's target, and a reload's new server list comes with its statuses" {
     const menu = @import("menu.zig");
     var f: Fixture = undefined;
     try f.init();
@@ -5197,24 +5249,82 @@ test "the /mcp menu's rows pair each status with its own server's target, also b
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-
-    // The owner takes a reload that drops `a`: the server list changes at once, and the statuses only at the owner's
-    // next publish. The menu reads both in between, as a background reload lets it.
-    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
-    try testing.expectEqual(@as(usize, 1), r.servers().len);
-    const held = try menu.rowsOf(a, try r.statusesNow(a));
-    try testing.expectEqual(@as(usize, 2), held.len);
-    for (held, [_][]const u8{ "a", "b" }, [_][]const u8{ a_url, b_url }) |row, name, url| {
+    const before = try menu.rowsOf(a, try r.statusesNow(a));
+    try testing.expectEqual(@as(usize, 2), before.len);
+    for (before, [_][]const u8{ "a", "b" }, [_][]const u8{ a_url, b_url }) |row, name, url| {
         try testing.expectEqualStrings(name, row.status.name);
         try testing.expectEqualStrings(url, row.target orelse return error.TestExpectedTarget);
     }
 
-    // The owner's next pass publishes: the menu has only `b`.
-    try r.publish();
+    // The owner takes a reload that drops `a`, and publishes nothing else: the menu, which a background reload
+    // lets read at any time, already has only `b`.
+    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    try testing.expectEqual(@as(usize, 1), r.servers().len);
     const after = try menu.rowsOf(a, try r.statusesNow(a));
     try testing.expectEqual(@as(usize, 1), after.len);
     try testing.expectEqualStrings("b", after[0].status.name);
     try testing.expectEqualStrings(b_url, after[0].target orelse return error.TestExpectedTarget);
+}
+
+test "a reload that removes a server takes it out of the statuses in the same step, before it says the sign-in it ended" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const both = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" },
+        .{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" },
+    };
+    const only_b = [_]mcp_contract.McpServerConfig{.{ .name = "b", .transport = .http, .url = "https://b.example.invalid/mcp" }};
+    // What the statuses held when the sign-in's end was said: the shell says it, and `/trace` then reads them.
+    const Said = struct {
+        runtime: ?*Runtime = null,
+        ended: usize = 0,
+        a_listed: bool = false,
+
+        fn notice(context: *anyopaque, n: Notice) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (n != .sign_in_failed) return;
+            self.ended += 1;
+            var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer scratch.deinit();
+            const statuses = self.runtime.?.statusesNow(scratch.allocator()) catch return;
+            for (statuses) |s| if (std.mem.eql(u8, s.name, "a")) {
+                self.a_listed = true;
+            };
+        }
+    };
+    var said: Said = .{};
+    var options = f.options();
+    options.notify = .{ .context = &said, .notice = Said.notice };
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &both, &f.inherited, options, false);
+    defer r.deinit();
+    said.runtime = &r;
+    // `a` waits for its browser.
+    var listener = try loopback.Listener.open(r.io, null);
+    const l = r.gpa.create(Login) catch |err| {
+        listener.close(r.io);
+        return err;
+    };
+    l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false };
+    r.logins.append(r.gpa, l) catch |err| {
+        l.listener.close(r.io);
+        r.gpa.destroy(l);
+        return err;
+    };
+
+    // The owner takes a reload that removes `a`, and no other publish follows.
+    _ = try r.applyReload(&only_b, &f.inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const statuses = try r.statusesNow(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), statuses.len);
+    try testing.expectEqualStrings("b", statuses[0].name);
+    // Its sign-in ended once, and by the time that was said, no status of `a` was left to read.
+    try testing.expectEqual(@as(usize, 1), said.ended);
+    try testing.expect(!said.a_listed);
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
