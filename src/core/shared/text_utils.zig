@@ -3586,7 +3586,8 @@ fn decodedValue(seg: Segment, span: SecretSpan, buf: []u8) DecodedValue {
 /// where a backslash run and the quote after it are part of the word, as in
 /// a shell, unless `open` is itself a string inside a string, whose escaped
 /// quote ends the word. A `shell_word` value, a command's argument, also ends
-/// at a shell operator such as `;`. A quote that ends `open` right at `start` leaves the
+/// at a shell operator such as `;`, unless an odd run of backslashes escapes
+/// it (`shellEscapeEnd`). A quote that ends `open` right at `start` leaves the
 /// field with no value, as the `"` after `-p` in `sh -c "mysql -p"` does,
 /// unless a word goes on right after it, which a shell joins to the field,
 /// as in `sh -c "mysql -p"S3cret` or `'psql --passwd '\''S3cret'\'''`. A
@@ -3608,11 +3609,10 @@ fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, she
     while (i < seg.end) {
         const unit = seg.unitAt(i);
         if (unit.byte == '\\') {
-            const run_end = backslashRunEnd(seg, i);
             if (quoteAt(seg, i)) |quote| {
                 if (escaped_string) break;
                 i = quote.end;
-            } else i = run_end;
+            } else i = if (shell_word) shellEscapeEnd(seg, i) else backslashRunEnd(seg, i);
             continue;
         }
         if (std.ascii.isWhitespace(unit.byte) or unit.byte == '\'' or unit.byte == '"') break;
@@ -3640,10 +3640,33 @@ fn joinedWordSpan(seg: Segment, start: usize, kind: []const u8) ?SecretSpan {
     var i = start;
     while (i < seg.end) {
         const unit = seg.unitAt(i);
+        if (unit.byte == '\\') {
+            i = shellEscapeEnd(seg, i);
+            continue;
+        }
         if (std.ascii.isWhitespace(unit.byte) or isShellOperator(unit.byte)) break;
         i += unit.len;
     }
     return .{ .prefix_end = start, .value_len = i - start, .kind = kind, .structured = true };
+}
+
+/// Where the run of backslashes at `at` in an unquoted shell word ends, with
+/// the unit that an odd run escapes, as the `&` of `abc\&def` or the space
+/// of `a\ b`, which stays in the word. An even run is escaped backslashes,
+/// so the unit after it is read as usual.
+fn shellEscapeEnd(seg: Segment, at: usize) usize {
+    var i = at;
+    var odd = false;
+    while (i < seg.end) {
+        const unit = seg.unitAt(i);
+        if (unit.byte != '\\') break;
+        odd = !odd;
+        i += unit.len;
+    }
+    if (!odd or i >= seg.end) return i;
+    const escaped = seg.unitAt(i);
+    if (escaped.byte == '\n' or escaped.byte == '\r') return i;
+    return i + escaped.len;
 }
 
 /// Where a value that `quote` opens ends: before the quote that closes it
@@ -4793,6 +4816,23 @@ test "a shell operator ends a password flag's value, and one right after the fla
     }) |input| try expectMaskedEverywhere(arena, input, input);
     try expectMaskedEverywhere(arena, "psql --password S3cretVal;echo after", "psql --password [redacted];echo after");
     try expectMaskedEverywhere(arena, "mysql -pS3cretVal&&echo after", "mysql -p[redacted]&&echo after");
+}
+
+test "a backslash-escaped operator or space stays inside a password flag's value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try expectMaskedEverywhere(arena, "psql --password S3c\\&retVal -h db", "psql --password [redacted] -h db");
+    try expectMaskedEverywhere(arena, "mysql -pS3c\\;retVal prod", "mysql -p[redacted] prod");
+    try expectMaskedEverywhere(arena, "psql --password S3c\\ retVal next", "psql --password [redacted] next");
+    try expectMaskedEverywhere(
+        arena,
+        "{\"command\":\"psql --password S3c\\\\&retVal -h db\"}",
+        "{\"command\":\"psql --password [redacted] -h db\"}",
+    );
+    try expectMaskedEverywhere(arena, "sh -c \"mysql -p\"S3c\\;retVal db", "sh -c \"mysql -p\"[redacted] db");
+    // An even run is escaped backslashes, so the operator after it ends the value.
+    try expectMaskedEverywhere(arena, "mysql -pS3cretVal\\\\;echo after", "mysql -p[redacted];echo after");
 }
 
 test "secretSafeSuffixStart skips a cookie value that starts after an escaped line break" {
