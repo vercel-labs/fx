@@ -23,6 +23,7 @@ const session_runtime = @import("../../session/session.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const result_store = @import("../../session/result_store.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
@@ -84,6 +85,7 @@ const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
+const InstructionReadCheck = @import("instruction_read_check.zig").InstructionReadCheck;
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
 const resend_strategy = @import("resend_strategy.zig");
@@ -2393,6 +2395,7 @@ fn repair_builtin_tool_calls(
     attempt_eligible: bool,
     model: []const u8,
     trace_ctx: debug_trace.TraceContext,
+    decode_ctx: tool_dispatch.DispatchContext,
     source: []const ToolCall,
 ) Allocator.Error![]const ToolCall {
     if (!attempt_eligible) return source;
@@ -2401,7 +2404,7 @@ fn repair_builtin_tool_calls(
         if (call.argument_integrity != .valid) continue;
         const tool = registry.lookup(call.name) orelse continue;
         if (!tool_input_repair.checksTool(tool.executor_kind)) continue;
-        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.model_schema, tool.input_rules, call.arguments_json);
+        const outcome = try tool_input_repair.validateThenRepair(alloc, tool.*, decode_ctx, call.arguments_json);
         switch (outcome) {
             .valid => {},
             .invalid => debug_trace.eventfDynamic("tool", "tool_input_invalid", trace_ctx, "model={s} tool={s}", .{ model, call.name }),
@@ -3413,6 +3416,16 @@ fn testInferRunAction(object: std.json.ObjectMap) ?[]const u8 {
     return "run";
 }
 
+/// The probe tool's own check: a string path, and an integer limit if any.
+fn testProbeAccepts(_: ?*const anyopaque, scratch: Allocator, arguments_json: []const u8) Allocator.Error!bool {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return false;
+    if (value != .object) return false;
+    const path = value.object.get("path") orelse return false;
+    if (path != .string) return false;
+    if (value.object.get("limit")) |limit| if (limit != .integer) return false;
+    return true;
+}
+
 test "intake repairs only a built-in call that fails its check, before it is stored" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3428,6 +3441,7 @@ test "intake repairs only a built-in call that fails its check, before it is sto
             .required = &.{"path"},
             .additional_properties = false,
         }) },
+        .input_rules = .{ .accepts_fn = testProbeAccepts },
         .decode = undefined,
         .call = undefined,
         .reads_only_fn = undefined,
@@ -3444,12 +3458,12 @@ test "intake repairs only a built-in call that fails its check, before it is sto
         .{ .id = "mcp", .name = "mcp_probe", .arguments_json = "{\"path\":\"a\",\"limit\":null}" },
         .{ .id = "unknown", .name = "other", .arguments_json = "{\"limit\":null}" },
     };
-    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, &calls);
+    const result = try repair_builtin_tool_calls(arena, registry, true, "test-model", .{}, .{ .allocator = arena }, &calls);
     try std.testing.expectEqualStrings("{\"path\":\"a.md\",\"limit\":3}", result[1].arguments_json);
     for ([_]usize{ 0, 2, 3, 4 }) |index| {
         try std.testing.expectEqual(calls[index].arguments_json.ptr, result[index].arguments_json.ptr);
     }
-    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, &calls);
+    const ineligible = try repair_builtin_tool_calls(arena, registry, false, "test-model", .{}, .{ .allocator = arena }, &calls);
     try std.testing.expectEqual(calls[0..].ptr, ineligible.ptr);
 }
 
@@ -4045,6 +4059,7 @@ fn lateTargetResolution(
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
     stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
     const stale = staleLateTargetResolution(stale_freshness);
@@ -4075,6 +4090,7 @@ fn lateTargetResolution(
         context_delivery_state,
         resolved_candidate,
         instructions,
+        read_check,
     )) {
         debug_trace.eventf(
             "tool",
@@ -4233,6 +4249,7 @@ fn queueAttachedFolderRules(
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !void {
     if (images.len == 0 and attached.isEmpty()) return;
     const targets = try std.mem.concat(arena, context_contract.ApplicableTarget, &.{
@@ -4250,6 +4267,7 @@ fn queueAttachedFolderRules(
         .omission_summary = attached.omission_summary,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -4325,6 +4343,7 @@ fn candidateHasApplicableContextDelta(
     context_delivery_state: *const context_contract.DeliveryState,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
         .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
@@ -4339,6 +4358,7 @@ fn candidateHasApplicableContextDelta(
         .evaluated_endpoints = context_delivery_state.evaluated_endpoints.items,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -6247,8 +6267,13 @@ fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord
 /// Shows an owned call record in Ctrl+O, giving it to the event queue.
 fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRecord) void {
     noteServedModel(deps, owned);
-    deps.push_event(deps.ctx, .{ .model_call = owned }) catch |err| {
+    const boxed = worker_runtime.box(std.heap.c_allocator, owned) catch |err| {
         types.freeModelCallRecordStrings(std.heap.c_allocator, owned);
+        debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
+        return;
+    };
+    // push_event takes the event, so it frees the record when it fails.
+    deps.push_event(deps.ctx, .{ .model_call = boxed }) catch |err| {
         debug_trace.logf("agent", "model call record publication failed err={s} dropped=live_call_record", .{@errorName(err)});
     };
 }
@@ -6821,18 +6846,65 @@ const ContextOverflowRecoveryState = enum {
     used,
 };
 
-fn shouldRecoverContextOverflow(
-    failure: agent_stream_provider.Failure,
+/// What decides whether a context overflow compacts and sends again.
+const ContextOverflowRecovery = struct {
     has_compactable_context: bool,
-    replay_safe: bool,
-    recovery_available: bool,
-    cancelled: bool,
-) bool {
-    return !cancelled and
-        recovery_available and
-        has_compactable_context and
-        replay_safe and
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    /// The step has not compacted for an overflow yet.
+    recovery_available: bool = true,
+    cancelled: bool = false,
+};
+
+fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery: ContextOverflowRecovery) bool {
+    return !recovery.cancelled and
+        recovery.recovery_available and
+        recovery.has_compactable_context and
+        recovery.replay_safe and
         agent_stream_provider.isContextOverflow(failure);
+}
+
+fn containsRoute(routes: []const []const u8, route: []const u8) bool {
+    for (routes) |sent| if (std.mem.eql(u8, sent, route)) return true;
+    return false;
+}
+
+/// The last request a step's route had refused for its size, and the images
+/// it carried. Another route's refusal says nothing about this one.
+const SizeRefusal = struct {
+    route: []const u8,
+    images: usize,
+
+    fn imagesOn(last: ?SizeRefusal, route: []const u8) ?usize {
+        const refusal = last orelse return null;
+        return if (std.mem.eql(u8, refusal.route, route)) refusal.images else null;
+    }
+};
+
+test "a step keeps its image retries apart for each provider and model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5");
+    const picked = try model_provider.routeKey(arena, .gateway, "openai/gpt-5-mini");
+    const same_model_elsewhere = try model_provider.routeKey(arena, .codex, "openai/gpt-5.5");
+    try std.testing.expect(!std.mem.eql(u8, first, picked));
+    try std.testing.expect(!std.mem.eql(u8, first, same_model_elsewhere));
+    try std.testing.expect(std.mem.eql(u8, first, try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5")));
+
+    // A switch back to a route keeps the resend it already had.
+    const resent = [_][]const u8{ first, picked };
+    try std.testing.expect(containsRoute(&resent, try model_provider.routeKey(arena, .gateway, "openai/gpt-5.5")));
+    try std.testing.expect(!containsRoute(&resent, same_model_elsewhere));
+
+    // A size refusal on one model leaves another model's retries unbounded by it.
+    const refusal: SizeRefusal = .{ .route = first, .images = 1 };
+    try std.testing.expectEqual(@as(?usize, 1), SizeRefusal.imagesOn(refusal, first));
+    try std.testing.expectEqual(@as(?usize, null), SizeRefusal.imagesOn(refusal, picked));
+    try std.testing.expectEqual(@as(?usize, null), SizeRefusal.imagesOn(null, first));
+    const too_large: agent_stream_provider.Failure = .{ .kind = .request_too_large };
+    try std.testing.expect(shouldRetryWithFewerImages(too_large, .{ .images_sent = 2, .images_last_refused = SizeRefusal.imagesOn(refusal, picked) }));
+    try std.testing.expect(!shouldRetryWithFewerImages(too_large, .{ .images_sent = 2, .images_last_refused = SizeRefusal.imagesOn(refusal, first) }));
 }
 
 test "context overflow recovery is typed safe and bounded" {
@@ -6873,14 +6945,23 @@ test "context overflow recovery is typed safe and bounded" {
         .{ .failure = context_failure, .recovery_available = false, .expected = false },
         .{ .failure = context_failure, .cancelled = true, .expected = false },
     };
-    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRecoverContextOverflow(
-        case.failure,
-        case.has_compactable_context,
-        case.replay_safe,
-        case.recovery_available,
-        case.cancelled,
-    ));
+    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRecoverContextOverflow(case.failure, .{
+        .has_compactable_context = case.has_compactable_context,
+        .replay_safe = case.replay_safe,
+        .recovery_available = case.recovery_available,
+        .cancelled = case.cancelled,
+    }));
 }
+
+/// What decides whether a size rejection goes again with fewer images.
+const FewerImagesRetry = struct {
+    images_sent: usize,
+    /// The images the last request this route refused for its size carried.
+    images_last_refused: ?usize = null,
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    cancelled: bool = false,
+};
 
 /// A size rejection is retried without compaction while the rejected request
 /// carried images, and fewer than the request refused before it, if any.
@@ -6888,19 +6969,61 @@ test "context overflow recovery is typed safe and bounded" {
 /// only leaving out more images can meet, so the count falls with every
 /// retry and the retries end. Anything else falls through to context
 /// overflow recovery.
-fn shouldRetryWithFewerImages(
-    failure: agent_stream_provider.Failure,
-    images_sent: usize,
-    images_last_refused: ?usize,
-    replay_safe: bool,
-    cancelled: bool,
-) bool {
-    const fewer = if (images_last_refused) |last| images_sent < last else true;
-    return !cancelled and
-        replay_safe and
-        images_sent > 0 and
+fn shouldRetryWithFewerImages(failure: agent_stream_provider.Failure, retry: FewerImagesRetry) bool {
+    const fewer = if (retry.images_last_refused) |last| retry.images_sent < last else true;
+    return !retry.cancelled and
+        retry.replay_safe and
+        retry.images_sent > 0 and
         fewer and
         failure.kind == .request_too_large;
+}
+
+/// What decides whether a refused request goes again without its new images.
+const UntriedImagesResend = struct {
+    untried_images: usize,
+    /// This step already sent this model's request again without them.
+    already_resent: bool = false,
+    /// The refusal says the account is out of credits or quota.
+    out_of_credits: bool = false,
+    /// The refused request reached no model.
+    replay_safe: bool = true,
+    cancelled: bool = false,
+};
+
+/// Whether a refused request goes again once without the images its model
+/// has not taken before (`request_image_budget.ImageRefusals`). A refusal of
+/// the request's length, of the account, or for used-up credits or limits
+/// has its own handling, and a step resends this way once for each model.
+fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, resend: UntriedImagesResend) bool {
+    const refused = failure.kind == .invalid_request or failure.kind == .provider_error;
+    return !resend.cancelled and
+        !resend.already_resent and
+        !resend.out_of_credits and
+        resend.replay_safe and
+        resend.untried_images > 0 and
+        refused and
+        !failure.daily_limit and
+        !failure.needs_account_change and
+        !agent_stream_provider.isContextOverflow(failure);
+}
+
+test "a refused request with new images goes again once without them" {
+    const refusal: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("An image has more than one frame: animated images are not accepted. Send a single still image.") };
+    try std.testing.expect(shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1 }));
+    try std.testing.expect(shouldResendWithoutUntriedImages(.{ .kind = .provider_error }, .{ .untried_images = 2 }));
+    // Once per step and model, only with new images, and never after a cancel or a send that may have reached the model.
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .already_resent = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 0 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .replay_safe = false }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
+    // Refusals with their own handling.
+    try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, .{ .untried_images = 1 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, .{ .untried_images = 1 }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, .{ .untried_images = 1 }));
+    for ([_]agent_stream_provider.FailureKind{ .unauthorized, .forbidden, .request_too_large, .rate_limited, .quota_exhausted, .server_error, .bad_gateway, .unavailable, .gateway_timeout }) |kind| {
+        try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = kind }, .{ .untried_images = 1 }));
+    }
 }
 
 /// The size the next request must fit after `rejected_bytes` were refused.
@@ -7101,13 +7224,12 @@ test "size rejections retry with fewer images only while images remain" {
         .{ .failure = too_large, .cancelled = true, .expected = false },
         .{ .failure = overflow_text, .expected = false },
     };
-    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRetryWithFewerImages(
-        case.failure,
-        case.images_sent,
-        case.images_last_refused,
-        case.replay_safe,
-        case.cancelled,
-    ));
+    for (cases) |case| try std.testing.expectEqual(case.expected, shouldRetryWithFewerImages(case.failure, .{
+        .images_sent = case.images_sent,
+        .images_last_refused = case.images_last_refused,
+        .replay_safe = case.replay_safe,
+        .cancelled = case.cancelled,
+    }));
     try std.testing.expectEqual(@as(usize, 30_000), loweredRequestByteLimit(40_000));
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
@@ -8872,7 +8994,7 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    agent.restoreRequestTokenCalibration(job.history, job.model);
+    agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
@@ -9606,15 +9728,15 @@ pub const BeforeSummary = struct {
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
 
-/// The sizes compaction works with for `model`, including what `agent`
-/// measured of its recent requests: their fixed part, and how far fx's token
-/// estimate ran from the provider's count.
-pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, model: []const u8) compactor.Size {
+/// The sizes compaction works with for `provider`'s `model`, including what
+/// `agent` measured of its recent requests to them: their fixed part, and how
+/// far fx's token estimate ran from the provider's count.
+pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
-    size.fixed_tokens = agent.request_fixed_tokens;
+    size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (std.mem.eql(u8, calibration.modelSlice(), model) and cost.request.image_identity == null) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
@@ -10550,6 +10672,13 @@ fn processQueuedPromptLoop(
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
     var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
+    // The permission policy decides each rule file outside the workspace that a selection would load.
+    var instruction_read_check: InstructionReadCheck = .{
+        .deps = deps,
+        .arena = arena,
+        .captured_permission_mode = job.permission_mode,
+        .local_grants = &local_grants,
+    };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -10564,6 +10693,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         &pending_context_notes,
         &instruction_filter_state,
+        &instruction_read_check,
     );
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
@@ -10935,8 +11065,18 @@ fn processQueuedPromptLoop(
         var skip_next_preflight_refresh = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         var request_size_retries: usize = 0;
-        // The images the last request refused for its size carried.
-        var request_images_last_refused: ?usize = null;
+        // The route and images of the last request refused for its size.
+        var request_images_last_refused: ?SizeRefusal = null;
+        // The images a refused request carried that its model had not taken
+        // before. This step's requests leave them out after the one resend
+        // without them, and a success keeps them out of the conversation.
+        // Allocated in `arena`.
+        var images_refused_in_step: []const u64 = &.{};
+        // The routes (`routeKey`) this step's resends without refused images
+        // went to. Each route gets one, since another provider or model has
+        // refused none of its images, however the step came to it. Allocated
+        // in `arena`.
+        var image_refusal_resent_routes: std.ArrayList([]const u8) = .empty;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
@@ -11320,6 +11460,19 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = stepOutputTokens(request_capabilities, cut_reply_output_tokens),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
+            // What this conversation learned for this provider and model.
+            const attempt_route = try model_provider.routeKey(arena, job.provider, gateway_model);
+            // Images a provider refused stay out of every later request.
+            const refused = try request_image_budget.withholdRefused(
+                overlay_arena,
+                request_data.messages,
+                try std.mem.concat(overlay_arena, u64, &.{ agent.image_refusals.refused[0..agent.image_refusals.refused_len], images_refused_in_step }),
+                job.agent_settings.max_tool_result_bytes,
+            );
+            if (refused.withheld > 0) {
+                debug_trace.eventf("images", "refused_images_withheld", step_ctx, "withheld={d}", .{refused.withheld});
+                request_data.messages = refused.messages;
+            }
             // The request re-sends every image the session keeps, and
             // building it whole would hold all of them, encoded, at once.
             // Images that pass every limit by their own size leave before the
@@ -11329,7 +11482,7 @@ fn processQueuedPromptLoop(
             const past_limit = try request_image_budget.withholdImagesPastLimit(
                 overlay_arena,
                 request_data.messages,
-                request_image_budget.largestRequestBytes(agent.requestByteLimit(gateway_model)),
+                request_image_budget.largestRequestBytes(agent.requestByteLimit(attempt_route)),
                 job.agent_settings.max_tool_result_bytes,
             );
             if (past_limit.withheld > 0) {
@@ -11340,7 +11493,7 @@ fn processQueuedPromptLoop(
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
             const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
-                agent.requestByteLimit(gateway_model),
+                agent.requestByteLimit(attempt_route),
                 deps.agent_stream_provider.max_request_bytes,
             ) };
             // A build that sees the cancel ends the step at the attempt's
@@ -11361,7 +11514,7 @@ fn processQueuedPromptLoop(
                 request_images_for_attempt = image_data.countRequestImages(request_data.messages);
                 const measured_request_cost = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, request_body, request_data);
                 const applicable_calibration = if (agent.request_token_calibration) |*calibration|
-                    if (std.mem.eql(u8, calibration.modelSlice(), gateway_model) and calibration.cost.applies(measured_request_cost))
+                    if (std.mem.eql(u8, calibration.routeSlice(), attempt_route) and calibration.cost.applies(measured_request_cost))
                         calibration.cost
                     else
                         null
@@ -11378,15 +11531,15 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
                 }) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
-                } else null;
-                var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, gateway_model);
+                } else null);
+                var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
                 if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
@@ -12167,6 +12320,7 @@ fn processQueuedPromptLoop(
                     request_unwrap,
                     gateway_model,
                     step_ctx,
+                    .{ .allocator = arena, .workspace_root = config.workspace_root, .access_scope = config.access_scope },
                     completion.tool_calls,
                 );
             }
@@ -12222,16 +12376,15 @@ fn processQueuedPromptLoop(
                 // A size rejection with images aboard retries with a lower
                 // limit, which leaves out the oldest images instead of
                 // compacting the conversation.
-                if (request_cost_for_attempt) |rejected| if (shouldRetryWithFewerImages(
-                    failure,
-                    request_images_for_attempt,
-                    request_images_last_refused,
-                    attemptReplaySafe(&stream_ctx),
-                    config.cancel_flag.load(.seq_cst),
-                )) {
+                if (request_cost_for_attempt) |rejected| if (shouldRetryWithFewerImages(failure, .{
+                    .images_sent = request_images_for_attempt,
+                    .images_last_refused = SizeRefusal.imagesOn(request_images_last_refused, attempt_route),
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
                     const limit = loweredRequestByteLimit(rejected.serialized_bytes);
-                    agent.lowerRequestByteLimit(gateway_model, limit);
-                    request_images_last_refused = request_images_for_attempt;
+                    agent.lowerRequestByteLimit(attempt_route, limit);
+                    request_images_last_refused = .{ .route = attempt_route, .images = request_images_for_attempt };
                     request_size_retries += 1;
                     debug_trace.eventf("images", "request_size_retry", step_ctx, "model={s} rejected_bytes={d} images_sent={d} limit_bytes={d} retry={d}", .{
                         gateway_model,
@@ -12246,13 +12399,12 @@ fn processQueuedPromptLoop(
                     reset_stream_for_next_attempt = true;
                     continue;
                 };
-                if (shouldRecoverContextOverflow(
-                    failure,
-                    has_compactable_context,
-                    attemptReplaySafe(&stream_ctx),
-                    context_overflow_recovery == .ready,
-                    config.cancel_flag.load(.seq_cst),
-                )) {
+                if (shouldRecoverContextOverflow(failure, .{
+                    .has_compactable_context = has_compactable_context,
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .recovery_available = context_overflow_recovery == .ready,
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
                     compactor.traceEvent(
                         step_ctx,
                         .provider_overflow_recovery,
@@ -12473,6 +12625,50 @@ fn processQueuedPromptLoop(
                     continue;
                 }
             };
+
+            // A provider can refuse a request for one image it carries, and
+            // every later request would carry it again. The request goes
+            // again once without the images this model has not taken
+            // before, each replaced by a note; when that request succeeds,
+            // they stay out of the conversation (`ImageRefusals`).
+            if (response_failure) |failure| {
+                // The request without them failed too, for a reason fx does
+                // not wait out, so they were not shown to be the cause: the
+                // next send carries them again, and none is kept out.
+                if (images_refused_in_step.len > 0) {
+                    debug_trace.eventf("images", "refused_images_not_the_cause", step_ctx, "images={d} status={d}", .{
+                        images_refused_in_step.len,
+                        @backingInt(failureStatus(failure)),
+                    });
+                    images_refused_in_step = &.{};
+                }
+                const untried = try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                if (shouldResendWithoutUntriedImages(failure, .{
+                    .untried_images = untried.len,
+                    .already_resent = containsRoute(image_refusal_resent_routes.items, attempt_route),
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                    .replay_safe = attemptReplaySafe(&stream_ctx),
+                    .cancelled = config.cancel_flag.load(.seq_cst),
+                })) {
+                    images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
+                    try image_refusal_resent_routes.append(arena, attempt_route);
+                    debug_trace.eventf("images", "refused_request_resent_without_images", step_ctx, "model={s} images={d} status={d}", .{
+                        gateway_model,
+                        untried.len,
+                        @backingInt(failureStatus(failure)),
+                    });
+                    try deps.push_text(deps.ctx, .{ .operational = if (untried.len == 1)
+                        "The provider refused a request with 1 new image, so fx sent it again without the image.\n"
+                    else
+                        try fmt_rt.allocPrint(arena, "The provider refused a request with {d} new images, so fx sent it again without them.\n", .{untried.len}) });
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    // A refused request reached no model.
+                    recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
+                    reset_stream_for_next_attempt = true;
+                    continue;
+                }
+            }
 
             // On a host that can ask, an error that resending alone cannot fix
             // waits for the user: Enter or a picker choice resends the
@@ -12997,6 +13193,10 @@ fn processQueuedPromptLoop(
             {
                 try request_recovery.succeeded();
             }
+            if (streamSucceeded(stream_result)) {
+                agent.image_refusals.noteRefused(images_refused_in_step);
+                agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+            }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;
             successful_vision_route = vision_route;
@@ -13022,7 +13222,7 @@ fn processQueuedPromptLoop(
             if (completion.usage.input_tokens) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
-                agent.storeRequestTokenCalibration(successful_gateway_model, .{
+                agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                     .request = request_cost,
                     .exact_input_tokens = @intCast(@min(
                         exact_input_tokens,
@@ -13566,7 +13766,7 @@ fn processQueuedPromptLoop(
             // the turn keeps every part, then says why it stopped. Only this
             // reply's text is shown, since the earlier parts already were.
             const earlier = if (tool_calls) "" else try continued_answer.finish(arena, "", &within_turn_suffix);
-            const assistant_text = try runtime_assistant_stream.finishLengthLimitedToolCallCompletion(deps, arena, completion, stream_ctx.raw_text.items.len, earlier, blocker);
+            const assistant_text = try runtime_assistant_stream.finishLengthLimitedToolCallCompletion(deps, arena, completion, &stream_ctx, earlier, blocker);
             debug_trace.eventf("agent", "provider_completion_blocked", step_ctx, "finish_reason={s} tool_calls={d}", .{
                 finish_reason.label(),
                 completion.tool_calls.len,
@@ -14142,6 +14342,7 @@ fn processQueuedPromptLoop(
                 .remind_sources = remind_sources.items,
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
+                .outside_read_policy = instruction_read_check.policy(),
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -14185,6 +14386,7 @@ fn processQueuedPromptLoop(
                             &context_delivery_state,
                             candidate,
                             &instruction_filter_state,
+                            &instruction_read_check,
                         ) catch |err| {
                             if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                             return settleFailedContextGate(
@@ -15348,6 +15550,7 @@ fn processQueuedPromptLoop(
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
                     &instruction_filter_state,
+                    &instruction_read_check,
                     call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(
@@ -16089,7 +16292,7 @@ fn processQueuedPromptLoop(
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
-                if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
+                if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     break :blk ToolExecutionResult{
                         .status = .failure,
                         .cancelled = true,
@@ -16101,7 +16304,11 @@ fn processQueuedPromptLoop(
             };
             tool_scope.result_commit = execution.result_commit;
 
-            if (execution.cancelled and config.cancel_flag.load(.seq_cst)) {
+            // A tool the host cancelled, such as a browser workspace `shell.run`
+            // that `abort()` ended, comes back before a one-thread host has
+            // pulsed, so the pulse runs before the turn decides whether the
+            // step's next tool call, or the next request's checkpoint, comes.
+            if (execution.cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (execution.result_commit) |commit| {
                     try commit.commit();
@@ -16539,12 +16746,6 @@ fn processQueuedPromptLoop(
             );
             return;
         }
-        try runtime_tool_batch.appendReviewContinuationSuffix(
-            config.review_enabled,
-            arena,
-            &within_turn_suffix,
-            &step_batch,
-        );
         if (malformed_arguments_retry.finishBatch()) {
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
                 const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);

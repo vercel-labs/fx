@@ -734,6 +734,8 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_execute_index: ?usize = null,
     cancel_on_execute_delay_ms: u64 = 0,
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
+    /// A one-thread host's pulse, such as the browser terminal's.
+    cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -1004,6 +1006,7 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{
             .ctx = self,
             .agent_stream_provider = self.agent_stream_provider,
+            .cooperative_transport_pulse = self.cooperative_transport_pulse,
             .tool_registry = self.tool_registry,
             .live_tool_authority = self.live_tool_authority,
             .tool_activity_recorder = self.tool_activity_recorder,
@@ -2136,7 +2139,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
-                const owned = try types.dupeModelCallRecord(self.alloc, call);
+                const owned = try types.dupeModelCallRecord(self.alloc, call.*);
                 errdefer types.freeModelCallRecordStrings(self.alloc, owned);
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
@@ -2234,7 +2237,7 @@ pub const FakeAgentRuntimeDeps = struct {
         event: types.ToolLifecycleEvent,
     ) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = event });
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = &event });
         switch (event) {
             .provisional, .authoritative_started => try self.record("status:started", .{}),
             .terminal => |terminal| {

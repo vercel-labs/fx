@@ -44,7 +44,7 @@ import {
   type FooterBlock,
   catalogMenuItemCount,
 } from "./tui-render-assertions";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
@@ -929,7 +929,7 @@ async function waitForTapeOutputCount(
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const output = Buffer.concat(
-      stdoutFrames(tapePath).map((frame) => frame.payload),
+      (await readWholeStdoutFrames(tapePath, Math.max(0, timeoutMs - (Date.now() - start)))).map((frame) => frame.payload),
     ).toString();
     const count = countOccurrences(output, text);
     if (count >= minimumCount) return count;
@@ -1035,19 +1035,12 @@ async function waitForResizeAndInputTapeFrames(
   const deadline = Date.now() + timeoutMs;
   let frames: ReturnType<typeof readTapeFrames> = [];
   while (Date.now() < deadline) {
-    try {
-      frames = readTapeFrames(tapePath).slice(startFrame);
-      const hasResize = frames.some((frame) => frame.kind === 3);
-      const hasInput = frames.some((frame) =>
-        frame.kind === 2 && frame.payload.includes(input)
-      );
-      if (hasResize && hasInput) return frames;
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !error.message.startsWith("truncated tape frame")
-      ) throw error;
-    }
+    frames = (await readWholeTape(tapePath, Math.max(0, deadline - Date.now()))).slice(startFrame);
+    const hasResize = frames.some((frame) => frame.kind === 3);
+    const hasInput = frames.some((frame) =>
+      frame.kind === 2 && frame.payload.includes(input)
+    );
+    if (hasResize && hasInput) return frames;
     await Bun.sleep(25);
   }
   throw new Error(
@@ -1964,6 +1957,86 @@ describe.skipIf(SKIP)("tui: resize", () => {
       )).replace(/\n$/, "").split("\n");
       expect(findFooterBlocks(repainted)).toHaveLength(1);
       expect(repainted.join("\n")).toContain(markers.at(-1)!);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
+    "the MCP servers that connect at launch show in the status line, not on an activity row, and the footer stays on the last row of a full screen",
+    async () => {
+      const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const markers = Array.from(
+        { length: 40 },
+        (_, index) => `ACTIVITY_ROW_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(markers.map((marker) => `${marker} fills the screen above the footer.`).join("\n")),
+      ]);
+      gateways.push(gateway);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-activity-row-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+      };
+      session = await createResizeSession({ cmd: shellQuote(FX_BIN), cwd: workspace, env, width: 100, height: 30 });
+      await session.waitForComposer(10_000);
+      await session.sendText("render the activity row transcript");
+      await session.waitForReplyAndTurnEnd(markers.at(-1)!, 30_000);
+      await session.waitForStableComposer(10_000);
+      await session.kill();
+      session = null;
+
+      // A server that is slow to start keeps the status line's count up
+      // until it is ready. Before, an activity row above the composer said
+      // it, and its removal left the footer two rows up with blank rows under it.
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            slow: {
+              command: process.execPath,
+              args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+            },
+          },
+        }),
+      );
+      session = await createResizeSession({
+        cmd: `${shellQuote(FX_BIN)} --continue`,
+        cwd: workspace,
+        env,
+        width: 100,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+      });
+      const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
+      const connecting = await session.waitForPane((text) => text.includes("MCP: connecting 1") && text.includes(markers.at(-1)!), 15_000);
+      expect(lastRow(connecting)).toContain("MCP: connecting 1");
+      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
+      const settled = (await session.waitForPane(
+        (text) => !text.includes("MCP: connecting") && lastRow(text).trim() !== "",
+        15_000,
+      )).replace(/\n$/, "").split("\n");
+      expect(settled).toHaveLength(30);
+      expect(findFooterBlocks(settled)).toHaveLength(1);
+      expect(settled.join("\n")).toContain(markers.at(-1)!);
       expect(session.isPaneAlive()).toBe(true);
       expectEmptyStderr(stderrPath);
     },
@@ -4052,7 +4125,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(pane).toContain(FILE_APPROVAL_QUESTION);
       expect(pane).not.toContain("❯ 3  Don't apply");
       const approvalFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(approvalFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(approvalFrames, "\x1b[?1049l")).toBe(0);
@@ -4061,7 +4134,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("resize denial complete", TIMEOUT);
 
       const resolvedFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(resolvedFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(resolvedFrames, "\x1b[?1049l")).toBe(1);
@@ -4462,7 +4535,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForGatewayRequestCount(gateway, 2);
 
       const beforeResizeLine = readTraceLines(tracePath).length - 1;
-      const beforeResizeFrame = readTapeFrames(tapePath).length;
+      const beforeResizeFrame = (await readWholeTape(tapePath, TIMEOUT)).length;
       const paneTty = session.run(
         ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
         { encoding: "utf8", stdio: "pipe" },
@@ -5036,14 +5109,14 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText(inlineTailMarker, TIMEOUT);
 
       const resetCountBefore = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       let trace = readFileSync(tracePath, "utf8");
       let fenceRequests = countOccurrences(trace, "theme_query_requested kind=response_fence");
       let backgroundRequests = countOccurrences(trace, "theme_query_requested kind=background");
       const stdoutBeforeIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const rawFenceRequests = countOccurrences(stdoutBeforeIdle, "\x1b[c");
       const rawBackgroundRequests = countOccurrences(
@@ -5060,7 +5133,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         backgroundRequests,
       );
       const stdoutAfterIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(stdoutAfterIdle, "\x1b[c")).toBe(rawFenceRequests);
       expect(countOccurrences(stdoutAfterIdle, "\x1b]11;?\x1b\\")).toBe(
@@ -5095,7 +5168,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(replayed).not.toContain("rgb:ffff");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain("rgb:ffff");
       const stdoutAfterLightTheme = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
@@ -5103,7 +5176,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
       expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
       const resetCountAfter = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       expect(resetCountAfter).toBe(resetCountBefore + 1);
@@ -5300,8 +5373,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
 
       // The text before the last full redraw is the screen fx drew last.
-      const lastRedraw = (): string => {
-        const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const lastRedraw = async (): Promise<string> => {
+        const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
         return stdout.slice(stdout.lastIndexOf("\x1b[3J"));
       };
       const expectColors = (drawn: string, want: typeof dark, other: typeof dark): void => {
@@ -5309,27 +5382,27 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(drawn).toContain(`${want.code}${marker}`);
         }
         for (const marker of ["PROSE_LINK", "TABLE_LINK"]) {
-          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(\\x1b\\[[0-9;]*m)*${marker}`));
+          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(?:\\x1b\\[[0-9;]*m|\\x1b\\]8;[^\\x1b\\x07]*(?:\\x1b\\\\|\\x07))*${marker}`));
         }
         expect(drawn).not.toContain(other.code);
         expect(drawn).not.toContain(other.link);
       };
-      const resets = (): number =>
-        countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(), "\x1b[3J");
+      const resets = async (): Promise<number> =>
+        countOccurrences(Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(), "\x1b[3J");
 
       // A second instance takes the screen, so the first one's transcript is
       // hidden when the terminal turns light.
       await session.sendText("/launch");
       await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
       await session.waitForComposer(TIMEOUT);
-      let resetsBefore = resets();
+      let resetsBefore = await resets();
       setPaneBackground(session, "#ffffff");
       sendRawTmuxBytes(session, "custom-theme-to-light", Buffer.from("\x1b[?997;2n"));
       await waitForTraceText(tracePath, "theme_update_settled light=true");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
 
       // Back on the first instance, its transcript shows the light colors.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       await session.sendKeys("C-x");
       await session.waitForText("enter switch", TIMEOUT);
       await session.sendKeys("Up");
@@ -5337,16 +5410,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes("enter switch"), TIMEOUT);
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), light, dark);
+      expectColors(await lastRedraw(), light, dark);
 
       // And with it on screen, the flip back to dark recolors it again.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       setPaneBackground(session, "#000000");
       sendRawTmuxBytes(session, "custom-theme-to-dark", Buffer.from("\x1b[?997;1n"));
       await waitForTraceText(tracePath, "theme_update_settled light=false");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), dark, light);
+      expectColors(await lastRedraw(), dark, light);
 
       expect(session.isPaneAlive()).toBe(true);
       expect(readFileSync(tracePath, "utf8")).toContain("theme_variant_swapped from=probe-dark to=probe-light");
@@ -5510,6 +5583,150 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectEmptyStderr(stderrPath);
     },
     60_000,
+  );
+
+  test(
+    "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background, also inside a heading",
+    async () => {
+      // From #5239's deep review: a heading with inline code's or the link's
+      // color, and an inline code slot with a background and bold but no
+      // color, opened each later pacer tick with their parts as escapes of
+      // their own, which the transcript's retint does not map, so after
+      // /theme those ticks' cells kept the old colors; such a code span
+      // inside a heading kept its old background. An italic heading and a
+      // code span leave the pacer over several ticks; the trace's restores
+      // of the log show it.
+      const words = numberedWords("PACE", 40);
+      const cases = [
+        {
+          name: "heading-shares-inline-code",
+          colors: [
+            { inline_code: { fg: "#ff0000", bg: "#112233" }, heading: { fg: "#ff0000", bold: true } },
+            { inline_code: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
+            { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
+          ],
+          markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_log_replayed ",
+          looks: [
+            { fg: "2;255;0;0", bg: "", bold: true },
+            { fg: "2;0;0;255", bg: "", bold: true },
+            { fg: "2;0;255;255", bg: "", bold: true },
+          ],
+        },
+        {
+          name: "heading-shares-link",
+          colors: [
+            { link: { fg: "#ff0000", bg: "#112233" }, heading: { fg: "#ff0000", bold: true } },
+            { link: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
+            { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
+          ],
+          markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_log_replayed ",
+          looks: [
+            { fg: "2;255;0;0", bg: "", bold: true },
+            { fg: "2;0;0;255", bg: "", bold: true },
+            { fg: "2;0;255;255", bg: "", bold: true },
+          ],
+        },
+        {
+          name: "background-only-inline-code",
+          colors: [
+            { inline_code: { bg: "#112233", bold: true } },
+            { inline_code: { bg: "#224466", bold: true } },
+            { inline_code: { bg: "#664422", bold: true } },
+          ],
+          markdown: `\`${words}\`\n\n`,
+          restore: "[pacer] restore_log_replayed ",
+          looks: [
+            { fg: "", bg: "2;17;34;51", bold: true },
+            { fg: "", bg: "2;34;68;102", bold: true },
+            { fg: "", bg: "2;102;68;34", bold: true },
+          ],
+        },
+        {
+          name: "background-only-inline-code-inside-a-heading",
+          colors: [
+            { heading: { fg: "#ff0000", bold: true }, inline_code: { bg: "#112233", bold: true } },
+            { heading: { fg: "#0000ff", bold: true }, inline_code: { bg: "#224466", bold: true } },
+            { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
+          ],
+          markdown: `## *Heading \`${words}\`*\n\n`,
+          restore: "[pacer] restore_log_replayed ",
+          looks: [
+            { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
+            { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
+            { fg: "2;0;255;255", bg: "2;102;68;34", bold: true },
+          ],
+        },
+      ];
+      for (const paced of cases) {
+        const root = mkdtempSync(join(tmpdir(), `fx-paced-slot-${paced.name}-`));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        tempDirs.push(root);
+        mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        paced.colors.forEach((colors, index) => {
+          const name = `paced-${index + 1}`;
+          writeFileSync(join(home, ".fx", "themes", `${name}.json`), JSON.stringify({ type: "dark", name, colors }));
+        });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "paced-1" }));
+        writeFileSync(stderrPath, "");
+
+        const held = heldFakeGatewayFinalText();
+        const gateway = startFakeGateway([() => held.response]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-paced-slot-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            COLORTERM: "truecolor",
+            COLORFGBG: "15;0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "pacer",
+          },
+          stderrPath,
+          width: 60,
+          height: 40,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Stream a long styled span.");
+        held.send(paced.markdown);
+        await session.waitForText("PACE40", TIMEOUT);
+        held.release("PACED_SLOT_DONE\n");
+        await session.waitForReplyAndTurnEnd("PACED_SLOT_DONE", TIMEOUT);
+        expectWordCells(await session.capturePaneEscapes(), "PACE", 40, paced.looks[0]!);
+
+        for (const index of [1, 2]) {
+          const name = `paced-${index + 1}`;
+          await session.sendText(`/theme ${name}`);
+          await session.waitForText(`theme: ${name}`, TIMEOUT);
+          const switched = await waitForStableEscapes(session, (escapes) => sameStyle(styleOfWord(escapes, "PACE01"), paced.looks[index]!));
+          try {
+            expectWordCells(switched, "PACE", 40, paced.looks[index]!);
+          } catch (error) {
+            throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
+          }
+        }
+        // Later ticks opened with the restore log's replay, so the span did
+        // cross ticks.
+        expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
+        expect(session.isPaneAlive()).toBe(true);
+        expectEmptyStderr(stderrPath);
+        await session.kill();
+        session = null;
+      }
+    },
+    90_000,
   );
 
   test(

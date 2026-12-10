@@ -1911,6 +1911,24 @@ pub const RequestEstimate = struct {
     /// before this count saved the estimate; the call's place in the history
     /// then decides (`Agent.restoreRequestTokenCalibration`).
     compaction_count: ?u64 = null,
+
+    /// An image identity is a hash, which is seldom UTF-8, so `std.json`
+    /// writes it as an array of numbers, which the session log's text-only
+    /// reader refuses. The estimate holds no text, so it reads with
+    /// `std.json` itself, in both forms.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
+        const Wire = struct {
+            serialized_bytes: u64,
+            text_tokens: u64,
+            estimated_input_tokens: u64,
+            image_identity: ?[32]u8 = null,
+            compaction_count: ?u64 = null,
+        };
+        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        var estimate: RequestEstimate = undefined;
+        inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
+        return estimate;
+    }
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
@@ -2458,6 +2476,10 @@ pub const ImageAttachment = struct {
     /// session store owns the file: fx never writes or deletes through this
     /// path.
     blob_path: ?[]u8 = null,
+    /// Set by the capture that stored a smaller copy because the original
+    /// was larger than a model takes, so the notice can say what fx did.
+    /// Never saved or copied.
+    fitted: ?ImageFit = null,
 
     /// Whether the session no longer holds this image: a libfx session with
     /// an image store keeps only its newest images, and an older one keeps
@@ -2465,6 +2487,16 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+};
+
+/// An image capture replaced with a smaller JPEG copy.
+pub const ImageFit = struct {
+    original_bytes: u64,
+    original_width: u32,
+    original_height: u32,
+    copy_bytes: u64,
+    copy_width: u32,
+    copy_height: u32,
 };
 
 /// Who wrote a message an agent receives. A model frames each message by its
@@ -3338,6 +3370,22 @@ pub const AuthoritativeToolAdmission = union(enum) {
 };
 
 pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeToolAdmission {
+    const before_results = admissionBeforeProviderResults(completion);
+    if (before_results != .admitted) return before_results;
+
+    for (completion.tool_calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result == null) {
+            return .{ .reject_malformed_provider_result = .missing_result };
+        }
+    }
+
+    return .admitted;
+}
+
+/// Every rule of `authoritativeToolAdmission` but that each provider-run
+/// call has its result, so a stream can ask it of the calls it read so far
+/// while results of later calls may still come.
+pub fn admissionBeforeProviderResults(completion: ModelCompletion) AuthoritativeToolAdmission {
     if (completion.provider_result_identity_failure) |failure| {
         return .{ .reject_malformed_provider_result = failure };
     }
@@ -3385,12 +3433,6 @@ pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeTool
             call.argument_integrity == .malformed_json)
         {
             return .reject_malformed_provider_arguments;
-        }
-    }
-
-    for (completion.tool_calls) |call| {
-        if (call.provenance == .provider_executed and call.provider_result == null) {
-            return .{ .reject_malformed_provider_result = .missing_result };
         }
     }
 

@@ -7,6 +7,7 @@ const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_blocks = render_engine.transcript_blocks;
+const link_rows = render_engine.link_rows;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const frame_surface = render_engine.frame_surface;
@@ -63,7 +64,16 @@ const ActivityLabelPreview = struct {
 
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
-    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) return .{ .bytes = row };
+    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
+        if (!link_rows.hasLoneLinkClose(row)) return .{ .bytes = row };
+        // A close with no link open closes nothing, so it is left out.
+        var kept: std.ArrayList(u8) = .empty;
+        errdefer kept.deinit(alloc);
+        var held: ?[]const u8 = null;
+        try link_rows.appendWithoutLoneLinkCloses(alloc, &kept, row, &held);
+        const allocation = try kept.toOwnedSlice(alloc);
+        return .{ .bytes = allocation, .allocation = allocation };
+    }
 
     const marker = omissionMarker(cols);
     const prefix = display_width.cutPrefixIgnoringAnsi(row, @as(usize, cols) - marker.len);
@@ -71,7 +81,7 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     // style stay, as on a wrapped label's last row (FXC-3392).
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try transcript_blocks.appendStyleEnds(alloc, &ends, row[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, prefix, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
     // wrapped label's does.
@@ -107,13 +117,6 @@ fn appendSgrs(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u
     }
 }
 
-/// The length of the escape sequences at the start of `text`.
-fn leadingSequencesLen(text: []const u8) usize {
-    var index: usize = 0;
-    while (index < text.len and text[index] == 0x1b) index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
-    return index;
-}
-
 /// The columns of the widest character in `text`, outside its sequences.
 fn widestUnitWidth(text: []const u8) usize {
     var widest: usize = 0;
@@ -130,24 +133,39 @@ fn widestUnitWidth(text: []const u8) usize {
     return widest;
 }
 
-/// The columns of the first character of `text`, after the sequences at its
-/// start, or 0 when it has none.
+/// The columns of the first character of `text` that draws a cell, after
+/// the sequences and zero-width characters at its start, or 0 when it has
+/// none.
 fn firstUnitWidth(text: []const u8) usize {
-    const start = leadingSequencesLen(text);
+    const start = link_rows.rowFirstCell(text, 0, text.len);
     if (start >= text.len) return 0;
     return display_width.displayUnitAt(text, start).cell_width;
 }
 
 /// Appends `text`, which starts at `row[start..]`, with the styles and the
-/// link that `row` has at its first character. The sequences at its start
-/// count toward that state and are not written again, so a link that they
-/// close never opens with no text.
+/// link that `row` has at the first cell it draws (`link_rows.rowFirstCell`).
+/// The sequences before that cell count toward that state and are not
+/// written again, and its zero-width characters come first, so a link that
+/// they close never opens with no cell in it. A close after it that closes
+/// nothing is left out.
 fn appendTakingBackState(alloc: std.mem.Allocator, out: *std.ArrayList(u8), row: []const u8, start: usize, text: []const u8) !void {
-    const lead = leadingSequencesLen(text);
+    const lead = link_rows.rowFirstCell(text, 0, text.len);
+    try appendWithoutSequences(alloc, out, text[0..lead]);
     const before_text = row[0 .. start + lead];
     try appendSgrs(alloc, out, before_text);
-    if (transcript_blocks.openLinkAfter(before_text)) |open| try out.appendSlice(alloc, open);
-    try out.appendSlice(alloc, text[lead..]);
+    var held = transcript_blocks.openLinkAfter(before_text);
+    if (held) |open| try out.appendSlice(alloc, open);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, out, text[lead..], &held);
+}
+
+/// Appends `text` without its escape sequences.
+fn appendWithoutSequences(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
+        try out.appendSlice(alloc, text[index..escape]);
+        index = @max(display_width.ansiSequenceEnd(text, escape), escape + 1);
+    }
+    try out.appendSlice(alloc, text[index..]);
 }
 
 /// Appends a row of the label: the first after its prefix, the others after
@@ -167,7 +185,8 @@ fn appendStaticActivityLine(
 ) !void {
     if (first) {
         try out.appendSlice(alloc, prefix);
-        try out.appendSlice(alloc, chunk);
+        var held = transcript_blocks.openLinkAfter(prefix);
+        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
         return;
     }
     // What the rows above wrote, which can leave out the sequences at their
@@ -180,7 +199,9 @@ fn appendStaticActivityLine(
     if (display_width.visibleWidthIgnoringAnsi(chunk) > 0) {
         try appendTakingBackState(alloc, out, row, drawn_len, chunk);
     } else {
-        try out.appendSlice(alloc, chunk);
+        // The rows above closed their link, so a close here closes nothing.
+        var held: ?[]const u8 = null;
+        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
     }
 }
 
@@ -194,7 +215,7 @@ fn endRowsAboveMarker(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     const kept = display_width.withoutTrailingSequences(out.items).len;
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(alloc);
-    try transcript_blocks.appendStyleEnds(alloc, &ends, out.items[kept..]);
+    try transcript_blocks.appendStyleEnds(alloc, &ends, out.items[0..kept], out.items[kept..]);
     out.shrinkRetainingCapacity(kept);
     try out.appendSlice(alloc, ends.items);
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -271,7 +292,7 @@ fn wrappedStaticActivityLabel(
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first, row, drawn.len);
                 } else {
                     try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, drawn.len);
-                    try transcript_blocks.appendStyleEnds(alloc, &out, cut[chunk.len..]);
+                    try transcript_blocks.appendStyleEnds(alloc, &out, chunk, cut[chunk.len..]);
                     const through_chunk = row[0 .. drawn.len + chunk.len];
                     if (transcript_blocks.linkOpenAfter(through_chunk)) {
                         try out.appendSlice(alloc, transcript_blocks.link_close);
@@ -951,8 +972,7 @@ test "a wrapped activity label draws its indent and marker outside the text's re
             // The label's text has no dot, so the dots are the marker's.
             const plain = col <= 2 or cell.codepoint == '.';
             if (plain) {
-                try std.testing.expect(!cell.style.flags.reverse);
-                try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+                try std.testing.expect(cell.style.eql(.{}));
             } else {
                 // The row's own text keeps both.
                 text_cells += 1;
@@ -965,9 +985,9 @@ test "a wrapped activity label draws its indent and marker outside the text's re
 }
 
 /// Feeds `bytes`, rows that end with a line feed, into a grid of `cols` and
-/// `rows`, and checks that every cell of the omission marker is plain: not
-/// bold, italic, or in reverse video, and in the default foreground. The
-/// labels that use it have no dot of their own.
+/// `rows`, and checks that every cell of the omission marker is plain: no
+/// style, both colors the default, and no link. The labels that use it have
+/// no dot of their own.
 fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, rows: u16) !void {
     const fed = try std.mem.replaceOwned(u8, alloc, bytes, "\n", "\r\n");
     defer alloc.free(fed);
@@ -982,10 +1002,7 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
             const cell = grid.cellAt(row, col).?;
             if (cell.codepoint != '.') continue;
             dots += 1;
-            try std.testing.expect(!cell.style.flags.reverse);
-            try std.testing.expect(!cell.style.flags.bold);
-            try std.testing.expect(!cell.style.flags.italic);
-            try std.testing.expect(cell.style.fg.eql(.default));
+            try std.testing.expect(cell.style.eql(.{}));
         }
     }
     try std.testing.expect(dots > 0);
@@ -1058,6 +1075,106 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
     };
 }
 
+test "an activity cut keeps the ends of dim, underline, strike, a background, and a link before the marker" {
+    // From #5300's deep review: no test fed these through expectPlainMarker,
+    // so a helper that checked only reverse, bold, italic, and the
+    // foreground still passed every test.
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const Style = struct { open: []const u8, end: []const u8 };
+    for ([_]Style{
+        .{ .open = "\x1b[2m", .end = "\x1b[22m" },
+        .{ .open = "\x1b[4m", .end = "\x1b[24m" },
+        .{ .open = "\x1b[9m", .end = "\x1b[29m" },
+        .{ .open = "\x1b[48;5;17m", .end = "\x1b[49m" },
+        .{ .open = link, .end = "\x1b]8;;\x1b\\" },
+    }) |style| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(style.open)});
+        const one_row_label = try std.mem.concat(alloc, u8, &.{ "\u{25cf} ", style.open, "abcde", style.end, "fghij" });
+        defer alloc.free(one_row_label);
+        const one_row = try previewActivityRowLabel(alloc, one_row_label, 10);
+        defer one_row.deinit(alloc);
+        try expectPlainMarker(alloc, one_row.bytes, 10, 1);
+
+        // A style on the second row reaches the marker only in the cut that
+        // drops the label's end, and one that ends on the first row only in
+        // the cut that keeps it (#5308's review), so both labels take both cuts.
+        const second_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
+        defer alloc.free(second_row_label);
+        const first_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
+        defer alloc.free(first_row_label);
+        for ([_][]const u8{ second_row_label, first_row_label }) |wrapped_label| for ([_]bool{ false, true }) |keeps_end| {
+            errdefer std.debug.print("label \"{f}\" keeps_end={}\n", .{ std.zig.fmtString(wrapped_label), keeps_end });
+            const wrapped = try wrappedStaticActivityLabel(alloc, wrapped_label, 10, 2, keeps_end);
+            defer wrapped.deinit(alloc);
+            try expectPlainMarker(alloc, wrapped.bytes, 10, 2);
+        };
+    }
+}
+
+test "expectPlainMarker fails for a marker in any style, color, or link" {
+    // From #5300's deep review: pins the helper itself, so a check that
+    // reads only some of the style's fields fails here.
+    const alloc = std.testing.allocator;
+    try expectPlainMarker(alloc, "ab...", 5, 1);
+    for ([_][]const u8{
+        "\x1b[1m",  "\x1b[2m",       "\x1b[3m",                           "\x1b[4m", "\x1b[7m", "\x1b[9m",
+        "\x1b[31m", "\x1b[48;5;17m", "\x1b]8;;https://example.com\x1b\\",
+    }) |open| {
+        errdefer std.debug.print("open \"{f}\"\n", .{std.zig.fmtString(open)});
+        const bytes = try std.mem.concat(alloc, u8, &.{ "ab", open, "..." });
+        defer alloc.free(bytes);
+        try std.testing.expectError(error.TestUnexpectedResult, expectPlainMarker(alloc, bytes, 5, 1));
+    }
+}
+
+test "an activity cut keeps no style end that comes after a tab" {
+    // From #5258's deep review (FXC-3631): the scan of the sequences that the
+    // cut takes off crossed a tab, which moves the cursor as a character
+    // does, so the 22 after it, which is for the text after the tab, ended
+    // the bold of the text before the cut, and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const Case = struct { bytes: []const u8, cols: u16, rows: u16 };
+    const one_row = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[1mabcde\x1b[4m\t\x1b[22mfghij", 10);
+    defer one_row.deinit(alloc);
+    // The last row's text ends with the tab, right before the marker.
+    const last_row = try wrappedStaticActivityLabel(alloc, "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\t\x1b[22m cccc dddd", 9, 2, false);
+    defer last_row.deinit(alloc);
+    // The row above ends with the tab; the last row draws the marker.
+    const row_above = try wrappedStaticActivityLabel(alloc, "\u{26a0} \x1b[1maaaa\x1b[4m\t\x1b[22m bbbb cccc dddd", 6, 2, true);
+    defer row_above.deinit(alloc);
+    for ([_]Case{
+        .{ .bytes = one_row.bytes, .cols = 10, .rows = 1 },
+        .{ .bytes = last_row.bytes, .cols = 9, .rows = 2 },
+        .{ .bytes = row_above.bytes, .cols = 6, .rows = 2 },
+    }) |case| {
+        errdefer std.debug.print("rows {any}\n", .{case.bytes});
+        const fed = try std.mem.replaceOwned(u8, alloc, case.bytes, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer grid.deinit();
+        try grid.feed(fed);
+        var dots: usize = 0;
+        for (1..case.rows + 1) |row| for (1..case.cols + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.codepoint != '.') continue;
+            dots += 1;
+            try std.testing.expect(cell.style.flags.bold);
+        };
+        try std.testing.expect(dots > 0);
+    }
+}
+
+test "a one-row activity cut that draws nothing keeps no style end of its label" {
+    // From #5168's deep review (FXC-3631): with no column drawn, the label
+    // opened no style for the end to end, so it ended the color the painter
+    // puts around the label, and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const preview = try previewActivityRowLabel(alloc, "\x1b[39mhello world", 3);
+    defer preview.deinit(alloc);
+    try std.testing.expectEqualStrings("...", preview.bytes);
+}
+
 test "a wrapped activity row opens no link that closes before its text" {
     // From #4752's ship gate: a link that closes right after the space where
     // the row breaks opened again after the next row's indent, and closed at
@@ -1094,6 +1211,27 @@ test "a wrapped activity row opens no link that closes before its text" {
                 try std.testing.expect(std.mem.find(u8, "fx.sh/billing ", linked[0..linked_cells]) != null);
                 if (std.mem.find(u8, row, open) != null) try std.testing.expect(linked_cells > 0);
             }
+        };
+    }
+}
+
+test "a wrapped activity label links each cell as its text does, and opens no link it draws nothing in, at every width" {
+    // From #5305's deep review (FXC-3693): a row took the label's link back
+    // when only the sequences at its start left it open, so a zero-width
+    // character before a close or another link opened it with no cell in
+    // it, and a row that drew nothing wrote its close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
+        const text = case.text;
+        // A label is one row of text.
+        if (std.mem.findAny(u8, text, "\r\n\t") != null) continue;
+        for (1..33) |cols_usize| for ([_]bool{ false, true }) |keeps_end| {
+            const cols: u16 = @intCast(cols_usize);
+            const preview = try wrappedStaticActivityLabel(alloc, text, cols, 16, keeps_end);
+            defer preview.deinit(alloc);
+            errdefer std.debug.print("{d} columns, keeps end {}: text {any}\nrows: {any}\n", .{ cols, keeps_end, text, preview.bytes });
+            if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(preview.bytes);
+            try link_rows.expectCellsLinkedAsTheirText(alloc, preview.bytes, cols, .{ .linked_spaces = case.linked_spaces });
         };
     }
 }

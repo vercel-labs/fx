@@ -300,7 +300,8 @@ function writeExpiredSubscriptionLogin(
  * Codex's or Grok's sign-in and model endpoints, answering refreshes after
  * `beforeTokenResponse`. `respond`, when given, answers model requests in
  * place of the default reply, and `tokenReply`, when given, is the body of
- * the refresh reply.
+ * the refresh reply, sent with `tokenStatus`. A 3xx reply points back at the
+ * token endpoint, so an fx that followed it would ask again.
  */
 function startFakeSubscription(
   provider: Subscription,
@@ -308,6 +309,7 @@ function startFakeSubscription(
   beforeTokenResponse: () => Promise<void>,
   respond?: (request: Request) => Response,
   tokenReply?: string,
+  tokenStatus = 200,
 ) {
   const tokenRequests: string[] = [];
   const userinfoRequests: string[] = [];
@@ -331,7 +333,11 @@ function startFakeSubscription(
       if (path === "/token") {
         tokenRequests.push(path);
         await beforeTokenResponse();
-        if (tokenReply) return new Response(tokenReply, { headers: { "content-type": "application/json" } });
+        if (tokenReply) {
+          const headers: Record<string, string> = { "content-type": "application/json" };
+          if (tokenStatus >= 300 && tokenStatus < 400) headers.location = "/token";
+          return new Response(tokenReply, { status: tokenStatus, headers });
+        }
         return Response.json({ access_token: refreshedAccessToken, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
       }
       if (path === "/userinfo") {
@@ -2237,6 +2243,80 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
         expect(existsSync(subscriptionAuthPath(home, provider))).toBe(false);
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A refresh answered with a redirect is a failed request: fx does not follow
+// it or read its invalid_grant, and keeps the login. The same body from the
+// token endpoint itself retires the login.
+const refreshRefusals = [
+  ...([301, 302, 303, 307, 308] as const).flatMap((status) => [
+    { provider: "codex", status, keeps: true } as const,
+    { provider: "grok", status, keeps: true } as const,
+  ]),
+  { provider: "codex", status: 400, keeps: false },
+  { provider: "grok", status: 400, keeps: false },
+] as const;
+for (const { provider, status, keeps } of refreshRefusals) {
+  test(
+    `a ${provider} refresh answered ${status} with invalid_grant ${keeps ? "keeps" : "retires"} the login`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-refusal-${provider}-${status}-e2e-`);
+      const fake = startFakeSubscription(
+        provider,
+        subscriptionAccessToken(provider, "fresh"),
+        async () => {},
+        undefined,
+        '{"error":"invalid_grant"}',
+        status,
+      );
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"));
+      const authPath = subscriptionAuthPath(home, provider);
+      const seeded = readFileSync(authPath, "utf8");
+      const tracePath = join(home, "trace.log");
+      writeFileSync(tracePath, "");
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TRACE_LOG: tracePath,
+            ...fake.env,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(
+          { code: result.code, signal: result.signal },
+          `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+        ).toEqual({ code: 1, signal: null });
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        expect(gateway.requests).toHaveLength(0);
+        const trace = readFileSync(tracePath, "utf8");
+        if (keeps) {
+          expect(readFileSync(authPath, "utf8")).toBe(seeded);
+          expect(trace).toContain(`refresh request redirected status=${status}`);
+          expect(trace).not.toContain("retiring terminal");
+        } else {
+          expect(existsSync(authPath)).toBe(false);
+          expect(trace).toContain("retiring terminal");
+        }
       } finally {
         gateway.stop();
         fake.stop();

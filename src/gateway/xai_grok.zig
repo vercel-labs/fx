@@ -46,9 +46,11 @@ pub const agent_stream_provider = stream_provider.Provider{
 test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Grok.
     for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
@@ -279,7 +281,7 @@ fn requestAuthHeaders(alloc: Allocator, auth: stream_provider.CredentialLease) !
     return switch (auth) {
         .host_managed => .{},
         .direct => |direct| .{
-            .authorization = try alloc.print("Bearer {s}", .{direct.secret_bytes}),
+            .authorization = try secret.allocPrint(alloc, "Bearer {s}", .{direct.secret_bytes}),
             .account_id = direct.account_id,
             .include_subscription_headers = true,
         },
@@ -991,6 +993,16 @@ fn ignoreTestChunk(_: *anyopaque, _: []const u8) void {}
 fn ignoreTestEvent(_: *anyopaque, _: stream_provider.Event) void {}
 fn admitTestRequest(_: *anyopaque) !void {}
 
+test "Grok request auth gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var headers = try requestAuthHeaders(scan.allocator(), .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription, .account_id = "acct_grok_test" } });
+    const sent = std.mem.eql(u8, headers.authorization orelse "", "Bearer SECRET_MARK");
+    headers.deinit(scan.allocator());
+    try std.testing.expect(sent);
+    try scan.expectWiped();
+}
+
 test "host-managed Grok request auth omits bearer and subscription headers" {
     var headers = try requestAuthHeaders(std.testing.allocator, .host_managed);
     defer headers.deinit(std.testing.allocator);
@@ -1041,6 +1053,7 @@ test "xAI Grok wipes the error body it reads and parses, one past the bound and 
     const one_past_bound = max_error_body_bytes + 1 - bare.len;
     alloc.free(bare);
     for ([_]usize{ 16 * 1024, one_past_bound, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         // The mark stands for what a body can quote. It is not the token: the
         // token's Bearer header is built elsewhere.
         const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
@@ -1073,6 +1086,7 @@ test "xAI Grok masks the token that a reply's error event quotes" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for (responses_protocol.test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         const wire = try alloc.print("data: {s}\n\n", .{event});
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);

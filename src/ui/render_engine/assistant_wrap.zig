@@ -4,6 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
+const link_rows = @import("link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -178,6 +179,10 @@ fn wrapAssistantTextWithBaseGutter(
     if (source_map) |map| try map.rows.append(alloc, 0);
     var sgr: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
+    // Whether the row carries `hyperlink` but has not opened it yet: a row
+    // opens it only before the first cell it draws, so a blank row, or one
+    // of only zero-width characters, holds no link with no cell in it.
+    var link_due = false;
     const content_cols = cols -| base_gutter;
     var col: u16 = base_gutter + 1;
     var continuation = if (literal_command) null else assistantContinuation(text, 0);
@@ -208,20 +213,55 @@ fn wrapAssistantTextWithBaseGutter(
             }
             const seq = text[i..end];
             sgr.apply(seq);
-            if (osc8Update(seq)) |update| switch (update) {
-                .open => |open| hyperlink = open,
-                .close => hyperlink = null,
-            };
+            if (osc8Update(seq)) |update| {
+                const holds_link = !link_due and hyperlink != null;
+                const writes = base_gutter == 0 or row_has_content;
+                switch (update) {
+                    .open => |open| {
+                        // A link opens before the first cell it draws, so
+                        // one that opens right before a break, another link
+                        // or its own close writes nothing. The link the row
+                        // holds ends here.
+                        hyperlink = open;
+                        link_due = true;
+                        if (holds_link and writes) try out.appendSlice(alloc, link_rows.link_close);
+                        i = end;
+                        continue;
+                    },
+                    .close => {
+                        // A close while the row holds no link, one it has not
+                        // opened yet or none at all, closes nothing, so it is
+                        // left out.
+                        hyperlink = null;
+                        link_due = false;
+                        if (!holds_link) {
+                            i = end;
+                            continue;
+                        }
+                    },
+                }
+            }
             if (base_gutter == 0 or row_has_content) try out.appendSlice(alloc, seq);
             i = end;
             continue;
         }
 
         if (ch == '\r' or ch == '\n') {
+            // A blank row draws no cell, so it takes back no style or link,
+            // which it would never end before the next row's rail.
             if (literal_command and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, .{}, null, literal);
             }
-            if (base_gutter > 0 and row_has_content) try closeAssistantRowStyles(alloc, &out, sgr, hyperlink);
+            const held = if (link_due) null else hyperlink;
+            if (base_gutter > 0) {
+                if (row_has_content) try closeAssistantRowStyles(alloc, &out, sgr, held);
+            } else if (held != null) {
+                // With no gutter the styles go on past the break, but the
+                // link closes, so that each row holds only the link it
+                // draws in, and opens again before the next row's first cell.
+                try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+            }
+            link_due = base_gutter == 0 and hyperlink != null;
             try out.append(alloc, ch);
             col = base_gutter + 1;
             i += 1;
@@ -238,10 +278,13 @@ fn wrapAssistantTextWithBaseGutter(
         }
         if (ch == '\t') {
             if (base_gutter > 0 and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
                 row_has_content = true;
+                link_due = hyperlink != null;
             }
+            // A tab past the last column draws no cell, so it opens no link.
             const next_col = display_width.nextTabStopColumn(col, cols);
+            if (next_col > col) try openDueLink(alloc, &out, &link_due, hyperlink);
             try out.appendNTimes(alloc, ' ', next_col -| col);
             col = @max(col, next_col);
             i += 1;
@@ -261,17 +304,21 @@ fn wrapAssistantTextWithBaseGutter(
             if (literal_command and
                 zero_width_run_bytes +| unit.byte_len > literal_command_zero_width_row_byte_limit)
             {
+                // The row goes on with zero-width characters, so it opens
+                // its link only before a cell it draws.
                 col = try appendAssistantContinuation(
                     alloc,
                     &out,
                     sgr,
-                    hyperlink,
+                    if (link_due) null else hyperlink,
+                    null,
                     continuation,
                     cols,
                     base_gutter,
                     1,
                     literal,
                 );
+                link_due = hyperlink != null;
                 word_breaks = .{};
                 has_word_on_row = false;
                 row_has_content = true;
@@ -279,8 +326,9 @@ fn wrapAssistantTextWithBaseGutter(
                 if (source_map) |map| try map.rows.append(alloc, i);
             }
             if (base_gutter > 0 and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
                 row_has_content = true;
+                link_due = hyperlink != null;
             }
             if (source_map) |map| try map.record(alloc, i, out.items.len);
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
@@ -300,6 +348,9 @@ fn wrapAssistantTextWithBaseGutter(
                 try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
             if (orphan_wrap) |wrap| {
                 col = wrap.col;
+                // The row opens the link before its next cell when the moved
+                // word left none open.
+                link_due = !wrap.link_open and hyperlink != null;
                 word_breaks = .{};
                 // A row that starts with a kept space has no word before it,
                 // so that space is no break.
@@ -319,20 +370,23 @@ fn wrapAssistantTextWithBaseGutter(
                 // fit, so the next row starts at its word, not a column right
                 // of it. The row closes with the styles it drew, and the next
                 // opens with its word's. Literal text keeps its spaces.
-                try closeAssistantRowStyles(alloc, &out, sgr, hyperlink);
+                try closeAssistantRowStyles(alloc, &out, sgr, if (link_due) null else hyperlink);
                 i += unit.byte_len;
                 if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                // The next row opens the link before its first cell, which
+                // can be past a close or another link.
                 col = try openAssistantContinuationRow(
                     alloc,
                     &out,
                     sgr,
-                    hyperlink,
+                    null,
                     continuation,
                     cols,
                     base_gutter,
                     w,
                     literal,
                 );
+                link_due = hyperlink != null;
                 word_breaks = .{};
                 has_word_on_row = false;
                 row_has_content = true;
@@ -365,8 +419,9 @@ fn wrapAssistantTextWithBaseGutter(
                     w,
                     literal,
                     source_map,
-                )) |reflowed_col| {
-                    col = reflowed_col;
+                )) |reflowed| {
+                    col = reflowed.col;
+                    link_due = !reflowed.link_open and hyperlink != null;
                     word_breaks = .{};
                     row_has_content = true;
                     if (source_map) |map| try map.rows.append(alloc, break_to_use.source_end);
@@ -384,6 +439,7 @@ fn wrapAssistantTextWithBaseGutter(
                 alloc,
                 &out,
                 sgr,
+                if (link_due) null else hyperlink,
                 hyperlink,
                 continuation,
                 cols,
@@ -391,6 +447,7 @@ fn wrapAssistantTextWithBaseGutter(
                 w,
                 literal,
             );
+            link_due = false;
             word_breaks = .{};
             has_word_on_row = false;
             row_has_content = true;
@@ -398,9 +455,11 @@ fn wrapAssistantTextWithBaseGutter(
         }
 
         if (base_gutter > 0 and !row_has_content) {
-            try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+            try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
             row_has_content = true;
+            link_due = hyperlink != null;
         }
+        try openDueLink(alloc, &out, &link_due, hyperlink);
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const space_start = out.items.len;
@@ -442,10 +501,18 @@ fn wrapAssistantTextWithBaseGutter(
 
     if (source_map) |map| try map.record(alloc, text.len, out.items.len);
     if (literal_command and !row_has_content) {
-        try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+        try appendAssistantRowStart(alloc, &out, base_gutter, .{}, null, literal);
     }
 
     return out.toOwnedSlice(alloc);
+}
+
+/// Opens the link a row carries before the first cell it draws, once
+/// (`link_due`).
+fn openDueLink(alloc: Allocator, out: *std.ArrayList(u8), link_due: *bool, hyperlink: ?[]const u8) !void {
+    if (!link_due.*) return;
+    link_due.* = false;
+    if (hyperlink) |open| try out.appendSlice(alloc, open);
 }
 
 fn closeAssistantRowStyles(
@@ -788,19 +855,22 @@ fn literalPhysicalRowPrefix(bytes: []const u8, row_count: usize) []const u8 {
     return bytes;
 }
 
+/// Ends the row, closing `held`, the link it holds, and starts the next,
+/// opening `opens` there.
 fn appendAssistantContinuation(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     sgr: assistant_pacer.SgrState,
-    hyperlink: ?[]const u8,
+    held: ?[]const u8,
+    opens: ?[]const u8,
     continuation: ?AssistantContinuation,
     cols: u16,
     base_gutter: u16,
     next_width: u16,
     literal: Literal,
 ) !u16 {
-    try closeAssistantRowStyles(alloc, out, sgr, hyperlink);
-    return openAssistantContinuationRow(alloc, out, sgr, hyperlink, continuation, cols, base_gutter, next_width, literal);
+    try closeAssistantRowStyles(alloc, out, sgr, held);
+    return openAssistantContinuationRow(alloc, out, sgr, opens, continuation, cols, base_gutter, next_width, literal);
 }
 
 /// `appendAssistantContinuation` after the row's styles are closed: the line
@@ -883,6 +953,10 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
     return run_end;
 }
 
+/// Where a reflow leaves the row it moved a word to: the column after the
+/// word, and whether the word leaves a link open there.
+const Reflow = struct { col: u16, link_open: bool };
+
 fn reflowAtWordBreak(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -893,13 +967,20 @@ fn reflowAtWordBreak(
     next_width: u16,
     literal: Literal,
     source_map: ?*RetentionSourceMap,
-) !?u16 {
+) !?Reflow {
     const suffix = out.items[word_break.end..];
     const suffix_width = display_width.visibleWidthIgnoringAnsi(suffix);
     const first_width = firstVisibleWidth(suffix) orelse next_width;
     const local_indent = if (continuation) |prefix| continuationWidth(prefix) else 0;
     const indent = @as(usize, base_gutter) + local_indent;
     if (indent >= cols or suffix_width + next_width > @as(usize, cols) - indent) return null;
+
+    // The moved word takes the link back only when its first cell is in it,
+    // and then a close before that cell closes nothing, so it is left out.
+    const lead_len = link_rows.rowFirstCell(suffix, 0, suffix.len);
+    const lead = suffix[0..lead_len];
+    const takes = if (word_break.next_hyperlink) |opener| link_rows.rowTakesLinkBack(opener, lead, lead_len < suffix.len) else false;
+    var held: ?[]const u8 = if (takes) word_break.next_hyperlink else null;
 
     var replacement: std.ArrayList(u8) = .empty;
     defer replacement.deinit(alloc);
@@ -908,28 +989,38 @@ fn reflowAtWordBreak(
         alloc,
         &replacement,
         word_break.next_sgr,
-        word_break.next_hyperlink,
+        held,
         continuation,
         cols,
         base_gutter,
         first_width,
         literal,
     );
-    try out.replaceRange(alloc, word_break.start, word_break.end - word_break.start, replacement.items);
+    const lead_start = replacement.items.len;
+    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, lead, &held);
+    const lead_kept = replacement.items.len - lead_start == lead_len;
+    link_rows.updateLink(suffix[lead_len..], &held);
+    const link_open = held != null;
+    const replaced_end = word_break.end + lead_len;
+    try out.replaceRange(alloc, word_break.start, replaced_end - word_break.start, replacement.items);
     if (source_map) |map| {
         var index = map.points.items.len;
         while (index > 0) {
             index -= 1;
             const point = &map.points.items[index];
             if (point.rendered <= word_break.start) break;
-            if (point.rendered >= word_break.end) {
-                point.rendered = word_break.start + replacement.items.len + point.rendered - word_break.end;
+            if (point.rendered >= replaced_end) {
+                point.rendered = word_break.start + replacement.items.len + point.rendered - replaced_end;
+            } else if (point.rendered >= word_break.end) {
+                // A point in the word's lead moves with it, to where its kept
+                // bytes start when a close is left out.
+                point.rendered = word_break.start + lead_start + if (lead_kept) point.rendered - word_break.end else 0;
             } else {
                 point.rendered = word_break.start;
             }
         }
     }
-    return col + @as(u16, @intCast(suffix_width));
+    return .{ .col = col + @as(u16, @intCast(suffix_width)), .link_open = link_open };
 }
 
 fn osc8Update(seq: []const u8) ?Osc8Update {
@@ -994,6 +1085,8 @@ const OrphanWrap = struct {
     keeps_space: bool,
     /// The source byte the new row starts at when it keeps the space.
     source_end: usize,
+    /// The moved word leaves a link open on the new row.
+    link_open: bool,
 };
 
 /// The orphan rule at a space that does not fit, before `next_word_start` in
@@ -1025,8 +1118,8 @@ fn orphanWrapAtSpace(
         return null;
     }
     const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
-    const col = try reflowAtWordBreak(alloc, out, word_break, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
-    return .{ .col = col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end };
+    const reflow = try reflowAtWordBreak(alloc, out, word_break, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
+    return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
 
 /// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
@@ -1632,7 +1725,7 @@ test "wrapAssistantText preserves an underlined OSC 8 link across a wrap" {
     const out = try wrapAssistantText(alloc, input, 3);
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
-        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4mabc\x1b[0m\x1b]8;;\x1b\\\n" ++
+        "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\abc\x1b[0m\x1b]8;;\x1b\\\n" ++
             "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\def\x1b[24m\x1b]8;;\x1b\\\ntai\nl",
         out,
     );
@@ -1645,7 +1738,7 @@ test "wrapAssistantText reopens an OSC 8 link after a word-balanced wrap" {
     const out = try wrapAssistantText(alloc, input, 6);
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
-        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4malpha\x1b[0m\x1b]8;;\x1b\\\n" ++
+        "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\alpha\x1b[0m\x1b]8;;\x1b\\\n" ++
             "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\beta\x1b[24m\x1b]8;;\x1b\\",
         out,
     );
@@ -1910,7 +2003,8 @@ test "wrapAssistantText reopens a definition link after a wrap" {
     const out = try wrapAssistantText(alloc, input, 8);
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[2m  \x1b[22m" ++ link_open ++ "\x1b[4malpha"));
+    // The link opens right before its first cell, after the underline.
+    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[2m  \x1b[22m\x1b[4m" ++ link_open ++ "alpha"));
     try std.testing.expect(std.mem.find(
         u8,
         out,
@@ -2174,7 +2268,7 @@ test "a reply row that wraps inside a run of spaces starts at its next word when
         .{
             .text = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa \x1b[24m\x1b]8;;\x1b\\ bbbb",
             .cols = 4,
-            .want = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa\x1b[0m\x1b]8;;\x1b\\\nbbbb",
+            .want = "\x1b[4m\x1b]8;;https://example.com\x1b\\aaaa\x1b[0m\x1b]8;;\x1b\\\nbbbb",
         },
         // A code span ends the same way.
         .{ .text = code, .cols = 4, .want = code_want },

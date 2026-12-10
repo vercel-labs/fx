@@ -258,6 +258,37 @@ pub const CooperativePulse = struct {
     }
 };
 
+/// Whether the turn was cancelled, read after one run of `cooperative_pulse`.
+/// A one-thread host, such as the browser terminal, learns of a cancel such
+/// as `abort()` only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So every check that decides whether work
+/// goes on after such a wait, a request about to open or the next tool call,
+/// runs the pulse first.
+pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cooperative_pulse) |callback| try callback.pulse();
+    return cancel_flag.load(.seq_cst);
+}
+
+test "a cancel the pulse learns of counts, and a host with no pulse reads the flag alone" {
+    const CancellingPulse = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            self.cancel_flag.store(true, .seq_cst);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!try cancelledAfterPulse(&cancel_flag, null));
+    var pulse: CancellingPulse = .{ .cancel_flag = &cancel_flag };
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = CancellingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 1), pulse.runs);
+    // The Node addon's cancel comes from another thread, with no pulse.
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
+
 pub const VisionMode = enum {
     unavailable,
     optional,

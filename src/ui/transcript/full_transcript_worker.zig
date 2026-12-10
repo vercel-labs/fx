@@ -4,6 +4,7 @@ const full_transcript_page = @import("../../core/output/full_transcript_page.zig
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const types = @import("../../core/shared/types.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -178,7 +179,7 @@ pub const PreparedWindow = struct {
 };
 
 pub const Task = struct {
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     source: Source,
@@ -188,7 +189,7 @@ pub const Task = struct {
 
     pub fn deinit(self: *Task) void {
         self.cancel_requested.store(true, .release);
-        if (self.thread) |thread| thread.join();
+        if (self.future) |*future| future.await(io_mod.getIo());
         if (self.projection) |*projection| {
             projection.deinit(std.heap.c_allocator);
         }
@@ -358,7 +359,6 @@ pub fn cloneCommandBlockForPageSnapshot(
 
 test "installed projection retains saved output and fallback after source disposal" {
     const alloc = std.testing.allocator;
-    const io_mod = @import("../../core/shared/io.zig");
     const result_store = @import("../../core/session/result_store.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -463,7 +463,7 @@ pub const Load = struct {
 
     pub fn schedule(self: *Load, source: Source) !void {
         if (self.task != null) return error.FullTranscriptPageWorkerBusy;
-        try self.start(source);
+        try self.start(source, false);
     }
 
     pub fn busy(self: *const Load) bool {
@@ -499,15 +499,19 @@ pub const Load = struct {
             full_transcript_page.sameSurface(task.source.request, request);
     }
 
-    fn start(self: *Load, source: Source) !void {
+    /// Starts a build. A test asks for its stop at once with `stopped`, so the
+    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
-        task.* = .{ .source = source };
+        task.* = .{ .source = source, .cancel_requested = .init(stopped) };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
             return;
         }
-        task.thread = std.Thread.spawn(.{}, Task.run, .{task}) catch |err| {
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each page build (R3.9).
+        task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             task.source.deinit(std.heap.c_allocator);
             std.heap.c_allocator.destroy(task);
             return err;
@@ -524,7 +528,7 @@ pub const WindowRequest = struct {
 };
 
 pub const WindowTask = struct {
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     request: WindowRequest,
@@ -566,7 +570,7 @@ pub const WindowTask = struct {
 
     pub fn deinit(self: *WindowTask) void {
         self.cancel_requested.store(true, .release);
-        if (self.thread) |thread| thread.join();
+        if (self.future) |*future| future.await(io_mod.getIo());
         if (self.prepared_window) |*window| {
             window.deinit(std.heap.c_allocator);
         }
@@ -623,18 +627,30 @@ pub const WindowLoad = struct {
         capability: ?*session_child_store.SessionChildCapability,
     ) !void {
         if (self.task != null) return error.FullTranscriptWindowWorkerBusy;
+        try self.start(request, projection, capability, false);
+    }
+
+    /// Starts a window build; `stopped` as `Load.start` says.
+    fn start(
+        self: *WindowLoad,
+        request: WindowRequest,
+        projection: *full_transcript_screen.Projection,
+        capability: ?*session_child_store.SessionChildCapability,
+        stopped: bool,
+    ) !void {
         const task = try std.heap.c_allocator.create(WindowTask);
         task.* = .{
             .request = request,
             .projection = projection,
             .capability = capability,
+            .cancel_requested = .init(stopped),
         };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
             return;
         }
-        task.thread = std.Thread.spawn(.{}, WindowTask.run, .{task}) catch |err| {
+        task.future = io_mod.getIo().concurrent(WindowTask.run, .{task}) catch |err| {
             std.heap.c_allocator.destroy(task);
             return err;
         };
@@ -659,3 +675,64 @@ pub const WindowLoad = struct {
         return task;
     }
 };
+
+/// A source whose page takes many checkpoint quotas to measure: `count`
+/// entries of eight rows each.
+fn longSourceForTest(count: u32) !Source {
+    const alloc = std.heap.c_allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = count },
+        .styles = .{},
+    };
+    errdefer source.deinit(alloc);
+    try source.entries.ensureTotalCapacity(alloc, count);
+    for (0..count) |index| {
+        const bytes = try alloc.print("entry {d}\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\nrow 7\nrow 8\n", .{index});
+        source.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = @intCast(index + 1), .bytes = bytes } });
+    }
+    return source;
+}
+
+/// Waits for the build of a load's running task to end, then takes it.
+fn awaitCompletedForTest(load: anytype) @TypeOf(load.takeCompleted().?) {
+    const running = load.task.?;
+    running.future.?.await(io_mod.getIo());
+    return load.takeCompleted().?;
+}
+
+test "a page build asked to stop ends at its next checkpoint with no page" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var load: Load = .{};
+    defer load.deinit();
+    try load.start(try longSourceForTest(4_000), true);
+
+    const task = awaitCompletedForTest(&load);
+    defer task.deinit();
+    try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+    try std.testing.expect(task.takeProjection() == null);
+    try std.testing.expect(task.takePreparedWindow() == null);
+}
+
+test "a window build asked to stop ends at its next checkpoint with no window" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var source = try longSourceForTest(4_000);
+    defer source.deinit(alloc);
+    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null);
+    defer projection.deinit(alloc);
+
+    var load: WindowLoad = .{};
+    defer load.deinit();
+    try load.start(.{
+        .page_request = source.request,
+        .target_offset = 0,
+        .start_row = 0,
+        .row_count = 30_000,
+    }, &projection, null, true);
+
+    const task = awaitCompletedForTest(&load);
+    defer task.deinit();
+    try std.testing.expectEqual(@as(?anyerror, error.InputPending), task.failure);
+    try std.testing.expect(task.takePreparedWindow() == null);
+}

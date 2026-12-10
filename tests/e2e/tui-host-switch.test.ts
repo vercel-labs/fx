@@ -3472,7 +3472,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         approved.release();
         await session.waitForText("SWITCH_MAIN_DONE", 30_000);
         // And after, it never said the person was needed.
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain("needs approval");
         expect(pane).not.toContain("needs permission");
         expect(writerRecords().filter((record) => record.state === "blocked")).toEqual([]);
@@ -6836,7 +6836,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           } else {
             expect(existsSync(join(workspace, file))).toBe(false);
           }
-          const pane = await session.capturePaneGrid();
+          const pane = await session.capturePane();
           expect(pane).not.toContain("Subagent writer needs permission");
         }, writeSpikeWriter);
       },
@@ -7292,7 +7292,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         await session.waitForText("SPIKE_E5_BOTH_ANSWERED", 30_000);
         await until("the writer's write", () => existsSync(join(workspace, "spike-e5-writer.txt")));
         await until("the helper's write", () => existsSync(join(workspace, "spike-e5-helper.txt")));
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain("needs permission");
       }, (home) => {
         writeSpikeProfile(home, "writer");
@@ -7501,6 +7501,110 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // A list on each agent's draft with the same text: main moves its highlight,
+  // the card opens the subagent's screen, and the agent list brings main back.
+  // Each list highlights only what the person did on that draft.
+  const S1D_LISTS = [
+    { list: "slash", typed: "/h", take: "Tab", row: (line: string) => line.startsWith("/") },
+    { list: "file", typed: "@s1d", take: "Tab", row: (line: string) => line.startsWith("s1d-") },
+    { list: "model", typed: "/model ", take: "Enter", row: (line: string) => /^[a-z]+\/[a-z0-9.-]+\b/.test(line) },
+  ] as const;
+  for (const { list, typed, take, row } of S1D_LISTS) {
+    test(
+      `S1d: a ${list} list highlights only the row the person moved to on that agent's draft, through the card and the agent list`,
+      async () => {
+        const childWaits = held();
+        // The list's rows under the composer, top to bottom, and which one
+        // the list draws highlighted.
+        const rows = (escapes: string) =>
+          escapes.split("\n")
+            .map((line) => ({ plain: line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trim(), selected: line.includes("\x1b[1m\x1b[38;5;255m") }))
+            .filter((line) => row(line.plain))
+            .map((line) => ({ label: line.plain.split(/\s+/)[0]!, selected: line.selected }));
+        const waitForHighlight = async (wanted: (labels: string[], selected: string) => boolean) => {
+          const deadline = Date.now() + 10_000;
+          for (;;) {
+            const shown = rows(await session.capturePaneEscapes());
+            const selected = shown.find((line) => line.selected)?.label ?? "";
+            if (shown.length >= 3 && wanted(shown.map((line) => line.label), selected)) return { labels: shown.map((line) => line.label), selected };
+            if (Date.now() > deadline) throw new Error(`the ${list} list never showed the wanted highlight: ${JSON.stringify(shown)}`);
+            await Bun.sleep(25);
+          }
+        };
+        let session!: TmuxSession;
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              await childWaits.promise;
+              return refused();
+            }
+            if (!body.includes('"main_s1d"')) {
+              return toolCall("main_s1d", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1D_CHILD" } });
+            }
+            return text("main_s1d_done", "WAIT_S1D_MAIN_DONE");
+          },
+          async (started, context) => {
+            session = started;
+            for (const name of ["s1d-one.txt", "s1d-two.txt", "s1d-three.txt"]) writeFileSync(join(context.workspace, name), "s1d\n");
+            await session.sendText("SWITCH_USER W");
+            await session.waitForText("WAIT_S1D_MAIN_DONE", 30_000);
+            await waitForSent(session, "reviewer");
+
+            // The subagent's draft opens its list on its first row.
+            await showAgent(session, "reviewer");
+            await session.sendLiteral(typed);
+            const first = (await waitForHighlight((labels, selected) => selected === labels[0])).labels[0]!;
+
+            // Main's draft, with the same text, moves its highlight two rows down.
+            await showAgent(session, "main");
+            await session.sendLiteral(typed);
+            await waitForHighlight((labels, selected) => selected === labels[0]);
+            await session.sendKeys("Down");
+            await waitForHighlight((labels, selected) => selected === labels[1]);
+            await session.sendKeys("Down");
+            const moved = (await waitForHighlight((labels, selected) => selected === labels[2])).selected;
+            expect(moved).not.toBe(first);
+
+            // The card opens the subagent's screen: its list shows its own
+            // first row, and the key that takes a row takes that one.
+            childWaits.release();
+            const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+            await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+            await session.waitForPane((pane) => !pane.includes("Open reviewer's screen") && pane.includes("WAIT_S1D_CHILD") && !pane.includes("WAIT_S1D_MAIN_DONE"), 15_000);
+            await waitForHighlight((_labels, selected) => selected === first);
+            await session.sendKeys(take);
+            if (list === "model") {
+              await session.waitForText(`Next turn will use ${first} (`, 10_000);
+            } else {
+              await session.waitForPane((pane) => composerContains(pane, list === "file" ? `@${first}` : first), 10_000);
+            }
+            const taken = await session.capturePane();
+            expect(taken).not.toContain(list === "model" ? `Next turn will use ${moved} (` : `${list === "file" ? "@" : ""}${moved}`);
+
+            // Back on main through the agent list, past the card the wait
+            // shows there, main's list shows the row the person moved to.
+            await showAgent(session, "main");
+            await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+            await session.sendKeys("Escape");
+            await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
+            await waitForHighlight((_labels, selected) => selected === moved);
+          },
+          undefined,
+          false,
+          {},
+          {
+            models: [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+              { id: "openai/gpt-5-nano", type: "language", tags: ["tool-use"] },
+            ],
+          },
+        );
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "S2: the out-of-credits picker changes the subagent's model, and main's stays",
     async () => {
@@ -7632,6 +7736,62 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2q: Switch to another model over the agent list and a $ draft shows the model picker, not the draft's skill list, and the picker takes the keys",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2Q_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2q"')) {
+            return toolCall("main_s2q", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2Q_CHILD" } });
+          }
+          return text("main_s2q_done", "WAIT_S2Q_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2Q_TASK");
+          await session.waitForText("WAIT_S2Q_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2Q_DRAFT $s1");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1") && pane.includes(S1C_SKILL), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // As in S2d, the agent list opens over the draft before the picker
+          // takes the composer, and closing it gives the `$` draft back.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          await session.waitForPane(
+            (pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT) && !pane.includes(S1C_SKILL),
+            15_000,
+          );
+          // Down and Enter reach the model picker, not a skill list.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
     },
     TIMEOUT,
   );

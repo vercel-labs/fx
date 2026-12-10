@@ -901,7 +901,7 @@ fn releaseRuntimeSlot() void {
 
 fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
+        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
         io_mod.setIo(threaded_io.?.io());
         // Node.js owns the environment and may grow it at any time, which
         // can move and free libc's array, so it is read at each use.

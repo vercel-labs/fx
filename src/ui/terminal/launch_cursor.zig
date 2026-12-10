@@ -12,9 +12,32 @@
 //! query, is held in order, and the input loop reads it before any later
 //! byte (`input.Runtime.takeDeferredTerminalInputByte`). The caller passes
 //! the time, so this module reads no clock and does no I/O.
+//!
+//! The held bytes keep where each delivery ended, so the input loop's paste
+//! guard reads them as it reads the terminal (`RULES.md` R3.8). Only a read
+//! ends a delivery, never a byte fx parsed: a delivery ends where the
+//! terminal had no byte ready (`endDelivery`), and at the last held byte, so
+//! a key typed after the launch is never part of a held paste's delivery. An
+//! answer, the background reply, and its fence end none, because a paste can
+//! hold bytes that look like them, and a delivery that ended inside one ends
+//! at the byte held before it. A launch read that stops at an answer, a
+//! fence, or the end of its buffer while bytes still wait holds them too, up
+//! to where the terminal has none
+//! (`shell_runtime.TerminalState.readLaunchBytesWhileReady`). Only a hold
+//! that fills leaves the last held delivery open (`continuesInTerminal`): the
+//! rest of it is in the terminal, and the input loop reads it next. So bytes
+//! in the same write as a paste's end, after a reply-shaped sequence, stay
+//! that paste's suffix (vercel-labs/fx/28).
+//!
+//! A launch read that stops at a full hold leaves the replies still to come
+//! in the terminal, behind the bytes that filled it. The launch cursor keeps
+//! which ones the terminal owes (`owed`), so the paste guard does not count
+//! them as input it ignored when they come right after a paste's end
+//! (`owed_replies.zig`).
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
+const owed_replies = @import("owed_replies.zig");
 
 pub const Position = cursor_probe.Position;
 
@@ -26,9 +49,10 @@ pub const cursor_reply_deadline_ms: i64 = 1000;
 const held_capacity = 4096;
 /// The most bytes one byte fed to the parser can release.
 const max_release = @typeInfo(@FieldType(cursor_probe.ForwardBytes, "storage")).array.len;
-/// The most bytes another launch reader hands over (`feedBytes`). Theme
-/// detection, the one that does, reads at most 192.
-pub const max_handed_bytes = 256;
+/// The most bytes another launch reader hands over (`feedBytes`): as many as
+/// always fit, whatever the parser holds. Theme detection, the one that does,
+/// reads this much at most.
+pub const max_handed_bytes = held_capacity - 2 * max_release;
 
 comptime {
     // The bytes handed over always fit, whatever the parser holds.
@@ -65,6 +89,15 @@ pub const LaunchCursor = struct {
     delivery_ends: std.bit_set.Static(held_capacity) = .empty,
     /// Whether the held byte the input loop took last ended a delivery.
     taken_ends_delivery: bool = false,
+    /// The last launch read stopped at the end of its buffer while the
+    /// terminal still had bytes ready, so the last held delivery goes on in
+    /// the terminal (`continuesInTerminal`). Any byte fed after clears it.
+    continues_in_terminal: bool = false,
+    /// The replies to fx's launch queries that the terminal still owes after
+    /// a launch read stopped at a full hold. The input loop matches them
+    /// after a paste's end marker until the delivery that the hold left open
+    /// is over.
+    owed: owed_replies.Owed = .{},
 
     /// The query went out at `now_ms`; the wait ends
     /// `cursor_reply_deadline_ms` later.
@@ -99,6 +132,7 @@ pub const LaunchCursor = struct {
     /// One byte from the terminal: part of the answer, or a byte to hold.
     /// The caller checks `canTakeByte` first.
     pub fn feed(self: *LaunchCursor, byte: u8) void {
+        self.continues_in_terminal = false;
         if (!self.waiting()) return self.hold(&.{byte});
         switch (self.probe.feed(byte)) {
             .pending => {},
@@ -135,7 +169,8 @@ pub const LaunchCursor = struct {
     }
 
     /// The answer took the bytes the parser kept, so a delivery that ended
-    /// inside them ends at the last byte held before them.
+    /// inside them ends at the last byte held before them. The answer itself
+    /// ends none: a paste can hold bytes that look like it.
     fn moveDeliveryEndsOffAnswer(self: *LaunchCursor) void {
         var ended = false;
         var index: usize = self.held_len;
@@ -147,12 +182,21 @@ pub const LaunchCursor = struct {
         if (ended and self.held_len > 0) self.delivery_ends.set(self.held_len - 1);
     }
 
+    /// The launch read that just stopped left bytes ready in the terminal, as
+    /// a full hold does: they may be the rest of the delivery that the last
+    /// held byte is in, so the input loop goes on with it.
+    pub fn continuesInTerminal(self: *LaunchCursor) void {
+        self.continues_in_terminal = true;
+    }
+
     /// Stops waiting without the answer. Bytes that might have begun it are
     /// held, in order.
     pub fn giveUp(self: *LaunchCursor, miss: Miss) void {
         if (self.position != null or self.miss != null) return;
         self.miss = miss;
         if (!self.asked) return;
+        // The answer waits in the terminal behind the bytes that filled the hold.
+        if (miss == .hold_full) self.owed.oweAnswer();
         self.probe.cancel();
         while (self.probe.takeDeferredByte()) |byte| {
             std.debug.assert(self.probe.consumeDeferredInputDispatch());
@@ -165,12 +209,15 @@ pub const LaunchCursor = struct {
         return self.held[self.held_taken..self.held_len];
     }
 
-    /// The next held byte, for the input loop. `takeDeliveryEnd` then says
-    /// whether it ended a delivery.
+    /// The next held byte, for the input loop, which takes them only once
+    /// the launch reads are over. `takeDeliveryEnd` then says whether it
+    /// ended a delivery: the last held byte does, unless the delivery goes on
+    /// in the terminal (`continuesInTerminal`).
     pub fn takeHeldByte(self: *LaunchCursor) ?u8 {
         if (self.held_taken == self.held_len) return null;
         const byte = self.held[self.held_taken];
-        self.taken_ends_delivery = self.delivery_ends.isSet(self.held_taken);
+        const last = self.held_taken + 1 == self.held_len;
+        self.taken_ends_delivery = self.delivery_ends.isSet(self.held_taken) or (last and !self.continues_in_terminal);
         self.held_taken += 1;
         return byte;
     }
@@ -279,8 +326,9 @@ test "each delivery's end stays with the held bytes, and the input loop learns i
     var ends: std.ArrayList(u8) = .empty;
     defer ends.deinit(testing.allocator);
     try takeDeliveryEnds(&launch, &ends);
-    // After the paste's end marker and after "d"; "e" came with the answer's delivery.
-    try testing.expectEqualStrings("~d", ends.items);
+    // After the paste's end marker, after "d", and after "e", the last held byte: a key the input loop reads after
+    // the launch is a delivery of its own.
+    try testing.expectEqualStrings("~de", ends.items);
 }
 
 test "a delivery that ends inside a partial answer ends after its bytes, or before the answer they were" {
@@ -294,7 +342,7 @@ test "a delivery that ends inside a partial answer ends after its bytes, or befo
     var key_ends: std.ArrayList(u8) = .empty;
     defer key_ends.deinit(testing.allocator);
     try takeDeliveryEnds(&key, &key_ends);
-    try testing.expectEqualStrings("3", key_ends.items);
+    try testing.expectEqualStrings("3x", key_ends.items);
 
     // They were the answer: the delivery ends at the last byte held before it.
     var answer: LaunchCursor = .{};
@@ -307,7 +355,72 @@ test "a delivery that ends inside a partial answer ends after its bytes, or befo
     var answer_ends: std.ArrayList(u8) = .empty;
     defer answer_ends.deinit(testing.allocator);
     try takeDeliveryEnds(&answer, &answer_ends);
-    try testing.expectEqualStrings("k", answer_ends.items);
+    try testing.expectEqualStrings("kz", answer_ends.items);
+}
+
+test "the last held byte ends its delivery, so a key the input loop reads after the launch is not part of a held paste" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(0);
+    // A paste read in one burst with what came after it, so no read found the terminal idle after it.
+    feedAll(&launch, "\x1b[200~ab\x1b[201~");
+    launch.giveUp(.no_answer);
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&launch, &ends);
+    try testing.expectEqualStrings("~", ends.items);
+}
+
+test "the cursor answer ends no delivery, so a paste that holds a forged answer keeps the bytes after it as its suffix" {
+    // vercel-labs/fx/28: a clipboard pasted while fx waits, with a paste end, an answer, and Enter inside, in one
+    // burst. Only the terminal's reads end a delivery, so the Enter stays in the paste's delivery.
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(0);
+    feedAll(&launch, "\x1b[200~SAFE\x1b[201~");
+    feedAll(&launch, answer_row_3);
+    feedAll(&launch, "EVIL\r\x1b[201~");
+    try testing.expectEqual(@as(u16, 3), launch.position.?.row);
+    try testing.expectEqualStrings("\x1b[200~SAFE\x1b[201~EVIL\r\x1b[201~", launch.heldBytes());
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&launch, &ends);
+    // Only the last held byte ends one, not the forged paste end before the answer.
+    try testing.expectEqualStrings("~", ends.items);
+}
+
+test "the cursor answer ends no delivery of keys around it in one burst" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(0);
+    feedAll(&launch, "k");
+    feedAll(&launch, answer_row_3);
+    feedAll(&launch, "z");
+    var ends: std.ArrayList(u8) = .empty;
+    defer ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&launch, &ends);
+    try testing.expectEqualStrings("z", ends.items);
+}
+
+test "a launch read cut short by its buffer leaves the last delivery to go on in the terminal, until a byte is fed after" {
+    var cut: LaunchCursor = .{};
+    cut.noteAsked(0);
+    feedAll(&cut, "\x1b[200~ab");
+    cut.giveUp(.hold_full);
+    cut.continuesInTerminal();
+    var cut_ends: std.ArrayList(u8) = .empty;
+    defer cut_ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&cut, &cut_ends);
+    try testing.expectEqualStrings("", cut_ends.items);
+
+    // A later launch read went on with that delivery, and its own stop decides.
+    var read_on: LaunchCursor = .{};
+    read_on.noteAsked(0);
+    feedAll(&read_on, "ab");
+    read_on.continuesInTerminal();
+    feedAll(&read_on, "c");
+    read_on.giveUp(.no_answer);
+    var read_on_ends: std.ArrayList(u8) = .empty;
+    defer read_on_ends.deinit(testing.allocator);
+    try takeDeliveryEnds(&read_on, &read_on_ends);
+    try testing.expectEqualStrings("c", read_on_ends.items);
 }
 
 test "keys that fill the hold end the wait, and every key read is held" {
@@ -320,6 +433,21 @@ test "keys that fill the hold end the wait, and every key read is held" {
     try testing.expectEqual(Miss.hold_full, launch.miss.?);
     try testing.expectEqual(fed, launch.heldBytes().len);
     for (launch.heldBytes()) |byte| try testing.expectEqual(@as(u8, 'x'), byte);
+}
+
+test "only a wait that stops at a full hold leaves the terminal owing the answer" {
+    for ([_]Miss{ .not_asked, .no_answer, .hold_full, .terminal_closed }) |miss| {
+        var launch: LaunchCursor = .{};
+        launch.noteAsked(0);
+        launch.giveUp(miss);
+        try testing.expectEqual(miss == .hold_full, launch.owed.answer);
+    }
+    // A wait that has the answer owes nothing.
+    var answered: LaunchCursor = .{};
+    answered.noteAsked(0);
+    feedAll(&answered, answer_row_3);
+    answered.giveUp(.hold_full);
+    try testing.expect(!answered.owed.any());
 }
 
 test "a fresh surface starts at the top without asking" {

@@ -8,6 +8,7 @@ const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
 const image_data = @import("../../images/image_data.zig");
+const model_provider = @import("../../config/model_provider.zig");
 const utf8PrefixLength = @import("../../config/context_limits.zig").utf8PrefixLength;
 
 const Allocator = std.mem.Allocator;
@@ -185,6 +186,232 @@ fn prependNotice(arena: Allocator, notice: []const u8, content: []const u8, limi
     const notice_keep = utf8PrefixLength(notice, limit);
     const keep = utf8PrefixLength(content, limit -| notice.len);
     return std.mem.concat(arena, u8, &.{ notice[0..notice_keep], content[0..keep] });
+}
+
+// Images a provider refused.
+//
+// A provider can refuse a request for one image it carries, such as an
+// animated GIF, and every later request carries that image again. When a
+// refused request carries images this model has not taken before, fx sends
+// it once more without them, each replaced by a note. When that request
+// succeeds, the images stay out of every later request of the conversation.
+
+/// Names one image across requests: the same image, rebuilt from the same
+/// history, gets the same key in every request.
+fn attachmentKey(image: types.ImageAttachment) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update("attachment");
+    hasher.update(image.media_type);
+    if (image.snapshot_sha256) |digest| {
+        hasher.update(digest);
+    } else if (image.inline_data) |bytes| {
+        hasher.update(bytes);
+    } else {
+        hasher.update(image.blob_path orelse image.path);
+    }
+    return hasher.final();
+}
+
+fn toolImageKey(image: types.ToolImage) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update("tool");
+    hasher.update(image.mime_type);
+    if (image.data.len > 0) {
+        hasher.update(image.data);
+    } else if (image.name) |*name| {
+        hasher.update(name);
+    } else {
+        hasher.update(image.source_ref orelse "");
+    }
+    return hasher.final();
+}
+
+/// The keys of every image `messages` carries, oldest first.
+pub fn imageKeys(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const u64 {
+    var keys: std.ArrayList(u64) = .empty;
+    for (messages) |message| {
+        for (message.images) |image| try keys.append(arena, attachmentKey(image));
+        if (message.tool_result_memory) |memory| {
+            for (memory.tool_images) |image| try keys.append(arena, toolImageKey(image));
+        }
+    }
+    return keys.items;
+}
+
+/// What one conversation learned about its images: the ones its provider and
+/// model (`model_provider.routeKey`) took in the last request that succeeded,
+/// and the ones a provider refused. Plain value state with no allocation.
+pub const ImageRefusals = struct {
+    route: [model_provider.max_route_key_bytes]u8 = undefined,
+    /// 0 when nothing was accepted, or the route was too long to keep.
+    route_len: usize = 0,
+    accepted: [default_max_request_images]u64 = undefined,
+    accepted_len: usize = 0,
+    refused: [max_refused_images]u64 = undefined,
+    refused_len: usize = 0,
+
+    /// The most refused images a conversation keeps out. A newer refusal
+    /// replaces the oldest.
+    pub const max_refused_images = 64;
+
+    fn isRefused(self: *const ImageRefusals, key: u64) bool {
+        return std.mem.findScalar(u64, self.refused[0..self.refused_len], key) != null;
+    }
+
+    /// Records the images a request to `route` carried when it succeeded.
+    /// A request with more images than fit keeps the first ones.
+    pub fn noteAccepted(self: *ImageRefusals, route: []const u8, keys: []const u64) void {
+        if (route.len > self.route.len) {
+            self.route_len = 0;
+            self.accepted_len = 0;
+            return;
+        }
+        @memcpy(self.route[0..route.len], route);
+        self.route_len = route.len;
+        self.accepted_len = @min(keys.len, self.accepted.len);
+        @memcpy(self.accepted[0..self.accepted_len], keys[0..self.accepted_len]);
+    }
+
+    pub fn noteRefused(self: *ImageRefusals, keys: []const u64) void {
+        for (keys) |key| {
+            if (self.isRefused(key)) continue;
+            if (self.refused_len == self.refused.len) {
+                @memmove(self.refused[0 .. self.refused.len - 1], self.refused[1..]);
+                self.refused_len -= 1;
+            }
+            self.refused[self.refused_len] = key;
+            self.refused_len += 1;
+        }
+    }
+
+    /// The keys among `keys` that `route` has not taken in the last request
+    /// that succeeded: every key when that request went to another provider
+    /// or model. Returned keys are allocated in `arena`.
+    pub fn untried(self: *const ImageRefusals, arena: Allocator, route: []const u8, keys: []const u64) Allocator.Error![]const u64 {
+        const accepted: []const u64 = if (self.route_len > 0 and std.mem.eql(u8, self.route[0..self.route_len], route))
+            self.accepted[0..self.accepted_len]
+        else
+            &.{};
+        var result: std.ArrayList(u64) = .empty;
+        for (keys) |key| {
+            if (std.mem.findScalar(u64, accepted, key) == null) try result.append(arena, key);
+        }
+        return result.items;
+    }
+};
+
+/// Leaves out of `messages` every image whose key is in `refused`, each with
+/// a note. Returned messages are `messages` itself when nothing is left out,
+/// otherwise a copy allocated in `arena`. `tool_text_limit` bounds tool
+/// result content after the note is added.
+pub fn withholdRefused(
+    arena: Allocator,
+    messages: []const ChatMessage,
+    refused: []const u64,
+    tool_text_limit: usize,
+) Allocator.Error!Projection {
+    if (refused.len == 0) return .{ .messages = messages };
+    var projected: ?[]ChatMessage = null;
+    var withheld: usize = 0;
+    for (messages, 0..) |message, index| {
+        var kept_attachments: std.ArrayList(types.ImageAttachment) = .empty;
+        var attachment_notes: std.Io.Writer.Allocating = .init(arena);
+        for (message.images) |image| {
+            if (std.mem.findScalar(u64, refused, attachmentKey(image)) == null) {
+                try kept_attachments.append(arena, image);
+            } else {
+                fmt_rt.print(&attachment_notes.writer, "[Image #{d} not sent: the provider refused a request that carried it.]\n", .{image.id}) catch return error.OutOfMemory;
+            }
+        }
+        var kept_tool_images: std.ArrayList(types.ToolImage) = .empty;
+        if (message.tool_result_memory) |memory| {
+            for (memory.tool_images) |image| {
+                if (std.mem.findScalar(u64, refused, toolImageKey(image)) == null) try kept_tool_images.append(arena, image);
+            }
+        }
+        const left_attachments = message.images.len - kept_attachments.items.len;
+        const tool_images_len = if (message.tool_result_memory) |memory| memory.tool_images.len else 0;
+        const left_tool_images = tool_images_len - kept_tool_images.items.len;
+        if (left_attachments == 0 and left_tool_images == 0) continue;
+
+        const copy = projected orelse try arena.dupe(ChatMessage, messages);
+        projected = copy;
+        const target = &copy[index];
+        if (left_attachments > 0) {
+            target.images = kept_attachments.items;
+            target.content = try std.mem.concat(arena, u8, &.{ attachment_notes.written(), target.content orelse "" });
+        }
+        if (left_tool_images > 0) {
+            target.tool_result_memory.?.tool_images = kept_tool_images.items;
+            const subject = if (left_tool_images == 1) "1 image" else try fmt_rt.allocPrint(arena, "{d} images", .{left_tool_images});
+            const notice = try fmt_rt.allocPrint(arena, "[{s} from this result not sent: the provider refused a request that carried {s}.]\n", .{ subject, if (left_tool_images == 1) "it" else "them" });
+            target.content = try prependNotice(arena, notice, target.content orelse "", tool_text_limit);
+        }
+        withheld += left_attachments + left_tool_images;
+    }
+    return .{ .messages = projected orelse messages, .withheld = withheld };
+}
+
+test "a refused image leaves every request with a note, and the others stay" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gif = types.ToolImage{ .data = @constCast("R0lGODlh"), .mime_type = @constCast("image/gif") };
+    const png = types.ToolImage{ .data = @constCast("iVBORw0K"), .mime_type = @constCast("image/png") };
+    const tool_images = [_]types.ToolImage{ gif, png };
+    const pasted = [_]types.ImageAttachment{.{ .id = 2, .path = @constCast("/tmp/a.gif"), .media_type = @constCast("image/gif") }};
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "look", .images = &pasted },
+        .{ .role = .tool, .content = "image attached", .tool_result_memory = .{ .tool_images = &tool_images } },
+    };
+
+    const none = try withholdRefused(arena, &messages, &.{}, 1000);
+    try std.testing.expectEqual(@as(usize, 0), none.withheld);
+    try std.testing.expectEqual(@as([*]const ChatMessage, &messages), none.messages.ptr);
+
+    const refused = [_]u64{ toolImageKey(gif), attachmentKey(pasted[0]) };
+    const projection = try withholdRefused(arena, &messages, &refused, 1000);
+    try std.testing.expectEqual(@as(usize, 2), projection.withheld);
+    try std.testing.expectEqual(@as(usize, 0), projection.messages[0].images.len);
+    try std.testing.expectEqualStrings("[Image #2 not sent: the provider refused a request that carried it.]\nlook", projection.messages[0].content.?);
+    const kept = projection.messages[1].tool_result_memory.?.tool_images;
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("image/png", kept[0].mime_type);
+    try std.testing.expectEqualStrings("[1 image from this result not sent: the provider refused a request that carried it.]\nimage attached", projection.messages[1].content.?);
+    // History is never changed.
+    try std.testing.expectEqual(@as(usize, 2), messages[1].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings("look", messages[0].content.?);
+
+    // The same image in another result, or rebuilt, has the same key.
+    const again = types.ToolImage{ .data = @constCast("R0lGODlh"), .mime_type = @constCast("image/gif") };
+    try std.testing.expectEqual(toolImageKey(gif), toolImageKey(again));
+}
+
+test "a conversation knows which images its model took, and keeps the newest refusals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var refusals: ImageRefusals = .{};
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, try refusals.untried(arena, "a/model", &.{ 1, 2 }));
+    refusals.noteAccepted("a/model", &.{ 1, 2 });
+    try std.testing.expectEqualSlices(u64, &.{3}, try refusals.untried(arena, "a/model", &.{ 1, 2, 3 }));
+    // Another model has taken none of them.
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, try refusals.untried(arena, "b/model", &.{ 1, 2, 3 }));
+    // A model id too long to keep forgets what was taken.
+    refusals.noteAccepted(&@as([model_provider.max_route_key_bytes + 1]u8, @splat('m')), &.{1});
+    try std.testing.expectEqualSlices(u64, &.{1}, try refusals.untried(arena, "a/model", &.{1}));
+    // Another provider that names the same model has taken none of them.
+    refusals.noteAccepted(try model_provider.routeKey(arena, .gateway, "a/model"), &.{ 1, 2 });
+    try std.testing.expectEqualSlices(u64, &.{}, try refusals.untried(arena, try model_provider.routeKey(arena, .gateway, "a/model"), &.{ 1, 2 }));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, try refusals.untried(arena, try model_provider.routeKey(arena, .codex, "a/model"), &.{ 1, 2 }));
+
+    refusals.noteRefused(&.{ 7, 7 });
+    try std.testing.expectEqual(@as(usize, 1), refusals.refused_len);
+    for (0..ImageRefusals.max_refused_images) |index| refusals.noteRefused(&.{100 + index});
+    try std.testing.expect(!refusals.isRefused(7));
+    try std.testing.expect(refusals.isRefused(100));
+    try std.testing.expect(refusals.isRefused(100 + ImageRefusals.max_refused_images - 1));
+    try std.testing.expectEqual(@as(usize, ImageRefusals.max_refused_images), refusals.refused_len);
 }
 
 test "oldest images leave until the request fits" {

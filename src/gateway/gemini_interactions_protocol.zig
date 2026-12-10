@@ -79,7 +79,7 @@ fn validate_request(request: stream_provider.RequestData, has_thinking_level: bo
     configured_provider.validate_model_id(request.model) catch return error.InvalidModel;
     const options = request.provider_options;
     if (options.reasoning != null and !has_thinking_level) return error.UnsupportedProviderOption;
-    if (options.fast or options.ultrafast or options.prompt_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
+    if (options.fast or options.ultrafast or options.prompt_caching or options.explicit_prefix_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
     if (options.provider_order.len != 0) return error.UnsupportedProviderOption;
     if (request.response_format) |format| if (format.schema != .object) return error.UnsupportedResponseFormat;
     if (request.verified_images) |images| if (images.len != 0) {

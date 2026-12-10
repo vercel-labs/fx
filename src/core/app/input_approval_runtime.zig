@@ -379,7 +379,8 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 interrupt.traceInterruptRequested(app, agent, "input_approval");
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             }
-            agent.worker.cancelApprovalTurn();
+            // A cancel that already landed kept its own cancel in the log.
+            interrupt.cancelShownApproval(agent, if (already_cancelled) .not_kept else .kept_in_log);
 
             clearApprovalPrompt(app, agent, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();

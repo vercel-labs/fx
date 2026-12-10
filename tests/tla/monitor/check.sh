@@ -1,36 +1,46 @@
 #!/bin/sh
-# Model-check how a monitor's output reaches the agent with TLC, and require
-# each config's expected verdict.
+# Model-check how a monitor's output and end conditions reach the agent with
+# TLC, and require each config's expected verdict.
 #
-# current.cfg is the design and must pass. Each mutant-*.cfg plants one
-# defect, and the rule it names must catch it:
-#
-#   ignore-gap       an event is made at any time               GapKept
-#   wake-quiet       a quiet command makes an event             NoQuietWake
-#   no-dedupe        an event repeats the last one              NoRepeatWake
-#   event-after-end  an event follows the end event             EndIsLast
-#   unbounded-held   the list keeps every event                 HeldBounded
-#   post-when-full   a message goes into a full queue           OneQueued
-#   lose-count       a dropped event is not counted             DropCounted
+# design.cfg is the chosen design and must pass. current-*.cfg show the rules
+# the pre-change design broke. Each mutant-*.cfg plants one defect that its
+# named rule must catch. simulate-*.cfg run random behaviors under ideal and
+# congested conditions; SIM_RUNS sets how many (default 20000).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
 #   ./check.sh
-#   ./check.sh current mutant-no-dedupe
+#   ./check.sh design mutant-no-dedupe
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
-tlc_verdicts "$@" <<'VERDICTS'
-Monitor current -
+sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
+tlc_verdicts "$@" <<VERDICTS
+Monitor design -
+Monitor current-no-until UntilEnds
+Monitor current-no-cap EventCapHeld
 Monitor mutant-ignore-gap GapKept
 Monitor mutant-wake-quiet NoQuietWake
 Monitor mutant-no-dedupe NoRepeatWake
+Monitor mutant-until-waits-gap UntilNotDelayed
+Monitor mutant-until-deduped UntilEnds
+Monitor mutant-cap-missed EventCapHeld
+Monitor mutant-tie-wrong UntilWinsTie
+Monitor mutant-stop-sends-end StopSilent
 Monitor mutant-event-after-end EndIsLast
-Monitor mutant-unbounded-held HeldBounded
-Monitor mutant-post-when-full OneQueued
-Monitor mutant-lose-count DropCounted
+Monitor mutant-post-when-full QueueCapped
+Monitor mutant-drop-final-on-full FinalNeverDropped
+Monitor simulate-ideal simulate $sim
+Monitor simulate-nonideal simulate $sim
+MonitorRecords records-design -
+MonitorRecords records-mutant-quit-deletes QuitKeepsRecord
+MonitorRecords records-mutant-skip-flush QuitKeepsRecord
+MonitorRecords records-mutant-keep-after-post NoDuplicateNote
+MonitorRecords records-mutant-clear-on-load NoteNotLostBeforePost
+MonitorRecords records-mutant-write-after-unlock NoConcurrentClobber
+MonitorRecords records-simulate simulate $sim
 VERDICTS

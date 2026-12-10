@@ -1949,6 +1949,36 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     try std.testing.expectEqualStrings("fx-command-out.log", with_output.interrupted.cancelled_command.?.command_artifact_handle.?);
 }
 
+test "a note that a cancel asked nothing keeps only for the turn it was noted in" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    // A note before the turn's user message is left out.
+    builder.noteCancelAskedNothing();
+    try builder.begin(.{ .text = "go" });
+    const unnoted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, unnoted);
+    try std.testing.expectEqual(types.CancelQuestion.ask, unnoted.interrupted.cancel_question);
+
+    // The turn's own note keeps.
+    try builder.begin(.{ .text = "go again" });
+    builder.noteCancelAskedNothing();
+    const noted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, noted);
+    try std.testing.expectEqual(types.CancelQuestion.none, noted.interrupted.cancel_question);
+
+    // A turn that finished keeps no note for the next one.
+    try builder.begin(.{ .text = "finish" });
+    builder.noteCancelAskedNothing();
+    try builder.appendAssistant(.{ .text = "done" });
+    const finished = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, finished);
+    try builder.begin(.{ .text = "then stop" });
+    const plain = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, plain);
+    try std.testing.expectEqual(types.CancelQuestion.ask, plain.interrupted.cancel_question);
+}
+
 test "review rows attach once, only to a turn's edit with no full-diff source" {
     const alloc = std.testing.allocator;
     var builder = ConversationTurnBuilder.init(alloc);

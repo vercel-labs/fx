@@ -40,8 +40,11 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
 /// flow runs through the catalog and its inline effort and fast stages, or
 /// the `/model` picker opened for one agent's model, from a card's "Change
-/// model" or that agent's worker (`model_choice_target`).
-pub const ModelPicker = enum { ctrl_p, agent_choice };
+/// model" or that agent's worker (`model_choice_target`). The Gemini API key
+/// prompt a worker opens once its Google plan's allowance runs out borrows it
+/// the same way for its `/provider google api-key` line
+/// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
+pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
 
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
@@ -311,6 +314,7 @@ pub const Runtime = struct {
             .edit_history = &self.edit_history,
             .vertical_navigation = &self.vertical_navigation,
             .composer_history = &self.composer_history,
+            .picker = &self.picker,
         };
     }
 
@@ -468,8 +472,8 @@ test "runtime initInto preserves defaults without copying file picker scratch bu
     actual.initInto();
 
     var expected: Runtime = .{};
-    @memset(expected.picker.file_completion.raw_query[0..], 0xa5);
-    @memset(expected.picker.file_completion.lookup_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.raw_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.lookup_query[0..], 0xa5);
     // The effort menu's options are undefined past `option_count`, so both
     // get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);

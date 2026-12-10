@@ -1018,6 +1018,30 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        pub fn instructionReadAllowed(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            path: []const u8,
+            permission_mode: PermissionMode,
+            local_grants: []const PermissionGrant,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !bool {
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            // The answer holds nothing of the list, so the copy ends with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
+            return tool_admission.instructionReadAllowed(ctx.admissionInput(), arena, path, permission_mode, grants);
+        }
+
         pub fn requestPreparedFileMutationPermissionSync(
             app: *App,
             agent: *AppAgent,
@@ -1796,7 +1820,7 @@ pub fn Runtime(comptime App: type) type {
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = agent_runtime.compactionSize(&agent.session.agent, capabilities, settings.auto_compact_percent, job.model),
+                    .size = agent_runtime.compactionSize(&agent.session.agent, capabilities, settings.auto_compact_percent, job.provider, job.model),
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
@@ -1914,7 +1938,7 @@ pub fn Runtime(comptime App: type) type {
                 error.Failed => error.ProviderFailed,
                 error.ReceiverRestarting => error.ReceiverRestarting,
             };
-            return switch (app_agents_runtime.waitForCompletion(&completion, cancel, turn.workerRuntime())) {
+            return switch (app_agents_runtime.waitForCompletion(&completion)) {
                 .completed => .completed,
                 .cancelled => error.Cancelled,
                 .failed => error.ProviderFailed,
@@ -2177,7 +2201,6 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
-                .review_enabled = false,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -4014,7 +4037,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     try std.testing.expect(app.agent().session.agent.requested_compaction != null);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
@@ -4146,7 +4169,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // Without the repair the window finds nothing to compact.
     if (events.items.len == 0) if (worker.failure) |err| return err;
     try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;

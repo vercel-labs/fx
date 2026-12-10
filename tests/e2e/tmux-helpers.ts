@@ -302,6 +302,31 @@ export function rethrowUnlessNothingFound(error: unknown, label: string): void {
   throw new ProcessToolFailed(`${label} failed: ${code ?? `exit status ${status}`}`, { cause: error });
 }
 
+/// Pure: whether the state letters `ps -o stat=` shows for a process say it
+/// still runs. "" is no process. A zombie (`Z`) has ended, and so has a
+/// process its parent is reaping now (`X`, or `x` on Linux 2.6.33 to 3.13),
+/// which Linux shows for a moment after `Z`, so a check that took only `Z`
+/// could see an ended process run again. fx reads the same letters
+/// (`process_tree.zig` `linuxStateHasExited`).
+export function psStateRuns(state: string): boolean {
+  const letters = state.trim();
+  return letters.length > 0 && !"ZXx".includes(letters[0]!);
+}
+
+/// Whether `pid` still runs, by its `ps -o stat=` state (`psStateRuns`): a
+/// process that ended but that no parent reaped yet counts as ended. Throws,
+/// as `answeredToolRun` does, when `ps` does not answer. It takes only the
+/// pid, so it can be a callback, as in `pids.filter(processRuns)`.
+export function processRuns(pid: number): boolean {
+  return processRunsBy("ps", pid);
+}
+
+/// `processRuns`, asking the `ps` at `ps`, for a test that plants one.
+export function processRunsBy(ps: string, pid: number): boolean {
+  const run = answeredToolRun(spawnSync(ps, ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
+  return psStateRuns(run.stdout ?? "");
+}
+
 export function parseSingleChildPid(output: string, parentPid: number): number {
   const lines = output.trim().length === 0 ? [] : output.trim().split(/\s+/);
   if (lines.length !== 1) {
@@ -557,9 +582,9 @@ export function reviewedActionEvidence(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  if (!instruction) throw new Error("review request has no permission_review instruction");
-  const action = instruction.slice(instruction.lastIndexOf("\naction: "));
+  const reviewData = texts.find((text) => text.includes("<review_data"));
+  if (!reviewData) throw new Error("review request has no review_data block");
+  const action = reviewData.slice(reviewData.lastIndexOf("\naction: "));
   const line = action.split("\n").find((entry) => /^(command|arguments_json|path): /.test(entry));
   if (!line) throw new Error("review request has no reviewed action line");
   return line

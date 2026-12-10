@@ -62,11 +62,15 @@ import {
   tmuxStatus,
   turnSettled,
   answeredToolRun,
+  processRuns,
+  processRunsBy,
+  psStateRuns,
   ProcessToolDidNotAnswer,
   ProcessToolFailed,
   rethrowUnlessNothingFound,
 } from "./tmux-helpers";
 import { directTmuxCalls } from "./tmux-call-scan";
+import { waitForCondition } from "./fixtures/shared-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
@@ -328,6 +332,40 @@ test("rethrowUnlessNothingFound returns only for the tool's own exit 1 and keeps
   });
 });
 
+test("psStateRuns counts a zombie and a process its parent is reaping as ended", () => {
+  // From #5297's deep review: Linux shows X for a moment after Z while the
+  // parent reaps the zombie, and the copies of this check took only Z.
+  for (const state of ["", " ", "Z", "Z+", "Zs", "X", "x", " X\n"]) expect(psStateRuns(state)).toBe(false);
+  // Stopped by a signal or a tracer, a process can go on, so it runs.
+  for (const state of ["S", "Ss", "R+", "D", "I<", "T", "t", "S+\n"]) expect(psStateRuns(state)).toBe(true);
+});
+
+test("processRuns sees a process as ended from its zombie on, also when ps shows it reaped once", () => {
+  // A planted ps answers as Linux did for #5297's builder: the process runs,
+  // then it is a zombie, then once X while its parent reaps it, then gone.
+  const dir = mkdtempSync(join(tmpdir(), "fx-ps-plant-"));
+  try {
+    const states = join(dir, "states");
+    writeFileSync(states, "S\nZ\nX\n");
+    const ps = join(dir, "ps");
+    writeFileSync(
+      ps,
+      [
+        "#!/bin/sh",
+        `state=$(head -n 1 '${states}')`,
+        `tail -n +2 '${states}' > '${states}.next' && mv '${states}.next' '${states}'`,
+        `[ -n "$state" ] || exit 1`,
+        `printf '%s\\n' "$state"`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+    const reads = [processRunsBy(ps, 4242), processRunsBy(ps, 4242), processRunsBy(ps, 4242), processRunsBy(ps, 4242)];
+    expect(reads).toEqual([true, false, false, false]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("launched process PID parsing requires one direct child", () => {
   expect(parseSingleChildPid("31415\n", 27182)).toBe(31415);
   expect(() => parseSingleChildPid("", 27182)).toThrow(
@@ -400,7 +438,7 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
   }
 });
 
-tmuxTest("a test that times out does not leave its tmux server or pane process after Bun exits", () => {
+tmuxTest("a test that times out does not leave its tmux server or pane process after Bun exits", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-tmux-timeout-"));
   const socketName = `fx-timeout-${process.pid}-${Date.now().toString(36)}`;
   const report = join(dir, "report.json");
@@ -428,8 +466,9 @@ tmuxTest("a test that times out does not leave its tmux server or pane process a
     });
     const { name, pane } = JSON.parse(readFileSync(report, "utf8")) as { name: string; pane: number };
     expect(tmuxStatus(["has-session", "-t", name], { stdio: "pipe", server: socketName })).not.toBe(0);
-    const paneState = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pane)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pane}`).stdout.trim();
-    expect(paneState === "" || paneState.startsWith("Z")).toBe(true);
+    // The pane process ends with its server, and its parent may still be
+    // reaping it, so this waits for it, within a limit.
+    expect(await waitForCondition(() => !processRuns(pane), 5_000)).toBe(true);
   } finally {
     try {
       tmux(["kill-server"], { stdio: "pipe", server: socketName });
