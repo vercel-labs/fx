@@ -2138,5 +2138,96 @@ class SameLineTestTests(unittest.TestCase):
         self.assertNotIn(b"new.zig:4:", result.stderr)
 
 
+WORKER_RUNTIME = "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n"
+
+
+def lines_of(text: str, needle: str) -> list[int]:
+    return [n for n, line in enumerate(text.splitlines(), 1) if needle in line]
+
+
+class ConstantWalkTests(unittest.TestCase):
+    """The constants and ++ an @field argument names, which form a graph
+    (#5169's review): each branch is read however many constants the ones
+    before it name, a cycle ends, a ++ shared by many constants is read
+    once, and a file whose joins grow too large is an error, not a miss."""
+
+    def test_a_later_branch_is_read_after_many_or_cyclic_constants(self) -> None:
+        text = (
+            'const target = "agent_turn_settings";\n'
+            "const loop = loop;\n"
+            + "".join(f'const c{i} = "x";\n' for i in range(65))
+            + 'const k0 = "x";\n'
+            + "".join(f"const k{i} = k{i - 1};\n" for i in range(1, 65))
+            + "fn f(w: anytype, c: bool) void {\n"
+            + "    _ = @field(w, " + " else ".join(f"if (c) c{i}" for i in range(65)) + " else target); // if chain\n"
+            + "    _ = @field(w, " + " orelse ".join(f"c{i}" for i in range(65)) + " orelse target); // orelse chain\n"
+            + "    _ = @field(w, if (c) k64 else target); // deep constant\n"
+            + "    _ = @field(w, if (c) loop else target); // cyclic constant\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in lines_of(text, "@field"):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+    def test_the_session_store_rule_reads_a_branch_after_a_cyclic_constant(self) -> None:
+        text = 'const loop = loop;\nconst target = "v2";\nfn f(s: anytype, c: bool) void {\n    _ = @field(s, if (c) loop else target);\n}\n'
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/acp/new.zig:4: ", result.stderr)
+
+    def test_a_cycle_through_a_join_ends_and_keeps_its_other_names(self) -> None:
+        text = (
+            'const a = (if (c) "agent_turn_settings" else a) ++ (if (c) "" else a);\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, a);\n"
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+    def test_a_wide_join_graph_is_read_once_for_each_join(self) -> None:
+        # d64 names d63 twice, d63 names d62 twice, and so on: 2**64 paths.
+        text = (
+            'const d0 = "";\n'
+            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 65))
+            + "fn f(w: anytype) void {\n"
+            + '    _ = @field(w, d64 ++ "agent_turn_settings");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(f"src/core/session/speed.zig:{lines_of(text, '@field')[0]}: ".encode(), result.stderr)
+
+    def test_a_join_that_doubles_its_name_too_often_is_an_error(self) -> None:
+        # d40 is one name of 2**40 bytes.
+        text = (
+            'const d0 = "a";\n'
+            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 41))
+            + "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, d40);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
