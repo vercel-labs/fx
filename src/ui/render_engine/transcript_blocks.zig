@@ -1631,21 +1631,93 @@ pub fn renderTableForTranscript(
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
     if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
+    var drawn_cells: std.heap.ArenaAllocator = .init(alloc);
+    defer drawn_cells.deinit();
+    const drawn = try drawnTable(drawn_cells.allocator(), table);
     if (cols <= 2) {
-        try renderUnboxedTable(alloc, table, cols, &rendered);
+        try renderUnboxedTable(alloc, drawn, cols, &rendered);
         return rendered.toOwnedSlice(alloc);
     }
-    const columns = try alloc.alloc(table_layout.Column, table.column_count);
+    const columns = try alloc.alloc(table_layout.Column, drawn.column_count);
     defer alloc.free(columns);
-    const widths = try alloc.alloc(usize, table.column_count);
+    const widths = try alloc.alloc(usize, drawn.column_count);
     defer alloc.free(widths);
-    measureTableColumns(table, columns);
+    measureTableColumns(drawn, columns);
     switch (table_layout.choose(columns, cols, widths)) {
-        .boxed => try renderBoxedGrid(alloc, table, widths, &rendered),
-        .borderless => try renderBorderlessGrid(alloc, table, widths, &rendered),
-        .cards => try renderCards(alloc, table, cols, &rendered),
+        .boxed => try renderBoxedGrid(alloc, drawn, widths, &rendered),
+        .borderless => try renderBorderlessGrid(alloc, drawn, widths, &rendered),
+        .cards => try renderCards(alloc, drawn, cols, &rendered),
     }
     return rendered.toOwnedSlice(alloc);
+}
+
+/// `table` with each cell as the table draws it (`appendDrawnCell`), so
+/// every layout measures the cells it draws. The copy lives in `arena`.
+fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload) !assistant_presentation.TablePayload {
+    const rows = try arena.alloc(assistant_presentation.TableRow, table.rows.len);
+    for (rows, table.rows) |*row, source| {
+        const cells = try arena.alloc([]u8, source.cells.len);
+        for (cells, source.cells) |*cell, text| {
+            var drawn: std.ArrayList(u8) = .empty;
+            try appendDrawnCell(arena, &drawn, text);
+            cell.* = drawn.items;
+        }
+        row.* = .{ .cells = cells };
+    }
+    return .{ .rows = rows, .alignments = table.alignments, .column_count = table.column_count };
+}
+
+/// Appends `cell` as the table draws it. The layout gives a control no cell,
+/// but a tab, a carriage return, or a line break moves the terminal's cursor,
+/// so the rest of the row would not stand where the layout put it. A tab
+/// draws as a space, and every other control, and an escape that is not a
+/// style or a link, as the escape the markdown parser writes for a model's
+/// control (R4.6). So a cell draws the same whatever built it.
+fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+    var start: usize = 0;
+    var index: usize = 0;
+    while (index < cell.len) {
+        const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index) else null;
+        if (cell[index] != '\t' and kept_escape_end == null) {
+            index += 1;
+            continue;
+        }
+        try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..index])});
+        if (kept_escape_end) |end| {
+            try out.appendSlice(alloc, cell[index..end]);
+            index = end;
+        } else {
+            try out.append(alloc, ' ');
+            index += 1;
+        }
+        start = index;
+    }
+    try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..])});
+}
+
+/// Where the style or link that starts at `index` ends. A style is an SGR
+/// whose bytes between `ESC [` and `m` are parameter or intermediate bytes.
+/// A link is an OSC 8 that ends at its first BEL or `ESC \`, with UTF-8 text
+/// and no control (C0, DEL or C1) before it, as a link's address can hold
+/// text such as `Zürich`. So a BEL is only ever a link's own terminator, and
+/// no control inside an escape reaches the terminal. Null for any other
+/// escape, which then draws as text.
+fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
+    const end = display_width.ansiSequenceEnd(text, index);
+    const sequence = text[index..end];
+    if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') {
+        for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
+        return end;
+    }
+    if (!std.mem.startsWith(u8, sequence, "\x1b]8;")) return null;
+    const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else return null;
+    const body = sequence[2 .. sequence.len - terminator];
+    if (!std.unicode.utf8ValidateSlice(body)) return null;
+    var codepoints = std.unicode.Utf8View.initUnchecked(body).iterator();
+    while (codepoints.nextCodepoint()) |codepoint| {
+        if (codepoint < 0x20 or (codepoint >= 0x7f and codepoint <= 0x9f)) return null;
+    }
+    return end;
 }
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -8785,6 +8857,121 @@ test "Unicode display units stay whole in a one-column table at three columns" {
         try std.testing.expect(std.mem.find(u8, out, sequence) != null);
         try expectLinesWithin(out, 3);
     }
+}
+
+/// A table of `rows`, copied as its cells are, with no markdown parse.
+/// Caller frees it with `deinit`.
+fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assistant_presentation.TablePayload {
+    const owned_rows = try alloc.alloc(assistant_presentation.TableRow, rows.len);
+    for (owned_rows, rows) |*row, cells| {
+        const owned_cells = try alloc.alloc([]u8, cells.len);
+        for (owned_cells, cells) |*owned, cell| owned.* = try alloc.dupe(u8, cell);
+        row.* = .{ .cells = owned_cells };
+    }
+    const alignments = try alloc.alloc(assistant_presentation.TableColumnAlign, rows[0].len);
+    @memset(alignments, .left);
+    return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
+}
+
+/// `out` is UTF-8, every escape in it is a style or a link with no control
+/// between its introducer and its end, and no other control is in it but
+/// the line breaks between rows.
+fn expectOnlyTableEscapes(out: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    var index: usize = 0;
+    while (index < out.len) {
+        errdefer std.debug.print("at {d} in {f}\n", .{ index, std.zig.fmtString(out) });
+        const byte = out[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(out, index);
+            const sequence = out[index..end];
+            const sgr = sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm';
+            const terminator: usize = if (std.mem.endsWith(u8, sequence, "\x1b\\")) 2 else if (std.mem.endsWith(u8, sequence, "\x07")) 1 else 0;
+            const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
+            try std.testing.expect(sgr or link);
+            const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
+            var body_index: usize = 0;
+            while (body_index < body.len) {
+                const rune = display_width.decodeNextRune(body, body_index);
+                try std.testing.expect(rune.codepoint >= 0x20 and (rune.codepoint < 0x7f or rune.codepoint > 0x9f));
+                body_index += rune.len;
+            }
+            index = end;
+            continue;
+        }
+        try std.testing.expect(byte == '\n' or (byte >= 0x20 and byte != 0x7f));
+        const rune = display_width.decodeNextRune(out, index);
+        try std.testing.expect(rune.codepoint < 0x80 or rune.codepoint > 0x9f);
+        index += rune.len;
+    }
+}
+
+test "a table writes no control from its cells at any width, and keeps its own styles and links" {
+    const alloc = std.testing.allocator;
+    const styled = "\x1b[1mbold\x1b[22m \x1b]8;id=fx-1;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+    const cells = [_][]const u8{
+        "\rMK",
+        "M\rK",
+        "MK\r",
+        "\r",
+        "MK\r\n",
+        "M\nK",
+        "M\tK",
+        "M\x00\x07\x08K",
+        "M\x0b\x0c\x7fK",
+        "M\x1bcK",
+        "M\u{85}\u{9b}2JK",
+        // A control inside what would be a style or a link.
+        "\x1b[1\rmK",
+        "\x1b[1\tmK",
+        "\x1b[1\x07mK",
+        "\x1b[1\x1bmK",
+        "\x1b]8;;https://a\rb\x07K",
+        "\x1b]8;;https://a\tb\x1b\\K",
+        "\x1b]8;;https://a\x1bcb\x07K",
+        "\x1b]8;;https://a\x00b\x1b\\K",
+        "\x1b[1\u{85}mK",
+        "\x1b]8;;https://a\u{9b}b\x1b\\K",
+        "\x1b]8;;https://a\x9cb\x1b\\K",
+    };
+    for (cells) |cell| {
+        var table = try tableOfCellsForTest(alloc, &.{ &.{ cell, styled }, &.{ styled, cell } });
+        defer table.deinit(alloc);
+        for ([_]u16{ 1, 2, 3, 4, 5, 6, 80 }) |cols| {
+            errdefer std.debug.print("cell {f} at {d} columns\n", .{ std.zig.fmtString(cell), cols });
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectOnlyTableEscapes(out);
+            if (cols == 80) try std.testing.expect(std.mem.find(u8, out, "\x1b]8;id=fx-1;https://example.com\x1b\\") != null);
+        }
+    }
+}
+
+// The markdown parser keeps a link's address as the model wrote it, without
+// controls (inline_render.isValidLinkUrl), so it can hold UTF-8 text.
+test "a table keeps a link whose address holds UTF-8 text, with either terminator" {
+    const alloc = std.testing.allocator;
+    const openers = [_][]const u8{
+        "\x1b]8;id=fx-1;https://de.wikipedia.org/wiki/Zürich\x1b\\",
+        "\x1b]8;;https://例え.jp/パス\x07",
+    };
+    for (openers) |opener| {
+        const cell = try alloc.print("{s}Zürich{s}", .{ opener, if (opener[opener.len - 1] == 0x07) "\x1b]8;;\x07" else "\x1b]8;;\x1b\\" });
+        defer alloc.free(cell);
+        var table = try tableOfCellsForTest(alloc, &.{ &.{ "k", "v" }, &.{ cell, "v" } });
+        defer table.deinit(alloc);
+        const out = try renderTableForTranscript(alloc, table, 80);
+        defer alloc.free(out);
+        try expectOnlyTableEscapes(out);
+        try std.testing.expect(std.mem.find(u8, out, opener) != null);
+    }
+
+    var parsed = try assistant_presentation.parseTablePayload(alloc, "| Place |\n|---|\n| [Zürich](https://de.wikipedia.org/wiki/Zürich) |\n");
+    defer parsed.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, parsed, 80);
+    defer alloc.free(out);
+    try expectOnlyTableEscapes(out);
+    try std.testing.expect(std.mem.find(u8, out, ";https://de.wikipedia.org/wiki/Zürich\x1b\\") != null);
 }
 
 /// `out` without escape sequences, as the screen shows it. Caller owns the result.
