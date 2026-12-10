@@ -3201,8 +3201,10 @@ fn wordValueSpan(text: []const u8, value_start: usize, kind: []const u8) ?Secret
         while (end < text.len and text[end] != '\r' and lineBreakLen(text, end) == 0 and
             !(text[end] == quote and backslashRunBefore(text, end) == backslashes)) : (end += 1)
         {}
-        if (end >= text.len or text[end] != quote) return null;
-        const value_end = end - backslashes;
+        // With no closing quote, as when a cut ends the text inside the
+        // value, the value runs to the end of the line or the text.
+        const closed = end < text.len and text[end] == quote;
+        const value_end = if (closed) end - backslashes else end - backslashRunBefore(text, end);
         if (value_end <= content_start) return null;
         return .{ .prefix_end = content_start, .value_len = value_end - content_start, .kind = kind };
     }
@@ -3899,6 +3901,26 @@ test "maskSecrets masks a quoted cookie value inside a shell-quoted header in JS
         const masked = try maskSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "opaqueSid123") == null);
         try std.testing.expect(try std.json.validate(arena, masked));
+        try std.testing.expectEqualStrings(masked, maskSecretsInto(&buf, input));
+    }
+}
+
+test "maskSecrets masks an escaped quoted password that has lost its closing quote" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const inputs = [_][]const u8{
+        \\{"command":"psql --password \"opaqueSid123
+        ,
+        \\{"command":"printf \"password: \\\"opaqueSid123
+        ,
+        \\{"command":"echo \"machine h login u password \\\"opaqueSid123\\
+        ,
+    };
+    var buf: [256]u8 = undefined;
+    for (inputs) |input| {
+        const masked = try maskSecrets(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, "opaqueSid123") == null);
         try std.testing.expectEqualStrings(masked, maskSecretsInto(&buf, input));
     }
 }

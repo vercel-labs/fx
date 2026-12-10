@@ -2924,6 +2924,24 @@ test "trace tool arguments mask netrc and password fields in double and single s
     }
 }
 
+test "trace tool arguments mask an escaped password that the argument cut leaves without its closing quote" {
+    const max_args_len = @import("../workspace/tool_call_metrics.zig").max_args_len;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const secret = "N3trcPassw0rdOpaque";
+    const head = "{\"command\":\"";
+    const flag = "psql --password \\\"";
+    const filler = try arena.alloc(u8, max_args_len - head.len - flag.len - secret.len);
+    @memset(filler, ' ');
+    const args = try std.mem.concat(arena, u8, &.{ head, filler, flag, secret, "\\\" -h db\"}" });
+    var call: diagnostics.ToolCallMetric = .{};
+    call.setArgs(args);
+    try std.testing.expect(std.mem.endsWith(u8, call.args(), secret));
+    const masked = try maskToolText(arena, call.args());
+    try std.testing.expect(std.mem.find(u8, masked, secret) == null);
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
