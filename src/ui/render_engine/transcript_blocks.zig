@@ -6088,7 +6088,7 @@ test "tool status preview draws a row that holds only its marker plain" {
         }
         if (!marker_only) continue;
         marker_rows += 1;
-        for (1..cols + 1) |col| try std.testing.expect(!grid.cellAt(2, @intCast(col)).?.style.flags.reverse);
+        for (1..cols + 1) |col| try std.testing.expect(grid.cellAt(2, @intCast(col)).?.style.eql(.{}));
     }
     try std.testing.expect(marker_rows > 0);
 
@@ -6110,9 +6110,8 @@ test "tool status preview draws a row that holds only its marker plain" {
         for (1..7) |col| {
             const cell = grid.cellAt(2, @intCast(col)).?;
             try std.testing.expect(cell.codepoint == ' ' or cell.codepoint == '.');
-            try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            try std.testing.expect(cell.style.eql(.{}));
             try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
-            try std.testing.expect(!cell.style.flags.bold);
         }
     }
 }
@@ -6215,8 +6214,8 @@ const left_out_styles = [_]LeftOutStyle{
     .{ .open = "\x1b[1;31m", .end = "\x1b[0m" },
 };
 
-/// Fails unless `rendered`, a tool row's rows, leaves no link, color, or bold
-/// open for the transcript entry after it, which draws `Z`.
+/// Fails unless `rendered`, a tool row's rows, leaves no style, color, or
+/// link open for the transcript entry after it, which draws `Z`.
 fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void {
     const joined = try std.mem.concat(alloc, u8, &.{ rendered, if (std.mem.endsWith(u8, rendered, "\n")) "Z" else "\nZ" });
     defer alloc.free(joined);
@@ -6229,9 +6228,7 @@ fn expectNextEntryPlain(alloc: Allocator, rendered: []const u8, cols: u16) !void
     for (1..height + 1) |row| {
         const cell = grid.cellAt(@intCast(row), 1).?;
         if (cell.codepoint != 'Z') continue;
-        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
-        try std.testing.expect(cell.style.fg.eql(.default));
-        try std.testing.expect(!cell.style.flags.bold);
+        try std.testing.expect(cell.style.eql(.{}));
         return;
     }
     return error.TestUnexpectedResult;
