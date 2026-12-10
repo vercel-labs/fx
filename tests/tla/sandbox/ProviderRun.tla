@@ -30,6 +30,7 @@ EXTENDS Integers, FiniteSets
 CONSTANTS
     Calls,          \* the shell calls, as model values
     Bug,            \* "none", or the one defect a config plants
+    FolderKind,     \* "git" (worktree) or "plain" (non-git one-way copy)
     Identity,       \* "per_agent" or "per_worktree"
     SameOwner,      \* TRUE: every call comes from one agent; FALSE: distinct owners
     Channel,        \* "tui", "headless", or "sub_agent"
@@ -46,7 +47,9 @@ ASSUME Bug \in {"none", "copy_during_run", "cli_code", "signal_only_stop",
                 "no_cancel_mark", "no_dirty_check", "copy_before_consent",
                 "lost_as_125", "no_remote_lock", "repo_file_grants",
                 "ask_despite_config", "skip_link_check", "late_exec_no_recheck",
-                "pull_loses_mac_edit", "force_keeps_dirty"}
+                "pull_loses_mac_edit", "force_keeps_dirty",
+                "plain_overwrite_sandbox", "plain_pull_not_refused"}
+ASSUME FolderKind \in {"git", "plain"}
 ASSUME Identity \in {"per_agent", "per_worktree"}
 ASSUME Channel \in {"tui", "headless", "sub_agent"}
 ASSUME CopyConfig \in {"none", "covers"}
@@ -64,6 +67,7 @@ InBox(b) == {c \in Calls : Box(c) = b}
 Phases == {"idle", "consent", "asking", "link", "lock", "copying", "exec", "running",
            "cleanup", "done"}
 Results == {"none", "ran", "125", "143", "255", "forced", "E7", "E8", "E10"}
+Files == {"f1", "f2"}
 
 VARIABLES
     consent,        \* [Owners -> {"none", "yes", "declined"}]
@@ -71,7 +75,10 @@ VARIABLES
     macVer,         \* Mac worktree version
     edits,          \* Mac edits so far
     copyVer,        \* [Boxes -> -1..]: sandbox copy version (-1: none/unknown)
-    dirty,          \* [Boxes -> BOOLEAN]: sandbox has unpulled edits
+    dirty,          \* [Boxes -> BOOLEAN]: git sandbox has unpulled edits
+    plainMac,       \* [Files -> 0..MaxEdits]: Mac file versions (plain folder)
+    plainSent,      \* [Boxes -> [Files -> -1..MaxEdits]]: last sent file versions
+    plainDirty,     \* [Boxes -> SUBSET Files]: files modified in sandbox (plain folder)
     holders,        \* [Boxes -> SUBSET Calls]: calls holding Mac run lock shared
     copier,         \* [Boxes -> Calls \cup {"none"}]: call holding Mac lock alone
     phase,          \* [Calls -> Phases]
@@ -94,19 +101,25 @@ VARIABLES
     lostSandbox,    \* non-force copy overwrote unpulled sandbox changes
     lostLocalEdit,  \* pull overwrote a conflicting Mac edit
     forceKeptDirty, \* --force kept old sandbox changes instead of discarding them
+    plainPulled,    \* plain pull without paths succeeded on a plain folder (must refuse)
     copiedEarly,    \* copy happened before consent
     treeMoved,      \* copy moved tree while a command ran
     calledUnlinked  \* sandbox CLI called while Linked = FALSE
 
-vars == <<consent, asking, macVer, edits, copyVer, dirty, holders, copier, phase,
-          sent, pgidWritten, helperChecked, wantVer, seenVer, started, remote, code,
-          stopReq, term, killWait, cancelled, prog, force, result, repCode,
-          lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
+vars == <<consent, asking, macVer, edits, copyVer, dirty, plainMac, plainSent, plainDirty,
+          holders, copier, phase, sent, pgidWritten, helperChecked, wantVer, seenVer,
+          started, remote, code, stopReq, term, killWait, cancelled, prog, force, result,
+          repCode, lostSandbox, lostLocalEdit, forceKeptDirty, plainPulled, copiedEarly,
+          treeMoved, calledUnlinked>>
 
-person == <<macVer, edits>>
-marks == <<lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
+person == <<macVer, edits, plainMac>>
+plainv == <<plainSent, plainDirty>>
+marks == <<lostSandbox, lostLocalEdit, forceKeptDirty, plainPulled, copiedEarly, treeMoved, calledUnlinked>>
 stopv == <<stopReq, term, killWait, cancelled>>
 helperv == <<pgidWritten, helperChecked>>
+
+PlainChanged(b) == {f \in Files : plainSent[b][f] # plainMac[f]}
+PlainConflict(b) == PlainChanged(b) \cap plainDirty[b]
 
 Granted(o) == CopyConfig = "covers" \/ consent[o] = "yes"
 Counted(o) ==
@@ -120,6 +133,9 @@ Init ==
     /\ edits = 0
     /\ copyVer = [b \in Boxes |-> -1]
     /\ dirty = [b \in Boxes |-> FALSE]
+    /\ plainMac = [f \in Files |-> 0]
+    /\ plainSent = [b \in Boxes |-> [f \in Files |-> -1]]
+    /\ plainDirty = [b \in Boxes |-> {}]
     /\ holders = [b \in Boxes |-> {}]
     /\ copier = [b \in Boxes |-> "none"]
     /\ phase = [c \in Calls |-> "idle"]
@@ -142,6 +158,7 @@ Init ==
     /\ lostSandbox = FALSE
     /\ lostLocalEdit = FALSE
     /\ forceKeptDirty = FALSE
+    /\ plainPulled = FALSE
     /\ copiedEarly = FALSE
     /\ treeMoved = FALSE
     /\ calledUnlinked = FALSE
@@ -161,16 +178,16 @@ Place(c) ==
     /\ phase[c] = "idle"
     /\ phase' = [phase EXCEPT ![c] = "consent"]
     /\ force' = [force EXCEPT ![c] = FALSE]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, sent,
                    helperv, wantVer, seenVer, started, remote, code, stopv, prog,
                    result, repCode, marks>>
 
 PlaceForce(c) ==
     /\ phase[c] = "idle"
-    /\ dirty[Box(c)]
+    /\ IF FolderKind = "git" THEN dirty[Box(c)] ELSE plainDirty[Box(c)] # {}
     /\ phase' = [phase EXCEPT ![c] = "consent"]
     /\ force' = [force EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, sent,
                    helperv, wantVer, seenVer, started, remote, code, stopv, prog,
                    result, repCode, marks>>
 
@@ -196,7 +213,7 @@ CheckConsent(c) ==
             /\ asking' = asking \cup {c}
             /\ phase' = [phase EXCEPT ![c] = "asking"]
             /\ UNCHANGED <<consent, result, repCode, holders, copier, prog>>
-    /\ UNCHANGED <<person, copyVer, dirty, sent, helperv, wantVer, seenVer, started,
+    /\ UNCHANGED <<person, copyVer, dirty, plainv, sent, helperv, wantVer, seenVer, started,
                    remote, code, stopv, force, marks>>
 
 AnswerYes(c) ==
@@ -206,7 +223,7 @@ AnswerYes(c) ==
                     ELSE [consent EXCEPT ![Owner(c)] = "yes"]
     /\ asking' = asking \ {c}
     /\ ToLinkCheck(c)
-    /\ UNCHANGED <<person, copyVer, dirty, holders, copier, sent, helperv, wantVer,
+    /\ UNCHANGED <<person, copyVer, dirty, plainv, holders, copier, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, result, repCode, marks>>
 
 AnswerNo(c) ==
@@ -214,7 +231,7 @@ AnswerNo(c) ==
     /\ consent' = [consent EXCEPT ![Owner(c)] = "declined"]
     /\ asking' = asking \ {c}
     /\ Finish(c, "E8", -1)
-    /\ UNCHANGED <<person, copyVer, dirty, sent, helperv, wantVer, seenVer, started,
+    /\ UNCHANGED <<person, copyVer, dirty, plainv, sent, helperv, wantVer, seenVer, started,
                    remote, code, stopv, force, marks>>
 
 \* Link check on ~/.fx/sandbox/vercel/.vercel/project.json.
@@ -226,7 +243,7 @@ CheckLink(c) ==
          THEN /\ phase' = [phase EXCEPT ![c] = "lock"]
               /\ UNCHANGED <<holders, copier, prog, result, repCode>>
        ELSE Finish(c, "125", -1)
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 -----------------------------------------------------------------------------
@@ -239,26 +256,32 @@ ShareLock(c) ==
     /\ ~stopReq[c]
     /\ ~force[c]
     /\ copyVer[b] = macVer
-    /\ ~dirty[b]
+    /\ FolderKind = "git" => ~dirty[b]
+    /\ FolderKind = "plain" => PlainChanged(b) = {}
     /\ copier[b] = "none"
     /\ calledUnlinked' = (calledUnlinked \/ ~Linked)
     /\ holders' = [holders EXCEPT ![b] = @ \cup {c}]
     /\ wantVer' = [wantVer EXCEPT ![c] = copyVer[b]]
     /\ sent' = [sent EXCEPT ![c] = TRUE]
     /\ phase' = [phase EXCEPT ![c] = "exec"]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, copier, helperv, seenVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, copier, helperv, seenVer,
                    started, remote, code, stopv, prog, force, result, repCode,
-                   lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved>>
+                   lostSandbox, lostLocalEdit, forceKeptDirty, plainPulled, copiedEarly, treeMoved>>
 
 TakeLockToCopy(c) ==
     LET b == Box(c) IN
     /\ phase[c] = "lock"
     /\ prog[c] = "live"
     /\ ~stopReq[c]
-    /\ copyVer[b] # macVer \/ dirty[b] \/ force[c]
+    /\ IF FolderKind = "git"
+         THEN copyVer[b] # macVer \/ dirty[b] \/ force[c]
+         ELSE copyVer[b] # macVer \/ PlainChanged(b) # {} \/ force[c]
     /\ copier[b] = "none"
     /\ holders[b] = {} \/ Bug = "copy_during_run"
-    /\ IF dirty[b] /\ ~force[c] /\ Bug # "no_dirty_check"
+    /\ IF FolderKind = "git" /\ dirty[b] /\ ~force[c] /\ Bug # "no_dirty_check"
+         THEN /\ Finish(c, "125", -1)
+              /\ UNCHANGED copier
+       ELSE IF FolderKind = "plain" /\ PlainConflict(b) # {} /\ ~force[c] /\ Bug # "plain_overwrite_sandbox"
          THEN /\ Finish(c, "125", -1)
               /\ UNCHANGED copier
        ELSE IF (\E d \in InBox(b) : remote[d] = "running") /\ Bug # "copy_during_run"
@@ -267,21 +290,32 @@ TakeLockToCopy(c) ==
        ELSE /\ copier' = [copier EXCEPT ![b] = c]
             /\ phase' = [phase EXCEPT ![c] = "copying"]
             /\ UNCHANGED <<holders, result, repCode, prog>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 Copy(c) ==
-    LET b == Box(c) IN
+    LET b == Box(c)
+        written == IF force[c] THEN Files ELSE PlainChanged(b)
+    IN
     /\ phase[c] = "copying"
     /\ prog[c] = "live"
     /\ ~stopReq[c]
     /\ RemoteGuard => \A d \in InBox(b) : remote[d] # "running"
     /\ copyVer' = [copyVer EXCEPT ![b] = macVer]
-    /\ dirty' = IF force[c] /\ Bug = "force_keeps_dirty"
-                  THEN dirty
-                  ELSE [dirty EXCEPT ![b] = FALSE]
-    /\ lostSandbox' = (lostSandbox \/ (dirty[b] /\ ~force[c]))
-    /\ forceKeptDirty' = (forceKeptDirty \/ (force[c] /\ dirty[b] /\ Bug = "force_keeps_dirty"))
+    /\ IF FolderKind = "git"
+         THEN /\ dirty' = IF force[c] /\ Bug = "force_keeps_dirty"
+                            THEN dirty
+                            ELSE [dirty EXCEPT ![b] = FALSE]
+              /\ lostSandbox' = (lostSandbox \/ (dirty[b] /\ ~force[c]))
+              /\ forceKeptDirty' = (forceKeptDirty \/ (force[c] /\ dirty[b] /\ Bug = "force_keeps_dirty"))
+              /\ UNCHANGED plainv
+         ELSE /\ plainSent' = [plainSent EXCEPT ![b] = [f \in Files |-> IF f \in written THEN plainMac[f] ELSE @[f]]]
+              /\ plainDirty' = IF force[c] /\ Bug = "force_keeps_dirty"
+                                 THEN plainDirty
+                                 ELSE [plainDirty EXCEPT ![b] = @ \ written]
+              /\ lostSandbox' = (lostSandbox \/ ((written \cap plainDirty[b]) # {} /\ ~force[c]))
+              /\ forceKeptDirty' = (forceKeptDirty \/ (force[c] /\ plainDirty[b] # {} /\ Bug = "force_keeps_dirty"))
+              /\ UNCHANGED dirty
     /\ copiedEarly' = (copiedEarly \/ ~Granted(Owner(c)))
     /\ treeMoved' = (treeMoved \/ \E d \in InBox(b) : remote[d] = "running")
     /\ calledUnlinked' = (calledUnlinked \/ ~Linked)
@@ -291,7 +325,7 @@ Copy(c) ==
     /\ sent' = [sent EXCEPT ![c] = TRUE]
     /\ phase' = [phase EXCEPT ![c] = "exec"]
     /\ UNCHANGED <<consent, asking, person, helperv, seenVer, started, remote, code,
-                   stopv, prog, force, result, repCode, lostLocalEdit>>
+                   stopv, prog, force, result, repCode, lostLocalEdit, plainPulled>>
 
 CopyFails(c) ==
     LET b == Box(c) IN
@@ -300,7 +334,7 @@ CopyFails(c) ==
     /\ prog[c] = "live"
     /\ copyVer' = [copyVer EXCEPT ![b] = -1]
     /\ Finish(c, "125", -1)
-    /\ UNCHANGED <<consent, asking, person, dirty, sent, helperv, wantVer, seenVer,
+    /\ UNCHANGED <<consent, asking, person, dirty, plainv, sent, helperv, wantVer, seenVer,
                    started, remote, code, stopv, force, marks>>
 
 -----------------------------------------------------------------------------
@@ -316,7 +350,7 @@ HelperCheckBeforePgid(c) ==
     /\ ~helperChecked[c]
     /\ ~cancelled[c]
     /\ helperChecked' = [helperChecked EXCEPT ![c] = TRUE]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, phase,
                    sent, pgidWritten, wantVer, seenVer, started, remote, code,
                    stopv, prog, force, result, repCode, marks>>
 
@@ -336,7 +370,7 @@ Start(c) ==
          THEN /\ started' = [started EXCEPT ![c] = TRUE]
               /\ phase' = [phase EXCEPT ![c] = "running"]
          ELSE UNCHANGED <<started, phase>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, sent,
                    helperChecked, wantVer, code, stopv, prog, force, result, repCode, marks>>
 
 \* Late exec arrives after Kill wrote .cancel: helper writes .pgid, sees .cancel,
@@ -350,7 +384,7 @@ CancelledAtStart(c) ==
     /\ IF prog[c] = "live" /\ phase[c] = "exec"
          THEN Finish(c, "143", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 StaleStart(c) ==
@@ -364,7 +398,7 @@ StaleStart(c) ==
     /\ IF prog[c] = "live" /\ phase[c] = "exec"
          THEN Finish(c, "125", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 CliFails(c) ==
@@ -375,14 +409,20 @@ CliFails(c) ==
     /\ ~stopReq[c]
     /\ sent' = [sent EXCEPT ![c] = FALSE]
     /\ IF Bug = "cli_code" THEN Finish(c, "ran", 1) ELSE Finish(c, "125", -1)
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 CommandEnds(c) ==
     /\ remote[c] = "running"
-    /\ \E rc \in {0, 1}, wrote \in BOOLEAN :
-         /\ code' = [code EXCEPT ![c] = rc]
-         /\ dirty' = [dirty EXCEPT ![Box(c)] = @ \/ wrote]
+    /\ IF FolderKind = "git"
+         THEN /\ \E rc \in {0, 1}, wrote \in BOOLEAN :
+                   /\ code' = [code EXCEPT ![c] = rc]
+                   /\ dirty' = [dirty EXCEPT ![Box(c)] = @ \/ wrote]
+              /\ UNCHANGED plainv
+         ELSE /\ \E rc \in {0, 1}, touched \in SUBSET Files :
+                   /\ code' = [code EXCEPT ![c] = rc]
+                   /\ plainDirty' = [plainDirty EXCEPT ![Box(c)] = @ \cup touched]
+              /\ UNCHANGED <<dirty, plainSent>>
     /\ remote' = [remote EXCEPT ![c] = "exited"]
     /\ UNCHANGED <<consent, asking, person, copyVer, holders, copier, phase, sent,
                    helperv, wantVer, seenVer, started, stopv, prog, force, result, repCode, marks>>
@@ -393,7 +433,7 @@ Report(c) ==
     /\ remote[c] = "exited"
     /\ killWait[c] = -1
     /\ Finish(c, "ran", code[c])
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopv, force, marks>>
 
 StreamLost(c) ==
@@ -408,7 +448,7 @@ StreamLost(c) ==
        ELSE /\ phase' = [phase EXCEPT ![c] = "cleanup"]
             /\ killWait' = [killWait EXCEPT ![c] = 0]
             /\ UNCHANGED <<holders, copier, prog, result, repCode>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 -----------------------------------------------------------------------------
@@ -420,7 +460,7 @@ Stop(c) ==
     /\ ~stopReq[c]
     /\ stopReq' = [stopReq EXCEPT ![c] = TRUE]
     /\ term' = [term EXCEPT ![c] = 0]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, phase,
                    sent, helperv, wantVer, seenVer, started, remote, code, killWait,
                    cancelled, prog, force, result, repCode, marks>>
 
@@ -431,7 +471,7 @@ StopBeforeExec(c) ==
     /\ phase[c] \in {"link", "lock", "copying"}
     /\ copyVer' = [copyVer EXCEPT ![b] = IF phase[c] = "copying" THEN -1 ELSE @]
     /\ Finish(c, "143", -1)
-    /\ UNCHANGED <<consent, asking, person, dirty, sent, helperv, wantVer, seenVer,
+    /\ UNCHANGED <<consent, asking, person, dirty, plainv, sent, helperv, wantVer, seenVer,
                    started, remote, code, stopv, force, marks>>
 
 StopAfterExec(c) ==
@@ -445,7 +485,7 @@ StopAfterExec(c) ==
          ELSE /\ killWait' = [killWait EXCEPT ![c] = 0]
               /\ phase' = [phase EXCEPT ![c] = "cleanup"]
               /\ UNCHANGED <<holders, copier, prog, result, repCode>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 \* Kill writes <nonce>.cancel FIRST, then reads <nonce>.pgid and kills the group.
@@ -457,7 +497,7 @@ KillLands(c) ==
     /\ IF prog[c] = "live"
          THEN Finish(c, IF stopReq[c] THEN "143" ELSE "255", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, code, stopReq, term, force, marks>>
 
 KillFails(c) ==
@@ -466,7 +506,7 @@ KillFails(c) ==
     /\ prog[c] = "live"
     /\ killWait' = [killWait EXCEPT ![c] = -1]
     /\ Finish(c, "255", -1)
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 SigKill(c) ==
@@ -474,7 +514,7 @@ SigKill(c) ==
     /\ prog[c] = "live"
     /\ killWait' = [killWait EXCEPT ![c] = -1]
     /\ Finish(c, "forced", -1)
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, sent, helperv, wantVer,
                    seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 Reacting(c) == stopReq[c] /\ prog[c] = "live" /\ killWait[c] = -1
@@ -487,7 +527,7 @@ Tick ==
     /\ \A c \in Calls : ~Reacting(c)
     /\ term' = [c \in Calls |-> IF term[c] \in 0..(Grace - 1) /\ prog[c] = "live" THEN term[c] + 1 ELSE term[c]]
     /\ killWait' = [c \in Calls |-> IF killWait[c] \in 0..(KillTicks - 1) THEN killWait[c] + 1 ELSE killWait[c]]
-    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, plainv, holders, copier, phase,
                    sent, helperv, wantVer, seenVer, started, remote, code, stopReq,
                    cancelled, prog, force, result, repCode, marks>>
 
@@ -498,37 +538,46 @@ Edit ==
     /\ edits < MaxEdits
     /\ edits' = edits + 1
     /\ macVer' = macVer + 1
-    /\ UNCHANGED <<consent, asking, copyVer, dirty, holders, copier, phase, sent,
+    /\ IF FolderKind = "git"
+         THEN UNCHANGED plainMac
+         ELSE \E f \in Files : plainMac' = [plainMac EXCEPT ![f] = @ + 1]
+    /\ UNCHANGED <<consent, asking, copyVer, dirty, plainv, holders, copier, phase, sent,
                    helperv, wantVer, seenVer, started, remote, code, stopv, prog,
                    force, result, repCode, marks>>
 
-\* `fx sandbox pull` runs `git apply --check` before `git apply`.
-\* When the Mac has an uncopied edit (`macVer > copyVer[b]`):
-\* - If the patch conflicts, a correct pull refuses and changes nothing on the Mac.
-\* - A buggy pull (`pull_loses_mac_edit`) overwrites the Mac edit without checking.
-\* - If the patch applies cleanly, the Mac keeps its edit + takes the sandbox changes;
-\*   when `macVer = copyVer[b]`, both sides now match so the next run is warm.
+\* `fx sandbox pull` (without paths):
+\* - On git: runs `git apply --check` before `git apply`.
+\* - On plain folders: MUST refuse with M13 (unless Bug = "plain_pull_not_refused").
 Pull(b) ==
-    /\ dirty[b]
-    /\ holders[b] = {}
-    /\ copier[b] = "none"
-    /\ \A d \in InBox(b) : remote[d] # "running"
-    /\ IF macVer > copyVer[b] /\ Bug = "pull_loses_mac_edit"
-         THEN /\ lostLocalEdit' = TRUE
-              /\ macVer' = macVer + 1
-              /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
-              /\ dirty' = [dirty EXCEPT ![b] = FALSE]
-       ELSE IF macVer > copyVer[b]
-         THEN \* Either non-conflicting apply (copyVer stays behind macVer so next run pushes Mac edit)
-              \* or conflicting patch refused (both sides unchanged).
-              \/ /\ macVer' = macVer + 1
-                 /\ dirty' = [dirty EXCEPT ![b] = FALSE]
-                 /\ UNCHANGED <<copyVer, lostLocalEdit>>
-              \/ UNCHANGED <<macVer, copyVer, dirty, lostLocalEdit>>
-       ELSE /\ macVer' = macVer + 1
-            /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
-            /\ dirty' = [dirty EXCEPT ![b] = FALSE]
-            /\ UNCHANGED lostLocalEdit
+    /\ IF FolderKind = "git"
+         THEN /\ dirty[b]
+              /\ holders[b] = {}
+              /\ copier[b] = "none"
+              /\ \A d \in InBox(b) : remote[d] # "running"
+              /\ IF macVer > copyVer[b] /\ Bug = "pull_loses_mac_edit"
+                   THEN /\ lostLocalEdit' = TRUE
+                        /\ macVer' = macVer + 1
+                        /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
+                        /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+                 ELSE IF macVer > copyVer[b]
+                   THEN \/ /\ macVer' = macVer + 1
+                           /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+                           /\ UNCHANGED <<copyVer, lostLocalEdit>>
+                        \/ UNCHANGED <<macVer, copyVer, dirty, lostLocalEdit>>
+                 ELSE /\ macVer' = macVer + 1
+                      /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
+                      /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+                      /\ UNCHANGED lostLocalEdit
+              /\ UNCHANGED <<plainMac, plainv, plainPulled>>
+         ELSE /\ plainDirty[b] # {}
+              /\ holders[b] = {}
+              /\ copier[b] = "none"
+              /\ \A d \in InBox(b) : remote[d] # "running"
+              /\ IF Bug = "plain_pull_not_refused"
+                   THEN /\ plainPulled' = TRUE
+                        /\ plainDirty' = [plainDirty EXCEPT ![b] = {}]
+                   ELSE UNCHANGED <<plainPulled, plainDirty>>
+              /\ UNCHANGED <<macVer, plainMac, copyVer, dirty, plainSent, lostLocalEdit>>
     /\ UNCHANGED <<consent, asking, edits, holders, copier, phase, sent, helperv,
                    wantVer, seenVer, started, remote, code, stopv, prog, force, result,
                    repCode, lostSandbox, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
@@ -573,6 +622,8 @@ TypeOK ==
     /\ result \in [Calls -> Results]
     /\ remote \in [Calls -> {"none", "running", "exited", "killed"}]
     /\ holders \in [Boxes -> SUBSET Calls]
+    /\ plainDirty \in [Boxes -> SUBSET Files]
+    /\ plainPulled \in BOOLEAN
 
 NoCopyWithoutConsent == ~copiedEarly
 NoCallWithoutLink == ~calledUnlinked
@@ -596,6 +647,7 @@ TreeStableDuringRun == ~treeMoved
 NoSandboxWorkLost == ~lostSandbox
 NoLostLocalEdit == ~lostLocalEdit
 ForceDiscardsDirty == ~forceKeptDirty
+NoPlainPullWithoutPath == ~plainPulled
 
 NoRunWithoutQuestionHeadless == Channel = "headless" => \A c \in Calls : result[c] # "ran"
 NeverBlocked == \A c \in Calls : result[c] # "125"

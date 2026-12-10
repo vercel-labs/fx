@@ -8,6 +8,9 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  truncateSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -948,16 +951,17 @@ describe("fx sandbox run (PR 3)", () => {
     expect(forced.stdout).toBe("clean\n");
   }, TIMEOUT);
 
-  test("PR4 A14-A15: non-git refuses with M9/M13 (except --no-copy); config include works and .fx-cloud-include is ignored", () => {
+  test("PR4 A14-A15 / PR5: non-git diff/plain-pull refuse with M13 while run/no-copy work; config include works and .fx-cloud-include is ignored", () => {
     const plainEnv = createSandboxEnv({ initGit: false });
-    const runPlain = spawnFxSync(["sandbox", "run", "--", "true"], {
+    writeFileSync(join(plainEnv.workspace, "plain.txt"), "plain-content\n");
+    const runPlain = spawnFxSync(["sandbox", "run", "--", "cat plain.txt"], {
       cwd: plainEnv.workspace,
       env: buildEnv(plainEnv),
       encoding: "utf8",
       timeout: TIMEOUT,
     });
-    expect(runPlain.status).toBe(125);
-    expect(runPlain.stderr).toContain("git worktree");
+    expect(runPlain.status).toBe(0);
+    expect(runPlain.stdout).toBe("plain-content\n");
 
     const diffPlain = spawnFxSync(["sandbox", "diff"], {
       cwd: plainEnv.workspace,
@@ -967,6 +971,15 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(diffPlain.status).toBe(125);
     expect(diffPlain.stderr).toContain("nothing to compare");
+
+    const pullPlain = spawnFxSync(["sandbox", "pull"], {
+      cwd: plainEnv.workspace,
+      env: buildEnv(plainEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullPlain.status).toBe(125);
+    expect(pullPlain.stderr).toContain("nothing to compare");
 
     const noCopyPlain = spawnFxSync(["sandbox", "run", "--no-copy", "--", "echo plain-ok"], {
       cwd: plainEnv.workspace,
@@ -1300,4 +1313,397 @@ describe("fx sandbox run (PR 3)", () => {
       expect(res.stdout).not.toContain("HOST-SECRET-EXFIL-CANARY");
     }
   }, TIMEOUT);
+
+  test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
+    const env = createSandboxEnv({ initGit: false });
+    writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
+    writeFileSync(join(env.workspace, "run.sh"), "#!/bin/sh\necho exec-ok\n");
+    chmodSync(join(env.workspace, "run.sh"), 0o755);
+
+    for (const skipDir of [
+      "node_modules",
+      ".zig-cache",
+      "zig-out",
+      "__pycache__",
+      ".venv",
+      "venv",
+      ".next",
+      ".turbo",
+      ".gradle",
+      "target",
+    ]) {
+      mkdirSync(join(env.workspace, skipDir), { recursive: true });
+      writeFileSync(join(env.workspace, skipDir, "ignored.txt"), "skip-me\n");
+    }
+    writeFileSync(join(env.workspace, ".DS_Store"), "mac-meta\n");
+    mkdirSync(join(env.workspace, "states", "26-12-10-12-34-56"), { recursive: true });
+    writeFileSync(join(env.workspace, "states", "26-12-10-12-34-56", "tlc.bin"), "tlc\n");
+    mkdirSync(join(env.workspace, "states", "keep-dir"), { recursive: true });
+    writeFileSync(join(env.workspace, "states", "keep-dir", "kept.txt"), "kept\n");
+
+    const cold = spawnFxSync(
+      [
+        "sandbox",
+        "run",
+        "--",
+        "cat hello.txt && ./run.sh && cat states/keep-dir/kept.txt && test ! -e node_modules && test ! -e zig-out && test ! -e .zig-cache && test ! -e target && test ! -e .DS_Store && test ! -e states/26-12-10-12-34-56 && echo sb-made > artifact.txt",
+      ],
+      { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+    );
+    expect(cold.status).toBe(0);
+    expect(cold.stdout).toBe("hello-plain\nexec-ok\nkept\n");
+
+    const beforeWarm = readCalls(env).filter((e) => String(e.subcommand).startsWith("sandbox:")).length;
+    const warm = spawnFxSync(["sandbox", "run", "--", "cat hello.txt artifact.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(warm.status).toBe(0);
+    expect(warm.stdout).toBe("hello-plain\nsb-made\n");
+    const warmCalls = readCalls(env)
+      .filter((e) => String(e.subcommand).startsWith("sandbox:"))
+      .slice(beforeWarm);
+    expect(warmCalls.length).toBeLessThanOrEqual(1);
+    expect(warmCalls[0]?.subcommand).toBe("sandbox:exec");
+
+    writeFileSync(join(env.workspace, "hello.txt"), "hello-v2\n");
+    const beforeCopy = readCalls(env).filter((e) => String(e.subcommand).startsWith("sandbox:")).length;
+    const inc = spawnFxSync(["sandbox", "run", "--", "cat hello.txt artifact.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(inc.status).toBe(0);
+    expect(inc.stdout).toBe("hello-v2\nsb-made\n");
+    const copyCalls = readCalls(env)
+      .filter((e) => String(e.subcommand).startsWith("sandbox:"))
+      .slice(beforeCopy);
+    expect(copyCalls.length).toBeLessThanOrEqual(3);
+
+    const diffRes = spawnFxSync(["sandbox", "diff"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(diffRes.status).toBe(125);
+    expect(diffRes.stderr).toContain("nothing to compare");
+
+    const pullPlain = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullPlain.status).toBe(125);
+    expect(pullPlain.stderr).toContain("nothing to compare");
+
+    const pullDest = join(env.root, "pulled");
+    const pullPath = spawnFxSync(["sandbox", "pull", "artifact.txt", "--to", pullDest], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullPath.status).toBe(0);
+    expect(readFileSync(join(pullDest, "artifact.txt"), "utf8")).toBe("sb-made\n");
+  }, TIMEOUT);
+
+  test("PR5 A6-A8: symlinks leaving folder skipped, names with spaces and newlines, empty folders", () => {
+    // 1. Symlinks pointing outside folder (file, dir, dangling) are never followed or copied.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const outsideSecret = join(env.root, "outside-secret.txt");
+      const outsideDir = join(env.root, "outside-dir");
+      writeFileSync(outsideSecret, "TOP-SECRET\n");
+      mkdirSync(outsideDir, { recursive: true });
+      writeFileSync(join(outsideDir, "nested.txt"), "OUTSIDE-DIR-SECRET\n");
+
+      writeFileSync(join(env.workspace, "ok.txt"), "safe\n");
+      symlinkSync(outsideSecret, join(env.workspace, "escape-file.link"));
+      symlinkSync(outsideDir, join(env.workspace, "escape-dir.link"));
+      symlinkSync(join(env.root, "does-not-exist"), join(env.workspace, "dangling.link"));
+
+      const res = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat ok.txt && test ! -e escape-file.link && test ! -L escape-file.link && test ! -e escape-dir.link && test ! -L escape-dir.link && test ! -L dangling.link",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("safe\n");
+    }
+
+    // 2. Filenames with spaces, quotes, and literal newlines round-trip cleanly (copy, edit, conflict, delete).
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const spaceDir = join(env.workspace, "dir with spaces");
+      mkdirSync(spaceDir, { recursive: true });
+      const spaceFile = join(spaceDir, "my 'quoted' file.txt");
+      const nlFile = join(env.workspace, "multi\nline file.txt");
+      writeFileSync(spaceFile, "space-v1\n");
+      writeFileSync(nlFile, "nl-v1\n");
+
+      const first = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat \"dir with spaces/my 'quoted' file.txt\" && cat \"$(printf 'multi\\nline file.txt')\"",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(first.status).toBe(0);
+      expect(first.stdout).toBe("space-v1\nnl-v1\n");
+
+      const sbEdit = spawnFxSync(
+        ["sandbox", "run", "--", "echo sb-nl > \"$(printf 'multi\\nline file.txt')\""],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(sbEdit.status).toBe(0);
+      writeFileSync(nlFile, "mac-nl\n");
+
+      const blocked = spawnFxSync(["sandbox", "run", "--", "true"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blocked.status).toBe(125);
+      expect(blocked.stderr).toContain("sandbox copy has changes");
+
+      const forced = spawnFxSync(
+        ["sandbox", "run", "--force", "--", "cat \"$(printf 'multi\\nline file.txt')\""],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(forced.status).toBe(0);
+      expect(forced.stdout).toBe("mac-nl\n");
+
+      unlinkSync(spaceFile);
+      const deleted = spawnFxSync(
+        ["sandbox", "run", "--", "test ! -e \"dir with spaces/my 'quoted' file.txt\""],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(deleted.status).toBe(0);
+    }
+
+    // 3. Empty plain folder (0 files) and empty subdirectory (`empty_dir/`) + warm 1-call rerun.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const emptyRootRun = spawnFxSync(["sandbox", "run", "--", "ls -A | wc -l"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(emptyRootRun.status).toBe(0);
+      expect(emptyRootRun.stdout.trim()).toBe("0");
+
+      const beforeWarm = readCalls(env).filter((e) => String(e.subcommand).startsWith("sandbox:")).length;
+      const warmEmpty = spawnFxSync(["sandbox", "run", "--", "echo empty-warm"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(warmEmpty.status).toBe(0);
+      expect(warmEmpty.stdout).toBe("empty-warm\n");
+      const warmCalls = readCalls(env)
+        .filter((e) => String(e.subcommand).startsWith("sandbox:"))
+        .slice(beforeWarm);
+      expect(warmCalls.length).toBeLessThanOrEqual(1);
+
+      const emptySub = join(env.workspace, "empty_sub");
+      mkdirSync(emptySub, { recursive: true });
+      const subRun = spawnFxSync(
+        ["sandbox", "run", "--root", env.workspace, "--cwd", emptySub, "--", "pwd"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(subRun.status).toBe(0);
+      expect(subRun.stdout).toContain("empty_sub");
+    }
+  }, TIMEOUT);
+
+  test("PR5 A10-A11, A14-A15: per-file hash conflict (modify & delete), --force, push, copy consent, agent shell tool", async () => {
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, "shared.txt"), "base-shared\n");
+      writeFileSync(join(env.workspace, "del.txt"), "base-del\n");
+      writeFileSync(join(env.workspace, "untouched.txt"), "base-untouched\n");
+
+      const init = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(init.status).toBe(0);
+
+      const sbEdit = spawnFxSync(
+        ["sandbox", "run", "--", "echo sb-shared > shared.txt && echo sb-del > del.txt"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(sbEdit.status).toBe(0);
+
+      writeFileSync(join(env.workspace, "untouched.txt"), "mac-untouched\n");
+      const disjoint = spawnFxSync(["sandbox", "run", "--", "cat shared.txt del.txt untouched.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(disjoint.status).toBe(0);
+      expect(disjoint.stdout).toBe("sb-shared\nsb-del\nmac-untouched\n");
+
+      writeFileSync(join(env.workspace, "shared.txt"), "mac-shared\n");
+      unlinkSync(join(env.workspace, "del.txt"));
+
+      const blockedRun = spawnFxSync(["sandbox", "run", "--", "echo no"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blockedRun.status).toBe(125);
+      expect(blockedRun.stderr).toContain("shared.txt");
+      expect(blockedRun.stderr).toContain("del.txt");
+      expect(blockedRun.stderr).toContain("fx sandbox pull <path>");
+      expect(blockedRun.stderr).toContain("fx sandbox run --force");
+
+      const blockedPush = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blockedPush.status).toBe(125);
+
+      const stillIntact = spawnFxSync(["sandbox", "run", "--no-copy", "--", "cat shared.txt del.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(stillIntact.status).toBe(0);
+      expect(stillIntact.stdout).toBe("sb-shared\nsb-del\n");
+
+      const forced = spawnFxSync(
+        ["sandbox", "run", "--force", "--", "cat shared.txt && test ! -e del.txt"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(forced.status).toBe(0);
+      expect(forced.stdout).toBe("mac-shared\n");
+    }
+
+    {
+      const env = createSandboxEnv({ initGit: false, copyConfig: [] });
+      writeFileSync(join(env.workspace, "secret.txt"), "private\n");
+      const res = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain(env.workspace);
+      expect(readCalls(env).filter((e) => String(e.subcommand).startsWith("sandbox:")).length).toBe(0);
+    }
+
+    {
+      const env = createSandboxEnv({ initGit: false, permissionMode: "full-access" });
+      writeFileSync(join(env.workspace, "plain-agent.txt"), "agent-plain-ok\n");
+      const gw = startGateway([
+        toolCall("c1", "shell", {
+          action: "run",
+          command: "cat plain-agent.txt && echo sb-only > plain-out.txt",
+          runner: "remote",
+        }),
+        finalText("done"),
+      ]);
+      activeGateways.push(gw);
+
+      const basePath = process.env.PATH ?? "/usr/bin:/bin";
+      const res = await runFx(["ask", "--no-save", "read plain-agent.txt remotely"], {
+        cwd: env.workspace,
+        env: {
+          HOME: env.home,
+          FX_HOME: env.fxHome,
+          PATH: `${env.fakeBin}:${basePath}`,
+          FAKE_VERCEL_STATE: env.fakeState,
+          FAKE_VERCEL_LOG: env.fakeLog,
+          FAKE_VERCEL_FAULT_FILE: env.faultFile,
+          AI_GATEWAY_API_KEY: "test-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gw.baseUrl,
+          FX_GATEWAY_CHAT_URL: gw.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          NO_COLOR: "1",
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code).toBe(0);
+      expect(existsSync(join(env.workspace, "plain-out.txt"))).toBe(false);
+    }
+  }, TIMEOUT);
+
+  test("PR5 A4-A5, A12: 200 MiB boundary (exact passes, +1 byte refuses M11) and refused roots (M12)", () => {
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const refusedCandidates = ["/", env.home, "/tmp", "/etc"];
+      if (existsSync("/private/tmp")) refusedCandidates.push("/private/tmp");
+      for (const badRoot of refusedCandidates) {
+        const res = spawnFxSync(["sandbox", "run", "--root", badRoot, "--cwd", badRoot, "--", "true"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        });
+        expect(res.status).toBe(125);
+        expect(res.stderr).toContain("will not copy");
+      }
+      expect(readCalls(env).filter((e) => String(e.subcommand).startsWith("sandbox:")).length).toBe(0);
+    }
+
+    {
+      const exact200MiB = 200 * 1024 * 1024;
+      const envOver = createSandboxEnv({ initGit: false });
+      const bigOver = join(envOver.workspace, "big.bin");
+      writeFileSync(bigOver, "");
+      truncateSync(bigOver, exact200MiB);
+      writeFileSync(join(envOver.workspace, "one.bin"), "x");
+
+      const overRes = spawnFxSync(["sandbox", "run", "--", "true"], {
+        cwd: envOver.workspace,
+        env: buildEnv(envOver),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(overRes.status).toBe(125);
+      expect(overRes.stderr).toContain("more than 200 MiB");
+      expect(readCalls(envOver).filter((e) => String(e.subcommand).startsWith("sandbox:")).length).toBe(0);
+
+      unlinkSync(join(envOver.workspace, "one.bin"));
+      mkdirSync(join(envOver.workspace, "node_modules"), { recursive: true });
+      const skippedBig = join(envOver.workspace, "node_modules", "huge.bin");
+      writeFileSync(skippedBig, "");
+      truncateSync(skippedBig, 50 * 1024 * 1024);
+
+      const exactRes = spawnFxSync(["sandbox", "run", "--", "wc -c < big.bin"], {
+        cwd: envOver.workspace,
+        env: buildEnv(envOver),
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      expect(exactRes.status).toBe(0);
+      expect(exactRes.stdout.trim()).toBe(String(exact200MiB));
+    }
+  }, 90_000);
 });

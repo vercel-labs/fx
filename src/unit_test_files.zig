@@ -452,6 +452,7 @@ test {
     _ = @import("core/sandbox/git_ops.zig");
     _ = @import("core/sandbox/link.zig");
     _ = @import("core/sandbox/markers.zig");
+    _ = @import("core/sandbox/plain.zig");
     _ = @import("core/sandbox/run.zig");
     _ = @import("core/sandbox/sandbox.zig");
     _ = @import("core/sandbox/state.zig");

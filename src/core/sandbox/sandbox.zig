@@ -12,6 +12,7 @@ const archive_mod = @import("archive.zig");
 const git_ops_mod = @import("git_ops.zig");
 const link_mod = @import("link.zig");
 const markers_mod = @import("markers.zig");
+const plain_mod = @import("plain.zig");
 const run_mod = @import("run.zig");
 const state_mod = @import("state.zig");
 const sync_mod = @import("sync.zig");
@@ -139,6 +140,7 @@ test {
     _ = git_ops_mod;
     _ = link_mod;
     _ = markers_mod;
+    _ = plain_mod;
     _ = run_mod;
     _ = state_mod;
     _ = sync_mod;

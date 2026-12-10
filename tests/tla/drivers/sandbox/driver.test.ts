@@ -57,7 +57,7 @@ function initGit(dir: string): void {
   execFileSync("git", ["-C", dir, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"], { env: gitEnv });
 }
 
-function makeEnv(linked = true): DriverEnv {
+function makeEnv(linked = true, withGit = true): DriverEnv {
   const tempRoot = existsSync("/private/tmp") ? "/private/tmp" : tmpdir();
   const root = realpathSync(mkdtempSync(join(tempRoot, "fx-tla-sandbox-")));
   cleanupDirs.push(root);
@@ -72,7 +72,7 @@ function makeEnv(linked = true): DriverEnv {
 
   mkdirSync(join(fxHome, "sandbox"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
-  initGit(workspace);
+  if (withGit) initGit(workspace);
   mkdirSync(fakeBin, { recursive: true });
   mkdirSync(fakeState, { recursive: true });
 
@@ -151,6 +151,7 @@ type ObservedOutcome = {
   lostSandbox?: boolean;
   lostLocalEdit?: boolean;
   forceKeptDirty?: boolean;
+  plainPulled?: boolean;
 };
 
 async function checkObservationsWithTlc(observations: ObservedOutcome[]): Promise<void> {
@@ -167,7 +168,8 @@ async function checkObservationsWithTlc(observations: ObservedOutcome[]): Promis
         `result |-> "${o.result}", repCode |-> ${o.repCode}, ` +
         `lostSandbox |-> ${o.lostSandbox ? "TRUE" : "FALSE"}, ` +
         `lostLocalEdit |-> ${o.lostLocalEdit ? "TRUE" : "FALSE"}, ` +
-        `forceKeptDirty |-> ${o.forceKeptDirty ? "TRUE" : "FALSE"}]`,
+        `forceKeptDirty |-> ${o.forceKeptDirty ? "TRUE" : "FALSE"}, ` +
+        `plainPulled |-> ${o.plainPulled ? "TRUE" : "FALSE"}]`,
     )
     .join(",\n    ");
 
@@ -191,6 +193,7 @@ NoOrphanAfterStop ==
 NoSandboxWorkLost == ~Obs.lostSandbox
 NoLostLocalEdit == ~Obs.lostLocalEdit
 ForceDiscardsDirty == ~Obs.forceKeptDirty
+NoPlainPullWithoutPath == ~Obs.plainPulled
 ====
 `;
   const cfg = `INIT Init
@@ -202,6 +205,7 @@ INVARIANTS
     NoSandboxWorkLost
     NoLostLocalEdit
     ForceDiscardsDirty
+    NoPlainPullWithoutPath
 `;
   writeFileSync(join(dir, "ObservedCheck.tla"), tla);
   writeFileSync(join(dir, "ObservedCheck.cfg"), cfg);
@@ -591,6 +595,126 @@ describe("ProviderRun TLA+ driver (PR 3)", () => {
         result: "ran",
         repCode: forced.status ?? -1,
         forceKeptDirty: forced.status !== 0,
+      });
+    }
+
+    // 12-15 (PR 5): Plain-folder one-way copy, disjoint edit preservation,
+    // per-file hash conflict block (NoSandboxWorkLost), --force overwrite,
+    // and plain pull refusal (NoPlainPullWithoutPath).
+    {
+      const env = makeEnv(true, false);
+      writeFileSync(join(env.workspace, "f1.txt"), "v0-f1\n");
+      writeFileSync(join(env.workspace, "f2.txt"), "v0-f2\n");
+
+      // Initial plain copy + sandbox edits f1.txt.
+      const initRun = spawnSync(bin, ["sandbox", "run", "--", "cat f1.txt && echo sb-f1 > f1.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(initRun.status).toBe(0);
+      expect(initRun.stdout).toBe("v0-f1\n");
+
+      // 12. Disjoint Mac edit to f2.txt copies f2.txt and preserves sandbox's edit to f1.txt.
+      writeFileSync(join(env.workspace, "f2.txt"), "v1-f2\n");
+      const disjoint = spawnSync(bin, ["sandbox", "run", "--", "cat f1.txt f2.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(disjoint.status).toBe(0);
+      expect(disjoint.stdout).toBe("sb-f1\nv1-f2\n");
+      observations.push({
+        name: "plain_disjoint_edit",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: true,
+        wantVer: 1,
+        remote: "exited",
+        code: 0,
+        result: "ran",
+        repCode: disjoint.status ?? -1,
+        lostSandbox: !disjoint.stdout.includes("sb-f1"),
+      });
+
+      // 13. Conflicting Mac edit to f1.txt (which sandbox modified) MUST block (125) without overwriting f1.txt.
+      writeFileSync(join(env.workspace, "f1.txt"), "mac-f1\n");
+      const blocked = spawnSync(bin, ["sandbox", "run", "--", "echo should-not-run"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blocked.status).toBe(125);
+      expect(blocked.stdout).not.toContain("should-not-run");
+      const checkSb = spawnSync(bin, ["sandbox", "run", "--no-copy", "--", "cat f1.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(checkSb.status).toBe(0);
+      expect(checkSb.stdout).toBe("sb-f1\n");
+      observations.push({
+        name: "plain_conflict_blocks",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: false,
+        wantVer: 2,
+        remote: "none",
+        code: 0,
+        result: "125",
+        repCode: -1,
+        lostSandbox: checkSb.stdout !== "sb-f1\n",
+      });
+
+      // 14. Plain `fx sandbox pull` (without paths) MUST refuse (125) on a plain folder.
+      const plainPull = spawnSync(bin, ["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(plainPull.status).toBe(125);
+      observations.push({
+        name: "plain_pull_refused",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: false,
+        wantVer: 2,
+        remote: "none",
+        code: 0,
+        result: "125",
+        repCode: -1,
+        plainPulled: plainPull.status === 0,
+      });
+
+      // 15. `--force` overwrites f1.txt in sandbox with Mac's edit.
+      const forced = spawnSync(bin, ["sandbox", "run", "--force", "--", "cat f1.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(forced.status).toBe(0);
+      expect(forced.stdout).toBe("mac-f1\n");
+      observations.push({
+        name: "plain_force_overwrites",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: true,
+        wantVer: 2,
+        remote: "exited",
+        code: 0,
+        result: "ran",
+        repCode: forced.status ?? -1,
+        forceKeptDirty: forced.stdout !== "mac-f1\n",
       });
     }
 

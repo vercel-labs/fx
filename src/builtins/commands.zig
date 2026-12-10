@@ -508,8 +508,8 @@ const top_level_specs_src = [_]TopLevelSpec{
         .usage = "sandbox <run|push|diff|pull> ...",
         .summary = "Run commands in a Vercel Sandbox and sync files (experimental)",
         .subcommands = &.{
-            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree to the sandbox and run a command there" },
-            .{ .usage = "push [--force]", .description = "Copy this git worktree to the sandbox without running a command" },
+            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
+            .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
             .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
         },

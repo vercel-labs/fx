@@ -17,6 +17,7 @@ const sandbox_policy = @import("../runner/policy.zig");
 const git_ops = @import("git_ops.zig");
 const link = @import("link.zig");
 const markers = @import("markers.zig");
+const plain = @import("plain.zig");
 const state = @import("state.zig");
 const sync = @import("sync.zig");
 const vercel = @import("vercel.zig");
@@ -295,6 +296,13 @@ pub fn execute(
     }
     const git_top = if (!args.no_copy) try git_ops.resolveGitToplevel(arena, real_cwd) else null;
     const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
+    const is_plain_candidate = !args.no_copy and git_top == null and !state.isGitWorktree(real_root);
+
+    // Refuse system / home / /tmp roots outside git BEFORE asking for copy consent (M12).
+    if (is_plain_candidate and plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
+        sync.reportPlainInspectFailure(arena, cb, real_root, .refused_root);
+        return 125;
+    }
 
     // Reuse PR 2's `copy` consent check on the exact root that will be copied (R1.4).
     const policy = try sandbox_policy.load(alloc, fx_home, home);
@@ -378,30 +386,42 @@ pub fn execute(
 
     if (g_stop_requested.load(.acquire)) return 143;
 
-    const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
+    const include_specs = if (!args.no_copy and !is_plain_candidate) try policy.includeFor(arena, effective_root) else &.{};
     var wt_opt: ?git_ops.WorktreeInfo = null;
+    var plain_opt: ?plain.PlainSnapshot = null;
     if (!args.no_copy) {
-        const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
-        switch (wt_res) {
-            .ok => |info| {
-                if (!std.mem.eql(u8, info.top, effective_root)) {
-                    sync.writeErrFmt(
-                        arena,
-                        cb,
-                        "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
-                        .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
-                    );
+        if (is_plain_candidate) {
+            const plain_res = try plain.inspectPlainDir(alloc, arena, effective_root, home, &state_dir);
+            switch (plain_res) {
+                .ok => |snap| plain_opt = snap,
+                else => {
+                    sync.reportPlainInspectFailure(arena, cb, effective_root, plain_res);
                     return 125;
-                }
-                wt_opt = info;
-            },
-            else => {
-                sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
-                return 125;
-            },
+                },
+            }
+        } else {
+            const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+            switch (wt_res) {
+                .ok => |info| {
+                    if (!std.mem.eql(u8, info.top, effective_root)) {
+                        sync.writeErrFmt(
+                            arena,
+                            cb,
+                            "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                            .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                        );
+                        return 125;
+                    }
+                    wt_opt = info;
+                },
+                else => {
+                    sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
+                    return 125;
+                },
+            }
         }
     }
-    const copy_root = if (wt_opt) |wt| wt.top else effective_root;
+    const copy_root = if (wt_opt) |wt| wt.top else if (plain_opt) |ps| ps.root else effective_root;
 
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     var expected_gen: u64 = 0;
@@ -421,6 +441,18 @@ pub fn execute(
         } else {
             needs_copy = true;
         }
+    } else if (plain_opt) |ps| {
+        if (args.force) {
+            needs_copy = true;
+        } else if (try plain.readSentRecord(arena, &state_dir)) |sent| {
+            if (std.mem.eql(u8, &sent.digest, &ps.digest)) {
+                expected_gen = sent.generation;
+            } else {
+                needs_copy = true;
+            }
+        } else {
+            needs_copy = true;
+        }
     }
 
     const needs_create = existing_box == null;
@@ -430,28 +462,39 @@ pub fn execute(
         try lock.switchMode(true);
         if (g_stop_requested.load(.acquire)) return 143;
 
-        // Re-read box and Mac worktree after taking exclusive lock in case a sibling
+        // Re-read box and Mac worktree/folder after taking exclusive lock in case a sibling
         // `pull` or `copy` completed while we waited to upgrade the lock.
         existing_box = try state.readBoxRecord(arena, &state_dir);
         if (!args.no_copy) {
-            const fresh_wt = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
-            switch (fresh_wt) {
-                .ok => |info| {
-                    if (!std.mem.eql(u8, info.top, effective_root)) {
-                        sync.writeErrFmt(
-                            arena,
-                            cb,
-                            "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
-                            .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
-                        );
+            if (is_plain_candidate) {
+                const fresh_plain = try plain.inspectPlainDir(alloc, arena, effective_root, home, &state_dir);
+                switch (fresh_plain) {
+                    .ok => |snap| plain_opt = snap,
+                    else => {
+                        sync.reportPlainInspectFailure(arena, cb, effective_root, fresh_plain);
                         return 125;
-                    }
-                    wt_opt = info;
-                },
-                else => {
-                    sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);
-                    return 125;
-                },
+                    },
+                }
+            } else {
+                const fresh_wt = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+                switch (fresh_wt) {
+                    .ok => |info| {
+                        if (!std.mem.eql(u8, info.top, effective_root)) {
+                            sync.writeErrFmt(
+                                arena,
+                                cb,
+                                "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                                .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                            );
+                            return 125;
+                        }
+                        wt_opt = info;
+                    },
+                    else => {
+                        sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);
+                        return 125;
+                    },
+                }
             }
         }
         if (existing_box == null) {
@@ -515,6 +558,45 @@ pub fn execute(
                     .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
                 }
             }
+        } else if (plain_opt) |ps| {
+            var still_needs_copy = args.force;
+            if (!still_needs_copy) {
+                if (try plain.readSentRecord(arena, &state_dir)) |sent| {
+                    if (std.mem.eql(u8, &sent.digest, &ps.digest)) {
+                        expected_gen = sent.generation;
+                    } else {
+                        still_needs_copy = true;
+                    }
+                } else {
+                    still_needs_copy = true;
+                }
+            }
+            if (still_needs_copy) {
+                if (g_stop_requested.load(.acquire)) return 143;
+                const copy_ok = try copyPlainWithRecreateRetry(
+                    alloc,
+                    arena,
+                    &state_dir,
+                    vercel_dir,
+                    box_name,
+                    owner,
+                    copy_root,
+                    vcpus,
+                    helper_script,
+                    helper_sha,
+                    remote_helper_path,
+                    ps,
+                    args.force,
+                    cb,
+                );
+                switch (copy_ok) {
+                    .copied => |gen| {
+                        expected_gen = gen;
+                        existing_box = try state.readBoxRecord(arena, &state_dir);
+                    },
+                    .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
+                }
+            }
         }
         try lock.switchMode(false);
     }
@@ -554,6 +636,7 @@ pub fn execute(
                 .no_copy = args.no_copy,
                 .command = args.command,
             },
+            if (plain_opt) |ps| &ps.digest else null,
             grace_ms,
             sig_guard.pipe_fds[0],
             cb,
@@ -594,8 +677,12 @@ pub fn execute(
             },
             .not_run => |info| {
                 if (info.reason == .dirty) {
-                    state.forgetCopiedRecord(&state_dir);
-                    sync.reportDirtyBlock(arena, cb, info.dirty_lines, info.dirty_total);
+                    if (plain_opt != null) {
+                        sync.reportPlainDirtyBlock(arena, cb, info.dirty_lines, info.dirty_total);
+                    } else {
+                        state.forgetCopiedRecord(&state_dir);
+                        sync.reportDirtyBlock(arena, cb, info.dirty_lines, info.dirty_total);
+                    }
                     return 125;
                 }
                 if (info.reason == .busy) {
@@ -608,7 +695,7 @@ pub fn execute(
 
                 const can_recover = !retried and (info.cli_kind == .not_found_or_stopped or
                     info.cli_kind == .helper_missing or
-                    ((info.reason == .needs_copy or info.reason == .stale) and wt_opt != null));
+                    ((info.reason == .needs_copy or info.reason == .stale) and (wt_opt != null or plain_opt != null)));
                 if (can_recover) {
                     retried = true;
                     try lock.switchMode(true);
@@ -639,6 +726,28 @@ pub fn execute(
                             remote_helper_path,
                             home,
                             wt,
+                            args.force,
+                            cb,
+                        );
+                        switch (copy_ok) {
+                            .copied => |gen| expected_gen = gen,
+                            .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
+                        }
+                    } else if (plain_opt) |ps| {
+                        plain.forgetSentRecord(&state_dir);
+                        const copy_ok = try copyPlainWithRecreateRetry(
+                            alloc,
+                            arena,
+                            &state_dir,
+                            vercel_dir,
+                            box_name,
+                            owner,
+                            effective_root,
+                            vcpus,
+                            helper_script,
+                            helper_sha,
+                            remote_helper_path,
+                            ps,
                             args.force,
                             cb,
                         );
@@ -684,6 +793,56 @@ fn copyWithRecreateRetry(
     while (true) {
         if (g_stop_requested.load(.acquire)) return .failed;
         const res = try sync.copyWorktree(alloc, arena, state_dir, vercel_dir, box_name, remote_helper_path, home, wt, force, cb);
+        switch (res) {
+            .copied => |gen| return .{ .copied = gen },
+            .dirty, .busy, .failed => return .failed,
+            .not_found_or_stopped => {
+                if (retried) {
+                    sync.writeErr(cb, "fx: sandbox is not available, so the command did not run.\n");
+                    return .failed;
+                }
+                retried = true;
+                sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                if (!try sync.prepareFreshBox(alloc, arena, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                    return .failed;
+                }
+                continue;
+            },
+            .helper_missing => {
+                if (retried) {
+                    sync.writeErr(cb, "fx: sandbox helper is missing, so the command did not run.\n");
+                    return .failed;
+                }
+                retried = true;
+                if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+                    return .failed;
+                }
+                continue;
+            },
+        }
+    }
+}
+
+fn copyPlainWithRecreateRetry(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    owner: []const u8,
+    effective_root: []const u8,
+    vcpus: ?u8,
+    helper_script: []const u8,
+    helper_sha: []const u8,
+    remote_helper_path: []const u8,
+    snapshot: plain.PlainSnapshot,
+    force: bool,
+    cb: IoCallbacks,
+) !CopyRetryResult {
+    var retried = false;
+    while (true) {
+        if (g_stop_requested.load(.acquire)) return .failed;
+        const res = try sync.copyPlainDir(alloc, arena, state_dir, vercel_dir, box_name, remote_helper_path, snapshot, force, cb);
         switch (res) {
             .copied => |gen| return .{ .copied = gen },
             .dirty, .busy, .failed => return .failed,
@@ -792,12 +951,27 @@ fn runSingleExec(
     alloc: Allocator,
     arena: Allocator,
     params: vercel.ExecRunParams,
+    plain_digest: ?[]const u8,
     grace_ms: i64,
     signal_pipe_r: std.posix.fd_t,
     cb: IoCallbacks,
 ) !ExecResult {
     const zio = io_mod.getIo();
-    const argv = try vercel.execRunArgv(arena, params);
+    const argv = if (plain_digest) |digest|
+        try vercel.execRunPlainArgv(arena, .{
+            .vercel_dir = params.vercel_dir,
+            .box_name = params.box_name,
+            .env_names = params.env_names,
+            .helper_path = params.helper_path,
+            .nonce = params.nonce,
+            .expected_gen = params.expected_gen,
+            .top = params.top,
+            .remote_cwd = params.remote_cwd,
+            .want_digest = digest,
+            .command = params.command,
+        })
+    else
+        try vercel.execRunArgv(arena, params);
 
     const spawned = process_group.spawn(zio, .{
         .argv = argv,

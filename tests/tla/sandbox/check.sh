@@ -41,5 +41,8 @@ ProviderRun provider-run-mutant-skip-link-check NoCallWithoutLink
 ProviderRun provider-run-mutant-no-dirty-check NoSandboxWorkLost
 ProviderRun provider-run-mutant-pull-loses-mac-edit NoLostLocalEdit
 ProviderRun provider-run-mutant-force-keeps-dirty ForceDiscardsDirty
+ProviderRun provider-run-plain -
+ProviderRun provider-run-mutant-plain-overwrite-sandbox NoSandboxWorkLost
+ProviderRun provider-run-mutant-plain-pull-not-refused NoPlainPullWithoutPath
 ProviderRun provider-run-simulate simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS
