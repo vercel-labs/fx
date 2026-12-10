@@ -2412,6 +2412,69 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its credential from /provider vercel oauth: the Vercel sign-in waits, and opens once Ctrl+C withdrew the prompt", async () => {
+    // The prompt passed its credential check for the configured connection `local`. With no Vercel login saved,
+    // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
+    // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
+    // the credential, and the same command opens the sign-in (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
+    const deviceRequests: string[] = [];
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        const base = `http://127.0.0.1:${issuer.port}`;
+        switch (url.pathname) {
+          case "/.well-known/openid-configuration":
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token`, revocation_endpoint: `${base}/oauth/revoke` });
+          case "/oauth/device":
+            deviceRequests.push(url.pathname);
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, verification_uri_complete: `${base}/verify?code=TEST-CODE`, expires_in: 60, interval: 1 });
+          case "/oauth/token":
+            return Response.json({ error: "authorization_pending" }, { status: 400 });
+          default:
+            return new Response("not found", { status: 404 });
+        }
+      },
+    });
+    const signInOpened = (pane: string) => pane.includes("Sign in with Vercel");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}` },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider vercel oauth");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
+      expect(signInOpened(await session.capturePane())).toBe(false);
+      expect(deviceRequests).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
+      await session.sendKeys("C-c");
+      expect(await waitForPane(session, p => !p.includes("Loading skills"))).not.toContain("Loading skills");
+      await session.sendText("/provider vercel oauth");
+      expect(signInOpened(await waitForPane(session, p => signInOpened(p) || p.split(signInWaits).length > 2))).toBe(true);
+      expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
+      await session.sendKeys("Escape");
+      expect(await waitForPane(session, p => !signInOpened(p))).not.toContain("Sign in with Vercel");
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      issuer.stop(true);
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("Ctrl+C on a prompt that waits for a skill refresh lets the prompt held behind it go", async () => {
     // The first held prompt takes the cancelled one's place, with its
     // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
