@@ -13819,7 +13819,7 @@ test "a history slice cut at every byte up to its document's first rows keeps ev
 }
 
 /// Takes `take` bytes of each frame's first write, but only up to inside its
-/// last band clear while `clear_cuts_left` lasts, and every byte of the
+/// last band clear while `cut_inside_clears` is set, and every byte of the
 /// cleanup after it.
 const ClearCutSink = struct {
     file: std.Io.File,
