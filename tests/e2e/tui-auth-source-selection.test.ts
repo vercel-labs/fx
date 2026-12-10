@@ -5289,6 +5289,94 @@ tmuxTest(
   60_000,
 );
 
+// Shift+Enter on that sign-in over the agent list does what it does over
+// help: a newline would break the list's search, so it changes nothing.
+tmuxTest(
+  "Shift+Enter on a sign-in that opens over the agent list keeps the picker and the list's search",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-agents-shift-enter-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    // Main hands a task to a subagent, so the agent list has a second row.
+    // The next prompt's request is refused for its token.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("AGENTS_SIGN_IN_TRIGGER")) {
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      if (!body.includes("AGENTS_MAIN_TASK")) {
+        return fakeGatewaySse([
+          { type: "text-delta", id: "child_done", delta: "AGENTS_CHILD_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "AGENTS_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "AGENTS_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("AGENTS_MAIN_TASK");
+    await session.waitForText("AGENTS_MAIN_DONE", TIMEOUT);
+
+    await session.sendText("AGENTS_SIGN_IN_TRIGGER");
+    await arrived;
+    await session.sendKeys("C-x");
+    await session.waitForText("esc back", TIMEOUT);
+    await session.sendLiteral("main");
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ main"), TIMEOUT);
+    releaseRefresh();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+
+    const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+    await session.sendHexBytes(toHex("\x1b[13;2u"));
+    await waitForTrace(tracePath, "insert_newline ignored reason=agents_menu_active");
+    const pane = await session.capturePane();
+    expect(pane).toContain("Vercel team · Search:");
+    const composerLines = pane.split("\n").filter((line) => line.startsWith("┃"));
+    expect(composerLines.at(-1)?.trim()).toBe("┃ main");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {

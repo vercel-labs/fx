@@ -16672,9 +16672,9 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
     }
 }
 
-test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, and the list stays under it" {
+test "the sign-in picker over the agent list takes Enter, Esc, the arrows, and Shift+Enter, and the list stays under it" {
     const alloc = std.testing.allocator;
-    const Key = enum { enter, escape, down, super_r };
+    const Key = enum { enter, escape, down, super_r, shift_enter };
     for (std.enums.values(Key)) |key| {
         errdefer std.debug.print("key={t}\n", .{key});
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -16718,9 +16718,91 @@ test "the sign-in picker over the agent list takes Enter, Esc, and the arrows, a
                 try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
                 try std.testing.expect(app.auth.pickerView().active);
             },
+            // A newline would break the list's search, as under help, so
+            // Shift+Enter does nothing and the picker stays.
+            .shift_enter => {
+                try sendTerminalBytes(&app, "\x1b[13;2u");
+                try std.testing.expect(app.auth.pickerView().active);
+                try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            },
         }
         try std.testing.expect(app.instances.agents_menu.open);
         try std.testing.expect(app.agent_on_screen == null);
+    }
+}
+
+test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the agent list reach the picker, not the prompt the list covers" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    const Key = enum { ctrl_j, ctrl_k, ctrl_l, paste };
+    for (std.enums.values(Prompt)) |prompt| {
+        for (std.enums.values(Key)) |key| {
+            errdefer std.debug.print("prompt={t} key={t}\n", .{ prompt, key });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer {
+                app.main_agent.approval_prompt.deinit(alloc);
+                app.main_agent.question_prompt.deinit(alloc);
+            }
+            app.rebindAfterInit(&app.main_agent);
+            const listed = try addTestChildAgent(&app, "listed-id");
+            listed.name = try alloc.dupe(u8, "listed");
+            switch (prompt) {
+                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .question => {
+                    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+                    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+                .approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
+            }
+            // The list covers the prompt, and the picker covers the list.
+            try app.openAgentsMenu();
+            app.auth.openPicker(alloc);
+
+            switch (key) {
+                .ctrl_j => {
+                    try sendTerminalBytes(&app, "\x0a");
+                    try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
+                },
+                .ctrl_k => {
+                    try sendTerminalBytes(&app, "\x0a\x0b");
+                    try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().selectedIndex());
+                },
+                // The screen redraws, as under the picker alone.
+                .ctrl_l => {
+                    try sendTerminalBytes(&app, "\x0c");
+                    try std.testing.expect(app.shell.terminal_reset_pending);
+                },
+                // The picker's key field takes the paste whole, as on the
+                // picker alone.
+                .paste => {
+                    app.auth.openApiKeyPickerFromRoot(alloc);
+                    try std.testing.expectEqual(
+                        paste_framing.Owner.auth_picker,
+                        @import("core/app/input_paste_runtime.zig").PasteEditRuntime(App).pasteCaptureTarget(&app, &app.main_agent, App.input_limits.composer_bytes).owner,
+                    );
+                    try sendTerminalBytes(&app, "\x1b[200~vck_key\x1b[201~");
+                    try App.loopSettleInputDeliveryEpoch(&app);
+                    try std.testing.expectEqualStrings("vck_key", app.auth.api_key_input.items);
+                },
+            }
+            try std.testing.expect(app.auth.pickerView().active);
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.instances.agents_menu.open);
+            try std.testing.expect(switch (prompt) {
+                .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                .question => app.main_agent.question_prompt.isActive(),
+                .approval => app.main_agent.approval_prompt.isActive(),
+            });
+        }
     }
 }
 
