@@ -664,16 +664,12 @@ fn buildRequest(
     return context.build_fn(alloc, request);
 }
 
-/// The check every request through the host makes before it opens. A
-/// one-thread host learns of a cancel, such as the browser terminal's
-/// `abort()`, only in its pulse, and a host call such as a workspace
-/// `shell.run` waits with no pulse. So the pulse runs here first, and no
-/// request leaves after a cancel, as `net_proxy.open` holds every request
-/// once a close saved the turns (`tests/tla/recovery/HeadlessClose.tla`
-/// NoStepAfterClose).
+/// The check every request through the host makes before it opens, so no
+/// request leaves after a cancel the pulse learns of, as `net_proxy.open`
+/// holds every request once a close saved the turns
+/// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
 fn refuseOnceCancelled(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?stream_provider.CooperativePulse) !void {
-    try pulse(cooperative_pulse);
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    if (try stream_provider.cancelledAfterPulse(cancel_flag, cooperative_pulse)) return error.Cancelled;
 }
 
 fn pulse(value: ?stream_provider.CooperativePulse) !void {
@@ -907,6 +903,20 @@ test "an error body read through the host is wiped as it grows, over the limit t
         } else |err| try std.testing.expectEqual(error.HostStreamFailed, err);
         try scan.expectWiped();
     }
+}
+
+test "a host stream reader wipes the chunk it read, which quotes the key, at deinit" {
+    const chunk = "data: {\"error\":{\"message\":\"refused SECRET_MARK\"}}\n\n";
+    var fake = ErrorBodyTransport{ .body = chunk };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var reader: HostStreamReader = undefined;
+    reader.init(fake.transport(), 1, &cancel_flag, null, null);
+    const read = try reader.interface.peek(chunk.len);
+    // The chunk landed in the reader's own buffer, so only deinit can wipe it.
+    try std.testing.expect(std.mem.find(u8, &reader.buffer, "SECRET_MARK") != null);
+    try std.testing.expectEqualStrings(chunk, read);
+    reader.deinit();
+    try std.testing.expect(std.mem.allEqual(u8, &reader.buffer, 0));
 }
 
 /// A host that answers one GET as a test scripts it.

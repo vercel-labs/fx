@@ -306,7 +306,11 @@ pub const TurnFinalizationGuard = struct {
             var qualified_finished = finished;
             qualified_finished.terminal_outcome = outcome;
             qualified_finished.turn_id = self.turn_id;
-            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = qualified_finished });
+            const boxed = worker_runtime.box(std.heap.c_allocator, qualified_finished) catch |err| {
+                types.freeFinishedPrompt(std.heap.c_allocator, qualified_finished);
+                return err;
+            };
+            try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = boxed });
         }
     }
 };

@@ -49,3 +49,32 @@ export function readTapeFrames(path: string, options: { ignoreTruncatedTail?: bo
 export function stdoutFrames(path: string): TapeFrame[] {
   return readTapeFrames(path).filter((frame) => frame.kind === 1);
 }
+
+/// Every frame of the tape of a session that is still running. fx writes a
+/// frame's header and its payload in two writes
+/// (`src/core/workspace/record_tape.zig`), so a live read can find the last
+/// frame half-written, for as long as fx is kept off the CPU between them.
+/// This read waits, within `timeoutMs`, until each frame on the tape is whole,
+/// and throws the read's own error past it, or any other error at once. A
+/// frame is then counted where it starts: a count taken before an action holds
+/// every frame that began before it, so a frame written before the action can
+/// never pass for the action's own input or paint. Read a tape after its
+/// session ended with `readTapeFrames`.
+export async function readWholeTape(path: string, timeoutMs: number): Promise<TapeFrame[]> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      return readTapeFrames(path);
+    } catch (error) {
+      const halfWritten = error instanceof Error && error.message.startsWith("truncated tape frame");
+      if (!halfWritten || Date.now() >= deadline) throw error;
+    }
+    await Bun.sleep(1);
+  }
+}
+
+/// The stdout frames of a session that is still running, read as
+/// `readWholeTape` reads them.
+export async function readWholeStdoutFrames(path: string, timeoutMs: number): Promise<TapeFrame[]> {
+  return (await readWholeTape(path, timeoutMs)).filter((frame) => frame.kind === 1);
+}

@@ -44,7 +44,7 @@ import {
   type FooterBlock,
   catalogMenuItemCount,
 } from "./tui-render-assertions";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
@@ -929,7 +929,7 @@ async function waitForTapeOutputCount(
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const output = Buffer.concat(
-      stdoutFrames(tapePath).map((frame) => frame.payload),
+      (await readWholeStdoutFrames(tapePath, Math.max(0, timeoutMs - (Date.now() - start)))).map((frame) => frame.payload),
     ).toString();
     const count = countOccurrences(output, text);
     if (count >= minimumCount) return count;
@@ -1035,19 +1035,12 @@ async function waitForResizeAndInputTapeFrames(
   const deadline = Date.now() + timeoutMs;
   let frames: ReturnType<typeof readTapeFrames> = [];
   while (Date.now() < deadline) {
-    try {
-      frames = readTapeFrames(tapePath).slice(startFrame);
-      const hasResize = frames.some((frame) => frame.kind === 3);
-      const hasInput = frames.some((frame) =>
-        frame.kind === 2 && frame.payload.includes(input)
-      );
-      if (hasResize && hasInput) return frames;
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !error.message.startsWith("truncated tape frame")
-      ) throw error;
-    }
+    frames = (await readWholeTape(tapePath, Math.max(0, deadline - Date.now()))).slice(startFrame);
+    const hasResize = frames.some((frame) => frame.kind === 3);
+    const hasInput = frames.some((frame) =>
+      frame.kind === 2 && frame.payload.includes(input)
+    );
+    if (hasResize && hasInput) return frames;
     await Bun.sleep(25);
   }
   throw new Error(
@@ -4132,7 +4125,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(pane).toContain(FILE_APPROVAL_QUESTION);
       expect(pane).not.toContain("❯ 3  Don't apply");
       const approvalFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(approvalFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(approvalFrames, "\x1b[?1049l")).toBe(0);
@@ -4141,7 +4134,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("resize denial complete", TIMEOUT);
 
       const resolvedFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(resolvedFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(resolvedFrames, "\x1b[?1049l")).toBe(1);
@@ -4542,7 +4535,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForGatewayRequestCount(gateway, 2);
 
       const beforeResizeLine = readTraceLines(tracePath).length - 1;
-      const beforeResizeFrame = readTapeFrames(tapePath).length;
+      const beforeResizeFrame = (await readWholeTape(tapePath, TIMEOUT)).length;
       const paneTty = session.run(
         ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
         { encoding: "utf8", stdio: "pipe" },
@@ -5116,14 +5109,14 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText(inlineTailMarker, TIMEOUT);
 
       const resetCountBefore = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       let trace = readFileSync(tracePath, "utf8");
       let fenceRequests = countOccurrences(trace, "theme_query_requested kind=response_fence");
       let backgroundRequests = countOccurrences(trace, "theme_query_requested kind=background");
       const stdoutBeforeIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const rawFenceRequests = countOccurrences(stdoutBeforeIdle, "\x1b[c");
       const rawBackgroundRequests = countOccurrences(
@@ -5140,7 +5133,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         backgroundRequests,
       );
       const stdoutAfterIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(stdoutAfterIdle, "\x1b[c")).toBe(rawFenceRequests);
       expect(countOccurrences(stdoutAfterIdle, "\x1b]11;?\x1b\\")).toBe(
@@ -5175,7 +5168,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(replayed).not.toContain("rgb:ffff");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain("rgb:ffff");
       const stdoutAfterLightTheme = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
@@ -5183,7 +5176,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
       expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
       const resetCountAfter = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       expect(resetCountAfter).toBe(resetCountBefore + 1);
@@ -5380,8 +5373,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
 
       // The text before the last full redraw is the screen fx drew last.
-      const lastRedraw = (): string => {
-        const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const lastRedraw = async (): Promise<string> => {
+        const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
         return stdout.slice(stdout.lastIndexOf("\x1b[3J"));
       };
       const expectColors = (drawn: string, want: typeof dark, other: typeof dark): void => {
@@ -5394,22 +5387,22 @@ describe.skipIf(SKIP)("tui: resize", () => {
         expect(drawn).not.toContain(other.code);
         expect(drawn).not.toContain(other.link);
       };
-      const resets = (): number =>
-        countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(), "\x1b[3J");
+      const resets = async (): Promise<number> =>
+        countOccurrences(Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(), "\x1b[3J");
 
       // A second instance takes the screen, so the first one's transcript is
       // hidden when the terminal turns light.
       await session.sendText("/launch");
       await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
       await session.waitForComposer(TIMEOUT);
-      let resetsBefore = resets();
+      let resetsBefore = await resets();
       setPaneBackground(session, "#ffffff");
       sendRawTmuxBytes(session, "custom-theme-to-light", Buffer.from("\x1b[?997;2n"));
       await waitForTraceText(tracePath, "theme_update_settled light=true");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
 
       // Back on the first instance, its transcript shows the light colors.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       await session.sendKeys("C-x");
       await session.waitForText("enter switch", TIMEOUT);
       await session.sendKeys("Up");
@@ -5417,16 +5410,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes("enter switch"), TIMEOUT);
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), light, dark);
+      expectColors(await lastRedraw(), light, dark);
 
       // And with it on screen, the flip back to dark recolors it again.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       setPaneBackground(session, "#000000");
       sendRawTmuxBytes(session, "custom-theme-to-dark", Buffer.from("\x1b[?997;1n"));
       await waitForTraceText(tracePath, "theme_update_settled light=false");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), dark, light);
+      expectColors(await lastRedraw(), dark, light);
 
       expect(session.isPaneAlive()).toBe(true);
       expect(readFileSync(tracePath, "utf8")).toContain("theme_variant_swapped from=probe-dark to=probe-light");
@@ -5601,8 +5594,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // their own, which the transcript's retint does not map, so after
       // /theme those ticks' cells kept the old colors; such a code span
       // inside a heading kept its old background. An italic heading and a
-      // code span leave the pacer over several ticks; the trace's whole
-      // restores show it.
+      // code span leave the pacer over several ticks; the trace's restores
+      // of the log show it.
       const words = numberedWords("PACE", 40);
       const cases = [
         {
@@ -5613,7 +5606,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5628,7 +5621,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
           ],
           markdown: `## *${words}*\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "", bold: true },
             { fg: "2;0;0;255", bg: "", bold: true },
@@ -5643,7 +5636,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { inline_code: { bg: "#664422", bold: true } },
           ],
           markdown: `\`${words}\`\n\n`,
-          restore: "[pacer] restore_whole_escape count=1 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "", bg: "2;17;34;51", bold: true },
             { fg: "", bg: "2;34;68;102", bold: true },
@@ -5658,7 +5651,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
           ],
           markdown: `## *Heading \`${words}\`*\n\n`,
-          restore: "[pacer] restore_whole_escape count=2 ",
+          restore: "[pacer] restore_log_replayed ",
           looks: [
             { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
             { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
@@ -5724,7 +5717,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
             throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
           }
         }
-        // Later ticks opened with the slots' whole escapes, so the span did
+        // Later ticks opened with the restore log's replay, so the span did
         // cross ticks.
         expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
         expect(session.isPaneAlive()).toBe(true);

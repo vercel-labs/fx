@@ -73,7 +73,10 @@ pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void
     const key = std.mem.trim(u8, value, " \t\r\n");
     if (key.len == 0 or key.len > max_key_file_bytes) return error.StoredKeyWriteFailed;
     if (usesKeychain()) {
-        native_keychain.storeGeminiApiKey(key) catch |err| return writeFailed("keychain", err);
+        native_keychain.storeGeminiApiKey(key) catch |err| return switch (err) {
+            error.KeychainValueUnsupported => writeUnsupported("keychain", err),
+            else => writeFailed("keychain", err),
+        };
         return;
     }
     return storeInProfile(alloc, key);
@@ -234,6 +237,11 @@ fn deleteFromProfile() host.SecretStoreWriteError!bool {
 fn writeFailed(step: []const u8, err: anyerror) host.SecretStoreWriteError {
     debug_trace.logf("gemini_api_key", "store failed step={s} err={s}", .{ step, @errorName(err) });
     return error.StoredKeyWriteFailed;
+}
+
+fn writeUnsupported(step: []const u8, err: anyerror) host.SecretStoreWriteError {
+    debug_trace.logf("gemini_api_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    return error.StoredKeyUnsupportedForKeychain;
 }
 
 const TestEnv = struct {

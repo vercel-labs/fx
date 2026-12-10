@@ -669,6 +669,12 @@ pub const Session = struct {
         return s.inner.keepReportsFrom(from);
     }
 
+    /// Forgets `place`, the kept place a read of the report lines found
+    /// starts no line, so the next place kept replaces it (D115).
+    pub fn forgetReportsFrom(s: Session, place: Cursor) void {
+        s.inner.forgetReportsFrom(place);
+    }
+
     /// The workspace line 1 names: where the session was made (D113). It
     /// never changes, and the handle owns it.
     pub fn createdIn(s: Session) []const u8 {
@@ -750,6 +756,9 @@ pub fn testRecounts() u64 {
 
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
+
+/// Test builds: a log whose newest snapshot another program edited.
+pub const testLogWithNewestSnapshotEdited = session_mod.testLogWithNewestSnapshotEdited;
 
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses. Kept
@@ -1588,6 +1597,42 @@ const api_tests = struct {
         var second = try m.list(gpa, .all, null, 10);
         defer second.deinit();
         try testing.expectEqualStrings(repaired, try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20)));
+    }
+
+    test "an entry without the origin whose log cannot be read again lists no origin, and the listing goes on (D113)" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const m = f.manager;
+        const id = try movedSession(m);
+        defer gpa.free(id);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        // The entry as an older fx wrote it, with no origin.
+        const entry = (try catalog_mod.decodeRecord(a, try std.mem.concat(a, u8, &.{ try newestPutLine(&f, a, id), "\n" }))).?.put;
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try a.print(
+            "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/x\",\"created\":{d},\"updated\":{d},\"turns\":{d},\"opened\":[0,0,0,0,0],\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"message\",\"turns_key\":\"ended\"",
+            .{ id, entry.created_ms, entry.updated_ms, entry.turns, entry.log.len, entry.log.mtime_ms },
+        ));
+        var root = try f.dir();
+        defer root.close(io);
+        try root.writeFile(io, .{ .sub_path = "index.jsonl", .data = older.items });
+        // The log is no file to read, so nothing can prove where the session
+        // was made.
+        const log_path = try a.print("{s}/log.jsonl", .{id});
+        try root.deleteFile(io, log_path);
+        try root.createDirPath(io, log_path);
+
+        var listed = try m.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try expectListedExactly(listed.items, &.{id});
+        try testing.expectEqualStrings("/x", listed.items[0].workspace);
+        try testing.expect(listed.items[0].origin == null);
+        // The entry stands as it is, so the listing wrote nothing.
+        try testing.expectEqualStrings(older.items, try root.readFileAlloc(io, "index.jsonl", a, .limited(1 << 20)));
     }
 
     test "a session ran only in its workspace until it is resumed from another" {
