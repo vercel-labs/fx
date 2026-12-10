@@ -141,4 +141,4 @@ test "a process group under a parent in its session gets no forecast, and each s
 }
 
 /// The forked tests stop real processes; they run where CI runs them.
-const forked_stop_tests_run = builtin.os.tag == .linux or builtin.os.tag == .macos;
+const forked_stop_tests_run = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
