@@ -709,6 +709,9 @@ const RunOptions = struct {
     ultrafast_override: ?bool = null,
     provider_order_override: ?[]const []const u8 = null,
     provider_strict_override: ?bool = null,
+    /// Set to the index in `images` of the image that capture refused as
+    /// too large, so the caller can name it.
+    refused_image: ?*?usize = null,
     deps: RunDeps,
 };
 
@@ -1142,15 +1145,27 @@ const AskContext = struct {
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshot(self.alloc, attachment);
     }
 
-    fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment) !void {
+    /// Captures each attachment. When one is refused as too large, sets
+    /// `refused` to its index before returning the error.
+    fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
         defer self.alloc.free(snapshot_dir);
-        try image_attachments.captureImageSnapshots(
-            self.alloc,
-            attachments,
-            snapshot_dir,
-            .{ .cancel_flag = self.cancelFlag() },
-        );
+        var captured: usize = 0;
+        errdefer for (attachments[0..captured]) |*attachment| image_attachments.discardImageSnapshot(self.alloc, attachment);
+        for (attachments, 0..) |*attachment, index| {
+            image_attachments.captureImageSnapshotWithBudget(
+                self.alloc,
+                attachment,
+                snapshot_dir,
+                .{ .cancel_flag = self.cancelFlag() },
+            ) catch |err| {
+                if (err == error.ImageTooLarge) if (refused) |slot| {
+                    slot.* = index;
+                };
+                return err;
+            };
+            captured += 1;
+        }
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshots(self.alloc, attachments);
     }
 
@@ -1883,6 +1898,7 @@ fn runWithParsedOptions(
         .stdout_is_tty = deps.stdout_is_tty(deps.stdout_ctx),
         .no_color = no_color,
     });
+    var refused_image: ?usize = null;
     const result = runPromptInternal(alloc, options.prompt, options.agent.permission, effective_cfg, .{
         .output_mode = output_mode,
         .prompt_permissions = options.prompt_permissions,
@@ -1899,9 +1915,17 @@ fn runWithParsedOptions(
         .provider_order_override = options.agent.provider_order,
         .provider_strict_override = options.agent.provider_strict,
         .settings_overrides = options.settings_overrides.items,
+        .refused_image = &refused_image,
         .deps = deps,
     }) catch |err| {
         if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
+        if (err == error.ImageTooLarge) if (refused_image) |index| {
+            // The preflight passes a PNG that fx may fail to read only when it makes the copy.
+            const reason = try image_attachments.tooLargeNotice(alloc, .ofPath(null, options.images.items[index].path));
+            defer alloc.free(reason);
+            try reportAskImageRefusal(alloc, options, deps, options.image_paths.items[index], err, reason);
+            return 1;
+        };
         if (err == error.OutOfMemory or
             err == error.TerminalHungUp or
             err == error.TerminalInputClosed or
@@ -2624,7 +2648,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             current_images.len - 1,
         ) catch return failPromptRunResult(error.ImageIdOverflow);
         for (current_images, 0..) |*image, index| image.id = restored_image_bounds.next_id + index;
-        try ctx.captureImageAttachments(current_images);
+        try ctx.captureImageAttachments(current_images, options.refused_image);
         try ctx.checkCancellation();
     }
 
