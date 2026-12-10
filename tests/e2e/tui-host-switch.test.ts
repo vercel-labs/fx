@@ -480,6 +480,9 @@ function writeHostSwitchSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
 
+// The skill S1c's `$s1` lists, named so that only its list row shows it.
+const S1C_SKILL = "s1c-skill";
+
 // The releases of every held reply not yet released. `withFx` releases them
 // when its test ends, so a test that fails before its own `release` leaves no
 // fake gateway handler parked. The tests in this file run one at a time.
@@ -6523,7 +6526,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "closing the window while main and a subagent wait on the model resumes main without a crash notice",
+    "closing the window while main and a subagent wait on the model resumes main and the subagent without a crash notice",
     async () => {
       // Full access runs the subagent's command without a review.
       const env: Record<string, string> = { FX_PERMISSION_MODE: "full-access" };
@@ -6559,18 +6562,19 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(records.child).toEqual({ phase: 1, clean: true });
 
         // The window closes the same way again, while main's resumed request
-        // and a new subagent request wait.
+        // and the subagent's continued turn wait: the close stopped the
+        // subagent's turn too, so it goes on by itself.
         const second = await context.launch(`--resume ${records.rootId}`);
         await until("main's resumed request", () => mainSends === 2, 30_000);
-        await showAgent(second, "solo");
-        await second.sendText("SOLO_AGAIN");
-        await until("the subagent's request after main's", () => subagentSends === 2, 30_000);
+        await until("the subagent's continued request", () => subagentSends === 2, 30_000);
         process.kill(second.processPid(), "SIGHUP");
         expect(await second.waitForSessionEnd(15_000)).toBe(true);
 
-        // fx never crashed, so main's request goes out again without asking.
+        // fx never crashed, so main's request and the subagent's go out
+        // again without asking.
         const third = await context.launch(`--resume ${records.rootId}`);
         await until("main's request to resume again", () => mainSends === 3, 30_000);
+        await until("the subagent's request to continue again", () => subagentSends === 3, 30_000);
         expect(await third.capturePane()).not.toContain("This turn crashed fx three times");
       }, (dir) => {
         home = dir;
@@ -7425,6 +7429,72 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.sendLiteral("d");
           await session.waitForPane((pane) => composerContains(pane, "/mod") && listRow(pane, "/model"), 10_000);
         },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S1c: a $ skill list shows on the screen of the agent whose draft has the $ word, at every switch",
+    async () => {
+      const childWaits = held();
+      // The list's row for the skill; the composer only ever holds "$s1".
+      const listShown = (pane: string) => pane.includes(S1C_SKILL);
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1c"')) {
+            return toolCall("main_s1c", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1C_CHILD" } });
+          }
+          return text("main_s1c_done", "WAIT_S1C_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1C_MAIN_DONE", 30_000);
+          await session.sendLiteral("MAIN_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && listShown(pane), 10_000);
+
+          // The card opens the subagent's screen, whose draft is empty: no list.
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          const arrived = await session.waitForPane(
+            (pane) => pane.includes("WAIT_S1C_CHILD") && !pane.includes("Open reviewer's screen") && !composerContains(pane, "MAIN_S1C"),
+            15_000,
+          );
+          expect(listShown(arrived)).toBe(false);
+          await session.waitForPane((pane) => pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 "), 10_000);
+
+          // The subagent's own `$` word opens its list; Esc hides it there.
+          await session.sendLiteral("CHILD_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Back on main, the subagent's wait shows its card again, and Esc
+          // ends that wait (S1b). Main's draft shows its own list on its own word.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes("Open reviewer's screen") && composerContains(pane, "MAIN_S1C $s1") && listShown(pane),
+            15_000,
+          );
+
+          // Esc hides main's list; the subagent's draft still shows its own.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await showAgent(session, "reviewer");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Main's list stays hidden on return, until main's next edit.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await session.sendKeys("BSpace");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s") && listShown(pane), 10_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
       );
     },
     TIMEOUT,

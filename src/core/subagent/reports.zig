@@ -81,6 +81,10 @@ pub const PendingFold = struct {
         self.pending.deinit(alloc);
     }
 
+    fn isEmpty(self: *const PendingFold) bool {
+        return self.started.items.len == 0 and self.pending.items.len == 0;
+    }
+
     /// Takes one more line. Its strings must outlive the fold.
     pub fn step(self: *PendingFold, alloc: Allocator, line: session_adapter.ReportLine) error{OutOfMemory}!void {
         switch (line) {
@@ -155,6 +159,25 @@ pub fn pendingReports(alloc: Allocator, lines: []const session_adapter.ReportLin
     errdefer fold.pending.deinit(alloc);
     for (lines) |line| try fold.step(alloc, line);
     return fold.pending.toOwnedSlice(alloc);
+}
+
+/// Where in report lines a later read may start: before line `before`, or
+/// after the last line. The fold holds nothing there, so folding the lines
+/// from there gives what folding them all gives (D115).
+pub const QuietPoint = union(enum) { before: usize, after_last };
+
+/// The last place in `lines` where the fold holds no started work and no
+/// owed report, or null when there are no lines.
+pub fn lastQuietPoint(alloc: Allocator, lines: []const session_adapter.ReportLine) error{OutOfMemory}!?QuietPoint {
+    var fold: PendingFold = .{};
+    defer fold.deinit(alloc);
+    var point: ?QuietPoint = null;
+    for (lines, 0..) |line, index| {
+        if (fold.isEmpty()) point = .{ .before = index };
+        try fold.step(alloc, line);
+    }
+    if (lines.len > 0 and fold.isEmpty()) point = .after_last;
+    return point;
 }
 
 /// A report a child owes its parent.
@@ -993,6 +1016,23 @@ test "a chain of continuations owes one report, from its last work" {
     try std.testing.expectEqual(@as(usize, 0), before_last_finish.len);
 }
 
+test "the last quiet point is before the first work still open or owed, or after the last line once nothing is (D115)" {
+    const alloc = std.testing.allocator;
+    const settled = [_]session_adapter.ReportLine{
+        .{ .spawned = .{ .child = "c0", .work_id = "w0", .data = marked_spawn } },
+        .{ .finished = .{ .child = "c0", .work_id = "w0", .outcome = .ok, .data = "{\"report\":true}" } },
+        .{ .taken = .{ .child = "c0", .work_id = "w0" } },
+    };
+    try std.testing.expectEqual(QuietPoint.after_last, (try lastQuietPoint(alloc, &settled)).?);
+    const owed = settled[0..2].* ++ [_]session_adapter.ReportLine{
+        .{ .spawned = .{ .child = "c1", .work_id = "w1", .data = null } },
+        .{ .finished = .{ .child = "c1", .work_id = "w1", .outcome = .ok, .data = null } },
+    };
+    // The report for w0 is still owed, so nothing past its spawn is quiet.
+    try std.testing.expectEqual(QuietPoint{ .before = 0 }, (try lastQuietPoint(alloc, &owed)).?);
+    try std.testing.expectEqual(@as(?QuietPoint, null), try lastQuietPoint(alloc, &.{}));
+}
+
 test "a spawn that replaces nothing leaves the owed reports as they are" {
     const alloc = std.testing.allocator;
     const L = session_adapter.ReportLine;
@@ -1099,6 +1139,18 @@ fn fuzzPendingReports(_: void, smith: *std.testing.Smith) !void {
     const oracle = try pendingOracle(alloc, lines[0..count]);
     defer alloc.free(oracle);
     try expectSamePending(oracle, all);
+
+    // Quiet law: from the last place the fold holds nothing, the fold of the
+    // rest is the whole fold, so a read may start there (D115).
+    if (try lastQuietPoint(alloc, lines[0..count])) |point| {
+        const rest = switch (point) {
+            .before => |index| lines[index..count],
+            .after_last => lines[count..count],
+        };
+        const from_quiet = try pendingReports(alloc, rest);
+        defer alloc.free(from_quiet);
+        try expectSamePending(all, from_quiet);
+    }
 
     // Fold law: a prefix's fold, continued over the rest, is the whole fold.
     const split = smith.valueRangeAtMost(u8, 0, @intCast(count));

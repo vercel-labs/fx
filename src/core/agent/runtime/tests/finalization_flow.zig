@@ -1595,8 +1595,8 @@ test "a user Stop hook makes the turn continue once" {
     defer runtime.deinit();
 
     var gateway = FakeGateway.init(alloc, &.{
-        .{ .content = "first reply" },
-        .{ .content = "second reply" },
+        .{ .chunks = &.{"first reply"}, .content = "first reply" },
+        .{ .chunks = &.{"second reply"}, .content = "second reply" },
     });
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
@@ -1612,6 +1612,8 @@ test "a user Stop hook makes the turn continue once" {
     try std.testing.expectEqualStrings("second reply", deps.history_turns.items[0].assistant.assistant);
     // The first reply is saved once, in the turn's tool steps, not again as the final reply.
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "first reply"));
+    // The reply the hook asked for starts a new answer, as piped fx ask shows it.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(&deps));
 }
 
 test "a user Stop hook continues at most three times per turn" {
@@ -1668,8 +1670,8 @@ test "a user Stop hook makes a terminal completion continue once" {
         .provenance = .provider_executed,
     }};
     var gateway = FakeGateway.init(alloc, &.{
-        .{ .content = "candidate", .tool_calls = &provider_calls, .finish_reason = .stop },
-        .{ .content = "final" },
+        .{ .chunks = &.{"candidate"}, .content = "candidate", .tool_calls = &provider_calls, .finish_reason = .stop },
+        .{ .chunks = &.{"final"}, .content = "final" },
     });
     defer gateway.deinit();
     var deps = FakeAgentRuntimeDeps.init(alloc);
@@ -1683,6 +1685,9 @@ test "a user Stop hook makes a terminal completion continue once" {
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 1, "check the tests");
     try std.testing.expectEqualStrings("final", deps.history_turns.items[0].assistant.assistant);
+    // The reply the hook asked for after a reply that ran a provider tool
+    // starts a new answer too.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(&deps));
     // The first reply is saved once, in the turn's tool steps, not again as the final reply.
     try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(deps.history_turns.items[0].assistant, "candidate"));
 }

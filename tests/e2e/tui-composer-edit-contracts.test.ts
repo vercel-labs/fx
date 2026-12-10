@@ -73,6 +73,7 @@ async function startFx(
   responseCount = 1,
   duplicateReview = false,
   traceScopes?: string,
+  tapePath?: (root: string) => string,
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -169,6 +170,7 @@ async function startFx(
       FX_AUTO_UPGRADE: "0",
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: traceScopes,
+      FX_RECORD: tapePath?.(root!),
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
     },
     width: 112,
@@ -1553,6 +1555,31 @@ tmuxTest(
 );
 
 tmuxTest(
+  "pasted C1 controls never reach the terminal and still reach the model",
+  async () => {
+    let tape = "";
+    const active = await startFx(true, 1, false, undefined, (dir) => (tape = join(dir, "composer.fxtape")));
+    const pasted = "pre\u0085post\u009b31m o\u0080k";
+
+    await pasteExact(active, pasted);
+    await active.waitForPane((pane) => composerContains(pane, "prepost31m ok"), TIMEOUT);
+    await active.sendLiteralText("X");
+    await active.waitForPane((pane) => composerContains(pane, "prepost31m okX"), TIMEOUT);
+    await active.sendKeys("Enter");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe(`${pasted}X`);
+    const written = readFileSync(tape);
+    expect(written.includes(Buffer.from("prepost31m ok"))).toBe(true);
+    for (const control of ["\u0085", "\u009b", "\u0080"]) {
+      expect(written.includes(Buffer.from(control, "utf8"))).toBe(false);
+    }
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "typed paste lookalikes remain literal",
   async () => {
     const active = await startFx(true);
@@ -1605,7 +1632,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "Alt+D stops before an adjacent registered image",
+  "Alt+D keeps the space and the registered image after the word",
   async () => {
     const active = await startFx(true);
 
@@ -1613,10 +1640,11 @@ tmuxTest(
     await active.waitForText("[Image 1]", TIMEOUT);
     await active.sendKeys("Home");
     await active.sendHexBytes(["1b", "64"]);
+    await active.sendLiteralText("X");
     await active.sendKeys("Enter");
     await waitForGatewayRequest();
 
-    expect(finalUserText()).toBe("[Image #1] TAIL");
+    expect(finalUserText()).toBe("X [Image #1] TAIL");
     expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
     expectCleanRuntime(active);
   },

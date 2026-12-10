@@ -70,6 +70,9 @@ pub const Monitor = struct {
     query_state: QueryState = .idle,
     theme_dirty: bool = false,
     notification_light: ?bool = null,
+    /// The mode a `readBackground` settles when the terminal answers
+    /// neither its query nor with a report.
+    unanswered_light: ?bool = null,
     settled_update: ?ThemeUpdate = null,
     /// The settled update waits, and the trace said so once.
     settled_hold_traced: bool = false,
@@ -128,6 +131,22 @@ pub const Monitor = struct {
     pub fn noteOwnBackground(self: *Monitor, owned: bool) void {
         if (self.own_background and !owned) self.theme_dirty = true;
         self.own_background = owned;
+    }
+
+    /// Reads the terminal's background again (fence, then OSC 11), as after
+    /// fx gives its own back: a switch out of a pinned theme, which followed
+    /// no report, asks it (`app_render_runtime.zig` `watchTerminalMode`).
+    /// The reply settles as an update, and so does a color-scheme report.
+    /// When the read ends at its deadline with neither, `unanswered` settles
+    /// instead, as startup takes `COLORFGBG` when its probe gets no answer;
+    /// null leaves no update. While the terminal shows fx's background fx
+    /// asks nothing, so a waiting report or `unanswered` settles at once.
+    /// False, and nothing read, before `start`.
+    pub fn readBackground(self: *Monitor, unanswered: ?bool) bool {
+        if (!self.enabled) return false;
+        self.theme_dirty = true;
+        self.unanswered_light = unanswered;
+        return true;
     }
 
     fn reportIsOwnEcho(self: *const Monitor) bool {
@@ -403,6 +422,7 @@ pub const Monitor = struct {
                     return;
                 }
                 self.notification_light = null;
+                self.unanswered_light = null;
                 self.settled_update = update;
             },
             .idle, .background_ready => {},
@@ -417,7 +437,15 @@ pub const Monitor = struct {
     fn settleNotificationFallback(self: *Monitor) void {
         self.query_state = .idle;
         self.theme_dirty = false;
-        const light = self.notification_light orelse return;
+        const unanswered = self.unanswered_light;
+        self.unanswered_light = null;
+        const light = self.notification_light orelse {
+            if (unanswered) |guess| {
+                debug_trace.logf("theme", "theme_read_unanswered settled=environment light={s}", .{if (guess) "true" else "false"});
+                self.settled_update = .{ .light = guess };
+            }
+            return;
+        };
         self.notification_light = null;
         if (self.reportIsOwnEcho()) {
             debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
@@ -556,6 +584,83 @@ test "when fx gives its background back it reads the terminal's own mode again" 
     // Holding it again, or never having held it, asks nothing.
     monitor.noteOwnBackground(false);
     try std.testing.expect(monitor.takeQueryRequest(6) == null);
+}
+
+test "a background read asks the fence, then OSC 11, and nothing before start or while fx holds its background" {
+    // Before start the monitor reads no replies, so a query would type its
+    // reply into the composer.
+    var stopped = Monitor{};
+    try std.testing.expect(!stopped.readBackground(true));
+    try std.testing.expect(stopped.takeQueryRequest(0) == null);
+
+    // While the terminal shows fx's background, the guess settles at once.
+    var owned = Monitor{};
+    owned.start();
+    owned.noteOwnBackground(true);
+    try std.testing.expect(owned.readBackground(null));
+    try std.testing.expect(owned.takeQueryRequest(0) == null);
+    try std.testing.expect(owned.takeSettledUpdate() == null);
+    try std.testing.expect(owned.readBackground(true));
+    try std.testing.expect(owned.takeQueryRequest(1) == null);
+    try std.testing.expect(owned.takeSettledUpdate().?.light);
+
+    var monitor = Monitor{};
+    monitor.start();
+    try std.testing.expect(monitor.readBackground(null));
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    // A terminal that never answers leaves no update at the deadline.
+    try std.testing.expect(monitor.readBackground(null));
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(5).?);
+    monitor.poll(5 + background_response_timeout_ms);
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "a background read settles its guess only when the terminal answers neither its query nor with a report" {
+    // From #5298's gate: a switch out of a pinned theme took COLORFGBG's
+    // mode before the terminal answered, so a stale COLORFGBG drew a theme
+    // that the terminal's reply then changed.
+    const dark_reply = "\x1b]11;rgb:0000/0000/0000\x1b\\";
+    const Case = struct { name: []const u8, replies: []const u8, report: ?[]const u8, light: ?bool };
+    for ([_]Case{
+        // The background reply wins over the guess.
+        .{ .name = "reply", .replies = dark_reply ++ response_fence, .report = null, .light = false },
+        // A color-scheme report wins over it too.
+        .{ .name = "report", .replies = response_fence, .report = dark_response, .light = false },
+        // Only the fences come back: the guess, at the query's deadline.
+        .{ .name = "fences only", .replies = response_fence, .report = null, .light = true },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expect(monitor.readBackground(true));
+        try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(0).?);
+        if (case.report) |report| {
+            for (report) |byte| _ = monitor.feed(byte, 1);
+        }
+        for (response_fence) |byte| _ = monitor.feed(byte, 1);
+        try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(2).?);
+        for (case.replies) |byte| _ = monitor.feed(byte, 3);
+        monitor.poll(2 + background_response_timeout_ms);
+        const settled = monitor.takeSettledUpdate();
+        try std.testing.expectEqual(case.light, if (settled) |update| update.light else null);
+        // Nothing more settles later.
+        monitor.poll(10 * background_response_timeout_ms);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+    }
+
+    // No answer at all, not even the fence: the guess at the fence's deadline.
+    var silent = Monitor{};
+    silent.start();
+    try std.testing.expect(silent.readBackground(false));
+    try std.testing.expectEqual(QueryRequest.response_fence, silent.takeQueryRequest(0).?);
+    silent.poll(background_response_timeout_ms - 1);
+    try std.testing.expect(silent.takeSettledUpdate() == null);
+    silent.poll(background_response_timeout_ms);
+    try std.testing.expect(!silent.takeSettledUpdate().?.light);
 }
 
 test "a fence answered after fx set its own background sends no OSC 11 query" {

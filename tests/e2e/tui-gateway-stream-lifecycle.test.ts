@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { solidGif } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
@@ -2304,6 +2305,86 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT);
 
+  test("a gif the provider refuses breaks no later turn of the session", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "bug528.gif"), solidGif(64, 48, [0, 1, 2, 3]));
+
+    // A provider that takes no GIF refuses every request that carries one,
+    // as the one that refused an animated GIF did, turn after turn.
+    const gifsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/gif").length;
+    let refusals = 0;
+    const answers: FakeGatewayResponse[] = [
+      fakeGatewayToolCall("read_gif", "read_file", { path: "bug528.gif" }),
+      fakeGatewayFinalText("GIF_TURN_DONE"),
+      fakeGatewayFinalText("CONTINUE_TURN_DONE"),
+    ];
+    const refusingGateway = startDynamicFakeGateway(async (body) => {
+      if (gifsIn(body) > 0) {
+        refusals += 1;
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported image type: image/gif", type: "invalid_request_error" } }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      const next = answers.shift();
+      if (!next) return new Response("unexpected request", { status: 500 });
+      return typeof next === "function" ? await next(body) : next;
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] });
+    gateway = refusingGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-gif-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: refusingGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusingGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusingGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    // A prompt that names the file would attach it too; the tool reads it.
+    await session.sendText("Look at the gif in this folder.");
+    await session.waitForReplyAndTurnEnd("GIF_TURN_DONE", TIMEOUT);
+    expect(refusals).toBe(1);
+    await session.waitForText("The provider refused a request with 1 new image, so fx sent it again without the image.", TIMEOUT);
+
+    await session.sendText("continue");
+    await session.waitForReplyAndTurnEnd("CONTINUE_TURN_DONE", TIMEOUT);
+    // The later turn leaves the refused image out, so nothing is refused again.
+    expect(refusals).toBe(1);
+    const last = refusingGateway.requests.at(-1)!.body;
+    expect(gifsIn(last)).toBe(0);
+    expect(last).toContain("not sent: the provider refused a request that carried it.");
+
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("The provider rejected this request");
+    expect(scrollback).not.toContain("Cancelled");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
   test("a failed model catalog retries in the background without stalling prompts", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-catalog-retry-")));
     const home = join(root, "home");
@@ -2584,6 +2665,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(instructions[0].length).toBeGreaterThan(0);
     expect(instructions[1]).toEqual(instructions[0]);
     expect(instructions[2]).toEqual(instructions[0]);
+    const instructionText = JSON.stringify(instructions[0]);
+    expect(instructionText).not.toContain("Tests under tests/evals");
+    expect(instructionText).not.toContain("verify with focused checks");
     expect(readFileSync(join(root!, "workspace", "first.txt"), "utf8")).toBe("first\n");
     expect(readFileSync(join(root!, "workspace", "second.txt"), "utf8")).toBe("second\n");
     expect(await session!.captureFullScrollback()).toContain("STABLE_VERIFICATION_DONE");
@@ -4868,12 +4952,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         TIMEOUT,
       );
       await session!.sendInterruptEscapePair(TIMEOUT);
-      await session!.waitForText("What can fx do differently?", TIMEOUT);
+      await session!.waitForText("▪ Cancelled", TIMEOUT);
       await session!.waitForComposer(TIMEOUT);
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(3);
-      expect(scrollback).toContain("What can fx do differently?");
+      // The cancel stopped a wait for the gateway, not fx's work.
+      expect(scrollback).not.toContain("What can fx do differently?");
       expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(scrollback).not.toContain("Request failed: ModelError");
@@ -11978,4 +12063,68 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
       sample: "",
     });
   }
+}, 60_000);
+
+// AI Gateway runs its own searches, so one reply streams the searches, their
+// results, and then the whole answer. Rows after a live search row stay out
+// of terminal history, so each search row must end when its result streams
+// in: otherwise the answer rows that scroll off the top show nowhere until
+// the reply ends (FXC-3544).
+test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches reaches scrollback while the reply streams", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-scrollback-")));
+  const home = join(root, "home"), workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  const answerLines = Array.from({ length: 40 }, (_, i) => `ANSWER_LINE_${String(i).padStart(2, "0")} comparing throughput and latency.`);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Provider search title");
+    return new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(frame({ type: "text-delta", id: "intro", delta: "SEARCH_INTRO I will search recent benchmarks.\n" }));
+        for (let i = 0; i < 3; i++) {
+          const id = `provider_search_${i}`, input = { query: `PROVIDER_QUERY_${i}` };
+          controller.enqueue(frame({ type: "tool-input-start", id, toolName: "exa_search" }));
+          controller.enqueue(frame({ type: "tool-input-delta", id, delta: JSON.stringify(input) }));
+          controller.enqueue(frame({ type: "tool-input-end", id }));
+          controller.enqueue(frame({ type: "tool-call", toolCallId: id, toolName: "exa_search", input, providerExecuted: true }));
+          controller.enqueue(frame({ type: "tool-result", toolCallId: id, toolName: "exa_search", result: { results: [{ title: `result ${i}`, url: `https://example.com/${i}` }] } }));
+        }
+        for (const line of answerLines) controller.enqueue(frame({ type: "text-delta", id: "answer", delta: `${line}\n` }));
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "HELD_AFTER_ANSWER\n" }));
+        await released;
+        controller.enqueue(frame({ type: "text-delta", id: "answer", delta: "ANSWER_DONE\n" }));
+        controller.enqueue(frame({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  });
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace, width: 100, height: 24, isolated: true,
+    env: {
+      HOME: home, AI_GATEWAY_API_KEY: "fake-provider-search", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+    },
+  });
+  try {
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("what are the fastest vector databases?");
+    await session.waitForText("HELD_AFTER_ANSWER", TIMEOUT);
+    const midReply = await session.captureFullScrollback();
+    const expected = ["SEARCH_INTRO", "Searched the web · 3 queries", "PROVIDER_QUERY_0", ...answerLines.map((line) => line.slice(0, 14))];
+    expect(expected.filter((text) => !midReply.includes(text))).toEqual([]);
+    expect(midReply).not.toContain("Searching the web");
+  } finally {
+    release();
+  }
+  await session.waitForReplyAndTurnEnd("ANSWER_DONE", TIMEOUT);
+  const scrollback = await session.captureFullScrollback();
+  expect(scrollback.split("Searched the web · 3 queries").length - 1).toBe(1);
+  expect(scrollback.split("PROVIDER_QUERY_0").length - 1).toBe(1);
 }, 60_000);
