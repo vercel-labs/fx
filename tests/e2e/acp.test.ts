@@ -11599,7 +11599,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "an exact PermissionRequest allow for mcp_files_read_page answers for read_page, and the person is asked about read.page, which shares that name (#40)",
+    "an exact PermissionRequest allow for mcp_files_read_page answers for neither read_page nor read.page, which share that name, so the person is asked about both (#40, #48)",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-shared-");
       const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
@@ -11632,9 +11632,9 @@ describe("acp: model-independent", () => {
         const prompt = await runPrompt(client, "Read both pages.", TIMEOUT);
         expect(prompt.promptResult.result.stopReason).toBe("end_turn");
         const asked = prompt.messages.filter((message) => message.method === "session/request_permission").map((message) => message.params.toolCall.toolCallId);
-        expect(asked).toEqual(["dotted"]);
+        expect(asked).toEqual(["plain", "dotted"]);
         const ran = existsSync(callLog) ? readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
-        expect(ran).toEqual(["read_page"]);
+        expect(ran).toEqual([]);
       } finally {
         await client?.close();
         client = undefined;
