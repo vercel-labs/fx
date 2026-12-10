@@ -123,10 +123,12 @@ class NoReach:
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
-    global state, when `globals` is set: before each file's first top-level
-    test, on its line too, when `until_test` is set, or on every line outside
-    a top-level test when `outside_tests` is set, and in the part of each
-    file that `view` names, as Zig's tokenizer reads it: "code", outside
+    global state, when `globals` is set: in every byte outside each file's
+    top-level tests when `outside_tests` is set, or in the whole file when it
+    is not. A test holds its bytes from its first one to the end of its last
+    line, so code before it on its first line is the module's, and code after
+    it on its last line is the test's. The rule reads the part of each file
+    that `view` names, as Zig's tokenizer reads it: "code", outside
     comments and strings; "strings", its strings alone; "code_and_strings",
     all but its comments; or "text", every byte. The files and folders
     `allowed`, each of which must be in the tree, may hold them, and so may
@@ -138,11 +140,10 @@ class Scan:
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
     message: str
-    until_test: bool = True
     view: str = "code"
     globals: bool = False
     allowed: tuple[str, ...] = ()
-    outside_tests: bool = False
+    outside_tests: bool = True
     allowed_in: tuple[tuple[str, str], ...] = ()
     multiline: bool = False
 
@@ -607,7 +608,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
     "continuation": (
         FrontDoor("src/core/continuation", "continuation.zig", "Only src/core/continuation/continuation.zig may be imported from outside the continuation module:"),
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
-        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "gateway-routing": (
         Scan(
@@ -627,7 +628,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             "and give it to the request with GatewayRouting.apply, not by hand:",
             # Code after a file's first test too: the hand copies in fx ask,
             # fx acp, and the subagent adapter sat below tests.
-            until_test=False,
+            outside_tests=False,
             allowed=("src/core/config/model_capabilities.zig",),
         ),
     ),
@@ -653,7 +654,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
                 r"std\.debug\.print",
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
-            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
         Scan(
@@ -664,7 +665,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
                 r"std\.debug\.print",
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
-            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
     ),
@@ -680,7 +681,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             "src/core/indexer",
             (r"std\.process", r"posix_spawn", r"execv[pe]*\(", r"fork\(", r"popen\("),
             "The indexer must never start a process:",
-            until_test=False,
+            outside_tests=False,
             view="text",
         ),
         Scan(
@@ -694,6 +695,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             (r"std\.process\.(?:run|spawn|Child)", r"safe_git"),
             "@-completion, glob_files and grep_files must list files through the indexer and never start a process:",
             view="text",
+            # Test helpers after their file's first test, which run git to
+            # set up a repository for the tests.
+            allowed_in=(
+                ("src/core/workspace/file_index.zig", "runGitForTest"),
+                ("src/core/workspace/grep_search.zig", "runGitForTest"),
+                ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
+            ),
         ),
     ),
     "mods-store": (
@@ -729,7 +737,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
     "recovery": (
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
-        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "request-door": (
         DoorScan(
@@ -834,7 +842,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             ),
             TMUX_DOOR_MESSAGE,
             # Tests too: the test that cleared a live pane's history was one.
-            until_test=False,
+            outside_tests=False,
             # The command's name is a string; a comment runs nothing.
             view="code_and_strings",
             allowed=("src/ui/tmux_command.zig",),
@@ -853,7 +861,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
                 r'(?:"|\\\\)[^"\n]*' + tmux_shell_text(),
             ),
             TMUX_DOOR_MESSAGE,
-            until_test=False,
+            outside_tests=False,
             # Only a string holds a shell command's text, so text after a
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
@@ -918,7 +926,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
-        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "turn-settings": (
         Scan(
@@ -977,7 +985,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             (r"\b\w*resolver\.state\b",),
             "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
             "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
-            until_test=False,
+            outside_tests=False,
             allowed=("src/core/gateway/gateway_provider.zig",),
         ),
     ),
@@ -1245,25 +1253,48 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         facts = tree.facts_of(source, code=code, strings=strings)
         text = tree.text(source)
         lines = zig_text.lines(text)
-        searched = view_of(rule.view, facts, text)
-        # Above the tests is every byte before the first top-level test, so
-        # code on its line before it counts too.
-        end = facts.tests_start if rule.until_test and not rule.outside_tests and facts.tests_start is not None else len(searched)
+        viewed = view_of(rule.view, facts, text)
+        spans = test_spans(facts, viewed) if rule.outside_tests else []
+        searched = blanked(viewed, spans)
         if rule.multiline:
-            joined = zig_text.decode(searched[:end])
+            joined = zig_text.decode(searched)
             hits = {joined.count("\n", 0, match.start()) + 1 for pattern in patterns for match in pattern.finditer(joined)}
         else:
-            above = zig_text.lines(zig_text.decode(searched[:end]))
-            hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
-        if rule.outside_tests:
-            hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+            read = zig_text.lines(zig_text.decode(searched))
+            hits = {number for number, line in enumerate(read, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
-            hits |= {line for line, start in facts.globals if start < end}
+            hits |= {line for line, start in facts.globals if not any(first <= start < last for first, last in spans)}
         if rule.allowed_in:
             listed = [(first, last) for first, last, is_test, _reach, name in facts.decls if not is_test and (source, name) in rule.allowed_in]
             hits = {number for number in hits if not any(first <= number <= last for first, last in listed)}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
+
+
+def test_spans(facts: zig_facts.Facts, searched: bytes) -> list[tuple[int, int]]:
+    """The bytes of each top-level test of the file that `searched` reads:
+    from its first byte to the end of its last line (see Scan)."""
+    spans = []
+    for start, end in facts.test_bytes:
+        line_end = searched.find(b"\n", end)
+        spans.append((start, len(searched) if line_end < 0 else line_end))
+    return spans
+
+
+def blanked(searched: bytes, spans: list[tuple[int, int]]) -> bytes:
+    """`searched` with every byte in `spans` but a line break blanked to a
+    space, as `view_of` blanks the bytes outside a view, so its bytes and
+    lines stay the file's."""
+    if not spans:
+        return searched
+    out = bytearray(searched)
+    for start, end in spans:
+        out[start:end] = out[start:end].translate(BLANK_BUT_LINE_BREAKS)
+    return bytes(out)
+
+
+# Maps every byte to a space but a line break, which stays.
+BLANK_BUT_LINE_BREAKS = bytes(byte if byte == 0x0A else 0x20 for byte in range(256))
 
 
 def view_of(view: str, facts: zig_facts.Facts, text: str) -> bytes:
