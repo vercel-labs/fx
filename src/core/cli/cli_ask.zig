@@ -1726,6 +1726,19 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ImagePreparationFailed => image_attachments.image_preparation_failed_notice,
         error.ModelImageCapabilityUnavailable => image_attachments.model_image_capability_unavailable_notice,
+        error.InvalidProfileConfiguration => settings_unusable_notice,
+        else => null,
+    };
+}
+
+/// A settings file fx cannot use (not JSON, too large, an unsafe path, or a model fx does not know) stops the start:
+/// it cannot tell where prompts may go or what the person allows. `fx doctor config` names the cause.
+const settings_unusable_notice = "fx could not use your settings file, so it sent nothing and ran nothing. Run fx doctor config to see why.";
+
+/// The notice `fx ask --json` keeps for an error that stopped the start, or null.
+fn startErrorJsonNotice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidProfileConfiguration => settings_unusable_notice,
         else => null,
     };
 }
@@ -1979,7 +1992,24 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            if (startErrorJsonNotice(err)) |text| {
+                // The settings file is a control file fx uses none of: the notice names it, as the guard's do.
+                const path = config_runtime.userSettingsPath(alloc) catch null;
+                defer if (path) |value| alloc.free(value);
+                var members: std.Io.Writer.Allocating = .init(alloc);
+                defer members.deinit();
+                if (path) |value| {
+                    try members.writer.writeAll(",\"file\":");
+                    try text_utils.writeJsonCompact(value, &members.writer);
+                }
+                try members.writer.writeAll(",\"action\":\"held\"");
+                var notice = [_]JsonNotice{.{ .topic = "control_file", .tone = "warning", .text = try alloc.dupe(u8, text), .extra = try alloc.dupe(u8, members.written()) }};
+                defer alloc.free(notice[0].text);
+                defer alloc.free(notice[0].extra.?);
+                const encoded = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = @errorName(err), .notices = &notice }, options.stream_events);
+                defer alloc.free(encoded);
+                try deps.write_stdout(deps.stdout_ctx, encoded);
+            } else try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
         }
         return 1;
     };
@@ -13206,7 +13236,8 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     const profile_fail_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testFailStartupInvalidProfile);
     const profile_code = try runWithDeps(alloc, &.{ "--stream-events", "hello" }, testConfig(), profile_fail_deps);
     try std.testing.expectEqual(@as(u8, 1), profile_code);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "invalid profile configuration") != null);
+    // A settings file fx cannot use: the words say what fx did and where to look.
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx could not use your settings file, so it sent nothing and ran nothing.") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "InvalidProfileConfiguration") == null);
     {
         var parsed_profile = try std.json.parseFromSlice(
@@ -13217,6 +13248,11 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
         );
         defer parsed_profile.deinit();
         try std.testing.expectEqualStrings("InvalidProfileConfiguration", parsed_profile.value.object.get("error").?.string);
+        const notices = parsed_profile.value.object.get("notices").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), notices.len);
+        try std.testing.expectEqualStrings("control_file", notices[0].object.get("topic").?.string);
+        try std.testing.expectEqualStrings("held", notices[0].object.get("action").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, notices[0].object.get("text").?.string, "fx could not use your settings file"));
     }
 
     if (comptime supports_headless_interrupt) {

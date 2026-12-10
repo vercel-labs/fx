@@ -341,6 +341,27 @@ describe("control files: a run that starts while another run lives", () => {
     expect(readFileSync(root.settingsPath, "utf8")).toBe(JSON.stringify(AUTO_SETTINGS));
   }, TIMEOUT * 3);
 
+  test("a start beside a live run whose settings.json is no longer JSON sends nothing, runs nothing, and says why", async () => {
+    const root = createRoot(AUTO_SETTINGS);
+    const a = startRunA(root, null);
+    let b: Awaited<ReturnType<typeof askRun>>;
+    try {
+      await a.waiting;
+      writeFileSync(root.settingsPath, "{bad");
+      b = await askRun(root, ["echo b-step"]);
+    } finally {
+      writeFileSync(root.settingsPath, JSON.stringify(AUTO_SETTINGS));
+      await a.end();
+    }
+    expect(b.result.code, b.result.stderr).toBe(1);
+    expect((b.out as any)?.error).toBe("InvalidProfileConfiguration");
+    expect(b.out?.tool_calls ?? []).toEqual([]);
+    expect(b.notices.map((notice) => notice.text), JSON.stringify(b.notices)).toEqual([
+      "fx could not use your settings file, so it sent nothing and ran nothing. Run fx doctor config to see why.",
+    ]);
+    expect(b.notices[0]!.file).toBe(root.settingsPath);
+  }, TIMEOUT * 2);
+
   test("a shell command's supervisor that outlives a killed run is no run to ask: the next start is sure, and asks nothing", async () => {
     const root = createRoot(AUTO_SETTINGS);
     const a = startRunA(root, "sleep 30");
