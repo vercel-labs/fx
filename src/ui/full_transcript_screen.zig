@@ -1499,6 +1499,8 @@ test "a stored result and its retained preview draw a character wider than one c
         "<path>a.txt</path>\n<content>\nab 日本\n1\u{fe0f}\u{20e3} x\u{0301}\n</content>",
     );
     defer alloc.free(handle);
+    // Cleanup only: `tmp.cleanup()` removes the stored result's folder
+    // anyway, so a failed delete changes nothing the test checks.
     defer result_store.deleteManaged(&capability, handle) catch {};
 
     var projection = Projection{ .styles = .{} };
