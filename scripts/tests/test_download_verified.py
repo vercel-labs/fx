@@ -1,5 +1,6 @@
 """Checks scripts/download-verified.sh, which the Startup Latency job uses to
-install hyperfine.
+install hyperfine, and scripts/download-tla2tools.sh, which every model check
+uses to fetch the TLA+ tools through it.
 
 A fake `curl` first on PATH follows a plan, one line for each call: `fail`
 exits as a failed download, `bad` writes the wrong bytes, and `good` writes the
@@ -19,6 +20,10 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
+TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+TLA_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+TLA_DIGEST = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 BENCH = REPO_ROOT / ".github" / "workflows" / "bench.yml"
 SETUP_PGSO = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 URL = "https://example.com/tool.deb"
@@ -192,6 +197,61 @@ class BenchWorkflowTests(unittest.TestCase):
             with self.subTest(step=step.splitlines()[2].strip()):
                 self.assertIn('"$GITHUB_WORKSPACE/scripts/download-verified.sh"', step)
                 self.assertIsNone(re.search(r"(?m)^[ \t]*curl\b", step))
+
+
+class TlaToolsDownloadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        curl = self.bin / "curl"
+        curl.write_text(FAKE_CURL)
+        curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
+        (self.tmp / "payload").write_bytes(PAYLOAD)
+        self.output = self.tmp / "tla2tools.jar"
+
+    def run_script(self, plan: list[str], *args: str) -> subprocess.CompletedProcess[str]:
+        (self.tmp / "plan").write_text("".join(f"{step}\n" for step in plan))
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_ATTEMPTS": "3",
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        return subprocess.run(
+            ["bash", str(TLA_SCRIPT), *args], env=env, capture_output=True, text=True, check=False, timeout=60
+        )
+
+    def test_a_failed_download_is_retried_against_the_pinned_jar(self) -> None:
+        result = self.run_script(["fail", "bad", "fail"], str(self.output))
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertEqual(3, int((self.tmp / "calls").read_text()))
+        self.assertIn(f"::warning::{TLA_URL}: attempt 1 failed", result.stdout)
+        self.assertIn(f"attempt 2 got SHA-256 {BAD_DIGEST}, expected {TLA_DIGEST}", result.stdout)
+        self.assertIn(f"::error::{TLA_URL}: no verified download after 3 attempts", result.stdout)
+        self.assertFalse(self.output.exists())
+
+    def test_it_takes_exactly_one_output(self) -> None:
+        for args in ((), (str(self.output), "extra")):
+            with self.subTest(args=args):
+                result = self.run_script([], *args)
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertFalse((self.tmp / "calls").exists())
+
+    def test_every_workflow_fetches_the_jar_through_the_script(self) -> None:
+        callers = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(workflow=path.name):
+                self.assertFalse("tlaplus/releases" in text, "names the jar's URL; use scripts/download-tla2tools.sh")
+                self.assertFalse(TLA_DIGEST in text, "names the jar's digest; use scripts/download-tla2tools.sh")
+                for line in text.splitlines():
+                    if "tla2tools.jar" in line:
+                        self.assertIsNone(re.search(r"\b(?:curl|wget)\b", line), line)
+            callers += text.count('scripts/download-tla2tools.sh "$jar"')
+        # An empty read would pass with nothing checked.
+        self.assertGreaterEqual(callers, 14)
 
 
 if __name__ == "__main__":
