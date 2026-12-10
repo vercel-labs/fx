@@ -946,8 +946,13 @@ test("a Keychain call that slowReads stops after it ended is not held for the cl
         stateAfterStop: () => "Z",
       });
       ended = slow.ended;
+      // A call that is not held is not counted either, so `first` never
+      // resolves for it; with `only`, a missed stop would still count it.
+      let counted = false;
+      slow.first.then(() => { counted = true; }, () => {});
       await looked.promise;
       expect(wasHeld || s.paused.has(call.pid), `only=${only}`).toBe(false);
+      expect(counted, `only=${only}`).toBe(false);
       slow.stop();
     } finally {
       cleanup(s);
