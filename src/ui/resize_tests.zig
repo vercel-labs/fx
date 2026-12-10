@@ -14383,17 +14383,26 @@ test "a replay of rows owed at the view cut after any byte, then live rows, keep
 
 const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
 
+/// The shape of a rewrite that shrinks a six-row notice to two rows.
+const RewriteShrink = struct {
+    /// Raw rows after the notice.
+    raw_rows: usize,
+    new_body: []const u8 = "longer line one\nlonger line two",
+    /// A two-row draft grows the footer before the next frame, so that
+    /// frame also displaces rows into history (`geometry_rebase`).
+    footer_growth: bool = true,
+};
+
 /// Brings `h` to a stable anchor that shows a six-row notice, then
-/// `raw_rows` rows, and rewrites the notice to two longer rows while a
-/// two-row draft grows the footer. The rewrite moves the anchor onto the new
-/// flow before any frame shows it (`flow_materialized` is false), and the
-/// next frame also displaces rows into history (`geometry_rebase`).
-fn setUpRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, raw_rows: usize) !void {
+/// `shape.raw_rows` rows, and rewrites the notice to `shape.new_body`. The
+/// rewrite moves the anchor onto the new flow before any frame shows it
+/// (`flow_materialized` is false).
+fn setUpRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, shape: RewriteShrink) !void {
     const alloc = h.alloc;
     try h.shell.initViewport(&h.metrics, 1);
     const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
     try fillFrame(h, screen, input, approval);
-    for (0..raw_rows) |i| {
+    for (0..shape.raw_rows) |i| {
         var buf: [32]u8 = undefined;
         _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&buf, "row {d}\n", .{i}), .unknown_raw);
         try fillFrame(h, screen, input, approval);
@@ -14404,18 +14413,18 @@ fn setUpRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, inpu
     try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
     const before = try alloc.dupe(u8, h.shell.transcript_commit_state.stable.flow);
     defer alloc.free(before);
-    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
-    for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = shape.new_body });
+    if (shape.footer_growth) for (0..2 * @as(usize, h.shell.layout.cols)) |_| try input.insertionState().insertByte(alloc, 'k');
     var source = try h.shell.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expect(!std.mem.startsWith(u8, source.bytes, before));
     try std.testing.expect(!h.shell.transcript_commit_state.stable.flow_materialized);
 }
 
-/// Sets up `setUpRewriteShrinkWithFooterGrowth` and cuts its frame after
-/// `accept` bytes. Returns how many bytes the frame offered.
-fn cutRewriteShrinkWithFooterGrowth(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, raw_rows: usize, accept: usize) !usize {
-    try setUpRewriteShrinkWithFooterGrowth(h, screen, input, approval, raw_rows);
+/// Sets up `setUpRewriteShrink` and cuts its frame after `accept` bytes.
+/// Returns how many bytes the frame offered.
+fn cutRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, shape: RewriteShrink, accept: usize) !usize {
+    try setUpRewriteShrink(h, screen, input, approval, shape);
     var cut = PartialFrameSink{ .file = h.file, .accept = accept, .owed = &h.shell.terminal_owed };
     h.shell.test_frame_sink = cut.sink();
     defer h.shell.test_frame_sink = null;
@@ -14435,7 +14444,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     defer approval.deinit(alloc);
     // The paint wrote the view's two rows and stopped in the row under
     // them, so the endpoint is the view's end, not the old notice's end.
-    _ = try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, 0, 56);
+    _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
@@ -14457,7 +14466,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
     defer approval.deinit(alloc);
     // The terminal took none of the frame, so the screen still shows the
     // notice's six old rows: no row of the rewritten flow is on it.
-    _ = try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, 0, 0);
+    _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 0);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
     try std.testing.expectEqual(@as(u16, 0), frame_cut.scrolled_rows);
     try std.testing.expect(h.shell.transcript_commit_state.recovering.screen_top == .unknown);
@@ -14465,14 +14474,21 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
 }
 
 test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows, keeps every row once" {
-    for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrinkWithFooterGrowth(raw_rows);
+    for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows });
 }
 
-/// Cuts the frame after `setUpRewriteShrinkWithFooterGrowth` after every
-/// byte count below its length, each on a fresh terminal, then checks that
-/// live rows land once and scrollback holds the store's rows, not the
-/// rewritten notice's old ones.
-fn sweepRewriteShrinkWithFooterGrowth(raw_rows: usize) !void {
+test "a rewrite that shrinks a notice with no footer growth, cut after any byte, then live rows, keeps every row once" {
+    // The frame replays the rows the anchor owes behind its view, and a cut
+    // in its paint leaves them in scrollback: the next view must not start
+    // above them, or a later scroll writes its top row there again.
+    for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows, .new_body = "one\ntwo", .footer_growth = false });
+}
+
+/// Cuts the frame after `setUpRewriteShrink` after every byte count below
+/// its length, each on a fresh terminal, then checks that live rows land
+/// once and scrollback holds the store's rows, not the rewritten notice's
+/// old ones.
+fn sweepRewriteShrink(shape: RewriteShrink) !void {
     const alloc = std.testing.allocator;
     const frame_len = len: {
         var h = try Harness.init(alloc, 40, 12, 4);
@@ -14483,11 +14499,11 @@ fn sweepRewriteShrinkWithFooterGrowth(raw_rows: usize) !void {
         defer input.deinit(alloc);
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
-        break :len try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, raw_rows, std.math.maxInt(usize));
+        break :len try cutRewriteShrink(&h, &screen, &input, &approval, shape, std.math.maxInt(usize));
     };
     var accept: usize = 0;
     while (accept < frame_len) : (accept += 1) {
-        errdefer std.debug.print("rewrite shrink with footer growth, {d} rows after it, cut after {d} of {d} bytes\n", .{ raw_rows, accept, frame_len });
+        errdefer std.debug.print("rewrite shrink with {d} rows after the notice, to \"{s}\", footer growth {}, cut after {d} of {d} bytes\n", .{ shape.raw_rows, shape.new_body, shape.footer_growth, accept, frame_len });
         var h = try Harness.init(alloc, 40, 12, 4);
         defer h.deinit();
         var screen = try FillScrollback.init(40, 12);
@@ -14496,7 +14512,7 @@ fn sweepRewriteShrinkWithFooterGrowth(raw_rows: usize) !void {
         defer input.deinit(alloc);
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
-        try std.testing.expectEqual(frame_len, try cutRewriteShrinkWithFooterGrowth(&h, &screen, &input, &approval, raw_rows, accept));
+        try std.testing.expectEqual(frame_len, try cutRewriteShrink(&h, &screen, &input, &approval, shape, accept));
         _ = h.last_frame.cut orelse return error.TestFrameNotCut;
         try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
     }

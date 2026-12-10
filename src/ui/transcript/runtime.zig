@@ -11692,22 +11692,33 @@ pub const TranscriptRuntime = struct {
             accepted_semantic_progress_rows < scroll_facts.semantic_progress_rows;
     }
 
+    /// Whether a painted frame's view may be held at a floor: on the same
+    /// terminal geometry, outside the full transcript and a resize, whose
+    /// replay owns its own rows.
+    fn historyFloorApplies(self: *const TranscriptRuntime, target: TransitionTarget) bool {
+        return !self.fullTranscriptActive() and
+            target.body_disposition == .paint and
+            self.committed_frame_layout.terminal_cols == self.layout.cols and
+            self.committed_frame_layout.terminal_rows == self.layout.rows and
+            self.resize_history_row_delta == null;
+    }
+
+    /// The visual row a view that starts above the rows scrollback holds
+    /// must start at instead: from such a view a later scroll would write
+    /// its top rows to scrollback again (`tests/tla/flow_ledger/FlowLedger.tla`
+    /// ScrollbackOrdered).
+    fn viewHistoryFloor(self: *const TranscriptRuntime, target: TransitionTarget) ?u32 {
+        if (!self.historyFloorApplies(target)) return null;
+        return if (target.visual_offset < target.history_visual_offset) target.history_visual_offset else null;
+    }
+
     fn stableHistoryFloor(
         self: *const TranscriptRuntime,
         target: TransitionTarget,
         anchor: CommittedTranscriptAnchor,
         scroll_facts: TranscriptScrollFacts,
     ) ?u32 {
-        const stable_terminal_geometry =
-            self.committed_frame_layout.terminal_cols == self.layout.cols and
-            self.committed_frame_layout.terminal_rows == self.layout.rows;
-        if (self.fullTranscriptActive() or
-            target.body_disposition != .paint or
-            !stable_terminal_geometry or
-            self.resize_history_row_delta != null)
-        {
-            return null;
-        }
+        if (!self.historyFloorApplies(target)) return null;
         if (target.visual_offset < target.history_visual_offset) {
             return target.history_visual_offset;
         }
@@ -11949,6 +11960,25 @@ pub const TranscriptRuntime = struct {
                         );
                         target.usePreparedProjection(prepared);
                     }
+                }
+                // A receipt that does not move its view, such as one from a
+                // replay of rows owed behind the view, keeps the view where
+                // the source puts it, which can be above the rows the replay
+                // already wrote to scrollback.
+                if (self.viewHistoryFloor(target)) |history_floor| {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        history_floor,
+                    );
+                    target.source_endpoint_visual_offset = history_floor;
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_recovery_hold_history_floor history_visual_offset={d} target_visual_offset={d}",
+                        .{ history_floor, scroll_facts.target_visual_offset },
+                    );
                 }
                 // A receipt can commit stable with rows it owed still unwritten:
                 // a source rewrite zeroed its debt before this frame
