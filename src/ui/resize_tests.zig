@@ -4522,6 +4522,21 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "MK\x0b\x0c\x7f日", .drawn = "MK\\x0b\\x0c\\x7f日" },
         .{ .cell = "MK\x1bc日", .drawn = "MK\\x1bc日" },
         .{ .cell = "MK\u{85}\u{9b}2J日", .drawn = "MK\\u{0085}\\u{009b}2J日" },
+        // A control inside what would be a style or a link.
+        .{ .cell = "\x1b[1\rmK", .drawn = "\\x1b[1\\x0dmK" },
+        .{ .cell = "\x1b[1\tmK", .drawn = "\\x1b[1 mK" },
+        .{ .cell = "\x1b[1\x07mK", .drawn = "\\x1b[1\\x07mK" },
+        .{ .cell = "\x1b[1\x1bmK", .drawn = "\\x1b[1\\x1bmK" },
+        .{ .cell = "\x1b]8;;https://a\rb\x07K", .drawn = "\\x1b]8;;https://a\\x0db\\x07K" },
+        .{ .cell = "\x1b]8;;https://a\tb\x1b\\K", .drawn = "\\x1b]8;;https://a b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
+        .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
+        .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
+        .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x9cb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x9cb\\x1b\\K" },
+        // A link whose address holds UTF-8 text stays a link.
+        .{ .cell = "\x1b]8;;https://de.wikipedia.org/wiki/Zürich\x1b\\Zürich\x1b]8;;\x1b\\", .drawn = "│ Zürich │" },
+        .{ .cell = "\x1b]8;;https://例え.jp\x07例え\x1b]8;;\x07", .drawn = "│ 例え │" },
     };
     for (cases) |case| try expectTableRoundTrips(case.cell, case.cell, case.drawn, &.{ 1, 2, 3, 4, 5, 6 });
 }
