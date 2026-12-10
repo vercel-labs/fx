@@ -2,6 +2,7 @@ const std = @import("std");
 const composer_history = @import("composer_history.zig");
 const edit_history = @import("edit_history.zig");
 const editor_state = @import("editor_state.zig");
+const picker_state = @import("picker_state.zig");
 const registered_entities = @import("registered_entities.zig");
 const vertical_navigation = @import("vertical_navigation.zig");
 
@@ -18,6 +19,9 @@ pub const State = struct {
     edit_history: edit_history.State = .{},
     vertical_navigation: vertical_navigation.State = .{},
     history_nav: composer_history.State.NavigationSnapshot = .{},
+    /// The draft's own list highlights, so the lists another draft shows
+    /// meanwhile never show or take them.
+    lists: picker_state.DraftLists = .{},
 
     /// Non-owning view of the live composer state the stash moves in and out.
     /// Callers retain ownership of every referenced state value.
@@ -27,6 +31,7 @@ pub const State = struct {
         edit_history: *edit_history.State,
         vertical_navigation: *vertical_navigation.State,
         composer_history: *composer_history.State,
+        picker: *picker_state.State,
     };
 
     pub fn capture(view: ComposerView) State {
@@ -36,6 +41,7 @@ pub const State = struct {
             .edit_history = view.edit_history.*,
             .vertical_navigation = view.vertical_navigation.*,
             .history_nav = view.composer_history.takeNavigation(),
+            .lists = view.picker.takeDraft(),
         };
         view.edit.* = .{};
         view.entities.* = .{};
@@ -55,6 +61,7 @@ pub const State = struct {
         view.edit_history.* = self.edit_history;
         view.vertical_navigation.* = self.vertical_navigation;
         view.composer_history.restoreNavigation(alloc, &self.history_nav);
+        view.picker.putDraft(alloc, &self.lists);
         self.* = .{};
     }
 
@@ -106,6 +113,7 @@ pub const State = struct {
         self.entities.deinit(alloc);
         self.edit_history.deinit(alloc);
         self.history_nav.deinit(alloc);
+        self.lists.deinit(alloc);
         self.* = .{};
     }
 };
@@ -121,6 +129,8 @@ test "composer stash round trip preserves draft text, cursor, and selection" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -128,6 +138,7 @@ test "composer stash round trip preserves draft text, cursor, and selection" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "draft with cursor");
@@ -166,6 +177,8 @@ test "composer stash round trip preserves registered entities" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -173,6 +186,7 @@ test "composer stash round trip preserves registered entities" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "draft text");
@@ -233,6 +247,8 @@ test "composer stash round trip preserves undo history and drops flow edits" {
     var vertical: vertical_navigation.State = .{};
     var prompts: composer_history.State = .{};
     defer prompts.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
 
     const view = State.ComposerView{
         .edit = &edit,
@@ -240,6 +256,7 @@ test "composer stash round trip preserves undo history and drops flow edits" {
         .edit_history = &history,
         .vertical_navigation = &vertical,
         .composer_history = &prompts,
+        .picker = &picker,
     };
 
     try edit.input.appendSlice(alloc, "ab");

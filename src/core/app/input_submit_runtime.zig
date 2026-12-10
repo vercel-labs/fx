@@ -1626,7 +1626,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn resolvedSlashSubmission(app: *App, agent: *AppAgent, text: []const u8) []const u8 {
             if (completion_rt.visibleSlashCompletionCount(app, agent) == 0) return text;
-            return resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.slash_completion_index);
+            return resolveSlashSubmission(app.slashRegistry(), text, app.input_runtime.picker.draft.slash_completion_index);
         }
 
         fn enqueuePromptForSubmit(

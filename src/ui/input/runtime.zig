@@ -1016,19 +1016,19 @@ test "an edit keeps the model picker highlights until the text is no longer the 
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    runtime.picker.effort_highlight = .auto;
-    runtime.picker.speed_highlight = "fast";
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
     try runtime.insertionState().insertByte(std.testing.allocator, 'x');
-    try std.testing.expect(runtime.picker.effort_highlight != null);
-    try std.testing.expect(runtime.picker.speed_highlight != null);
+    try std.testing.expect(runtime.picker.draft.effort_highlight != null);
+    try std.testing.expect(runtime.picker.draft.speed_highlight != null);
 
     _ = runtime.edit_state.setCursor(0);
     try runtime.insertionState().insertByte(std.testing.allocator, 'x');
-    try std.testing.expect(runtime.picker.effort_highlight == null);
-    try std.testing.expect(runtime.picker.speed_highlight == null);
+    try std.testing.expect(runtime.picker.draft.effort_highlight == null);
+    try std.testing.expect(runtime.picker.draft.speed_highlight == null);
 }
 
 /// The column of the `/model` command in `runtime`, for a catalog that names
@@ -3418,8 +3418,8 @@ test "a slash list that Esc hid stays hidden while the cursor moves and shows ag
     defer runtime.deinit(alloc);
     try runtime.edit_state.input.appendSlice(alloc, "/mo");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    runtime.picker.slash_completion_index = 2;
-    runtime.picker.slash_completion_window_start = 1;
+    runtime.picker.draft.slash_completion_index = 2;
+    runtime.picker.draft.slash_completion_window_start = 1;
     runtime.picker.dismissInlinePicker(&runtime.edit_state, .slash);
 
     _ = moveHorizontalForTest(&runtime, .character_left);
@@ -3427,8 +3427,8 @@ test "a slash list that Esc hid stays hidden while the cursor moves and shows ag
 
     try runtime.insertionState().insertByte(alloc, 'd');
     try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.slash_completion_window_start);
 
     runtime.inputResetState().clearCurrent(alloc);
     try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
@@ -3896,8 +3896,8 @@ test "bounded composer inserts and yank reject without changing owner state" {
 
     try runtime.textReplacementState().replace(alloc, "abcd");
     runtime.edit_state.cursor = 2;
-    runtime.picker.file_completion_index = 3;
-    runtime.picker.file_completion_window_start = 1;
+    runtime.picker.draft.file_completion_index = 3;
+    runtime.picker.draft.file_completion_window_start = 1;
     try runtime.kill_ring.text.appendSlice(alloc, "XY");
 
     try std.testing.expectEqual(
@@ -3914,8 +3914,8 @@ test "bounded composer inserts and yank reject without changing owner state" {
     );
     try std.testing.expectEqualStrings("abcd", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), runtime.edit_state.cursor);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), runtime.picker.file_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 3), runtime.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), runtime.picker.draft.file_completion_window_start);
     try std.testing.expectEqualStrings("XY", runtime.kill_ring.text.items);
 }
 
@@ -4602,20 +4602,20 @@ test "line deletion no-op preserves input state and metadata" {
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
-    runtime.picker.effort_highlight = .auto;
-    runtime.picker.speed_highlight = "fast";
-    runtime.picker.slash_completion_index = 4;
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
+    runtime.picker.draft.slash_completion_index = 4;
     try runtime.picker.highlightModel(alloc, "a/model");
-    runtime.picker.file_completion_index = 6;
+    runtime.picker.draft.file_completion_index = 6;
     try std.testing.expect(!try runtime.killRingState(&images).delete(alloc, .line_start));
     try std.testing.expectEqualStrings("alpha\n[Pasted text #7, 1 line]\n[Image #8]", runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
     try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), images.items.len);
-    try std.testing.expect(runtime.picker.effort_highlight != null);
-    try std.testing.expectEqual(@as(usize, 4), runtime.picker.slash_completion_index);
+    try std.testing.expect(runtime.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 4), runtime.picker.draft.slash_completion_index);
     try std.testing.expect(runtime.picker.modelHighlight() != null);
-    try std.testing.expectEqual(@as(usize, 6), runtime.picker.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 6), runtime.picker.draft.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
@@ -4664,12 +4664,12 @@ test "successful line deletion resets picker state and preserves history draft" 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
     runtime.edit_state.cursor = "alpha\nleftMID".len;
-    runtime.picker.effort_highlight = .auto;
-    runtime.picker.speed_highlight = "fast";
-    runtime.picker.file_completion_index = 6;
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
+    runtime.picker.draft.file_completion_index = 6;
     try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expect(runtime.picker.effort_highlight == null);
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.file_completion_index);
+    try std.testing.expect(runtime.picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
