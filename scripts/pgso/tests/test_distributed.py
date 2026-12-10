@@ -24,6 +24,7 @@ from scripts.pgso.distributed import (
     DEFAULT_WEIGHTS,
     REPO_ROOT,
     SHARD_COUNTS,
+    SHARD_PHASES,
     _load_documents,
     aggregate_measurement_shards,
     aggregate_scenario_shards,
@@ -416,13 +417,18 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("--llvm-bin", measure_job)
 
     def test_every_workflow_plans_its_matrices_in_python(self) -> None:
-        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+        for name, target in (
+            ("pgso-macos-arm64.yml", "aarch64-macos"),
+            ("pgso-linux-arm64.yml", "aarch64-linux"),
+            ("pgso-linux-x86_64.yml", "x86_64-linux"),
+        ):
             workflow = (self.workflows / name).read_text()
             with self.subTest(workflow=name):
                 seed = _job(workflow, "seed")
-                for phase in SHARD_COUNTS:
+                self.assertIn(f"--target {target} \\\n", seed)
+                for phase in SHARD_PHASES:
                     self.assertIn(
-                        f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase})"\n',
+                        f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase} --target {target})"\n',
                         seed,
                     )
                 self.assertNotIn("--maximum-shards", workflow)
@@ -499,20 +505,44 @@ class ShardPlanningTests(unittest.TestCase):
                     with self.assertRaisesRegex(PgsoError, message):
                         load_shard_weights(path)
 
+    def test_every_pgso_target_has_a_job_count_for_each_phase(self) -> None:
+        targets = {platform.TARGET for platform in (macos, linux.ARM64, linux.X86_64)}
+
+        self.assertEqual(targets, set(SHARD_COUNTS))
+        for target, counts in SHARD_COUNTS.items():
+            with self.subTest(target=target):
+                self.assertEqual(set(SHARD_PHASES), set(counts))
+                self.assertTrue(all(count > 0 for count in counts.values()))
+
+    def test_linux_keeps_more_jobs_than_macos(self) -> None:
+        # Linux runners have no wait, so fewer jobs there would only make the
+        # run longer.
+        for target in ("aarch64-linux", "x86_64-linux"):
+            for phase in SHARD_PHASES:
+                with self.subTest(target=target, phase=phase):
+                    self.assertGreaterEqual(
+                        SHARD_COUNTS[target][phase], SHARD_COUNTS["aarch64-macos"][phase]
+                    )
+
     def test_plans_use_the_set_job_counts_and_cover_each_item_once(self) -> None:
         corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
-        for phase, expected in (
-            ("training", [scenario.name for scenario in corpus.scenarios]),
-            ("behavior", [scenario.name for scenario in corpus.candidate_scenarios]),
-        ):
-            with self.subTest(phase=phase):
-                jobs = run_plan(phase, DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
-                assigned = [name for job in jobs for name in job["scenarios"].split(",")]
-                self.assertEqual(SHARD_COUNTS[phase], len(jobs))
-                self.assertEqual(sorted(expected), sorted(assigned))
+        for target, counts in SHARD_COUNTS.items():
+            for phase, expected in (
+                ("training", [scenario.name for scenario in corpus.scenarios]),
+                ("behavior", [scenario.name for scenario in corpus.candidate_scenarios]),
+            ):
+                with self.subTest(target=target, phase=phase):
+                    jobs = run_plan(phase, target, DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
+                    assigned = [name for job in jobs for name in job["scenarios"].split(",")]
+                    self.assertEqual(counts[phase], len(jobs))
+                    self.assertEqual(sorted(expected), sorted(assigned))
 
-        jobs = run_plan("measure", DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
-        self.assertEqual(SHARD_COUNTS["measure"], len(jobs))
+            with self.subTest(target=target, phase="measure"):
+                self.assert_measure_plan_covers_each_measurement_once(target, DEFAULT_CORPUS)
+
+    def assert_measure_plan_covers_each_measurement_once(self, target: str, corpus_path: pathlib.Path) -> None:
+        jobs = run_plan("measure", target, corpus_path, DEFAULT_WEIGHTS)["include"]
+        self.assertEqual(SHARD_COUNTS[target]["measure"], len(jobs))
         startup = [name for job in jobs for name in job["startup"].split(",") if name]
         heavy = [name for job in jobs for name in job["heavy"].split(",") if name]
         self.assertEqual(sorted(("help", "version", "status", "sessions")), sorted(startup))
@@ -533,9 +563,11 @@ class ShardPlanningTests(unittest.TestCase):
     def test_measure_plan_needs_no_corpus(self) -> None:
         missing_corpus = pathlib.Path("/does/not/need/to/exist.json")
 
-        jobs = run_plan("measure", missing_corpus, DEFAULT_WEIGHTS)["include"]
+        self.assert_measure_plan_covers_each_measurement_once("aarch64-macos", missing_corpus)
 
-        self.assertEqual(SHARD_COUNTS["measure"], len(jobs))
+    def test_plan_refuses_an_unknown_target(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "unsupported shard plan target: riscv64-linux"):
+            run_plan("training", "riscv64-linux", DEFAULT_CORPUS, DEFAULT_WEIGHTS)
 
     def test_plan_fails_for_a_scenario_without_a_weight(self) -> None:
         weights = json.loads(DEFAULT_WEIGHTS.read_text())
@@ -546,7 +578,7 @@ class ShardPlanningTests(unittest.TestCase):
             for phase in ("training", "behavior"):
                 with self.subTest(phase=phase):
                     with self.assertRaisesRegex(PgsoError, "without a weight .*: direct-help"):
-                        run_plan(phase, DEFAULT_CORPUS, path)
+                        run_plan(phase, "aarch64-macos", DEFAULT_CORPUS, path)
 
     def test_no_shard_exceeds_the_mean_plus_the_heaviest_item(self) -> None:
         # Greedy packing into the lightest shard bounds every shard by the
@@ -558,14 +590,15 @@ class ShardPlanningTests(unittest.TestCase):
             ("behavior", [(s.name, weights.scenarios[s.name]) for s in corpus.candidate_scenarios]),
             ("measure", [(name, weights.measurements[name]) for name in measurement_names()]),
         ):
-            with self.subTest(phase=phase):
-                shards = plan_shards(items, maximum_shards=SHARD_COUNTS[phase], prefix=phase)
-                total = sum(weight for _name, weight in items)
-                heaviest = max(weight for _name, weight in items)
-                self.assertLessEqual(
-                    max(shard.weight for shard in shards),
-                    total / len(shards) + heaviest,
-                )
+            for target, counts in SHARD_COUNTS.items():
+                with self.subTest(target=target, phase=phase):
+                    shards = plan_shards(items, maximum_shards=counts[phase], prefix=phase)
+                    total = sum(weight for _name, weight in items)
+                    heaviest = max(weight for _name, weight in items)
+                    self.assertLessEqual(
+                        max(shard.weight for shard in shards),
+                        total / len(shards) + heaviest,
+                    )
 
     def test_plan_assigns_every_item_exactly_once(self) -> None:
         items = tuple((f"scenario-{index:02d}", float(index + 1)) for index in range(36))

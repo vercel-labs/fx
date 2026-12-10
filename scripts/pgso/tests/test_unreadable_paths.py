@@ -4064,7 +4064,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", mock.patch.object(pgso_main, "parse_args", side_effect=error), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", mock.patch.object(corpus, "load_corpus", side_effect=error), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", mock.patch.object(distributed, "run_plan", side_effect=error), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
             ("[pgso] error: ", mock.patch.object(addon, "_run_command", side_effect=error), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
         )
         for label, patch, run in cases:
@@ -4094,7 +4094,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=self.noted_error()), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=self.noted_error()), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=self.noted_error()), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
             ("[pgso] error: ", lambda: mock.patch.object(addon, "_run_command", side_effect=self.noted_error()), lambda: addon.main(["build", "--llvm-bin", "/x", "--output-dir", "/y"])),
         )
         for label, patch, run in cases:

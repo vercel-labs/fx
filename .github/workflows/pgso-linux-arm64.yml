@@ -143,9 +143,9 @@ jobs:
       - name: Plan non-empty shards
         id: plan
         run: |
-          training="$(python3 -m scripts.pgso.distributed plan --phase training)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior)"
-          measure="$(python3 -m scripts.pgso.distributed plan --phase measure)"
+          training="$(python3 -m scripts.pgso.distributed plan --phase training --target aarch64-linux)"
+          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target aarch64-linux)"
+          measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target aarch64-linux)"
           {
             echo "training=$training"
             echo "behavior=$behavior"
