@@ -51,7 +51,9 @@ runs:
         printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
         llvm="$RUNNER_TEMP/llvm"
         mkdir -p "$llvm"
-        tar -xJf "$archive" -C "$llvm" --strip-components=1
+        # The archive holds hundreds of xz blocks, so xz can unpack them on
+        # every core; with one thread the 12 GB tree took over two minutes.
+        tar -I 'xz -T0' -xf "$archive" -C "$llvm" --strip-components=1
         rm "$archive"
         "$llvm/bin/opt" --version | grep -F "version 22.1.8"
         config="$llvm/bin/llvm-config"
