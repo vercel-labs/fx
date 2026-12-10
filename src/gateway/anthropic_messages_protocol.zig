@@ -77,8 +77,10 @@ pub const Error = error{
     ReadFailed,
 };
 
-/// This API requires an output limit, so a request without one gets this.
-const default_max_tokens = 4096;
+/// This API requires an output limit, so a request without one gets this:
+/// accepted by every thinking-capable Anthropic model while leaving room for
+/// always-on thinking.
+const default_max_tokens: u32 = 16_384;
 const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
 const max_history_arguments_bytes = 1024 * 1024;
@@ -1330,6 +1332,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 854), capture_text.len);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(capture_text);
@@ -1417,7 +1420,7 @@ test "anthropic messages builds the exact body for a full conversation" {
     const root = parsed.value.object;
     try expect_keys(root, &.{ "model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice" });
     try std.testing.expectEqualStrings("claude-local", root.get("model").?.string);
-    try std.testing.expectEqual(@as(i64, 4096), root.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 16_384), root.get("max_tokens").?.integer);
     try std.testing.expect(root.get("stream").?.bool);
     try std.testing.expectEqualStrings("first\n\nsecond", root.get("system").?.string);
 
@@ -1496,7 +1499,7 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const body = try build_request(alloc, request, .{});
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
     , body);
     request.messages = &.{ .{ .role = .assistant, .content = "first" }, .{ .role = .user, .content = "then" } };
     try std.testing.expectError(error.InvalidProviderPrompt, build_request(alloc, request, .{}));
@@ -1509,8 +1512,27 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const measured = try build_request(alloc, request, .{});
     defer alloc.free(measured);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[]}
     , measured);
+}
+
+test "anthropic messages defaults max_tokens to 16384 when unset and keeps explicit limits" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    const defaulted = try build_request(alloc, request, .{});
+    defer alloc.free(defaulted);
+    var parsed_default = try std.json.parseFromSlice(std.json.Value, alloc, defaulted, .{});
+    defer parsed_default.deinit();
+    try std.testing.expectEqual(@as(i64, 16_384), parsed_default.value.object.get("max_tokens").?.integer);
+
+    for ([_]u32{ 4096, 64_000 }) |limit| {
+        request.max_output_tokens = limit;
+        const explicit = try build_request(alloc, request, .{});
+        defer alloc.free(explicit);
+        var parsed_explicit = try std.json.parseFromSlice(std.json.Value, alloc, explicit, .{});
+        defer parsed_explicit.deinit();
+        try std.testing.expectEqual(@as(i64, limit), parsed_explicit.value.object.get("max_tokens").?.integer);
+    }
 }
 
 test "anthropic messages writes the settings' fields last and a level's fields win" {
@@ -1566,6 +1588,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
     };
     try std.testing.expectError(error.UnsupportedReplay, build_request(alloc, request, .{}));
     for ([_][]const u8{ "{", "[]", "{}", "[{\"type\":\"thinking\",\"thinking\":\"x\"}]", "[{\"type\":\"text\",\"text\":\"x\"}]", "[{\"type\":\"redacted_thinking\",\"data\":\"x\",\"extra\":1}]" }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         request.messages = &.{
             .{ .role = .user, .content = "hi" },
             .{ .role = .assistant, .content = "ok", .provider_replay = .{ .source = .{ .provider = provider, .model = "claude-local" }, .parts_json = raw } },
@@ -1585,6 +1608,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
 test "anthropic messages tool choice controls" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]configured_provider.ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -1763,6 +1787,7 @@ const test_quoting_errors = [_][]const u8{
 
 test "anthropic messages consume_stream wipes the parse of an error event that quotes the key, read in small pieces" {
     for (test_quoting_errors) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
         const wire = try test_wire(std.testing.allocator, &.{ test_start, event });
         defer std.testing.allocator.free(wire);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1784,6 +1809,7 @@ test "anthropic messages reducer wipes the unmasked detail of an error that a la
     // A cancel between the error event and `finish` leaves the detail, the
     // event as sent, for `deinit` to give back.
     for (test_quoting_errors) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_start);

@@ -1384,7 +1384,11 @@ Settled while removing v1 (2026-10-17):
   a file or a symlink, with `SessionPathUnsafe` before any session is
   asked for: `fx ask` warns and runs without saving, as v1 did, and a
   resume fails with that error. A missing folder is made by the first
-  write; one others can read converts (D61). **Why:** every write would
+  write; one others can read converts (D61). A `--resume <folder>` value
+  names the session whose folder sits directly in `v2` under its own
+  name: a link in `v2` is no session folder of its own, as the store
+  refuses to open one, so it is refused as not a session folder rather
+  than read as the session it points to. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
@@ -2783,10 +2787,15 @@ not drop the cached prompt):
   prints it to stderr instead of sending it, so nothing runs that the
   person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
-  shows and goes to the composer of the session the person opens, unsent.
-  A composer that already holds the person's own text, such as keys typed
-  before fx started, keeps it, and a notice says the prompt was not sent
-  (R3.8). An update's restart
+  shows and goes to the composer of the session the person opens, unsent,
+  and a restart prints it with the words that the launch named no session.
+  A host with no picker (fx-term.wasm) opens a fresh session, and the prompt
+  waits in its composer the same way. A launch prompt waits while any menu
+  holds the composer as its search box, such as the agent list Ctrl+X opens
+  in place of the picker, so it is never typed into a search; when the menu
+  closes, it goes on as it would have. A composer that already holds the person's
+  own text, such as keys typed before fx started, keeps it, and a notice
+  says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the

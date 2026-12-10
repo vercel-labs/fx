@@ -15,6 +15,10 @@
 # behaviors of design A with and without faults; SIM_RUNS sets how many
 # (default 20000).
 #
+# ThemeReads.tla is how the theme monitor reads the terminal's mode while a paste or
+# the native clear probe can hold fx's input: reads-design.cfg must pass, and each
+# reads-mutant-*.cfg plants one of #5329's review bugs that its rule must catch.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
@@ -43,4 +47,10 @@ TerminalColors mutant-switch-read-after-frame GuessLast
 TerminalColors witness-echo-after-release NoOwnEcho
 TerminalColors simulate-ideal simulate $sim
 TerminalColors simulate-nonideal simulate $sim
+ThemeReads reads-design -
+ThemeReads reads-mutant-write-in-hold WritesHeld
+ThemeReads reads-mutant-clear-dirty-before-wait NoStaleSettle
+ThemeReads reads-mutant-keep-dirty-after-same DirtyHasReason
+ThemeReads reads-mutant-drop-held-writes HeldSent
+ThemeReads reads-mutant-held-after-read GuessLast
 CHECKS

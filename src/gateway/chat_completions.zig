@@ -415,7 +415,7 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     // A thinking endpoint such as DeepSeek's refuses an earlier assistant tool
     // call without its reasoning_content, or restores the reasoning from the
     // call ID, and the reviewer must never see that reasoning. So the pending
-    // call stays out of the request; the instruction carries the exact action
+    // call stays out of the request; the user message carries the exact action
     // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
     // ReviewNeverRejected, NoReasoningToReviewer).
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
@@ -433,9 +433,9 @@ test "chat completions review request sends only the instruction and the user co
     var state = Review{ .definition = registry.get("local").?, .input = .{} };
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
-    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_ds_1\"" }};
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action." }};
     const messages = [_]types.ChatMessage{
-        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .user, .content = "review_context_kind: normal\n\n<review_data encoding=\"xml-escaped-text\">target_tool_call_id: \"call_ds_1\"</review_data>\n" },
         .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_ds_1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"rm victim.txt\"}}" }} },
     };
     const body = try build_review(&state, alloc, "model", "", &instructions, &messages, &.{}, "call_ds_1", deadline, &cancel);
@@ -446,7 +446,7 @@ test "chat completions review request sends only the instruction and the user co
     // A thinking endpoint such as DeepSeek's refuses an assistant tool call
     // without its reasoning, or restores that reasoning from the call ID, so
     // neither the call nor its ID goes out natively. The ID stays only as text
-    // in the instruction, and the call's arguments not at all.
+    // in the user message, and the call's arguments not at all.
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_calls\"") == null);

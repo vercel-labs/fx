@@ -46,9 +46,11 @@ pub const agent_stream_provider = stream_provider.Provider{
 test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Grok.
     for ([_][]const u8{ "grok-4.20", "grok-4.5", "xai/grok-4", "gemini-4-hydrogen", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
@@ -1005,6 +1007,7 @@ test "xAI Grok wipes the error body it reads and parses, one past the bound and 
     const one_past_bound = max_error_body_bytes + 1 - bare.len;
     alloc.free(bare);
     for ([_]usize{ 16 * 1024, one_past_bound, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         // The mark stands for what a body can quote. It is not the token: the
         // token's Bearer header is built elsewhere.
         const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
@@ -1037,6 +1040,7 @@ test "xAI Grok masks the token that a reply's error event quotes" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for (responses_protocol.test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         const wire = try alloc.print("data: {s}\n\n", .{event});
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);

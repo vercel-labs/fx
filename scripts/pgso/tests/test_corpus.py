@@ -139,7 +139,6 @@ EXCLUDED_E2E_TESTS = (
     "tui-render-live-stress.test.ts",
     "web-fetch-live.test.ts",
     "web-search-live.test.ts",
-    "zig-build.test.ts",
 )
 
 
