@@ -317,11 +317,21 @@ fn post(
         return err;
     }
     // A reply that reports its own failure may quote a secret, as an error
-    // body may.
+    // body may: a failed reply in its detail, and a completed one, which an
+    // error event ended, in its provider failure detail.
     if (result == .failed and result.failed.ownership == .owned) {
         if (result.failed.detail) |detail| {
             result.failed.detail = null;
             result.failed.detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
+                result.deinit(alloc);
+                return err;
+            };
+        }
+    }
+    if (result == .completed and result.completed.ownership == .owned) {
+        if (result.completed.completion.provider_failure_detail) |detail| {
+            result.completed.completion.provider_failure_detail = null;
+            result.completed.completion.provider_failure_detail = headers.mask(alloc, @constCast(detail), token) catch |err| {
                 result.deinit(alloc);
                 return err;
             };
@@ -440,7 +450,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             else => return .{ .failure = .credential },
         };
         defer headers.deinit(alloc);
-        const authorization = try alloc.print("Bearer {s}", .{lease.token});
+        const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{lease.token});
         defer secret.zeroAndFree(alloc, authorization);
         var status: ?std.http.Status = null;
         const result = try fetchModelsWithAuth(alloc, definition, cancel, deadline, bound_ms, authorization, headers.list, &status);
@@ -462,7 +472,7 @@ pub fn fetchModelIds(alloc: Allocator, definition: *const definitions.Definition
             const token = io.getenv(env) orelse return .{ .failure = .credential };
             if (token.len == 0 or token.len > max_secret_bytes) return .{ .failure = .credential };
             for (token) |byte| if (byte <= 0x20 or byte >= 0x7f) return .{ .failure = .credential };
-            authorization = try alloc.print("Bearer {s}", .{token});
+            authorization = try secret.allocPrint(alloc, "Bearer {s}", .{token});
         },
         .command => return .{ .failure = .credential },
     }
@@ -854,6 +864,51 @@ test "a configured connection wipes the unmasked failure detail that a late canc
     }
 }
 
+test "a configured connection masks the key and a header value that a reply's error event quotes" {
+    const configured_responses = @import("configured_responses.zig");
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", "HEADER_MARK" }});
+    defer env.deinit();
+    for ([_][]const u8{
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}",
+        "{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}}}",
+        "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}}}",
+    }) |event| {
+        const wire = try alloc.print("data: {s}\n\n", .{event});
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-responses\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"headers\":{{\"X-Org\":{{\"env\":\"LOCAL_MODEL_HEADER\"}}}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequestWith(scan.allocator(), registry.get("local").?, &cancel, "SECRET_MARK", configured_responses.consume);
+        try server.finish();
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and
+            std.mem.find(u8, detail, "SECRET_MARK") == null and
+            std.mem.find(u8, detail, "HEADER_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
 fn readTmpCounter(dir: std.Io.Dir) ![]u8 {
     const file = try dir.openFile(io.getIo(), "count", .{});
     defer file.close(io.getIo());
@@ -1068,6 +1123,65 @@ test "configured command auth fetchModelIds sends token and drops cached token o
     try std.testing.expect(std.mem.find(u8, server.headAt(0), "Bearer tok-1\r\n") != null);
     try std.testing.expect(std.mem.find(u8, server.headAt(0), "X-H: hv\r\n") != null);
     try std.testing.expect(std.mem.find(u8, server.headAt(1), "Bearer tok-2\r\n") != null);
+}
+
+const test_models_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"m1\"}]}";
+
+/// Asks `json`'s `local` connection for its model list through a scan for
+/// `SECRET_MARK`, and checks that the request sent it as the Bearer token.
+fn expectModelListSendsWipedBearer(alloc: Allocator, server: *CaptureServer, json: []const u8) !void {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    var registry = try definitions.Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try fetchModelIds(scan.allocator(), registry.get("local").?, null);
+    try server.finish();
+    const listed = result == .ids;
+    switch (result) {
+        .ids => |*ids| freeIds(scan.allocator(), ids),
+        .failure => {},
+    }
+    try std.testing.expect(listed);
+    try std.testing.expect(std.mem.find(u8, server.headAt(0), "Bearer SECRET_MARK\r\n") != null);
+    try scan.expectWiped();
+}
+
+test "a configured model list request gives back wiped every block that held its Bearer header" {
+    const alloc = std.testing.allocator;
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_KEY", "SECRET_MARK" }});
+    defer env.deinit();
+    var server = try CaptureServer.start(alloc, &.{test_models_answer});
+    defer server.deinit();
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"fetch_models\":true}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    try expectModelListSendsWipedBearer(alloc, &server, json);
+}
+
+test "a configured model list request with command auth gives back wiped every block that held its Bearer header" {
+    command_auth.resetForTest();
+    defer command_auth.resetForTest();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "HOME", home }});
+    defer env.deinit();
+    var server = try CaptureServer.start(alloc, &.{test_models_answer});
+    defer server.deinit();
+    const base_url = try server.url(alloc, "/v1");
+    defer alloc.free(base_url);
+    const json = try alloc.print(
+        "{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"command\",\"command\":[\"/bin/sh\",\"-c\",\"printf '{{\\\"token\\\":\\\"SECRET_MARK\\\"}}'\"]}},\"fetch_models\":true}}}}",
+        .{base_url},
+    );
+    defer alloc.free(json);
+    try expectModelListSendsWipedBearer(alloc, &server, json);
 }
 
 test "configured command auth masks token and helper header values in error detail" {

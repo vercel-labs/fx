@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { gifFrameCount, pngPixelSize, solidGif, solidPng } from "./fixtures/image-encoding";
 import { sessionDir } from "./saved-sessions";
 import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 
@@ -129,6 +129,32 @@ function toolResultReason(body: string, callId: string): string {
   expect(output.type).toBe("execution-denied");
   expect(typeof output.reason).toBe("string");
   return output.reason as string;
+}
+
+// The images a request carries in its user messages, as fx sends a tool
+// result's images.
+function requestFiles(body: string): Array<{ mediaType: string; data: string }> {
+  return (JSON.parse(body).prompt as Array<{ role?: string; content?: unknown }>)
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content as Array<Record<string, unknown>>)
+    .filter((entry) => entry.type === "file")
+    .map((entry) => ({ mediaType: String(entry.mediaType), data: String((entry.data as Record<string, unknown>).data) }));
+}
+
+function providerRefusal(message: string) {
+  return new Response(JSON.stringify({ error: { message, type: "invalid_request_error" } }), {
+    status: 400,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+// A provider that refuses every request carrying an animated GIF, in the
+// words one behind AI Gateway used.
+function refusesAnimatedGifs(next: (body: string) => Response) {
+  return (body: string) =>
+    requestFiles(body).some((file) => file.mediaType === "image/gif" && (gifFrameCount(Buffer.from(file.data, "base64")) ?? 0) > 1)
+      ? providerRefusal("An image has more than one frame: animated images are not accepted. Send a single still image.")
+      : next(body);
 }
 
 function occurrenceCount(text: string, needle: string) {
@@ -494,6 +520,158 @@ describe("filesystem path handling", () => {
       TIMEOUT,
     );
   }
+
+  test(
+    "read_file sends only the first frame of an animated gif, so a provider that refuses animation accepts it",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "bug528.gif" }),
+          refusesAnimatedGifs((body) => {
+            expect(toolResultOutput(body, "read_gif")).toContain("the first frame only, since the image is animated");
+            const files = requestFiles(body);
+            expect(files).toHaveLength(1);
+            expect(files[0]!.mediaType).toBe("image/gif");
+            expect(gifFrameCount(Buffer.from(files[0]!.data, "base64"))).toBe(1);
+            return finalText("gif inspected");
+          }),
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "bug528.gif"), solidGif(64, 48, [0, 1, 2, 3]));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read bug528.gif once, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        const json = parseFxJson(result);
+        expect(json.output).toContain("gif inspected");
+        expect(json.tool_calls).toEqual([{ name: "read_file", status: "success" }]);
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a request a provider refuses for a new image goes again once without it, and later requests leave it out",
+    async () => {
+      const root = createIsolatedRoot();
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      // A provider that takes no GIF at all refuses every request that carries one.
+      const refusesGifs = (next: (body: string) => Response) => (body: string) =>
+        requestFiles(body).some((file) => file.mediaType === "image/gif")
+          ? providerRefusal("Unsupported image type: image/gif")
+          : next(body);
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "still.gif" }),
+          refusesGifs(() => {
+            throw new Error("the request with the GIF should be refused");
+          }),
+          refusesGifs((body) => {
+            expect(requestFiles(body)).toEqual([]);
+            expect(toolResultOutput(body, "read_gif")).toContain(
+              "[1 image from this result not sent: the provider refused a request that carried it.]",
+            );
+            return toolCall("read_png", "read_file", { path: "pixel.png" });
+          }),
+          refusesGifs((body) => {
+            // The refused image stays out, and a new image goes.
+            expect(requestFiles(body).map((file) => file.mediaType)).toEqual(["image/png"]);
+            return finalText("images inspected");
+          }),
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "still.gif"), solidGif(16, 16, [1]));
+        writeFileSync(join(root.workspace, "pixel.png"), Buffer.from(pngBase64, "base64"));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read still.gif, then pixel.png, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        const json = parseFxJson(result);
+        expect(json.output).toContain("images inspected");
+        expect(gateway.requests).toHaveLength(4);
+        expect(gateway.remainingResponseCount()).toBe(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an out-of-credits refusal of a request with a new image is not sent again without it",
+    async () => {
+      const root = createIsolatedRoot();
+      const pngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const outOfCredits = new Response(
+        JSON.stringify({ error: { message: "Add a credit card to keep using this model.", code: "credit_card_required", type: "invalid_request_error" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startFakeGateway(
+        [toolCall("read_png", "read_file", { path: "pixel.png" }), outOfCredits],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "pixel.png"), Buffer.from(pngBase64, "base64"));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read pixel.png, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stdout + result.stderr).not.toContain("sent it again without");
+        expect(gateway.requests).toHaveLength(2);
+        expect(requestFiles(gateway.requests[1]!.body).map((file) => file.mediaType)).toEqual(["image/png"]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a request refused again without its new images is not sent a third time",
+    async () => {
+      const root = createIsolatedRoot();
+      const refusal = "The request is not valid.";
+      const gateway = startFakeGateway(
+        [
+          toolCall("read_gif", "read_file", { path: "still.gif" }),
+          providerRefusal(refusal),
+          (body) => {
+            expect(requestFiles(body)).toEqual([]);
+            return providerRefusal(refusal);
+          },
+        ],
+        { modelTags: ["tool-use", "vision", "file-input"] },
+      );
+      try {
+        writeFileSync(join(root.workspace, "still.gif"), solidGif(16, 16, [1]));
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Read still.gif, then stop."],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stdout + result.stderr).toContain(refusal);
+        expect(gateway.requests).toHaveLength(3);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "parallel read_file image calls keep their pixels through batch assembly",

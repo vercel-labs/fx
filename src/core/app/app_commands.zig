@@ -44,6 +44,7 @@ const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -1330,8 +1331,10 @@ pub fn Handlers(comptime App: type) type {
                     .ambiguous_name => {
                         closeFooterMenus(app);
                         // The name is the menu's query, so the draft is set
-                        // aside first and comes back when the menu closes.
+                        // aside first and comes back when the menu closes, or
+                        // at once when the menu does not open.
                         setDraftAsideForQueryMenu(app);
+                        errdefer _ = giveBackQueryMenuDraft(app, "menu_not_opened");
                         try app.input_runtime.textReplacementState().replace(app.alloc, name);
                         app.skills.openMenuAt(.command, null, app.input_runtime.edit_state.input.items);
                         app.shell.render_requests.request(.footer);
@@ -1485,8 +1488,9 @@ pub fn Handlers(comptime App: type) type {
         /// the draft back. What the composer still holds is the picker's
         /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
         /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back. False when no
-        /// picker holds a draft.
+        /// model lets go of that agent, so its card comes back, and a worker's
+        /// Gemini API key prompt leaves its key field, as Esc on it does.
+        /// False when no picker holds a draft.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
@@ -1495,11 +1499,15 @@ pub fn Handlers(comptime App: type) type {
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            // Cleared before the draft comes back: a draft that itself reads
-            // `/model ...` would keep the picker's target, so the card would
-            // never return.
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (picker == .agent_choice) app.model_choice_target = null;
+            switch (picker) {
+                // Cleared before the draft comes back: a draft that itself
+                // reads `/model ...` would keep the picker's target, so the
+                // card would never return.
+                .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
+                    app.model_choice_target = null;
+                },
+                .google_api_key => provider_picker_runtime.Runtime(App).abandon(app),
+                .ctrl_p => {},
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
@@ -3581,6 +3589,41 @@ test "a typed /skills over the images a command kept searches with its own query
         try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
+    }
+}
+
+test "an ambiguous /skills show that runs out of memory gives back the draft it set aside" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+    };
+    // Each allocation the command makes is refused once, in turn.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+        const alloc = once.allocator();
+        var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "[Image #1] ");
+        try app.input_runtime.entities.image_tokens.append(alloc, .{ .id = 1, .span = .{ .raw_start = 0, .raw_end = "[Image #1]".len } });
+        once.fail_index = once.index + fail_index;
+
+        const result = Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "show review");
+        if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+
+        // The draft is never lost: it waits aside while the menu is open, and is in the composer otherwise.
+        if (app.skills.menu.active) {
+            try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.query_menu_draft.?.edit.input.items);
+        } else {
+            try std.testing.expect(app.input_runtime.query_menu_draft == null);
+            try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+        }
+        if (!once.induced) {
+            try std.testing.expect(app.skills.menu.active);
+            break;
+        }
     }
 }
 

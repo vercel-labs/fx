@@ -157,7 +157,8 @@ pub const ReviewWaitLine = struct {
     /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
     fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
-        const line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        line.safety_review = true;
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
             debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
     }

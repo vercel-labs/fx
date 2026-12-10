@@ -2201,7 +2201,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
 
         fn cancel(worker: *worker_runtime.WorkerRuntime) void {
             io_mod.sleep(50 * std.time.ns_per_ms);
-            worker.requestInteractiveCancel();
+            worker.requestInteractiveCancel(.ask);
         }
     };
     inline for (.{ false, true }) |user_cancels| {

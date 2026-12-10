@@ -123,10 +123,12 @@ class NoReach:
 class Scan:
     """No line of the files of `sources`, a folder or a list of files, holds
     one of `patterns`, and none declares a container-level variable, mutable
-    global state, when `globals` is set: before each file's first top-level
-    test, on its line too, when `until_test` is set, or on every line outside
-    a top-level test when `outside_tests` is set, and in the part of each
-    file that `view` names, as Zig's tokenizer reads it: "code", outside
+    global state, when `globals` is set: in every byte outside each file's
+    top-level tests when `outside_tests` is set, or in the whole file when it
+    is not. A test holds its bytes from its first one to the end of its last
+    line, so code before it on its first line is the module's, and code after
+    it on its last line is the test's. The rule reads the part of each file
+    that `view` names, as Zig's tokenizer reads it: "code", outside
     comments and strings; "strings", its strings alone; "code_and_strings",
     all but its comments; or "text", every byte. The files and folders
     `allowed`, each of which must be in the tree, may hold them, and so may
@@ -138,29 +140,39 @@ class Scan:
     sources: str | tuple[str, ...]
     patterns: tuple[str, ...]
     message: str
-    until_test: bool = True
     view: str = "code"
     globals: bool = False
     allowed: tuple[str, ...] = ()
-    outside_tests: bool = False
+    outside_tests: bool = True
     allowed_in: tuple[tuple[str, str], ...] = ()
     multiline: bool = False
 
 
 @dataclass(frozen=True)
-class CallScan:
-    """No call above the first top-level test of the files of `sources`, a
-    folder or a list of files, is one that `matches` names. Zig's own parser
-    reads the calls, so a call that zig fmt splits over lines, or that holds
-    a comment, is still one call. The files and folders `allowed`, each of
-    which must be in the tree, may hold them, and so may each function that
-    `allowed_in` names with its file."""
+class DoorScan:
+    """Outside the top-level tests of the files of `sources`, a folder or a
+    list of files, no call is one that `matches` names and no line of their
+    code holds one of `patterns`, but in the files and folders `allowed`, in
+    the functions that `allowed_in` names with their file, and in the
+    top-level declarations that `allowed_decls` names with their file, such
+    as a test's fixture struct after the file's first test, whose methods'
+    names other functions of the file share. A line belongs to the innermost
+    function that holds it. Zig's own parser reads the calls
+    and the functions, so a call that zig fmt splits over lines is one call;
+    a pattern reads one line of the code view (see Scan)."""
 
     sources: str | tuple[str, ...]
     matches: Callable[[zig_facts.Call], bool]
+    patterns: tuple[str, ...]
     message: str
     allowed: tuple[str, ...] = ()
     allowed_in: tuple[tuple[str, str], ...] = ()
+    allowed_decls: tuple[tuple[str, str], ...] = ()
+    # A pattern that binds a local name to what the rule guards, and the
+    # patterns that write through such a name, with NAME in its place. A
+    # name holds from its line to the end of the function that binds it.
+    alias: str | None = None
+    alias_writes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,6 +248,121 @@ def appends_session_log(call: zig_facts.Call) -> bool:
     return call.callee.split(".")[-2:] in (["handle", "append"], ["handle", "appendAt"])
 
 
+# The notebook's lists, whose content every byte the transcript shows comes
+# from, and the list methods that change them.
+TRANSCRIPT_LISTS = ("entries", "tool_details", "command_output_blocks")
+TRANSCRIPT_LIST_CHANGES = frozenset(
+    {
+        "append",
+        "appendAssumeCapacity",
+        "appendSlice",
+        "appendSliceAssumeCapacity",
+        "addOne",
+        "addOneAssumeCapacity",
+        "insert",
+        "insertAssumeCapacity",
+        "insertSlice",
+        "orderedRemove",
+        "swapRemove",
+        "replaceRange",
+        "replaceRangeAssumeCapacity",
+        "pop",
+        "resize",
+        "clearRetainingCapacity",
+        "clearAndFree",
+        "shrinkRetainingCapacity",
+        "shrinkAndFree",
+        "toOwnedSlice",
+        "deinit",
+    }
+)
+_LISTS = r"notebook\.(?:entries|tool_details|command_output_blocks)"
+# The methods that change an entry, a detail, a block, or a list inside one,
+# such as a reply's text.
+_ITEM_CHANGES = "|".join(sorted(TRANSCRIPT_LIST_CHANGES | {"hideInline"}))
+TRANSCRIPT_WRITE_PATTERNS = (
+    # A pointer to a list or to one of its items.
+    rf"&[\w.]*\b{_LISTS}\b",
+    # A loop that takes each item by pointer.
+    rf"\b{_LISTS}\.items(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    # An assignment to an item, a field of one, a list, or its length.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"\b{_LISTS}\s*=[^=]",
+    rf"\b{_LISTS}\.items\.len\s*[-+]?=[^=]",
+    # A method that changes an item or a list inside one.
+    rf"\b{_LISTS}\.items\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"@memset\([\w.]*\b{_LISTS}\b",
+)
+# A local name for a list, its items, or a slice of them, such as
+# `const entries = self.notebook.entries.items;`.
+TRANSCRIPT_ALIAS = rf"\b(?:const|var)\s+(\w+)\s*(?::[^=]*)?=\s*&?[\w.()]*\b{_LISTS}(?:\.items)?(?:\[[^\]\n]*\])?\s*;"
+# A write through such a name: a pointer into it, a loop by pointer, an
+# assignment, a changing method, its length, or a fill.
+TRANSCRIPT_ALIAS_WRITES = (
+    r"&NAME\b(?:\.items)?\[",
+    r"\bfor\s*\(\s*NAME\b(?:\.items)?(?:\[[^\]\n]*\])?(?:\s*,[^)\n]*)?\)\s*\|\s*\*",
+    r"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\][\w.]*\s*=[^=]",
+    rf"(?<![\w.])NAME(?:\.items)?\[[^\]\n]*\](?:\.\w+)*\.(?:{_ITEM_CHANGES})\(",
+    rf"(?<![\w.])NAME\.(?:{_ITEM_CHANGES})\(",
+    r"(?<![\w.])NAME(?:\.items)?\.len\s*[-+]?=[^=]",
+    r"@memset\(\s*NAME\b",
+)
+
+
+# The setters of src/ui/transcript/runtime.zig that change a tool detail in
+# place, each through toolDetailPtr.
+TRANSCRIPT_DETAIL_SETTERS = (
+    "attachHistoricalBridgeCall",
+    "attachHistoricalCancelledCallDetail",
+    "attachHistoricalCancelledCommandDetail",
+    "attachHistoricalCommandOutput",
+    "attachHistoricalMcpToolName",
+    "attachHistoricalToolCallWithoutResult",
+    "attachHistoricalToolDetailResolved",
+    "attachSubagentReportDetail",
+    "commitToolDetailTerminal",
+    "commitToolPresentationGroup",
+    "keepCancelledSummary",
+    "keepShownToolDetail",
+    "nameMcpTool",
+    "setToolCommandMetadataForEntry",
+    "setToolDetailEnd",
+    "settleToolDetailAfterTerminal",
+)
+# The functions of src/ui/transcript/runtime.zig that change the notebook's
+# lists themselves: they add, remove, or free details and entries, or hand
+# out a pointer to one.
+TRANSCRIPT_DETAIL_DOOR = (
+    "appendTurnSummaryEntry",
+    "attachCommandOutputEntryForLifecycle",
+    "clearToolDetails",
+    "commitCommandProcessPresentationEntry",
+    "commitToolDetailStart",
+    "deinit",
+    "discardAssistantAttempt",
+    "pruneToolDetailsForRetainedEntries",
+    "shrinkSpareEntriesCapacity",
+    "toolDetailForEntry",
+    "toolDetailPtr",
+    "trimTranscriptArchiveToNewestPage",
+    # A test helper that builds a notebook directly.
+    "checkToolDetailResultReplacementAllocationFailures",
+)
+
+
+def writes_transcript(call: zig_facts.Call) -> bool:
+    """Whether `call` changes a notebook's entries, tool details, or command
+    output blocks with a list method. The check reads names, not types, so
+    the same call through another name passes it."""
+    parts = call.callee.split(".")
+    return len(parts) >= 3 and parts[-3] == "notebook" and parts[-2] in TRANSCRIPT_LISTS and parts[-1] in TRANSCRIPT_LIST_CHANGES
+
+
+def opens_tool_detail(call: zig_facts.Call) -> bool:
+    """Whether `call` takes a tool detail to change, with toolDetailPtr."""
+    return call.callee.split(".")[-1] == "toolDetailPtr"
+
+
 @dataclass(frozen=True)
 class NameFrontDoor:
     """Production code outside `module`, everything outside its files'
@@ -271,52 +398,122 @@ THREAD_START_NEXT = "FXC-3245"
 # The functions whose raw thread start, or detach, predates the thread-start
 # check; FXC-3245 moves each to an owned std.Io task and off this list. The
 # closer's thread is kept apart: it ends the process, so nothing waits for it.
+# The rule read only the code above each file's first test until FXC-3695,
+# which listed the starts below it too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
+    ("src/acp/server.zig", "startPromptWithInputId"),
+    ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
+    ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
-    ("src/core/agent/runtime/request_recovery.zig", "beginSend"),
+    ("src/core/agent/runtime/request_recovery.zig", "heldWhenCloseComesFirst"),
+    ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
+    ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
+    # A test helper after the file's first test, from #5119, which merged after
+    # this rule began to read code below a file's first test (#5335).
+    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_process_runtime.zig", "startWorkerThread"),
+    ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/app/model_cache_runtime.zig", "startWarmupWithSharedSignIn"),
+    ("src/core/auth/auth_runtime.zig", "leaveForExit"),
+    ("src/core/auth/auth_runtime.zig", "leavePreparationForExit"),
+    ("src/core/auth/auth_runtime.zig", "start"),
+    ("src/core/auth/browser_callback.zig", "expectResetPreconnectSurvives"),
+    ("src/core/auth/google_oauth.zig", "concurrentRefreshCase"),
+    ("src/core/auth/login_flow.zig", "start"),
+    ("src/core/auth/login_flow.zig", "startPreparedWithMode"),
+    ("src/core/cli/doctor_probes.zig", "arm"),
     ("src/core/execution/command_runner.zig", "runForegroundSessionBootstrap"),
+    ("src/core/execution/managed_execution.zig", "admitCaptured"),
+    ("src/core/flight_recorder/flight_recorder.zig", "expectHostileSummaryReplaced"),
     ("src/core/flight_recorder/lab.zig", "runEmit"),
     ("src/core/flight_recorder/lab_script.zig", "executeScriptAction"),
+    ("src/core/gateway/gateway_provider.zig", "releaseAfter"),
+    ("src/core/gateway/gateway_provider.zig", "start"),
     ("src/core/indexer/scan.zig", "runMain"),
     ("src/core/mcp_host/host.zig", "stop"),
     ("src/core/mcp_host/runtime.zig", "startOwner"),
     ("src/core/mods/mod_pins.zig", "collectDetached"),
     ("src/core/notifications/sound.zig", "startDetachedWaiter"),
     ("src/core/permissions/direct_command.zig", "runDirectReadOnly"),
+    ("src/core/session/session_adapter.zig", "close"),
+    ("src/core/session/session_adapter.zig", "crashSession"),
+    ("src/core/session/session_adapter.zig", "dropImport"),
+    ("src/core/session/session_adapter.zig", "putBodies"),
+    ("src/core/session/session_adapter.zig", "start"),
     ("src/core/session/session_catalog_cache.zig", "listActionableCatalog"),
+    ("src/core/session/session_persistence.zig", "start"),
     ("src/core/session/session_title_generation.zig", "spawn"),
+    # A start in a test that a container holds: Zig's facts mark only
+    # top-level tests, and such a start is in no named function.
+    ("src/core/session_manager/api.zig", ""),
+    # A start in a test that a container holds: Zig's facts mark only
+    # top-level tests, and such a start is in no named function.
+    ("src/core/session_manager/session.zig", ""),
+    ("src/core/session_manager/session.zig", "writeFromTwoThreads"),
     ("src/core/shared/bounded_process.zig", "runLateOutputAfterCancel"),
+    ("src/core/shared/cond_wait.zig", "spawnRun"),
+    ("src/core/shared/debug_trace.zig", "ensureParentDirRace"),
     ("src/core/shared/http_pool.zig", "warmAsync"),
+    ("src/core/shared/io.zig", "makeDirRecursiveRace"),
     ("src/core/shared/net_connect.zig", "start"),
     ("src/core/shared/testing_close_hold.zig", "heldAfterSave"),
     ("src/core/shared/testing_fifo.zig", "start"),
     ("src/core/shared/testing_listener.zig", "start"),
     ("src/core/shared/testing_signal_storm.zig", "start"),
     ("src/core/shared/testing_threads.zig", "spawn"),
+    ("src/core/subagent/approval_registry.zig", "expectChangeEndsWait"),
     ("src/core/subagent/managed_owner.zig", "startSlot"),
+    ("src/core/subagent/managed_owner.zig", "testCancellationJoin"),
+    ("src/core/subagent/tool_host.zig", "start"),
     ("src/core/terminal/client.zig", "admit"),
     ("src/core/terminal/client.zig", "workerMain"),
+    ("src/core/terminal/native_session.zig", "afterStop"),
+    ("src/core/terminal/native_session.zig", "launchNative"),
+    ("src/core/terminal/native_session.zig", "runLauncher"),
+    ("src/core/terminal/native_session.zig", "startTimeoutWatcher"),
     ("src/core/terminal/shell_snapshot.zig", "startCaptureLocked"),
+    ("src/core/tool_bridge/bridge.zig", "startCalls"),
+    ("src/core/tooling/tool_runtime.zig", "nestedBridgeStatus"),
     ("src/core/upgrade/auto_upgrade.zig", "start"),
     ("src/core/upgrade/upgrade_helpers.zig", "start"),
     ("src/core/upgrade/upgrade_runtime.zig", "runInner"),
     ("src/core/workspace/capture_store.zig", "captureBesideFifo"),
     ("src/core/workspace/capture_store.zig", "captureConcurrently"),
     ("src/core/workspace/directory_completion_job.zig", "spawn"),
+    ("src/core/workspace/file_index.zig", "expectReapReturnsDuringCleanup"),
+    ("src/core/workspace/file_index.zig", "installTestLoader"),
     ("src/core/workspace/file_index.zig", "startLoad"),
     ("src/core/workspace/grep_search.zig", "runParallelScan"),
+    ("src/gateway/client.zig", "escFromStuckPooledOpen"),
+    ("src/gateway/client.zig", "escFromStuckUnpooledOpen"),
+    ("src/gateway/client.zig", "expectBoundedLoopbackCancellation"),
+    ("src/gateway/client.zig", "expectCancellableGatewayJsonCancellation"),
+    ("src/gateway/client.zig", "expectDirectLoopbackCancellation"),
+    ("src/gateway/client.zig", "expectWalkAwayStopsStalledTlsSetup"),
+    ("src/gateway/client.zig", "readWatchedBody"),
+    ("src/gateway/client.zig", "start"),
+    ("src/gateway/configured_transport.zig", "start"),
+    ("src/gateway/google_gemini.zig", "start"),
+    ("src/gateway/google_gemini_models.zig", "start"),
     ("src/gateway/raw_answer_testing.zig", "abandon"),
     ("src/gateway/raw_answer_testing.zig", "serve"),
     ("src/gateway/stuck_lookup_testing.zig", "cancelOnceStuck"),
+    ("src/gateway/xai_grok.zig", "start"),
+    ("src/gateway/xai_grok_models.zig", "start"),
+    ("src/main.zig", "expectCrashReportSkipsBusySubagent"),
+    ("src/main.zig", "expectTraceSnapshotSkipsBusySubagent"),
+    ("src/main.zig", "start"),
     ("src/napi_core_main.zig", "createRuntime"),
+    ("src/tools/shell/shell.zig", "caseBeforeSlotReserved"),
+    ("src/tools/shell/shell.zig", "caseFailsAfterStart"),
+    ("src/tools/shell/shell.zig", "caseNamesForgottenTerminal"),
+    ("src/tools/shell/shell.zig", "caseWideWindow"),
     ("src/tools/web/http_fetch.zig", "start"),
     ("src/usage/usage.zig", "maybeStartLocked"),
 )
@@ -382,7 +579,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -410,7 +607,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "continuation": (
         FrontDoor("src/core/continuation", "continuation.zig", "Only src/core/continuation/continuation.zig may be imported from outside the continuation module:"),
         OwnImports("src/core/continuation", "The continuation module may import only std and its own files:"),
-        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/continuation", ACTS, "The continuation module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "gateway-routing": (
         Scan(
@@ -430,13 +627,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "and give it to the request with GatewayRouting.apply, not by hand:",
             # Code after a file's first test too: the hand copies in fx ask,
             # fx acp, and the subagent adapter sat below tests.
-            until_test=False,
+            outside_tests=False,
             allowed=("src/core/config/model_capabilities.zig",),
         ),
     ),
     "hooks": (
         FrontDoor("src/hooks", "hooks.zig", "Only src/hooks/hooks.zig may be imported from outside the hooks engine:"),
-        OwnImports("src/hooks", "The hooks engine may import only std and its own files:"),
+        OwnImports(
+            "src/hooks",
+            "The hooks engine may import only std, its own files, and the regex front door:",
+            paths=("src/core/regex/regex.zig",),
+        ),
+        OwnImports(
+            ("src/core/regex/regex.zig",),
+            "The regex front door that hooks import may import only std:",
+            own=False,
+        ),
         Scan(
             "src/hooks",
             (
@@ -447,7 +653,18 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 r"std\.debug\.print",
                 r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
             ),
-            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals above its tests:",
+            "The hooks engine does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
+            globals=True,
+        ),
+        Scan(
+            ("src/core/regex/regex.zig",),
+            (
+                r"std\.(?:Io|fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
+                r"std\.crypto\.random(?![A-Za-z0-9_])",
+                r"std\.debug\.print",
+                r"std\.heap\.(?:page_allocator|c_allocator|raw_c_allocator|smp_allocator|wasm_allocator|DebugAllocator|GeneralPurposeAllocator)(?![A-Za-z0-9_])",
+            ),
+            "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
     ),
@@ -463,7 +680,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             "src/core/indexer",
             (r"std\.process", r"posix_spawn", r"execv[pe]*\(", r"fork\(", r"popen\("),
             "The indexer must never start a process:",
-            until_test=False,
+            outside_tests=False,
             view="text",
         ),
         Scan(
@@ -477,6 +694,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             (r"std\.process\.(?:run|spawn|Child)", r"safe_git"),
             "@-completion, glob_files and grep_files must list files through the indexer and never start a process:",
             view="text",
+            # Test helpers after their file's first test, which run git to
+            # set up a repository for the tests.
+            allowed_in=(
+                ("src/core/workspace/file_index.zig", "runGitForTest"),
+                ("src/core/workspace/grep_search.zig", "runGitForTest"),
+                ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
+            ),
         ),
     ),
     "mods-store": (
@@ -512,12 +736,13 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "recovery": (
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
-        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/recovery", ACTS, "The recovery module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "request-door": (
-        CallScan(
+        DoorScan(
             "src",
             opens_socket,
+            (),
             "Every request fx sends opens through net_proxy.open, and web_fetch's own lookups and connects go through "
             "src/tools/web/http_fetch.zig; both hold once a close saved the turns "
             "(tests/tla/recovery/HeadlessClose.tla NoStepAfterClose). Open requests and connections there, not with "
@@ -537,12 +762,19 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 # engine opens a socket.
                 "src/mcp/host.zig",
             ),
+            # Test fixtures after their file's first test.
+            allowed_decls=(
+                ("src/gateway/client.zig", "RequestOpenProbe"),
+                ("src/gateway/client.zig", "StuckLookupOpen"),
+                ("src/mcp/io/http.zig", "bypassingRequest"),
+            ),
         ),
     ),
     "session-log-writer": (
-        CallScan(
+        DoorScan(
             "src",
             appends_session_log,
+            (),
             "Only Session.writeHeld appends to a session's log: once a close reached the session, Session.admit refuses every "
             "end of a turn that did not complete, so the turn stays open for the next launch "
             "(tests/tla/recovery/HeadlessClose.tla CloseResumes). Write through it:",
@@ -551,9 +783,12 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
     ),
     "thread-start": (
-        CallScan(
+        # Every line outside the top-level tests (FXC-3695): production code
+        # below a file's first test starts threads too.
+        DoorScan(
             "src",
             starts_thread,
+            (),
             "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
             "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
             f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
@@ -562,14 +797,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         ),
     ),
     "worker-wait": (
-        CallScan(
+        DoorScan(
             "src",
             waits_on_worker_condition,
+            (),
             "Every wait on a worker's condition goes through WorkerRuntime.waitForChange, waitForChangeTimeout, or "
             "waitForChangeUntil: on a one-thread host, the browser terminal, no other thread can wake the condition, so "
             "those waits run the app's pulse instead, which shows a question, takes its answer, and stops the turn. "
             "Wait there:",
             allowed_in=WORKER_WAIT_DOOR,
+            # Test helpers after their file's first test.
+            allowed_decls=(
+                ("src/core/agent/worker_runtime.zig", "waitForPermissionsInLine"),
+                ("src/core/subagent/managed_owner.zig", "waitForStopRequest"),
+                ("src/core/subagent/tool_host.zig", "FixtureRelease"),
+                ("src/core/subagent/tool_host.zig", "waitForBlockedOnUser"),
+            ),
         ),
     ),
     "tmux-door": (
@@ -598,7 +841,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             ),
             TMUX_DOOR_MESSAGE,
             # Tests too: the test that cleared a live pane's history was one.
-            until_test=False,
+            outside_tests=False,
             # The command's name is a string; a comment runs nothing.
             view="code_and_strings",
             allowed=("src/ui/tmux_command.zig",),
@@ -617,7 +860,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
                 r'(?:"|\\\\)[^"\n]*' + tmux_shell_text(),
             ),
             TMUX_DOOR_MESSAGE,
-            until_test=False,
+            outside_tests=False,
             # Only a string holds a shell command's text, so text after a
             # string, such as a comment, is not one (#4482 deep review F4).
             view="strings",
@@ -663,10 +906,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
         Scan(
             "src/acp",
             SESSION_LOG_NAMES,
-            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink, no @field of its session log, no host import declared here, and no pick of the store by "
-            "the build target, which the sink's case types make once (RULES.md R6.6). Call the sink:",
-            view="code_and_strings",
+            "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
+            "import declared here, and no pick of the store by the build target, which the sink's case types make "
+            "once (RULES.md R6.6). Call the sink:",
+            # Every pattern is code: a string that names one is text.
+            view="code",
             outside_tests=True,
             multiline=True,
         ),
@@ -681,7 +925,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),
-        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals above its tests:", globals=True),
+        Scan("src/core/team_readiness", ACTS, "The team readiness module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
     ),
     "turn-settings": (
         Scan(
@@ -705,13 +949,42 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | CallScan | Name
             allowed=("src/core/agent/worker_runtime.zig",),
         ),
     ),
+    "transcript-write": (
+        DoorScan(
+            ("src", "benchmarks"),
+            writes_transcript,
+            TRANSCRIPT_WRITE_PATTERNS,
+            "Only the transcript store, the command output runtime, and the detail door of src/ui/transcript/runtime.zig "
+            "change a notebook's entries, tool details, or command output blocks, so each change passes one place that "
+            "knows what it changed (RULES.md R1.1). Change them there, through a store function or a detail setter:",
+            allowed=(
+                "src/ui/transcript/store.zig",
+                "src/ui/transcript/command_output_runtime.zig",
+                # Fixtures, which build a notebook directly before its first
+                # preparation.
+                "src/ui/transcript/runtime_tests.zig",
+                "benchmarks/approval_review.zig",
+            ),
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_DOOR),
+            alias=TRANSCRIPT_ALIAS,
+            alias_writes=TRANSCRIPT_ALIAS_WRITES,
+        ),
+        DoorScan(
+            ("src", "benchmarks"),
+            opens_tool_detail,
+            (),
+            "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
+            "Read one with toolDetailForEntry, or add a setter:",
+            allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
+        ),
+    ),
     "capability-resolver": (
         Scan(
             "src",
             (r"\b\w*resolver\.state\b",),
             "Only CapabilityResolver reads its own state. Ask it whether the catalog answered with answered(), the one "
             "rule for every check that depends on the catalog, or for the models it lists with catalogEntries():",
-            until_test=False,
+            outside_tests=False,
             allowed=("src/core/gateway/gateway_provider.zig",),
         ),
     ),
@@ -822,9 +1095,14 @@ class Tree:
             files = self.files(sources)
             self.need(sources, folder=True)
             return files
+        found = []
         for name in sources:
-            self.need(name)
-        return list(sources)
+            if name.endswith(".zig"):
+                self.need(name)
+                found.append(name)
+            else:
+                found += self.sources(name)
+        return found
 
     def text(self, path: str) -> str:
         """The text of the file `path`, as `zig_text.read` gives it. It is
@@ -974,25 +1252,48 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         facts = tree.facts_of(source, code=code, strings=strings)
         text = tree.text(source)
         lines = zig_text.lines(text)
-        searched = view_of(rule.view, facts, text)
-        # Above the tests is every byte before the first top-level test, so
-        # code on its line before it counts too.
-        end = facts.tests_start if rule.until_test and not rule.outside_tests and facts.tests_start is not None else len(searched)
+        viewed = view_of(rule.view, facts, text)
+        spans = test_spans(facts, viewed) if rule.outside_tests else []
+        searched = blanked(viewed, spans)
         if rule.multiline:
-            joined = zig_text.decode(searched[:end])
+            joined = zig_text.decode(searched)
             hits = {joined.count("\n", 0, match.start()) + 1 for pattern in patterns for match in pattern.finditer(joined)}
         else:
-            above = zig_text.lines(zig_text.decode(searched[:end]))
-            hits = {number for number, line in enumerate(above, start=1) if any(pattern.search(line) for pattern in patterns)}
-        if rule.outside_tests:
-            hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+            read = zig_text.lines(zig_text.decode(searched))
+            hits = {number for number, line in enumerate(read, start=1) if any(pattern.search(line) for pattern in patterns)}
         if rule.globals:
-            hits |= {line for line, start in facts.globals if start < end}
+            hits |= {line for line, start in facts.globals if not any(first <= start < last for first, last in spans)}
         if rule.allowed_in:
             listed = [(first, last) for first, last, is_test, _reach, name in facts.decls if not is_test and (source, name) in rule.allowed_in]
             hits = {number for number in hits if not any(first <= number <= last for first, last in listed)}
         found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
+
+
+def test_spans(facts: zig_facts.Facts, searched: bytes) -> list[tuple[int, int]]:
+    """The bytes of each top-level test of the file that `searched` reads:
+    from its first byte to the end of its last line (see Scan)."""
+    spans = []
+    for start, end in facts.test_bytes:
+        line_end = searched.find(b"\n", end)
+        spans.append((start, len(searched) if line_end < 0 else line_end))
+    return spans
+
+
+def blanked(searched: bytes, spans: list[tuple[int, int]]) -> bytes:
+    """`searched` with every byte in `spans` but a line break blanked to a
+    space, as `view_of` blanks the bytes outside a view, so its bytes and
+    lines stay the file's."""
+    if not spans:
+        return searched
+    out = bytearray(searched)
+    for start, end in spans:
+        out[start:end] = out[start:end].translate(BLANK_BUT_LINE_BREAKS)
+    return bytes(out)
+
+
+# Maps every byte to a space but a line break, which stays.
+BLANK_BUT_LINE_BREAKS = bytes(byte if byte == 0x0A else 0x20 for byte in range(256))
 
 
 def view_of(view: str, facts: zig_facts.Facts, text: str) -> bytes:
@@ -1014,27 +1315,59 @@ def view_of(view: str, facts: zig_facts.Facts, text: str) -> bytes:
     raise CheckError(f"{facts.path}: no {view} view")
 
 
-def call_scan(tree: Tree, rule: CallScan) -> list[str]:
+def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable[tuple[int, int, str]]) -> set[int]:
+    """The lines that write through a name `rule.alias` binds, from the
+    binding to the end of the function that holds it."""
+    assert rule.alias is not None
+    binding = re.compile(rule.alias)
+    found = set()
+    for number, line in enumerate(code_lines, start=1):
+        match = binding.search(line)
+        if match is None:
+            continue
+        ends = [last for first, last, _ in functions if first <= number <= last]
+        end = min(ends) if ends else len(code_lines)
+        writes = [re.compile(pattern.replace("NAME", re.escape(match.group(1)))) for pattern in rule.alias_writes]
+        found |= {later for later in range(number, end + 1) if any(write.search(code_lines[later - 1]) for write in writes)}
+    return found
+
+
+def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
+    patterns = [re.compile(pattern) for pattern in rule.patterns]
+    # A rule that reads only calls needs no code view, which costs most of a
+    # scan of all of src/ in time and memory (#5335's review).
+    code = bool(patterns) or rule.alias is not None
     found = []
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
-    for path, _ in rule.allowed_in:
+    for path, _ in (*rule.allowed_in, *rule.allowed_decls):
         tree.need(path)
     sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
-    tree.load(sources, calls=True)
+    tree.load(sources, code=code, calls=True)
     for source in sources:
-        facts = tree.facts_of(source, calls=True)
-        end = facts.tests[0][0] - 1 if facts.tests else None
-        hits = sorted(
-            {
-                call.line
-                for call in facts.calls or ()
-                if (end is None or call.line <= end) and (source, call.function) not in rule.allowed_in and rule.matches(call)
-            }
-        )
+        facts = tree.facts_of(source, code=code, calls=True)
+        listed = [(first, last) for first, last, is_test, _public, name in facts.decls if not is_test and (source, name) in rule.allowed_decls]
+
+        def innermost(number: int) -> str:
+            holding = [(first, name) for first, last, name in facts.functions or () if first <= number <= last]
+            return max(holding)[1] if holding else ""
+
+        def in_test(number: int) -> bool:
+            return any(first <= number <= last for first, last, _ in facts.tests)
+
+        def allowed_here(number: int) -> bool:
+            return (source, innermost(number)) in rule.allowed_in or any(first <= number <= last for first, last in listed)
+
+        hits = {call.line for call in facts.calls or () if rule.matches(call)}
+        if code:
+            code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
+            hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
+            if rule.alias is not None:
+                hits |= alias_write_lines(rule, code_lines, facts.functions or ())
+        hits = {number for number in hits if not in_test(number) and not allowed_here(number)}
         if hits:
             lines = zig_text.lines(tree.text(source))
-            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in hits]
+            found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
     return found
 
 
@@ -1046,9 +1379,10 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
-        hits = {line for line, names in facts.fields if any(name in rule.fields for name in names)}
-        hits |= {line for line, names in facts.switches if any(name in rule.switch_on for name in names)}
-        hits = {number for number in hits if not any(first <= number <= last for first, last, _ in facts.tests)}
+        # Zig's parser says which calls a top-level test holds, so code on the
+        # same line as a test, before or after it, still counts.
+        hits = {line for line, in_test, names in facts.fields if not in_test and any(name in rule.fields for name in names)}
+        hits |= {line for line, in_test, names in facts.switches if not in_test and any(name in rule.switch_on for name in names)}
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]
@@ -1119,8 +1453,8 @@ def check(tree: Tree, name: str) -> list[tuple[str, list[str]]]:
             broken += [(rule.message, direct), (rule.step_message, one_step)]
         elif isinstance(rule, NameFrontDoor):
             broken.append((rule.message, name_front_door(tree, rule)))
-        elif isinstance(rule, CallScan):
-            broken.append((rule.message, call_scan(tree, rule)))
+        elif isinstance(rule, DoorScan):
+            broken.append((rule.message, door_scan(tree, rule)))
         elif isinstance(rule, StartDoor):
             broken.append((rule.message, start_door(tree, rule)))
         elif isinstance(rule, FieldSwitchScan):

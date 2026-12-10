@@ -19,8 +19,10 @@ from scripts.pgso.model import (
     checked_is_dir,
     checked_is_file,
     copy_file,
+    is_scenario_name,
     make_folder,
     move_file,
+    matching_names,
     path_error,
     present,
     raw_profiles,
@@ -1001,7 +1003,9 @@ def rewrite_sparse_constants(
         cold_exclude_path: pathlib.Path | None = exclude_path
         if cold_rodata_exclude_functions is not None:
             try:
-                if not cold_rodata_exclude_functions.is_file():
+                # checked_is_file: on 3.14 is_file() says False for a file in
+                # a folder that cannot be searched, and the list was missing.
+                if not checked_is_file(cold_rodata_exclude_functions):
                     raise PgsoError(
                         f"cold-rodata exclude list is missing: {display(str(cold_rodata_exclude_functions))}"
                     )
@@ -1240,7 +1244,7 @@ def collect_instrumented_profile(
     training_name: str,
     timeout_s: float = 60,
 ) -> tuple[pathlib.Path, ...]:
-    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", training_name) is None:
+    if not is_scenario_name(training_name):
         raise PgsoError(f"invalid instrumented training name: {training_name}")
     _require_nonempty_file(paths.instrumented_binary, "instrumented executable")
     before = raw_profiles(paths.raw_profiles)
@@ -1635,6 +1639,47 @@ _COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def _probe_input_is_file(path: pathlib.Path, what: str) -> bool:
+    """checked_is_file(path); a path that is there and cannot be checked,
+    such as one in a folder that cannot be searched, is PgsoError `could not
+    read <what>: <path>: ...`, not a missing file."""
+    try:
+        return checked_is_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def _probe_profile_paths(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
+    """The raw profiles of the cold-rodata probe `tag` in `probe_dir`, in name
+    order (matching_names). Path.glob gives no names for a folder it cannot
+    list; such a folder is PgsoError `could not read cold-rodata probe
+    profile folder: ...`."""
+    try:
+        names = matching_names(probe_dir, f"{tag}-*.profraw")
+    except OSError as error:
+        raise PgsoError(f"could not read cold-rodata probe profile folder: {path_error(probe_dir, error)}") from error
+    return [probe_dir / name for name in sorted(names)]
+
+
+def _remove_stale_probe_profiles(probe_dir: pathlib.Path, tag: str) -> None:
+    """Removes the raw profiles that an earlier run of the probe `tag` left in
+    `probe_dir`. A folder that cannot be listed is a named error before the
+    probe runs: with Path.glob the old profiles stayed, and the probe ran for
+    up to a minute before its profiles could not be read."""
+    for stale in _probe_profile_paths(probe_dir, tag):
+        remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+
+
+def _probe_profiles(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
+    """The non-empty raw profiles that the cold-rodata probe `tag` wrote in
+    `probe_dir`, in name order. Path.glob gives no names for a folder it
+    cannot list, and on 3.14 is_file() says False in a folder that cannot be
+    searched, so the probe looked as if it wrote nothing; each is a named
+    error now."""
+    paths = _probe_profile_paths(probe_dir, tag)
+    return [path for path in paths if _probe_input_is_file(path, "cold-rodata probe profile") and read_size(path, "cold-rodata probe profile") > 0]
+
+
 def collect_cold_rodata_exclude_functions(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -1652,7 +1697,9 @@ def collect_cold_rodata_exclude_functions(
     excluded: set[str] = set()
     if no_merge_functions is not None:
         try:
-            if not no_merge_functions.is_file():
+            # checked_is_file: on 3.14 is_file() says False for a file in a
+            # folder that cannot be searched, and the list was missing.
+            if not checked_is_file(no_merge_functions):
                 raise PgsoError(
                     f"no-merge function list is missing: {display(str(no_merge_functions))}"
                 )
@@ -1670,13 +1717,13 @@ def collect_cold_rodata_exclude_functions(
             ) from error
     if paths.selector != "fx":
         return no_merge_functions
-    if instrumented_binary is None or not instrumented_binary.is_file():
+    if instrumented_binary is None or not _probe_input_is_file(instrumented_binary, "instrumented binary"):
         raise PgsoError(
             "cold-rodata exclusion probes require an instrumented binary for fx"
         )
     root_dir = repo_root or pathlib.Path(__file__).resolve().parents[2]
     first_frame_script = root_dir / "benchmarks" / "first_frame.py"
-    if not first_frame_script.is_file():
+    if not _probe_input_is_file(first_frame_script, "cold-rodata TUI probe script"):
         raise PgsoError(
             f"cold-rodata TUI probe script is missing: {display(str(first_frame_script))}"
         )
@@ -1694,8 +1741,7 @@ def collect_cold_rodata_exclude_functions(
             }
         )
         for tag, argv in _COLD_RODATA_CLI_PROBES:
-            for stale in probe_dir.glob(f"{tag}-*.profraw"):
-                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            _remove_stale_probe_profiles(probe_dir, tag)
             pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
             run_checked(
                 (str(instrumented_binary), *argv),
@@ -1704,19 +1750,14 @@ def collect_cold_rodata_exclude_functions(
                 timeout_s=30,
                 log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
             )
-            produced = sorted(
-                p
-                for p in probe_dir.glob(f"{tag}-*.profraw")
-                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
-            )
+            produced = _probe_profiles(probe_dir, tag)
             if not produced:
                 raise PgsoError(
                     f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
                 )
             raw_files.extend(produced)
         for tui_tag, extra_env in _COLD_RODATA_TUI_PROBES:
-            for stale in probe_dir.glob(f"{tui_tag}-*.profraw"):
-                remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+            _remove_stale_probe_profiles(probe_dir, tui_tag)
             tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
             tui_argv: list[str] = [
                 sys.executable,
@@ -1746,11 +1787,7 @@ def collect_cold_rodata_exclude_functions(
                 timeout_s=60,
                 log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
             )
-            tui_produced = sorted(
-                p
-                for p in probe_dir.glob(f"{tui_tag}-*.profraw")
-                if p.is_file() and read_size(p, "cold-rodata probe profile") > 0
-            )
+            tui_produced = _probe_profiles(probe_dir, tui_tag)
             if not tui_produced:
                 raise PgsoError(
                     f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"

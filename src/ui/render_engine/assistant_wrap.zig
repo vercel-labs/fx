@@ -178,6 +178,10 @@ fn wrapAssistantTextWithBaseGutter(
     if (source_map) |map| try map.rows.append(alloc, 0);
     var sgr: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
+    // Whether the row carries `hyperlink` but has not opened it yet: a row
+    // opens it only before the first cell it draws, so a blank row, or one
+    // of only zero-width characters, holds no link with no cell in it.
+    var link_due = false;
     const content_cols = cols -| base_gutter;
     var col: u16 = base_gutter + 1;
     var continuation = if (literal_command) null else assistantContinuation(text, 0);
@@ -208,20 +212,41 @@ fn wrapAssistantTextWithBaseGutter(
             }
             const seq = text[i..end];
             sgr.apply(seq);
-            if (osc8Update(seq)) |update| switch (update) {
-                .open => |open| hyperlink = open,
-                .close => hyperlink = null,
-            };
+            if (osc8Update(seq)) |update| {
+                // The row now writes its own link. A close while the row holds
+                // none, the one it has not opened yet or none at all, closes
+                // nothing, so it is left out.
+                const holds_link = !link_due and hyperlink != null;
+                link_due = false;
+                switch (update) {
+                    .open => |open| hyperlink = open,
+                    .close => hyperlink = null,
+                }
+                if (update == .close and !holds_link) {
+                    i = end;
+                    continue;
+                }
+            }
             if (base_gutter == 0 or row_has_content) try out.appendSlice(alloc, seq);
             i = end;
             continue;
         }
 
         if (ch == '\r' or ch == '\n') {
+            // A blank row draws no cell, so it opens no link.
             if (literal_command and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
             }
-            if (base_gutter > 0 and row_has_content) try closeAssistantRowStyles(alloc, &out, sgr, hyperlink);
+            const held = if (link_due) null else hyperlink;
+            if (base_gutter > 0) {
+                if (row_has_content) try closeAssistantRowStyles(alloc, &out, sgr, held);
+            } else if (held != null) {
+                // With no gutter the styles go on past the break, but the
+                // link closes, so that each row holds only the link it
+                // draws in, and opens again before the next row's first cell.
+                try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
+            }
+            link_due = base_gutter == 0 and hyperlink != null;
             try out.append(alloc, ch);
             col = base_gutter + 1;
             i += 1;
@@ -241,6 +266,7 @@ fn wrapAssistantTextWithBaseGutter(
                 try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
                 row_has_content = true;
             }
+            try openDueLink(alloc, &out, &link_due, hyperlink);
             const next_col = display_width.nextTabStopColumn(col, cols);
             try out.appendNTimes(alloc, ' ', next_col -| col);
             col = @max(col, next_col);
@@ -261,17 +287,21 @@ fn wrapAssistantTextWithBaseGutter(
             if (literal_command and
                 zero_width_run_bytes +| unit.byte_len > literal_command_zero_width_row_byte_limit)
             {
+                // The row goes on with zero-width characters, so it opens
+                // its link only before a cell it draws.
                 col = try appendAssistantContinuation(
                     alloc,
                     &out,
                     sgr,
-                    hyperlink,
+                    if (link_due) null else hyperlink,
+                    null,
                     continuation,
                     cols,
                     base_gutter,
                     1,
                     literal,
                 );
+                link_due = hyperlink != null;
                 word_breaks = .{};
                 has_word_on_row = false;
                 row_has_content = true;
@@ -279,8 +309,9 @@ fn wrapAssistantTextWithBaseGutter(
                 if (source_map) |map| try map.rows.append(alloc, i);
             }
             if (base_gutter > 0 and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
                 row_has_content = true;
+                link_due = hyperlink != null;
             }
             if (source_map) |map| try map.record(alloc, i, out.items.len);
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
@@ -319,7 +350,8 @@ fn wrapAssistantTextWithBaseGutter(
                 // fit, so the next row starts at its word, not a column right
                 // of it. The row closes with the styles it drew, and the next
                 // opens with its word's. Literal text keeps its spaces.
-                try closeAssistantRowStyles(alloc, &out, sgr, hyperlink);
+                try closeAssistantRowStyles(alloc, &out, sgr, if (link_due) null else hyperlink);
+                link_due = false;
                 i += unit.byte_len;
                 if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
                 col = try openAssistantContinuationRow(
@@ -384,6 +416,7 @@ fn wrapAssistantTextWithBaseGutter(
                 alloc,
                 &out,
                 sgr,
+                if (link_due) null else hyperlink,
                 hyperlink,
                 continuation,
                 cols,
@@ -391,6 +424,7 @@ fn wrapAssistantTextWithBaseGutter(
                 w,
                 literal,
             );
+            link_due = false;
             word_breaks = .{};
             has_word_on_row = false;
             row_has_content = true;
@@ -401,6 +435,7 @@ fn wrapAssistantTextWithBaseGutter(
             try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
             row_has_content = true;
         }
+        try openDueLink(alloc, &out, &link_due, hyperlink);
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
         const space_start = out.items.len;
@@ -442,10 +477,18 @@ fn wrapAssistantTextWithBaseGutter(
 
     if (source_map) |map| try map.record(alloc, text.len, out.items.len);
     if (literal_command and !row_has_content) {
-        try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+        try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
     }
 
     return out.toOwnedSlice(alloc);
+}
+
+/// Opens the link a row carries before the first cell it draws, once
+/// (`link_due`).
+fn openDueLink(alloc: Allocator, out: *std.ArrayList(u8), link_due: *bool, hyperlink: ?[]const u8) !void {
+    if (!link_due.*) return;
+    link_due.* = false;
+    if (hyperlink) |open| try out.appendSlice(alloc, open);
 }
 
 fn closeAssistantRowStyles(
@@ -473,7 +516,7 @@ fn appendAssistantRowStart(
         try out.appendNTimes(alloc, ' ', base_gutter);
     }
     if (sgr.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const n = sgr.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..n]);
     }
@@ -788,19 +831,22 @@ fn literalPhysicalRowPrefix(bytes: []const u8, row_count: usize) []const u8 {
     return bytes;
 }
 
+/// Ends the row, closing `held`, the link it holds, and starts the next,
+/// opening `opens` there.
 fn appendAssistantContinuation(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     sgr: assistant_pacer.SgrState,
-    hyperlink: ?[]const u8,
+    held: ?[]const u8,
+    opens: ?[]const u8,
     continuation: ?AssistantContinuation,
     cols: u16,
     base_gutter: u16,
     next_width: u16,
     literal: Literal,
 ) !u16 {
-    try closeAssistantRowStyles(alloc, out, sgr, hyperlink);
-    return openAssistantContinuationRow(alloc, out, sgr, hyperlink, continuation, cols, base_gutter, next_width, literal);
+    try closeAssistantRowStyles(alloc, out, sgr, held);
+    return openAssistantContinuationRow(alloc, out, sgr, opens, continuation, cols, base_gutter, next_width, literal);
 }
 
 /// `appendAssistantContinuation` after the row's styles are closed: the line
@@ -843,7 +889,7 @@ fn openAssistantContinuationRow(
         }
     }
     if (sgr.isActive()) {
-        var reopen: [64]u8 = undefined;
+        var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
         const n = sgr.writeOpens(reopen[0..]);
         try out.appendSlice(alloc, reopen[0..n]);
     }
@@ -1585,6 +1631,32 @@ test "wrapAssistantText preserves inline code foreground across wrap boundary" {
         const out = try wrapAssistantText(alloc, case.input, 3);
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.expected, out);
+    }
+}
+
+test "wrapAssistantText keeps a theme's inline code and link background across a wrap" {
+    // From #4835's review: the reopen wrote only the slot's attributes and
+    // foreground, so a user theme's `{ "fg": ..., "bg": ... }` inline code
+    // or link lost its background on every wrapped row.
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.inline_code_open = "\x1b[38;2;255;255;255;48;2;51;68;85m";
+    theme.link_style = "\x1b[38;5;75;48;5;236m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const Case = struct { open: []const u8, reopen: []const u8 };
+    for ([_]Case{
+        .{ .open = theme.inline_code_open, .reopen = "\x1b[38;2;255;255;255m\x1b[48;2;51;68;85m" },
+        .{ .open = theme.link_style, .reopen = "\x1b[38;5;75m\x1b[48;5;236m" },
+    }) |case| {
+        const close = shared_theme.closingFor(case.open);
+        const input = try std.mem.concat(alloc, u8, &.{ case.open, "abcdef", close });
+        defer alloc.free(input);
+        const expected = try std.mem.concat(alloc, u8, &.{ case.open, "abc\x1b[0m\n", case.reopen, "def", close });
+        defer alloc.free(expected);
+        const out = try wrapAssistantText(alloc, input, 3);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(expected, out);
     }
 }
 
