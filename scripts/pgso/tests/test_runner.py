@@ -243,7 +243,7 @@ class PgsoRunnerTests(unittest.TestCase):
         manifest = str(pathlib.Path(__file__).resolve().parents[1] / "corpus.json")
         commands = {
             "corpus --list": lambda: corpus.main(["--manifest", manifest, "--list"]),
-            "distributed plan": lambda: distributed.main(["plan", "--phase", "startup"]),
+            "distributed plan": lambda: distributed.main(["plan", "--phase", "measure"]),
         }
         for name, command in commands.items():
             with self.subTest(command=name):

@@ -167,7 +167,8 @@ training, verification, and exclusion lists must name the same files in the
 same order as the corpus.
 
 Every root E2E file also needs a weight in `tests/e2e/ci-shard-weights.json`.
-CI fails on a missing or stale entry. A file listed in
+CI fails on a missing or stale entry. Each training and verification scenario
+in the corpus also needs a weight in `scripts/pgso/shard-weights.json`. A file listed in
 `tests/e2e/macos-platform-tests.json` also needs a weight in
 `tests/e2e/macos-shard-weights.json`.
 

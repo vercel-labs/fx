@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 import hashlib
 import json
 import os
@@ -15,19 +16,30 @@ import re
 
 from scripts.pgso.corpus import Corpus, Scenario
 from scripts.pgso import linux, macos
+from scripts.pgso import distributed
+from scripts.pgso.corpus import load_corpus
 from scripts.pgso.distributed import (
+    DEFAULT_CORPUS,
+    DEFAULT_WEIGHTS,
+    REPO_ROOT,
+    SHARD_COUNTS,
     _load_documents,
     aggregate_measurement_shards,
     aggregate_scenario_shards,
     collect_startup_profiles,
+    load_shard_weights,
     matrix_payload,
+    measurement_names,
     plan_shards,
+    require_exact_weights,
+    run_measurement_shard,
     run_plan,
     select_corpus,
     shard_startup_scenarios,
     validate_seed_identity,
 )
 from scripts.pgso.model import BuildIdentity, PgsoError
+from scripts.pgso.runner import PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 
 
@@ -147,7 +159,7 @@ class WorkflowContractTests(unittest.TestCase):
     workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
 
     def test_producer_uploads_scope_overwrite_to_the_run_attempt(self) -> None:
-        jobs = ("seed", "train", "candidate", "behavior", "startup", "heavy", "aggregate")
+        jobs = ("seed", "train", "candidate", "behavior", "measure", "aggregate")
         for name, extra in (
             ("pgso-macos-arm64.yml", ()),
             ("pgso-linux-arm64.yml", ("unit-tests",)),
@@ -204,7 +216,7 @@ class WorkflowContractTests(unittest.TestCase):
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, behavior, startup, heavy]", aggregate)
+                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
@@ -372,9 +384,7 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = (
             repo_root / ".github/workflows/pgso-macos-arm64.yml"
         ).read_text()
-        behavior_job = workflow.split("\n  behavior:\n", 1)[1].split(
-            "\n  startup:\n", 1
-        )[0]
+        behavior_job = _job(workflow, "behavior")
 
         self.assertIn("  zig:\n", action)
         for runner_os in ("macOS", "Linux"):
@@ -385,17 +395,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('          zig: "true"', behavior_job)
         self.assertNotIn('          llvm: "true"', behavior_job)
 
-    def test_heavy_workers_measure_candidate_built_profile_pairs(self) -> None:
+    def test_measure_workers_measure_candidate_built_profile_pairs(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
         workflow = (
             repo_root / ".github/workflows/pgso-macos-arm64.yml"
         ).read_text()
-        candidate_job = workflow.split("\n  candidate:\n", 1)[1].split(
-            "\n  behavior:\n", 1
-        )[0]
-        heavy_job = workflow.split("\n  heavy:\n", 1)[1].split(
-            "\n  aggregate:\n", 1
-        )[0]
+        candidate_job = _job(workflow, "candidate")
+        measure_job = _job(workflow, "measure")
 
         self.assertIn("profiles/merged.profdata", candidate_job)
         self.assertIn("heavy/file_index/candidate/file-index-bench", candidate_job)
@@ -403,104 +409,202 @@ class WorkflowContractTests(unittest.TestCase):
             "heavy/approval_review/candidate/approval-review-bench",
             candidate_job,
         )
-        self.assertNotIn('          llvm: "true"', heavy_job)
-        self.assertNotIn("--llvm-bin", heavy_job)
+        self.assertNotIn('          llvm: "true"', measure_job)
+        self.assertNotIn("--llvm-bin", measure_job)
 
-    def test_measurement_matrices_are_generated_from_python_definitions(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (
-            repo_root / ".github/workflows/pgso-macos-arm64.yml"
-        ).read_text()
-        startup_job = workflow.split("\n  startup:\n", 1)[1].split(
-            "\n  heavy:\n", 1
-        )[0]
-        heavy_job = workflow.split("\n  heavy:\n", 1)[1].split(
-            "\n  aggregate:\n", 1
-        )[0]
+    def test_every_workflow_plans_its_matrices_in_python(self) -> None:
+        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            workflow = (self.workflows / name).read_text()
+            with self.subTest(workflow=name):
+                seed = _job(workflow, "seed")
+                for phase in SHARD_COUNTS:
+                    self.assertIn(
+                        f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase})"\n',
+                        seed,
+                    )
+                self.assertNotIn("--maximum-shards", workflow)
+                self.assertIn("fromJSON(needs.seed.outputs.training)", _job(workflow, "train"))
+                self.assertIn("fromJSON(needs.seed.outputs.behavior)", _job(workflow, "behavior"))
+                self.assertIn("fromJSON(needs.seed.outputs.measure)", _job(workflow, "measure"))
+                for job in ("startup", "heavy"):
+                    self.assertNotIn(f"\n  {job}:\n", workflow)
 
-        self.assertIn("fromJSON(needs.seed.outputs.startup)", startup_job)
-        self.assertIn("fromJSON(needs.seed.outputs.heavy)", heavy_job)
-        self.assertNotIn("name: [help, version", startup_job)
-        self.assertNotIn("- file-index-100k", heavy_job)
+    def test_measure_jobs_upload_each_kind_where_the_aggregate_reads_it(self) -> None:
+        for name, prefix in (
+            ("pgso-macos-arm64.yml", "pgso-"),
+            ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
+            ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
+        ):
+            workflow = (self.workflows / name).read_text()
+            measure = _job(workflow, "measure")
+            aggregate = _job(workflow, "aggregate")
+            with self.subTest(workflow=name):
+                self.assertIn('--startup "${{ matrix.startup }}"', measure)
+                self.assertIn('--heavy "${{ matrix.heavy }}"', measure)
+                self.assertIn("--samples 50\n", measure)
+                for kind in ("startup", "heavy"):
+                    self.assertIn(f"if: always() && matrix.{kind} != ''\n", measure)
+                    self.assertIn(
+                        f"name: {prefix}{kind}-${{{{ github.sha }}}}-${{{{ matrix.id }}}}-attempt-",
+                        measure,
+                    )
+                    self.assertIn(
+                        f"fx-pgso-measure-${{{{ matrix.id }}}}/{kind}/*/manifest.json\n",
+                        measure,
+                    )
+                    self.assertIn(f"pattern: {prefix}{kind}-${{{{ github.sha }}}}-*\n", aggregate)
+                self.assertIn("candidate, behavior, measure]", aggregate)
+
+
+def item_weights(*pairs: tuple[str, float]) -> tuple[tuple[str, float], ...]:
+    return pairs
 
 
 class ShardPlanningTests(unittest.TestCase):
-    def test_measurement_plans_come_from_the_authoritative_definitions(self) -> None:
+    def test_every_scenario_and_measurement_has_exactly_one_weight(self) -> None:
+        # Normal pull request CI runs this test, so a new corpus scenario
+        # without a weight fails there, not in the nightly PGSO run.
+        weights = load_shard_weights(DEFAULT_WEIGHTS)
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+
+        require_exact_weights(
+            weights.scenarios,
+            [scenario.name for scenario in corpus.candidate_scenarios],
+            "scenario",
+        )
+        require_exact_weights(weights.measurements, measurement_names(), "measurement")
+
+    def test_exact_weights_reject_missing_and_stale_names(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "scenario without a weight in .*: new-one"):
+            require_exact_weights({"old": 1}, ["old", "new-one"], "scenario")
+        with self.assertRaisesRegex(PgsoError, "stale measurement weight .*: gone"):
+            require_exact_weights({"kept": 1, "gone": 2}, ["kept"], "measurement")
+
+    def test_weights_file_holds_positive_whole_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "weights.json"
+            for document, message in (
+                ({"scenarios": {"a": 1}}, "exactly scenarios and measurements"),
+                ({"scenarios": {"a": 1}, "measurements": {}, "extra": {}}, "exactly scenarios"),
+                ({"scenarios": {}, "measurements": {"m": 1}}, "scenarios must be a nonempty object"),
+                ({"scenarios": {"a": 0}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+                ({"scenarios": {"a": 1.5}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+                ({"scenarios": {"a": True}, "measurements": {"m": 1}}, "weight of a must be a positive"),
+            ):
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaisesRegex(PgsoError, message):
+                        load_shard_weights(path)
+
+    def test_plans_use_the_set_job_counts_and_cover_each_item_once(self) -> None:
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for phase, expected in (
+            ("training", [scenario.name for scenario in corpus.scenarios]),
+            ("behavior", [scenario.name for scenario in corpus.candidate_scenarios]),
+        ):
+            with self.subTest(phase=phase):
+                jobs = run_plan(phase, DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
+                assigned = [name for job in jobs for name in job["scenarios"].split(",")]
+                self.assertEqual(SHARD_COUNTS[phase], len(jobs))
+                self.assertEqual(sorted(expected), sorted(assigned))
+
+        jobs = run_plan("measure", DEFAULT_CORPUS, DEFAULT_WEIGHTS)["include"]
+        self.assertEqual(SHARD_COUNTS["measure"], len(jobs))
+        startup = [name for job in jobs for name in job["startup"].split(",") if name]
+        heavy = [name for job in jobs for name in job["heavy"].split(",") if name]
+        self.assertEqual(sorted(("help", "version", "status", "sessions")), sorted(startup))
+        self.assertEqual(
+            sorted(
+                (
+                    "file-index-100k",
+                    "ui-activity",
+                    "approval-transcript",
+                    "approval-diff",
+                    "approval-combined",
+                    "approval-payload",
+                )
+            ),
+            sorted(heavy),
+        )
+
+    def test_measure_plan_needs_no_corpus(self) -> None:
         missing_corpus = pathlib.Path("/does/not/need/to/exist.json")
 
-        self.assertEqual(
-            {
-                "include": [
-                    {"name": name}
-                    for name in ("help", "version", "status", "sessions")
-                ]
-            },
-            run_plan("startup", missing_corpus, 20),
-        )
-        self.assertEqual(
-            {
-                "include": [
-                    {"name": name}
-                    for name in (
-                        "file-index-100k",
-                        "ui-activity",
-                        "approval-transcript",
-                        "approval-diff",
-                        "approval-combined",
-                        "approval-payload",
-                    )
-                ]
-            },
-            run_plan("heavy", missing_corpus, 20),
-        )
+        jobs = run_plan("measure", missing_corpus, DEFAULT_WEIGHTS)["include"]
 
-    def test_plan_assigns_every_scenario_exactly_once(self) -> None:
-        scenarios = tuple(
-            scenario(f"scenario-{index:02d}", float(index + 1))
-            for index in range(36)
-        )
+        self.assertEqual(SHARD_COUNTS["measure"], len(jobs))
 
-        shards = plan_shards(scenarios, maximum_shards=20, prefix="training")
+    def test_plan_fails_for_a_scenario_without_a_weight(self) -> None:
+        weights = json.loads(DEFAULT_WEIGHTS.read_text())
+        del weights["scenarios"]["direct-help"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "weights.json"
+            path.write_text(json.dumps(weights))
+            for phase in ("training", "behavior"):
+                with self.subTest(phase=phase):
+                    with self.assertRaisesRegex(PgsoError, "without a weight .*: direct-help"):
+                        run_plan(phase, DEFAULT_CORPUS, path)
 
-        assigned = [name for shard in shards for name in shard.scenario_names]
+    def test_no_shard_exceeds_the_mean_plus_the_heaviest_item(self) -> None:
+        # Greedy packing into the lightest shard bounds every shard by the
+        # mean load plus the heaviest single item.
+        weights = load_shard_weights(DEFAULT_WEIGHTS)
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for phase, items in (
+            ("training", [(s.name, weights.scenarios[s.name]) for s in corpus.scenarios]),
+            ("behavior", [(s.name, weights.scenarios[s.name]) for s in corpus.candidate_scenarios]),
+            ("measure", [(name, weights.measurements[name]) for name in measurement_names()]),
+        ):
+            with self.subTest(phase=phase):
+                shards = plan_shards(items, maximum_shards=SHARD_COUNTS[phase], prefix=phase)
+                total = sum(weight for _name, weight in items)
+                heaviest = max(weight for _name, weight in items)
+                self.assertLessEqual(
+                    max(shard.weight for shard in shards),
+                    total / len(shards) + heaviest,
+                )
+
+    def test_plan_assigns_every_item_exactly_once(self) -> None:
+        items = tuple((f"scenario-{index:02d}", float(index + 1)) for index in range(36))
+
+        shards = plan_shards(items, maximum_shards=20, prefix="training")
+
+        assigned = [name for shard in shards for name in shard.names]
         self.assertEqual(20, len(shards))
-        self.assertEqual(sorted(item.name for item in scenarios), sorted(assigned))
+        self.assertEqual(sorted(name for name, _weight in items), sorted(assigned))
         self.assertEqual(len(assigned), len(set(assigned)))
-        self.assertTrue(all(shard.scenario_names for shard in shards))
+        self.assertTrue(all(shard.names for shard in shards))
 
     def test_plan_is_deterministic_and_weight_balanced(self) -> None:
-        scenarios = (
-            scenario("slow", 100.0),
-            scenario("medium", 50.0),
-            scenario("quick-a", 1.0),
-            scenario("quick-b", 1.0),
+        items = item_weights(
+            ("slow", 100.0),
+            ("medium", 50.0),
+            ("quick-a", 1.0),
+            ("quick-b", 1.0),
         )
 
-        first = plan_shards(scenarios, maximum_shards=2, prefix="verify")
-        second = plan_shards(scenarios, maximum_shards=2, prefix="verify")
+        first = plan_shards(items, maximum_shards=2, prefix="verify")
+        second = plan_shards(items, maximum_shards=2, prefix="verify")
 
         self.assertEqual(first, second)
-        self.assertEqual(("slow",), first[0].scenario_names)
-        self.assertEqual(
-            ("medium", "quick-a", "quick-b"),
-            first[1].scenario_names,
-        )
+        self.assertEqual(("slow",), first[0].names)
+        self.assertEqual(("medium", "quick-a", "quick-b"), first[1].names)
 
-    def test_plan_uses_one_nonempty_shard_per_scenario_when_below_limit(self) -> None:
-        scenarios = (scenario("one", 1.0), scenario("two", 1.0))
+    def test_plan_rejects_duplicate_or_weightless_items(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "duplicate names"):
+            plan_shards((("a", 1.0), ("a", 2.0)), maximum_shards=2, prefix="training")
+        with self.assertRaisesRegex(PgsoError, "weights must be positive"):
+            plan_shards((("a", 0.0),), maximum_shards=2, prefix="training")
 
-        shards = plan_shards(scenarios, maximum_shards=20, prefix="training")
+    def test_plan_uses_one_nonempty_shard_per_item_when_below_limit(self) -> None:
+        shards = plan_shards((("one", 1.0), ("two", 1.0)), maximum_shards=20, prefix="training")
 
         self.assertEqual(2, len(shards))
-        self.assertEqual(("one",), shards[0].scenario_names)
-        self.assertEqual(("two",), shards[1].scenario_names)
+        self.assertEqual(("one",), shards[0].names)
+        self.assertEqual(("two",), shards[1].names)
 
     def test_matrix_payload_is_compact_and_contains_no_empty_jobs(self) -> None:
-        shards = plan_shards(
-            (scenario("one", 1.0), scenario("two", 2.0)),
-            maximum_shards=20,
-            prefix="training",
-        )
+        shards = plan_shards((("one", 1.0), ("two", 2.0)), maximum_shards=20, prefix="training")
 
         payload = matrix_payload(shards)
 
@@ -513,6 +617,75 @@ class ShardPlanningTests(unittest.TestCase):
             },
             payload,
         )
+
+
+class MeasurementShardTests(unittest.TestCase):
+    def arguments(self, output: pathlib.Path, startup: str, heavy: str) -> object:
+        return distributed.argparse.Namespace(output_dir=output, startup=startup, heavy=heavy)
+
+    def test_every_assigned_measurement_runs_in_its_own_folder(self) -> None:
+        calls: list[tuple[str, str, pathlib.Path]] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append((kind, name, output_dir))
+            return output_dir / "manifest.json"
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            output = pathlib.Path(tmp).resolve() / "out"
+            run_measurement_shard(self.arguments(output, "help,version", "file-index-100k"))
+            self.assertEqual(
+                [
+                    ("startup", "help", output / "startup" / "help"),
+                    ("startup", "version", output / "startup" / "version"),
+                    ("heavy", "file-index-100k", output / "heavy" / "file-index-100k"),
+                ],
+                calls,
+            )
+
+    def test_a_failed_measurement_does_not_stop_the_others_and_fails_the_job(self) -> None:
+        calls: list[str] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append(name)
+            if name == "help":
+                raise PgsoError("startup qualification failed: startup-help")
+            return output_dir / "manifest.json"
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            output = pathlib.Path(tmp) / "out"
+            with self.assertRaisesRegex(
+                PgsoError, "measurement failed: startup help: startup qualification failed"
+            ):
+                run_measurement_shard(self.arguments(output, "help", "approval-diff"))
+            self.assertEqual(["help", "approval-diff"], calls)
+            failure = json.loads((output / "startup" / "help" / "failure.json").read_text())
+            self.assertEqual("failed", failure["status"])
+            self.assertIn("startup-help", failure["error"])
+
+    def test_a_cancel_stops_the_shard_at_once(self) -> None:
+        calls: list[str] = []
+
+        def measure_one(_arguments, kind, name, output_dir):
+            calls.append(name)
+            raise PipelineCancelled("pipeline cancelled by SIGTERM")
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(
+            distributed, "_measure_one", measure_one
+        ):
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+                run_measurement_shard(
+                    self.arguments(pathlib.Path(tmp) / "out", "help,version", "approval-diff")
+                )
+        self.assertEqual(["help"], calls)
+
+    def test_a_shard_with_nothing_assigned_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(PgsoError, "no assigned measurements"):
+                run_measurement_shard(self.arguments(pathlib.Path(tmp) / "out", "", ""))
 
 
 class CorpusSelectionTests(unittest.TestCase):
