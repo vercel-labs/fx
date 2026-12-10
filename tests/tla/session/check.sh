@@ -16,10 +16,12 @@
 # safe.cfg must pass for fx before results kept their stamps, and
 # stream-before-reparses.cfg shows that design reparsed streamed pieces. A
 # stream save compares only the last piece the open turn holds, and every
-# piece only when that one differs; stream-witness-stale-middle.cfg shows the
-# open turn may then hold a changed piece's older content until the commit.
-# Each
-# stream-mutant-*.cfg plants one bug that its property must catch, and each
+# piece when that one differs or the host marked a change it made to the turn
+# other than at its end. stream-mutant-skip-fallback.cfg skips the compare of
+# every piece when the last one differs, as when a later compaction shifts a
+# copy written after a cut, and stream-mutant-unmarked-rewrite.cfg changes a
+# piece without the mark. Each stream-mutant-*.cfg plants one bug that its property must
+# catch, and each
 # stream-witness-*.cfg must be violated. stream-simulate*.cfg run random
 # behaviors with more calls and rebuilds. stream-continue.cfg must pass with
 # Ctrl+G yields, crashes and closed windows, and their continuations on; each stream-continue-mutant-*.cfg
@@ -132,6 +134,7 @@ TurnStream stream-mutant-cut-view LogKeepsCutResults
 TurnStream stream-mutant-copy-whole CopyHoldsView
 TurnStream stream-mutant-continue-stale StaleTurnNeverContinues
 TurnStream stream-mutant-skip-fallback OpenHoldsLastBuild
+TurnStream stream-mutant-unmarked-rewrite OpenContentIsLastBuild
 TurnStream stream-witness-supersede NeverSuperseded
 TurnStream stream-witness-commit NeverCommittedWhole
 TurnStream stream-witness-compaction NeverCommittedAfterCut
@@ -139,7 +142,6 @@ TurnStream stream-witness-recovery NeverCommittedAfterRecovery
 TurnStream stream-witness-missed-path MissedPathsNeverParse
 TurnStream stream-witness-failed-commit NeverCommittedAfterFailure
 TurnStream stream-witness-cut-copy NeverCopiedAfterCut
-TurnStream stream-witness-stale-middle OpenContentIsLastBuild
 TurnStream stream-simulate simulate $sim
 TurnStream stream-simulate-before simulate $sim
 TurnStream stream-continue -

@@ -679,6 +679,7 @@ fn append_steering_guidance(
 /// took out of the request stay where they are.
 fn insertBoundaryNotes(
     arena: Allocator,
+    finalization: *TurnFinalizationGuard,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     compacted_suffix_len: usize,
     notes: []const ChatMessage,
@@ -689,7 +690,7 @@ fn insertBoundaryNotes(
     if (at < within_turn_suffix.items.len) {
         debug_trace.logf("context", "boundary notes join before steering notes={d} index={d} messages={d}", .{ notes.len, at, within_turn_suffix.items.len });
     }
-    try within_turn_suffix.insertSlice(arena, at, notes);
+    try finalization.insertTurnMessages(arena, within_turn_suffix, at, notes);
 }
 
 fn append_pending_steering_after_assistant(
@@ -5360,7 +5361,9 @@ fn appendTurnPiece(
     piece: runtime_deps.TurnProgress,
 ) !void {
     const append = deps.append_turn_piece orelse return;
-    try append(deps.ctx, piece);
+    var marked = piece;
+    marked.rewrites = finalization.rewrites;
+    try append(deps.ctx, marked);
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
@@ -8387,6 +8390,7 @@ const PreparedSkills = struct {
 /// Returns the note's index.
 fn carryExplicitSkill(
     arena: Allocator,
+    finalization: *TurnFinalizationGuard,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     text: []const u8,
 ) Allocator.Error!usize {
@@ -8394,19 +8398,21 @@ fn carryExplicitSkill(
     while (boundary < within_turn_suffix.items.len and within_turn_suffix.items[boundary].role == .system and
         within_turn_suffix.items[boundary].context_note) : (boundary += 1)
     {
-        const note = &within_turn_suffix.items[boundary];
+        const note = within_turn_suffix.items[boundary];
         const content = note.content orelse "";
         if (std.mem.startsWith(u8, content, skill_invocation.explicit_heading)) return boundary;
         if (std.mem.startsWith(u8, content, skill_invocation.skill_used_open_tag)) {
-            note.content = text;
+            var full = note;
+            full.content = text;
+            finalization.replaceTurnMessage(within_turn_suffix, boundary, full);
             return boundary;
         }
     }
-    try within_turn_suffix.insert(arena, boundary, .{
+    try finalization.insertTurnMessages(arena, within_turn_suffix, boundary, &.{.{
         .role = .system,
         .content = text,
         .context_note = true,
-    });
+    }});
     return boundary;
 }
 
@@ -8417,6 +8423,7 @@ fn carryExplicitSkill(
 /// index.
 fn keepExplicitSkillNote(
     arena: Allocator,
+    finalization: *TurnFinalizationGuard,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     explicit: ?*const skill_invocation.ExplicitPromptSection,
     note_index: ?usize,
@@ -8424,13 +8431,82 @@ fn keepExplicitSkillNote(
 ) Allocator.Error!?usize {
     const index = note_index orelse return null;
     if (index >= cut) return index;
-    try within_turn_suffix.insert(arena, cut, .{
+    try finalization.insertTurnMessages(arena, within_turn_suffix, cut, &.{.{
         .role = .system,
         .content = explicit.?.text,
         .context_note = true,
-    });
+    }});
     debug_trace.logf("skills", "explicit skill note added again after compaction index={d}", .{cut});
     return cut;
+}
+
+test "notes inserted before the steering a step ended with mark a rewrite, and notes at the end do not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var guard: TurnFinalizationGuard = .{ .deps = undefined, .turn_id = 1, .lifecycle = undefined };
+    defer guard.deinit();
+    const note = [_]ChatMessage{.{ .role = .system, .content = "runtime context changed", .context_note = true }};
+    var turn: std.ArrayList(ChatMessage) = .empty;
+    try turn.append(arena, .{ .role = .assistant, .content = "done for now" });
+    try insertBoundaryNotes(arena, &guard, &turn, 0, &note);
+    try std.testing.expectEqual(@as(u32, 0), guard.rewrites);
+    try turn.append(arena, .{ .role = .user, .content = "continue", .recovery_prompt = true });
+    try insertBoundaryNotes(arena, &guard, &turn, 0, &note);
+    try std.testing.expectEqual(@as(u32, 1), guard.rewrites);
+    try std.testing.expect(turn.items[turn.items.len - 2].context_note);
+}
+
+test "a named skill's note put on the turn or added again after a cut marks a rewrite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var guard: TurnFinalizationGuard = .{ .deps = undefined, .turn_id = 1, .lifecycle = undefined };
+    defer guard.deinit();
+    var turn: std.ArrayList(ChatMessage) = .empty;
+    try turn.append(arena, .{ .role = .assistant, .content = "step one" });
+    const text = try arena.dupe(u8, skill_invocation.explicit_heading ++ "use the skill");
+    const index = try carryExplicitSkill(arena, &guard, &turn, text);
+    try std.testing.expectEqual(@as(usize, 0), index);
+    try std.testing.expectEqual(@as(u32, 1), guard.rewrites);
+
+    // An older fx's short note gets the full text in its place.
+    var short: std.ArrayList(ChatMessage) = .empty;
+    try short.append(arena, .{ .role = .system, .content = skill_invocation.skill_used_open_tag ++ "x", .context_note = true });
+    try short.append(arena, .{ .role = .assistant, .content = "step one" });
+    _ = try carryExplicitSkill(arena, &guard, &short, text);
+    try std.testing.expectEqual(@as(u32, 2), guard.rewrites);
+    try std.testing.expectEqualStrings(text, short.items[0].content.?);
+
+    // A cut past the note adds it again where the kept messages start.
+    const section: skill_invocation.ExplicitPromptSection = .{ .text = text };
+    try turn.append(arena, .{ .role = .assistant, .content = "step two" });
+    try std.testing.expectEqual(@as(?usize, 2), try keepExplicitSkillNote(arena, &guard, &turn, &section, index, 2));
+    try std.testing.expectEqual(@as(u32, 3), guard.rewrites);
+}
+
+test "the turn's messages change other than at their end only through the guard, which marks each rewrite" {
+    // Appends aside, every insert or replace goes through
+    // `TurnFinalizationGuard.insertTurnMessages` or `replaceTurnMessage`.
+    // The name is split so this test's own text does not match.
+    const list = "within_turn_" ++ "suffix";
+    const methods = .{ "insert", "insertSlice", "insertAssumeCapacity", "replaceRange", "orderedRemove", "swapRemove", "shrinkRetainingCapacity", "pop" };
+    for ([_][]const u8{ @embedFile("orchestrator.zig"), @embedFile("tool_batch.zig") }) |source| {
+        inline for (methods) |method| try std.testing.expect(std.mem.find(u8, source, list ++ "." ++ method ++ "(") == null);
+        try std.testing.expect(std.mem.find(u8, source, "&" ++ list ++ ".items[") == null);
+        var from: usize = 0;
+        while (std.mem.findPos(u8, source, from, list ++ ".items[")) |at| {
+            from = at + 1;
+            const close = std.mem.findScalarPos(u8, source, at, ']') orelse break;
+            var rest = std.mem.trimStart(u8, source[close + 1 ..], " ");
+            while (rest.len > 0 and rest[0] == '.') {
+                const end = std.mem.findAny(u8, rest[1..], " =;,)[") orelse break;
+                rest = std.mem.trimStart(u8, rest[end + 1 ..], " ");
+            }
+            // An assignment to an element or one of its fields.
+            try std.testing.expect(!(rest.len > 1 and rest[0] == '=' and rest[1] != '='));
+        }
+    }
 }
 
 fn prepareSkillCatalog(
@@ -8979,7 +9055,7 @@ fn processQueuedPromptInner(
     var explicit_note_index: ?usize = null;
     if (explicit_section) |section| {
         if (section.text.len > 0) {
-            explicit_note_index = try carryExplicitSkill(arena, &within_turn_suffix, section.text);
+            explicit_note_index = try carryExplicitSkill(arena, finalization, &within_turn_suffix, section.text);
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
@@ -10827,7 +10903,7 @@ fn processQueuedPromptLoop(
         // come before any steering at this boundary (D93), including the
         // steering the last step ended with.
         if (pending_context_notes.items.len > 0) {
-            try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, pending_context_notes.items);
+            try insertBoundaryNotes(arena, finalization, &within_turn_suffix, compacted_suffix_len, pending_context_notes.items);
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
@@ -10884,7 +10960,7 @@ fn processQueuedPromptLoop(
         }
         if (runtime_update) |note| {
             const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
-            try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
+            try insertBoundaryNotes(arena, finalization, &within_turn_suffix, compacted_suffix_len, &update);
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
         const earlier_run_waited = earlier_run.waits();
@@ -11704,7 +11780,7 @@ fn processQueuedPromptLoop(
                             .steering = outcome.cut.steering,
                         } else .{};
                         compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
-                        explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
+                        explicit_note_index = try keepExplicitSkillNote(arena, finalization, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
                         const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
                         next_history[0] = .{ .compacted_summary = outcome.checkpoint };
                         @memcpy(next_history[1..], outcome.retained_history);
@@ -11739,7 +11815,7 @@ fn processQueuedPromptLoop(
                             try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
                             if (restart.update) |note| {
                                 const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
-                                try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
+                                try insertBoundaryNotes(arena, finalization, &within_turn_suffix, compacted_suffix_len, &update);
                             }
                             debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
                         }
