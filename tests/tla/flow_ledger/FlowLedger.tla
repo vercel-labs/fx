@@ -120,10 +120,10 @@
 \*                                while the screen still shows its old
 \*                                version, the frame after a cut trusts the
 \*                                rows on screen by their identity alone, as
-\*                                if the rewrite were on screen
-\*                                (`flow_materialized` and `ScreenTop` in
-\*                                `src/ui/transcript/runtime.zig`): it does
-\*                                not send them again, so the old version
+\*                                if the rewrite were on screen (fx checks
+\*                                the rows against the shadow instead:
+\*                                `src/ui/transcript/screen_proof.zig`): it
+\*                                does not send them again, so the old version
 \*                                scrolls into scrollback.
 \*   "mutant_defer_forever"       after the transcript area gets shorter while
 \*                                fx recovers (AreaShrink), the recovery waits
@@ -224,7 +224,8 @@ VARIABLES
                 \* "cut_top", a row such a cut left half painted; or "unknown",
                 \* a screen the shadow could not follow. The mutants alone use
                 \* "lost_as_progress" and "stale_as_progress".
-                \* Every paint sets it (`ScreenTop` in
+                \* Every paint sets it; fx reads it from the shadow
+                \* (`TranscriptRuntime.screenProofRun` in
                 \* `src/ui/transcript/runtime.zig`).
     grown,      \* the area grew back after a deferred paint
     launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
@@ -617,7 +618,7 @@ BusyFrame ==
 \* still move it to the view by scrolling; a deferred frame paints the view
 \* without those rows, so from then they are owed behind the live view, and
 \* the frames after it write them from the ledger as slices, as WholeFrame
-\* and BusyFrame do (`ScreenTop` in
+\* and BusyFrame do (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`). Rows keep their identity, so the
 \* model's view, which ends at the flow's last row, does not change. Only
 \* the busy-terminal configs (Take > 0) and mutant_defer_forever take this
@@ -636,7 +637,7 @@ AreaShrink ==
 \* The first frame after the area got shorter defers its projection: it
 \* paints the view, which moved past rows no progress counts, and writes
 \* nothing. Those rows are then on no screen, so the frames after it write
-\* them from the ledger, as slices (`ScreenTop` in
+\* them from the ledger, as slices (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`), whether or not the view fits again.
 \* Its commit asks for no further frame, so the next one runs for a change
 \* or for debt it can move.
@@ -658,7 +659,8 @@ DeferPaint ==
 \* that wrapped the composer is sent, or the gap row goes. The next view is
 \* then above the one the deferred frame painted, but the rows between the
 \* progress and it are still on no screen: the screen's top row is a row of
-\* the painted view (`ScreenTop` in `src/ui/transcript/runtime.zig`).
+\* the painted view (`TranscriptRuntime.screenProofRun` in
+\* `src/ui/transcript/runtime.zig`).
 GrowBack ==
     /\ AreaShrinks
     /\ phase = "run" /\ ~alt /\ recovering /\ screenTop # "progress" /\ ~grown /\ changes < MaxChanges
@@ -687,7 +689,8 @@ CutDeferPaint ==
 
 \* As CutDeferPaint, but the terminal took the paint only partway into the
 \* area's top row: that row is part the row it showed, part the view's first
-\* row, and no row is known there (`ScreenTop.unknown`).
+\* row, and no row is known there: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 CutDeferPaintTop ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
@@ -704,7 +707,8 @@ CutDeferPaintTop ==
 
 \* As DeferPaint, but fx's shadow fails to follow the frame the terminal
 \* took whole, so fx does not know what the screen shows: no row is known at
-\* the area's top (`ScreenTop.unknown`).
+\* the area's top: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 ShadowLostPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"

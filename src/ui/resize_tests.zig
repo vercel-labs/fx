@@ -33,6 +33,7 @@ const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_io = @import("transcript/io.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const screen_proof = @import("transcript/screen_proof.zig");
 const transcript_store = @import("transcript/store.zig");
 const resume_projection = @import("transcript/resume_projection.zig");
 const source_preparation = @import("transcript/source_preparation.zig");
@@ -715,6 +716,7 @@ fn commitTestFrame(
             .transcript_body = transcript_body,
             .scroll_plan = scroll_plan,
             .document_append = document_append,
+            .proven_clear_floor = if (transition) |value| value.clear_floor else 0,
             .body_painter = .{ .ctx = paint_ctx, .paint = TestFramePaintContext.paintBody },
             .footer_painter = if (footer_frame != null)
                 .{ .ctx = paint_ctx, .paint = TestFramePaintContext.paintFooter }
@@ -5107,7 +5109,7 @@ test "structured command-output rewrite materializes committed transcript scroll
             }
         }
         const published_prefix = switch (h.shell.transcript_commit_state) {
-            .stable => |anchor| if (anchor.flow_materialized) anchor.flow else &.{},
+            .stable => |anchor| if (try h.shell.stableViewShownForTest(h.alloc)) anchor.flow else &.{},
             .recovering => |receipt| receipt.flow[0 .. receipt.materialized_flow_len orelse 0],
             .invalid => return error.TestExpectedCommittedSource,
         };
@@ -11656,8 +11658,10 @@ const FillLive = struct {
     typed: std.ArrayList(u8) = .empty,
     /// A draft that wraps the composer is typed after `typed`.
     long_draft: bool = false,
-    /// Recovery frames in a row that moved only the screen's top row.
-    screen_moves: usize = 0,
+    /// Recovering frames in a row that made no progress (`fillFrameNotBusy`).
+    idle_frames: usize = 0,
+    /// The most rows any frame of this recovery proved from its progress.
+    best_run: u16 = 0,
     /// The steps so far, printed when a check fails.
     log: std.ArrayList(u8) = .empty,
 
@@ -11705,8 +11709,9 @@ const resumed_history_fill_buffer_bytes = 512;
 /// rows, each once and in order (ScrollbackOrdered): the scrollback plus the
 /// screen equal the store's flow fed to a fresh terminal, and every marker
 /// shows exactly once, in order.
-/// Plants the bug `TranscriptRuntime.test_screen_top_flips` in every fuzzed fill.
-var plant_screen_top_flips = false;
+/// Plants the bug `TranscriptRuntime.test_plant_busy_flip` in every fuzzed
+/// fill.
+var plant_busy_flip = false;
 
 fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
     var buffer: [resumed_history_fill_buffer_bytes]u8 = undefined;
@@ -11722,7 +11727,7 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
     var h = try Harness.init(alloc, cols, rows, footer_rows);
     defer h.deinit();
     h.shell.history_slice_bytes = budget;
-    h.shell.test_screen_top_flips = plant_screen_top_flips;
+    h.shell.test_plant_busy_flip = plant_busy_flip;
     var screen = try FillScrollback.init(cols, rows);
     defer screen.deinit();
     var input = InputRuntime{};
@@ -11969,11 +11974,33 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
     try expectFillScrollbackIsStore(&h, &screen, markers.items);
 }
 
-/// One frame of the fuzzed fill. It fails when the frame leaves a recovery
-/// as it was and still asks for the next frame: nothing changes between such
-/// frames, so fx would draw them without end
-/// (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames). Only reads the
-/// requests: the ones pending before the frame stay pending.
+/// Fails when the shadow, which the screen proof reads, differs from the
+/// terminal while fx knows of no difference: no stale range is owed and the
+/// terminal owes no byte, so it has every byte the shadow took
+/// (`tests/tla/screen_proof/ScreenProof.tla` ShadowFollows).
+fn expectShadowFollowsTerminal(h: *Harness, screen: *FillScrollback, live: *FillLive) !void {
+    if (h.shell.hasOwedBytes()) return;
+    if (h.shell.render_requests.shadowStaleFrom() != std.math.maxInt(u16)) return;
+    const shadow = h.shell.shadow_vt orelse return;
+    if (shadow.rows != screen.grid.rows or shadow.cols != screen.grid.cols) return;
+    var row: u16 = 1;
+    while (row <= shadow.rows) : (row += 1) {
+        if (Grid.rowsMatchAt(shadow.*, row, screen.grid, row)) continue;
+        try dumpFillScreen(screen, live);
+        std.debug.print("resumed fill: the shadow's row {d} is not the terminal's, and fx owes no repaint there\n", .{row});
+        return error.TestShadowLeftTheTerminal;
+    }
+}
+
+/// One frame of the fuzzed fill. It fails when recovering frames that ask
+/// for the next frame make no progress twice in a row: fx would draw them
+/// without end (`tests/tla/flow_ledger/FlowLedger.tla` NoBusyFrames). A
+/// frame makes progress when it settles the recovery, moves its accepted
+/// history or progress forward, or proves more rows from the progress than
+/// any frame of this recovery did before. A frame that only changes what the
+/// screen shows, as a deferred frame does, is no progress, and one alone is
+/// allowed: the frame after it must move. Only reads the requests: the ones
+/// pending before the frame stay pending.
 fn fillFrameNotBusy(
     h: *Harness,
     screen: *FillScrollback,
@@ -11982,27 +12009,33 @@ fn fillFrameNotBusy(
     live: *FillLive,
 ) !void {
     const before = h.shell.transcriptCommitDiagnostic();
+    if (before.state != .recovering) live.best_run = 0;
+    if (before.state == .recovering) live.best_run = @max(live.best_run, try recoveryRunProven(h));
     const pending = h.shell.render_requests.pending_reasons;
     h.shell.render_requests.pending_reasons = .empty;
     try fillFrame(h, screen, input, approval);
     const asked = h.shell.render_requests.pending_reasons;
     h.shell.render_requests.pending_reasons = pending.unionWith(asked);
     const after = h.shell.transcriptCommitDiagnostic();
-    // A frame that only moves the screen's top row, as a deferred frame
-    // does, leaves rows the next frame must move; a second one in a row
-    // moved nothing (NoBusyFrames).
-    var before_rows = before;
-    before_rows.screen_top = after.screen_top;
-    const moved_nothing = before.state == .recovering and after.state == .recovering and
-        std.meta.eql(before_rows, after) and asked.contains(.transcript);
-    if (moved_nothing and before.screen_top != after.screen_top and live.screen_moves == 0) {
-        live.screen_moves = 1;
+    try expectShadowFollowsTerminal(h, screen, live);
+    if (before.state != .recovering or !asked.contains(.transcript)) {
+        live.idle_frames = 0;
         return;
     }
-    live.screen_moves = 0;
-    if (moved_nothing) {
+    const after_run: u16 = if (after.state == .recovering) try recoveryRunProven(h) else 0;
+    const progressed = after.state != .recovering or
+        after.history_visual_offset > before.history_visual_offset or
+        after.visual_offset > before.visual_offset or
+        after_run > live.best_run;
+    live.best_run = @max(live.best_run, after_run);
+    if (progressed) {
+        live.idle_frames = 0;
+        return;
+    }
+    live.idle_frames += 1;
+    if (live.idle_frames > 1) {
         try dumpFillScreen(screen, live);
-        std.debug.print("resumed fill: a frame left the recovery unchanged and asked again: {any}\n", .{after});
+        std.debug.print("resumed fill: recovering frames made no progress and asked again: {any}\n", .{after});
         return error.TestBusyFrame;
     }
 }
@@ -13988,7 +14021,7 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
         try fillFrame(&h, &screen, &input, &approval);
         if (deferredCutTop(h.last_frame.cut, h.shell.committed_frame_layout.transcript_area.top) == .top_row_torn) {
             torn_cuts += 1;
-            if (h.shell.transcriptCommitDiagnostic().screen_top == null) torn_unknown += 1;
+            if (try recoveryRunProven(&h) == 0) torn_unknown += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 5), torn_cuts);
@@ -14068,7 +14101,8 @@ test "a deferred frame whose shadow failed to feed, after the area grows back an
     try fillFrame(&h, &screen, &input, &approval);
     try std.testing.expectEqual(render_engine.terminal_diff.ShadowCommitState.shadow_feed_failed, h.last_frame.shadow_state);
     try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
-    try std.testing.expectEqual(@as(?u32, null), h.shell.transcriptCommitDiagnostic().screen_top);
+    try std.testing.expect(h.shell.render_requests.shadowStaleFrom() <= h.shell.committed_frame_layout.transcript_area.top);
+    try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
 
     input.deinit(alloc);
     input = InputRuntime{};
@@ -14126,7 +14160,7 @@ fn expectReplayCutLeavesTopUnknown(accept: usize) !bool {
         if (h.last_frame.document_append_clear_rows == null) continue;
         switch (frame_cut.phase) {
             .document_append, .after_document_append => {
-                try std.testing.expectEqual(@as(?u32, null), h.shell.transcriptCommitDiagnostic().screen_top);
+                try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
                 checked = true;
             },
             else => {},
@@ -14136,26 +14170,42 @@ fn expectReplayCutLeavesTopUnknown(accept: usize) !bool {
     return checked;
 }
 
-test "a blank top row over erased rows leaves no row known at the area's top" {
+test "a blank top row over erased rows proves only rows the terminal shows" {
     // A replay slice's band clear erases the band from the area's top. When
     // the top row was blank before the frame, it is blank after the clear
     // too, so the top row alone cannot tell that the rows below it were
-    // erased: only the replay rule leaves the top unknown there.
+    // erased: the proof reads every row from the shadow, and each row it
+    // counts must be the terminal's own.
     var asserted: usize = 0;
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
         errdefer std.debug.print("replay cut after {d} bytes\n", .{accept});
-        if (try expectBlankTopReplayCutLeavesTopUnknown(accept)) asserted += 1;
+        if (try expectBlankTopReplayCutProvesShownRows(accept)) asserted += 1;
     }
     try std.testing.expect(asserted > 0);
+}
+
+test "the proof's soundness check catches a proof that trusts every row" {
+    // The planted bug trusts every row of the area without a look at the
+    // shadow, so after some cut it counts a row the terminal does not show.
+    screen_proof.test_plant = .every_row;
+    defer screen_proof.test_plant = .none;
+    var caught: usize = 0;
+    var accept: usize = 0;
+    while (accept <= 400) : (accept += 1) {
+        _ = expectBlankTopReplayCutProvesShownRows(accept) catch |err| {
+            if (err == error.TestProvenRowNotOnScreen) caught += 1;
+        };
+    }
+    try std.testing.expect(caught > 0);
 }
 
 /// Cuts the fill's first history slice after `accept` bytes, over history
 /// with a blank row after each numbered row, then fills to the end with
 /// every row once. Returns whether the cut fell after the slice's band clear
 /// began with the area's top row blank before and after it, where it
-/// checked that no top row is known.
-fn expectBlankTopReplayCutLeavesTopUnknown(accept: usize) !bool {
+/// checked that every row the proof counts is on the terminal.
+fn expectBlankTopReplayCutProvesShownRows(accept: usize) !bool {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -14193,11 +14243,31 @@ fn expectBlankTopReplayCutLeavesTopUnknown(accept: usize) !bool {
         if (h.last_frame.document_append_clear_rows == null) continue;
         if (frame_cut.phase == .before_document_append or frame_cut.phase == .paint) continue;
         if (!blank_before or !try fillRowBlank(&screen, top)) continue;
-        try std.testing.expectEqual(@as(?u32, null), h.shell.transcriptCommitDiagnostic().screen_top);
+        try expectProvenRowsOnScreen(&h, &screen);
         checked = true;
     }
     try expectFillScrollbackIsStore(&h, &screen, &.{});
     return checked;
+}
+
+/// Fails when the proof the next frame reads counts a row the terminal does
+/// not show: each row of the run, from the transcript area's top, must be
+/// the flow's row the proof expects there, cell for cell, on the terminal.
+fn expectProvenRowsOnScreen(h: *Harness, screen: *const FillScrollback) !void {
+    const run = try recoveryRunProven(h);
+    if (run == 0) return;
+    const area = h.shell.committed_frame_layout.transcript_area;
+    var source = try h.shell.prepareTranscriptSource(h.alloc, null);
+    defer source.deinit(h.alloc);
+    var expected = (try h.shell.recoveryProofExpectedForTest(h.alloc, &source, area)) orelse return error.TestProofExpectsNoRow;
+    defer expected.deinit();
+    var row: u16 = 0;
+    while (row < run) : (row += 1) {
+        if (!Grid.rowsMatchAt(expected, row + 1, screen.grid, area.top + row)) {
+            std.debug.print("proven row {d} of {d} at screen row {d} is not on the terminal\n", .{ row + 1, run, area.top + row });
+            return error.TestProvenRowNotOnScreen;
+        }
+    }
 }
 
 /// Whether `row` of the terminal shows no character.
@@ -14231,7 +14301,29 @@ const BandReplayKind = enum {
 const BandReplaySweep = struct {
     cuts: usize = 0,
     phases: [std.enums.values(FrameCutPhase).len]usize = @splat(0),
+    /// What each cut that left fx recovering left in the area.
+    areas: [std.enums.values(CutArea).len]usize = @splat(0),
 };
+
+/// What a cut frame left in the transcript area, as the next frame's proof
+/// reads it: rows the shadow proves from the recovery's progress, other
+/// rows, or no transcript row.
+const CutArea = enum { proven, other_rows, blank };
+
+fn cutAreaAfter(h: *Harness) !CutArea {
+    if (try recoveryRunProven(h) > 0) return .proven;
+    const area = h.shell.committed_frame_layout.transcript_area;
+    const shadow = h.shell.shadow_vt orelse return error.TestNoShadow;
+    var row = area.top;
+    while (row <= area.bottom) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= shadow.cols) : (col += 1) {
+            const cell = shadow.cellAt(row, col) orelse continue;
+            if (cell.codepoint != ' ' and cell.codepoint != 0) return .other_rows;
+        }
+    }
+    return .blank;
+}
 
 /// Brings `h` to a stable anchor whose next frame is a band replay of
 /// `kind`, over rows with a blank row after each, so the area's top row is
@@ -14363,9 +14455,25 @@ fn sweepBandReplayCuts(kind: BandReplayKind, shifted: bool) !BandReplaySweep {
         const frame_cut = h.last_frame.cut orelse return error.TestReplayNotCut;
         sweep.cuts += 1;
         sweep.phases[@backingInt(frame_cut.phase)] += 1;
+        if (h.shell.transcriptCommitDiagnostic().state == .recovering) sweep.areas[@backingInt(try cutAreaAfter(&h))] += 1;
         try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
     }
     return sweep;
+}
+
+test "a recovery appends under its proven rows whatever a cut band replay left in the area, and keeps every row once" {
+    // A cut leaves the area with rows the shadow proves from the progress,
+    // with other rows, or with no transcript row. In each, the next frame
+    // appends from under the proven run, so a scroll pushes only rows the
+    // append wrote (`tests/tla/screen_proof/ScreenProof.tla` FrameOps), and
+    // after the live rows, scrollback and the screen hold every row once.
+    var areas: [std.enums.values(CutArea).len]usize = @splat(0);
+    for (std.enums.values(BandReplayKind)) |kind| for ([_]bool{ false, true }) |shifted| {
+        const sweep = try sweepBandReplayCuts(kind, shifted);
+        for (&areas, sweep.areas) |*total, count| total.* += count;
+    };
+    errdefer std.debug.print("cuts by what they left in the area (proven, other rows, blank): {any}\n", .{areas});
+    for (areas) |count| try std.testing.expect(count > 0);
 }
 
 /// Sweeps the band replay of `kind`, over both row parities, and checks
@@ -14440,6 +14548,7 @@ const FrameCutPhase = @FieldType(render_engine.terminal_diff.FrameCut, "phase");
 const RewriteShrink = struct {
     /// Raw rows after the notice.
     raw_rows: usize,
+    old_body: []const u8 = "a\nb\nc\nd\ne\nf",
     new_body: []const u8 = "longer line one\nlonger line two",
     /// A two-row draft grows the footer before the next frame, so that
     /// frame also displaces rows into history (`geometry_rebase`).
@@ -14448,12 +14557,12 @@ const RewriteShrink = struct {
 
 /// Brings `h` to a stable anchor that shows a six-row notice, then
 /// `shape.raw_rows` rows, and rewrites the notice to `shape.new_body`. The
-/// rewrite moves the anchor onto the new flow before any frame shows it
-/// (`flow_materialized` is false).
+/// rewrite moves the anchor onto the new flow before any frame shows it:
+/// the shadow does not show the anchor's view.
 fn setUpRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt, shape: RewriteShrink) !void {
     const alloc = h.alloc;
     try h.shell.initViewport(&h.metrics, 1);
-    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = shape.old_body });
     try fillFrame(h, screen, input, approval);
     for (0..shape.raw_rows) |i| {
         var buf: [32]u8 = undefined;
@@ -14471,7 +14580,7 @@ fn setUpRewriteShrink(h: *Harness, screen: *FillScrollback, input: *InputRuntime
     var source = try h.shell.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expect(!std.mem.startsWith(u8, source.bytes, before));
-    try std.testing.expect(!h.shell.transcript_commit_state.stable.flow_materialized);
+    try std.testing.expect(!try h.shell.stableViewShownForTest(alloc));
 }
 
 /// Sets up `setUpRewriteShrink` and cuts its frame after `accept` bytes.
@@ -14503,7 +14612,9 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
     try std.testing.expect(!frame_cut.band_kept_by_paint);
     try std.testing.expectEqual(top + 2, frame_cut.first_row_off_frame);
-    try std.testing.expect(h.shell.transcript_commit_state.recovering.cursor_row <= frame_cut.first_row_off_frame);
+    // The shadow proves the view's two rows, so the next append starts
+    // under them, at the first row off the frame.
+    try std.testing.expectEqual(frame_cut.first_row_off_frame, top + try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
@@ -14522,7 +14633,7 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 0);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
     try std.testing.expectEqual(@as(u16, 0), frame_cut.scrolled_rows);
-    try std.testing.expect(h.shell.transcript_commit_state.recovering.screen_top == .unknown);
+    try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
@@ -14535,6 +14646,477 @@ test "a rewrite that shrinks a notice with no footer growth, cut after any byte,
     // in its paint leaves them in scrollback: the next view must not start
     // above them, or a later scroll writes its top row there again.
     for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows, .new_body = "one\ntwo", .footer_growth = false });
+}
+
+test "a rewrite that keeps a notice's first row while the footer grows, cut after any byte, then live rows, keeps every row once" {
+    // The view's first row is the same before and after the rewrite, so
+    // only the rows the shadow shows tell which version is on the screen.
+    try sweepRewriteShrink(.{ .raw_rows = 0, .old_body = "same\nb\nc\nd\ne\nf", .new_body = "same\nlonger line two" });
+}
+
+test "a rewrite of long notice rows to two short ones while the footer grows, cut after any byte, then live rows, keeps every row once" {
+    try sweepRewriteShrink(.{
+        .raw_rows = 0,
+        .old_body = "aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\ndddddddddd\neeeeeeeeee\nffffffffff",
+        .new_body = "x\ny",
+    });
+}
+
+/// Cuts a frame after `first_accept` bytes while a six-row notice is on the
+/// screen, rewrites the notice while fx recovers, cuts the frame that writes
+/// the rewrite after `rewrite_accept` bytes when given, then checks that
+/// live rows land once and scrollback holds the store's rows.
+fn expectRewriteWhileRecoveringKeepsRows(first_accept: usize, rewrite_accept: ?usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc\nd\ne\nf" });
+    for (0..4) |_| try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 0\n", .unknown_raw);
+    var cut = PartialFrameSink{ .file = h.file, .accept = first_accept, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
+    if (rewrite_accept) |accept| {
+        var rewrite_cut = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
+        h.shell.test_frame_sink = rewrite_cut.sink();
+        try fillFrame(&h, &screen, &input, &approval);
+        h.shell.test_frame_sink = null;
+    }
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "a rewrite while fx recovers from a frame cut in its paint, then live rows, keeps every row once" {
+    try expectRewriteWhileRecoveringKeepsRows(25, null);
+}
+
+test "a rewrite while fx recovers from a frame cut before its first byte, then live rows, keeps every row once" {
+    try expectRewriteWhileRecoveringKeepsRows(0, null);
+}
+
+test "a rewrite while fx recovers, its own frame cut after any byte, then live rows, keeps every row once" {
+    // The frame that writes the rewrite rebases the projection; a cut in it
+    // leaves the rebase owed, and the next frame scrolls from the progress
+    // with no append, so every row it pushes must be proven.
+    for ([_]usize{ 0, 25 }) |first_accept| {
+        var accept: usize = 0;
+        while (accept < 400) : (accept += 3) {
+            errdefer std.debug.print("first cut at {d}, rewrite frame cut at {d}\n", .{ first_accept, accept });
+            try expectRewriteWhileRecoveringKeepsRows(first_accept, accept);
+        }
+    }
+}
+
+const SecondFrameTake = enum { none, part, all };
+
+/// Cuts a band replay after `first` bytes, then lands a live row in a
+/// second frame that the terminal takes none of, part of, or whole, then
+/// checks that live rows land once and scrollback holds the store's rows.
+fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool, first: usize, second: SecondFrameTake) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+    var cut = PartialFrameSink{ .file = h.file, .accept = first, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "live A\n", .unknown_raw);
+    var second_cut = PartialFrameSink{ .file = h.file, .accept = switch (second) {
+        .none => 0,
+        .part => 40,
+        .all => std.math.maxInt(usize),
+    }, .shell = &h.shell };
+    h.shell.test_frame_sink = second_cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "a band replay cut after any byte, then a second frame cut or whole, then live rows, keeps every row once" {
+    // FXC-3545: after two cuts the clear before the alignment scroll erased
+    // rows the shadow showed, and the scroll put blank rows in scrollback.
+    const alloc = std.testing.allocator;
+    for (std.enums.values(BandReplayKind)) |kind| for ([_]bool{ false, true }) |shifted| {
+        const frame_len = len: {
+            var h = try Harness.init(alloc, 40, 12, 4);
+            defer h.deinit();
+            var screen = try FillScrollback.init(40, 12);
+            defer screen.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+            try setUpBandReplay(&h, &screen, &input, &approval, kind, shifted);
+            var record = RecordFrameSink{ .file = h.file };
+            defer record.deinit();
+            h.shell.test_frame_sink = record.sink();
+            defer h.shell.test_frame_sink = null;
+            try fillFrame(&h, &screen, &input, &approval);
+            break :len record.bytes.items.len;
+        };
+        var first: usize = 0;
+        while (first < frame_len) : (first += 1) {
+            for (std.enums.values(SecondFrameTake)) |second| {
+                errdefer std.debug.print("band replay {t} shifted {} cut after {d} of {d} bytes, second frame takes {t}\n", .{ kind, shifted, first, frame_len, second });
+                try expectBandReplayThenSecondFrameKeepsRows(kind, shifted, first, second);
+            }
+        }
+    };
+}
+
+/// Streams rows through fx, cuts a frame, then lands live rows, with the
+/// planted bug `plant` (`TranscriptRuntime.test_plant_kept`). Each frame's
+/// proof and append resume from kept presentation states, and the recovery
+/// after the cut resumes from the receipt's.
+fn runWithKeptPlant(plant: @FieldType(transcript_runtime.TranscriptRuntime, "test_plant_kept")) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..20) |row| {
+        var line_buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "item {d}\n", .{row}), .unknown_raw);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    h.shell.test_plant_kept = plant;
+    for (0..4) |row| {
+        var line_buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "more {d}\n", .{row}), .unknown_raw);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "cut row\n", .unknown_raw);
+    var cut = PartialFrameSink{ .file = h.file, .accept = 60, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+}
+
+test "the prefix oracle catches a wrong kept presentation state in the proof's slot and in the receipt's copy" {
+    // Only test builds check a kept state against a feed of the whole flow
+    // (`source_preparation.prefix_oracle`), on every use: by the proof and
+    // by the append, for the anchor's states and for the receipt's.
+    try runWithKeptPlant(.none);
+    try std.testing.expectError(error.TranscriptOracleMismatch, runWithKeptPlant(.proof_slot));
+    try std.testing.expectError(error.TranscriptOracleMismatch, runWithKeptPlant(.receipt_slot));
+}
+
+test "the test-build check catches a kept proof that answers other than the shadow" {
+    // Each read of the frame's kept proof measures the shadow again in test
+    // builds, so a proof kept wrong, or read after the screen changed,
+    // fails the frame.
+    try std.testing.expectError(error.FrameProofKeptStale, runWithKeptPlant(.wrong_proof));
+}
+
+/// Lands rows and folded command output shown in full, cuts the next frame
+/// after `accept` bytes (or records its length in `record` and stops), then
+/// lands live rows on a terminal that takes `per_write` bytes a write (0:
+/// all), and checks that every row is in scrollback or on screen once.
+fn expectFoldedOutputCutKeepsRows(accept: usize, per_write: usize, record: ?*usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    const styles = commandOutputStyles();
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..10) |row| {
+        var line_buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "prefix {d}\n", .{row}), .unknown_raw);
+        if (row % 3 == 2) try fillFrame(&h, &screen, &input, &approval);
+    }
+    for (0..8) |row| {
+        var line_buf: [32]u8 = undefined;
+        try h.shell.writeCommandOutputChunk(alloc, &h.metrics, styles, if (row % 3 == 2) .stderr else .stdout, try std.mem.print(&line_buf, "out line {d}\n", .{row}), true);
+    }
+    try h.shell.flushCommandOutputSummary(alloc, &h.metrics, styles, true);
+    _ = try h.shell.setTranscriptPresentationDepth(alloc, .full);
+    for (0..3) |_| try fillFrame(&h, &screen, &input, &approval);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "after output 0\n", .unknown_raw);
+    if (record) |len| {
+        var whole = RecordFrameSink{ .file = h.file };
+        defer whole.deinit();
+        h.shell.test_frame_sink = whole.sink();
+        defer h.shell.test_frame_sink = null;
+        try fillFrame(&h, &screen, &input, &approval);
+        len.* = whole.bytes.items.len;
+        return;
+    }
+    var cut = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    var tty = transcript_io.TestTty{ .file = h.file, .budget = per_write };
+    const busy = per_write > 0;
+    if (busy) h.shell.test_tty = &tty;
+    defer h.shell.test_tty = null;
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, row, .unknown_raw);
+        if (busy) {
+            tty.budget = per_write;
+            try h.shell.drainOwedBytes(&h.metrics);
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var frames: usize = 0;
+    while (true) : (frames += 1) {
+        if (frames >= 40) return error.TestLiveRowsNeverWritten;
+        if (busy) tty.budget = per_write;
+        try h.shell.drainOwedBytes(&h.metrics);
+        if (try fillWritten(&h) and !h.shell.hasOwedBytes()) break;
+        if (h.shell.hasOwedBytes()) try capturePhysicalFrameInto(&h, &screen) else try fillFrame(&h, &screen, &input, &approval);
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    // The prepared source holds the output folded, so `fillStoreRows` has
+    // no row for each output line: count each row in what a person can
+    // scroll through instead.
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &all);
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    for (0..10) |row| try names.append(alloc, try alloc.print("prefix {d}", .{row}));
+    for (0..8) |row| try names.append(alloc, try alloc.print("out line {d}", .{row}));
+    for ([_][]const u8{ "after output 0", "live A", "live B", "live C" }) |name| try names.append(alloc, try alloc.dupe(u8, name));
+    for (names.items) |name| {
+        var count: usize = 0;
+        for (all.items) |row| {
+            if (std.mem.eql(u8, std.mem.trim(u8, row, " "), name)) count += 1;
+        }
+        if (count != 1) {
+            std.debug.print("folded output: row \"{s}\" is there {d} times\n", .{ name, count });
+            return error.TestScrollbackIsNotTheStore;
+        }
+    }
+}
+
+test "folded command output shown in full, a frame cut after any byte, then live rows, keeps every row once" {
+    // Command output folded in the store and drawn in full on screen: a cut
+    // anywhere in the next frame, on an idle terminal or one that takes 3000
+    // bytes a write, still writes every row once.
+    var frame_len: usize = 0;
+    try expectFoldedOutputCutKeepsRows(0, 0, &frame_len);
+    for ([_]usize{ 0, 3000 }) |per_write| {
+        var accept: usize = 0;
+        while (accept < frame_len) : (accept += 1) {
+            errdefer std.debug.print("folded output: frame cut after {d} of {d} bytes, {d} bytes a write\n", .{ accept, frame_len, per_write });
+            try expectFoldedOutputCutKeepsRows(accept, per_write, null);
+        }
+    }
+}
+
+/// Lands more rows than the screen holds, makes the screen `pushed` rows
+/// shorter, with the cursor probe's answer, then lands live rows on a
+/// terminal that takes `per_write` bytes a write, and checks that scrollback
+/// and the screen hold every row of the store once, in order. A settled
+/// resize redraws every row, and fx never lets a redraw be cut
+/// (`terminal_diff` TerminalRedrawCut): a busy terminal is owed its tail.
+fn expectMeasuredShorterScreenKeepsRows(pushed: u16, per_write: usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    for (0..30) |row| {
+        var line_buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "item {d}\n", .{row}), .unknown_raw);
+        if (row % 3 == 2) try fillFrame(&h, &screen, &input, &approval);
+    }
+    for (0..3) |_| try fillFrame(&h, &screen, &input, &approval);
+    // A shorter screen keeps the cursor's row and pushes the rows above it
+    // into the terminal's scrollback, as xterm and VTE do; the probe then
+    // finds the cursor that many rows higher than fx expects.
+    var push_buf: [48]u8 = undefined;
+    var push: std.ArrayList(u8) = .empty;
+    defer push.deinit(alloc);
+    try push.appendSlice(alloc, "\x1b7\x1b[12;1H");
+    for (0..pushed) |_| try push.append(alloc, '\n');
+    try push.appendSlice(alloc, try std.mem.print(&push_buf, "\x1b8\x1b[{d}A", .{pushed}));
+    try screen.feed(push.items);
+    try h.vt.feed(push.items);
+    try screen.grid.resize(40, 12 - pushed);
+    try h.vt.resize(40, 12 - pushed);
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(40, 12 - pushed, 4), true);
+    h.shell.resize_history_row_delta = pushed;
+    var tty = transcript_io.TestTty{ .file = h.file, .budget = per_write };
+    h.shell.test_tty = &tty;
+    defer h.shell.test_tty = null;
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.resize_history_row_delta = null;
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, row, .unknown_raw);
+        tty.budget = per_write;
+        try h.shell.drainOwedBytes(&h.metrics);
+        if (!h.shell.hasOwedBytes()) try fillFrame(&h, &screen, &input, &approval);
+    }
+    // Frame after each full drain: a frame fx skipped while bytes were owed
+    // is still due, and only a frame lands the live rows.
+    var steps: usize = 0;
+    var frames: usize = 0;
+    while (true) : (steps += 1) {
+        if (steps >= 20_000 or frames >= 40) return error.TestLiveRowsNeverWritten;
+        tty.budget = per_write;
+        try h.shell.drainOwedBytes(&h.metrics);
+        if (h.shell.hasOwedBytes()) continue;
+        try fillFrame(&h, &screen, &input, &approval);
+        frames += 1;
+        if (!h.shell.hasOwedBytes() and try fillWritten(&h)) break;
+    }
+    try capturePhysicalFrameInto(&h, &screen);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
+test "a shorter screen fx measured, redrawn on a terminal that takes 3000, 7, or 1 bytes a write, then live rows, keeps every row once" {
+    // The resize leaves the rows above the screen in the terminal's own
+    // scrollback, measured from where the view starts. The redraw after it
+    // goes out a few bytes at a time, and the rows between that origin and
+    // the view must neither be dropped nor written twice.
+    for ([_]u16{ 2, 4 }) |pushed| for ([_]usize{ 3000, 7, 1 }) |per_write| {
+        errdefer std.debug.print("{d} rows shorter, {d} bytes a write\n", .{ pushed, per_write });
+        try expectMeasuredShorterScreenKeepsRows(pushed, per_write);
+    };
+}
+
+/// How a resize while fx recovers changes the terminal.
+const RecoveryResize = enum { narrower, wider, shorter, taller };
+
+/// The most frames after a resize while fx recovers that the owed rows may
+/// take to reach scrollback (`expectResizeWhileRecoveringKeepsRows`): the
+/// three frames that land the live rows, and none after them.
+const resize_recovery_frame_bound = 3;
+
+/// Lands rows and a pinned notice through fx, cuts the next frame after
+/// `accept` bytes, resizes the terminal as `resize` says (settled, or first
+/// live with a frame between, as a terminal reports it), rewrites the notice
+/// when `rewrite`, then lands live rows. Checks that
+/// every row of the store is in scrollback or on screen once, in order, and
+/// returns how many frames after the resize the owed rows took.
+fn expectResizeWhileRecoveringKeepsRows(accept: usize, resize: RecoveryResize, live_first: bool, rewrite: bool) !usize {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, alloc, .{ .topic = "t", .tone = .information, .body = "a\nb\nc" });
+    for (0..9) |row| {
+        var line_buf: [32]u8 = undefined;
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "item {d}\n", .{row}), .unknown_raw);
+        if (row % 3 == 2) try fillFrame(&h, &screen, &input, &approval);
+    }
+    for (0..3) |_| try fillFrame(&h, &screen, &input, &approval);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 9\n", .unknown_raw);
+    var cut = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    const cols: u16, const rows: u16 = switch (resize) {
+        .narrower => .{ 30, 12 },
+        .wider => .{ 50, 12 },
+        .shorter => .{ 40, 10 },
+        .taller => .{ 40, 14 },
+    };
+    try screen.grid.resize(cols, rows);
+    try h.vt.resize(cols, rows);
+    if (live_first) {
+        try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, rows, 4), false);
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, layoutFor(cols, rows, 4), true);
+    if (rewrite) try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, alloc, notice, .{ .topic = "t", .tone = .information, .body = "longer line one\nlonger line two" });
+    var frames: usize = 0;
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, row, .unknown_raw);
+        try fillFrame(&h, &screen, &input, &approval);
+        frames += 1;
+    }
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 40) return error.TestOwedRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    return frames;
+}
+
+test "a resize while fx recovers from a cut, then live rows, keeps every row once and writes the owed rows within a few frames" {
+    // A resize reflows the terminal's rows, which the shadow does not do, so
+    // no row is proven until the frame that repaints them commits. Rows owed
+    // then reach scrollback in a later frame, never twice.
+    const alloc = std.testing.allocator;
+    const frame_len = len: {
+        var h = try Harness.init(alloc, 40, 12, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(40, 12);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        for (0..9) |row| {
+            var line_buf: [32]u8 = undefined;
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&line_buf, "item {d}\n", .{row}), .unknown_raw);
+            if (row % 3 == 2) try fillFrame(&h, &screen, &input, &approval);
+        }
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 9\n", .unknown_raw);
+        var record = RecordFrameSink{ .file = h.file };
+        defer record.deinit();
+        h.shell.test_frame_sink = record.sink();
+        defer h.shell.test_frame_sink = null;
+        try fillFrame(&h, &screen, &input, &approval);
+        break :len record.bytes.items.len;
+    };
+    var most_frames: usize = 0;
+    for (std.enums.values(RecoveryResize)) |resize| for ([_]bool{ false, true }) |live_first| for ([_]bool{ false, true }) |rewrite| {
+        var accept: usize = 0;
+        while (accept < frame_len + 64) : (accept += 7) {
+            errdefer std.debug.print("resize {t} live first {} rewrite {} after a cut at {d} bytes\n", .{ resize, live_first, rewrite, accept });
+            const frames = try expectResizeWhileRecoveringKeepsRows(accept, resize, live_first, rewrite);
+            if (frames > resize_recovery_frame_bound) std.debug.print("owed rows took {d} frames\n", .{frames});
+            most_frames = @max(most_frames, frames);
+            try std.testing.expect(frames <= resize_recovery_frame_bound);
+        }
+    };
+    std.debug.print("a resize while fx recovers: owed rows written within {d} frames\n", .{most_frames});
 }
 
 /// Cuts the frame after `setUpRewriteShrink` after every byte count below
@@ -14592,7 +15174,7 @@ test "a cut frame after an invalid state leaves no row known at the area's top" 
     try fillFrame(&h, &screen, &input, &approval);
     h.shell.test_frame_sink = null;
     try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
-    try std.testing.expectEqual(@as(?u32, null), h.shell.transcriptCommitDiagnostic().screen_top);
+    try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h));
     // The next frame paints the view whole, as after any invalid state.
     try fillFrame(&h, &screen, &input, &approval);
     try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
@@ -14640,6 +15222,16 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
     try std.testing.expect(seen.eql(.full));
 }
 
+/// The rows the shadow proves from the recovery's progress at the
+/// transcript area's top, as the next frame reads them
+/// (`TranscriptRuntime.recoveryRunProven`).
+fn recoveryRunProven(h: *Harness) !u16 {
+    try std.testing.expectEqual(.recovering, h.shell.transcriptCommitDiagnostic().state);
+    var source = try h.shell.prepareTranscriptSource(h.alloc, null);
+    defer source.deinit(h.alloc);
+    return h.shell.recoveryRunProvenForTest(h.alloc, &source, h.shell.committed_frame_layout.transcript_area);
+}
+
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
 const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
 
@@ -14672,7 +15264,6 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     // A draft makes the area a row shorter, and the deferred frame is cut.
     for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
     var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
-    const progress = h.shell.transcriptCommitDiagnostic().visual_offset;
     h.shell.test_frame_sink = cut_defer.sink();
     try fillFrame(&h, &screen, &input, &approval);
     h.shell.test_frame_sink = null;
@@ -14681,10 +15272,9 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
     const top = deferredCutTop(h.last_frame.cut, area_top);
-    const after_cut = h.shell.transcriptCommitDiagnostic();
     switch (top) {
-        .before_paint, .top_row_unpainted => try std.testing.expectEqual(@as(?u32, progress), after_cut.screen_top),
-        .top_row_torn => try std.testing.expectEqual(@as(?u32, null), after_cut.screen_top),
+        .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
+        .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
         .top_row_painted, .whole => {},
     }
 
@@ -14703,12 +15293,12 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     return top;
 }
 
-test "the resumed fill's busy-frame law catches a recovery that only moves its screen top back and forth" {
-    // A deferred frame moves only the screen's top row, and the frame after
-    // it moves rows. The planted bug moves the top row on every frame and
-    // never a row, so some saved fill must fail as a busy frame.
-    plant_screen_top_flips = true;
-    defer plant_screen_top_flips = false;
+test "the resumed fill's busy-frame law catches frames that change the screen but make no progress" {
+    // The planted bug defers every recovering frame and flips a mark on the
+    // screen each time, so the screen changes on every frame and nothing
+    // moves: a law that asked only for a changed screen would pass it.
+    plant_busy_flip = true;
+    defer plant_busy_flip = false;
     var busy: usize = 0;
     for (@import("fuzz_corpus").resumed_history_fill) |input| {
         std.testing.fuzz({}, fuzzResumedHistoryFill, .{ .corpus = &.{input} }) catch |err| {
@@ -14716,6 +15306,57 @@ test "the resumed fill's busy-frame law catches a recovery that only moves its s
         };
     }
     try std.testing.expect(busy > 0);
+}
+
+test "the rewrite sweep catches a recovery that trusts one proven row over another view" {
+    // The rule that a run fill the area, or that the rows under it be
+    // unwritten, guards against a loop: one row that equals the progress's
+    // row over another view's rows makes every frame defer again, and the
+    // live rows never land. The planted bug trusts one proven row.
+    screen_proof.test_plant_follows = .run_one_only;
+    defer screen_proof.test_plant_follows = .none;
+    try std.testing.expectError(error.TestLiveRowsNeverWritten, sweepRewriteShrink(.{ .raw_rows = 3 }));
+}
+
+test "the resumed fill's laws catch a screen proof that trusts every row" {
+    // The planted bug trusts every row of the area without a look at the
+    // shadow, as trust by a row's identity would, so a frame scrolls a row
+    // no frame wrote there (`tests/tla/screen_proof/ScreenProof.tla`
+    // mutant-derive-by-identity): some saved fill must fail.
+    screen_proof.test_plant = .every_row;
+    defer screen_proof.test_plant = .none;
+    var failed: usize = 0;
+    for (@import("fuzz_corpus").resumed_history_fill) |input| {
+        std.testing.fuzz({}, fuzzResumedHistoryFill, .{ .corpus = &.{input} }) catch {
+            failed += 1;
+        };
+    }
+    try std.testing.expect(failed > 0);
+}
+
+test "the resumed fill's laws catch a screen proof that counts one row too many" {
+    // The saved input "a-proof-one-row-too-long-scrolls-a-row-no-frame-wrote"
+    // scrolls the row the planted bug proves too many before a paint
+    // repairs it.
+    screen_proof.test_plant = .one_row_too_many;
+    defer screen_proof.test_plant = .none;
+    var failed: usize = 0;
+    for (@import("fuzz_corpus").resumed_history_fill) |input| {
+        std.testing.fuzz({}, fuzzResumedHistoryFill, .{ .corpus = &.{input} }) catch {
+            failed += 1;
+        };
+    }
+    try std.testing.expect(failed > 0);
+}
+
+test "the cut sweeps catch a screen proof that counts one row too many" {
+    // The planted bug proves one row under the rows the shadow shows. It
+    // breaks a law only when a scroll pushes that row before a paint
+    // repairs it, which a rewrite cut at every byte reaches
+    // (`tests/tla/screen_proof/ScreenProof.tla` Trust).
+    screen_proof.test_plant = .one_row_too_many;
+    defer screen_proof.test_plant = .none;
+    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0 }));
 }
 
 fn expectHistoryFillCompletesOnSmallWriteTty(per_write: usize, lines: usize) !void {

@@ -1134,9 +1134,15 @@ pub const PreparedTranscriptSurfacePaint = struct {
     // producer facts. Empty candidates mean the whole flow is final.
     finality_candidates: transcript_release.Candidates = .{},
     cursor: ViewportCursorResult = .{ .cursor_row = 1, .cursor_col = 1, .replaceable_row = 1 },
+    /// The screen proof of the frame that plans from this paint, measured
+    /// by its first reader, so the planner, the retained body and seal read
+    /// one proof (`TranscriptRuntime.measureFrameProof`). Null when no frame
+    /// plans from this paint.
+    frame_proof: ?*FrameProofCell = null,
 
     pub fn deinit(self: *PreparedTranscriptSurfacePaint, alloc: Allocator) void {
         self.finality_candidates.deinit(alloc);
+        if (self.frame_proof) |cell| cell.destroy();
         if (self.owns_bytes and self.bytes.len > 0) alloc.free(self.bytes);
         if (self.owns_source_lines) {
             if (self.source_visible_lines.len > 0) alloc.free(self.source_visible_lines);
@@ -2947,6 +2953,62 @@ pub fn prepareTranscriptDocumentAppend(
 pub const KnownControlBoundary = struct {
     offset: usize,
     boundary: PresentationBoundary,
+};
+
+/// Where a frame keeps its screen proof once a reader measured it. The
+/// readers see the paint as const, so the paint holds a pointer to it.
+pub const FrameProofCell = struct {
+    alloc: Allocator,
+    measured: bool = false,
+    proof: ?MeasuredScreenProof = null,
+
+    pub fn create(alloc: Allocator) !*FrameProofCell {
+        const cell = try alloc.create(FrameProofCell);
+        cell.* = .{ .alloc = alloc };
+        return cell;
+    }
+
+    /// Forgets the proof, so the next reader measures it again.
+    pub fn clear(self: *FrameProofCell) void {
+        if (self.proof) |*proof| proof.deinit(self.alloc);
+        self.proof = null;
+        self.measured = false;
+    }
+
+    pub fn destroy(self: *FrameProofCell) void {
+        self.clear();
+        self.alloc.destroy(self);
+    }
+};
+
+/// How many screen rows from `area_top` hold the visual rows of `flow` from
+/// `first_row` at `cols` columns, at most `max_rows` (`run`), with the
+/// presentation state at `first_row` (`state`), as the runtime measured them
+/// for one frame. Owns the state's resume bytes.
+pub const MeasuredScreenProof = struct {
+    flow: []const u8,
+    first_row: u32,
+    area_top: u16,
+    max_rows: u16,
+    cols: u16,
+    run: u16,
+    state: ?KnownControlBoundary = null,
+
+    pub fn deinit(self: *MeasuredScreenProof, alloc: Allocator) void {
+        if (self.state) |state| if (state.boundary.resume_bytes.len > 0) alloc.free(state.boundary.resume_bytes);
+        self.* = undefined;
+    }
+
+    /// The run this proof gives for the same rows with at most `max_rows`
+    /// of them, or null when it measured other rows. Fewer rows of the same
+    /// wire are the first rows of the same grid, so the run is the measured
+    /// one, cut to `max_rows`.
+    pub fn runFor(self: MeasuredScreenProof, flow: []const u8, first_row: u32, area_top: u16, max_rows: u16, cols: u16) ?u16 {
+        if (flow.ptr != self.flow.ptr or flow.len != self.flow.len) return null;
+        if (first_row != self.first_row or area_top != self.area_top or cols != self.cols) return null;
+        if (max_rows > self.max_rows) return null;
+        return @min(self.run, max_rows);
+    }
 };
 
 /// Like `prepareTranscriptDocumentAppend`, but when `known` lies at or before

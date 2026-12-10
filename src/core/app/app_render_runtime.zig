@@ -2151,6 +2151,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
                         .ctx = paint_ctx,
@@ -7244,7 +7245,7 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
     try std.testing.expectEqualStrings(cancelled, finished);
-    try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
+    try std.testing.expect(try app.shell.stableViewShownForTest(alloc));
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
