@@ -2388,6 +2388,108 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT * 2);
 
+  test("a model the person picks for a waiting subagent gets its own resend without a refused image", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    writeFileSync(join(workspace, "pixel.png"), solidPng(4, 4));
+
+    const picked = "openai/gpt-5-mini";
+    const pngsIn = (body: string) =>
+      (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+        .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+        .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+    const refusal = () => new Response(
+      JSON.stringify({ error: { message: "The service refused this request for now.", type: "invalid_request_error" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+    // Each model refuses the child's requests that carry the image. The first
+    // model also refuses the one without it, so the child waits for the
+    // person; the model they pick answers once the image is left out.
+    let switchGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childCalls: Array<{ model: string | null; pngs: number }> = [];
+    switchGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("SWITCH_MAIN_DONE");
+      if (!body.includes("SWITCH_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "refuser", message: "SWITCH_CHILD_TASK: look at pixel.png" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (!body.includes('"read_png"')) return fakeGatewayToolCall("read_png", "read_file", { path: "pixel.png" });
+      const model = switchGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childCalls.push({ model, pngs: pngsIn(body) });
+      if (pngsIn(body) > 0 || model !== picked) return refusal();
+      return fakeGatewayFinalText("SWITCH_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] },
+        { id: picked, type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ],
+    });
+    gateway = switchGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refused-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: switchGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: switchGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${switchGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to look at the image.");
+    const card = await session.waitForPane(
+      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      TIMEOUT,
+    );
+    expect(childCalls).toEqual([{ model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Change model"));
+    if (!option) throw new Error(`no Change model option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+    await session.sendLiteral(picked);
+    await session.sendKeys("Enter");
+    // The child either answers on the picked model, or waits on the card again.
+    await session.waitForPane(
+      (pane) => childCalls.length >= 4 || (childCalls.length === 3 && pane.includes("refuser: The provider rejected this request")),
+      TIMEOUT,
+    );
+    // The picked model refused the image too, and got its own resend without it.
+    expect(childCalls).toEqual([
+      { model: MODEL, pngs: 1 },
+      { model: MODEL, pngs: 0 },
+      { model: picked, pngs: 1 },
+      { model: picked, pngs: 0 },
+    ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
   test("a gif the provider refuses breaks no later turn of the session", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-gif-")));
     const home = join(root, "home");

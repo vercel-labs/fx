@@ -495,7 +495,7 @@ pub fn Runtime(comptime App: type) type {
                     if (method == .plan) {
                         const view = app.auth.pickerView();
                         if (view.available_sources.contains(.google_subscription)) {
-                            if (try commitGooglePlanSource(app, agents.screenAgentOf(app))) return true;
+                            if (try commitGooglePlanSource(app, agents.screenAgentOf(app)) == .done) return true;
                         }
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         try AuthRuntime.beginGoogleSignInForProviderPicker(app, agents.screenAgentOf(app));
@@ -788,18 +788,31 @@ pub fn Runtime(comptime App: type) type {
             return .vercel_oidc_token;
         }
 
-        fn commitGooglePlanSource(app: *App, agent: *AppAgent) !bool {
+        /// What the Google plan method does after the saved plan was tried:
+        /// `sign_in` when there is none to use, so the picker signs in.
+        const GooglePlanChoice = enum { done, sign_in };
+
+        fn commitGooglePlanSource(app: *App, agent: *AppAgent) !GooglePlanChoice {
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            const switched = AuthRuntime.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
-                error.GoogleSignInRequired => return false,
+            const choice = AuthRuntime.applySourceChoice(app, agent, .google_subscription) catch |err| switch (err) {
+                error.GoogleSignInRequired => return .sign_in,
                 else => return err,
             };
-            if (!switched) return false;
+            switch (choice) {
+                .switched => {},
+                // The refusal said why. A sign-in would change the credential
+                // just as the choice would, so none opens (R4.8).
+                .busy => {
+                    app.shell.render_requests.request(.footer);
+                    return .done;
+                },
+                .unavailable => return .sign_in,
+            }
             if (!provider_runtime.providerOf(app, agent).eql(.google)) {
                 try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = .google });
             }
             app.shell.render_requests.request(.footer);
-            return true;
+            return .done;
         }
 
         /// Switching to a detected credential is a complete leaf: apply the
@@ -809,7 +822,7 @@ pub fn Runtime(comptime App: type) type {
             // The provider only follows a credential that actually applied;
             // switching after a failed selection would strand the provider
             // without the credential the user just asked it to use.
-            if (try AuthRuntime.applySourceChoice(app, agent, source)) {
+            if (try AuthRuntime.applySourceChoice(app, agent, source) == .switched) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -1208,9 +1221,12 @@ const FakeAuthRuntime = struct {
         app.auth.handoffs += 1;
     }
 
-    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!bool {
+    /// The same three answers as the real `applySourceChoice`.
+    pub const SourceChoice = enum { switched, busy, unavailable };
+
+    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        return true;
+        return .switched;
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {

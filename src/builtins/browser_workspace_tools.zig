@@ -32,8 +32,9 @@ fn buildShellSpec() tool_dispatch.Tool {
         .input_schema = browser_shell_input_schema,
     };
     spec.decode = browser_shell.decode;
-    // The native shell's rules check its decode, not this one, so intake
-    // checks a browser call with browser_shell.decode instead.
+    // The native shell's intake hooks read its decode's fields, not this
+    // one's, so intake checks a browser call with browser_shell.decode.
+    spec.infer_action_fn = null;
     spec.input_rules = .{};
     spec.validate = null;
     spec.call = browser_shell.call;
@@ -159,4 +160,13 @@ test "intake checks a browser shell call with the browser shell's own decode" {
     // the browser shell refuses, so the call stays as sent.
     try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"cd /w && ls\",\"cwd\":\"/tmp\"}") == .invalid);
     try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"run\",\"command\":\"pwd\"}") == .valid);
+}
+
+test "the browser shell keeps none of the native shell's intake hooks" {
+    // Intake adds an inferred action and checks repairs with these; both
+    // belong to the native decode, not browser_shell.decode.
+    try std.testing.expect(shell.infer_action_fn == null);
+    try std.testing.expect(shell.input_rules.accepts_fn == null);
+    try std.testing.expect(shell.input_rules.problems_fn == null);
+    try std.testing.expect(shell.input_rules.repair_fn == null);
 }
