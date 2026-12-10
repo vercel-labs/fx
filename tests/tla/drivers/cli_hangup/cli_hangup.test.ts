@@ -1306,7 +1306,7 @@ describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
         mode: "ask_stream",
         argv: ["ask", "--no-save", "Reply."],
         cwd: workspace,
-        needle: "Thinking",
+        needle: "Working",
         onPtyClosed: () => releaseReply(),
         env: {
           HOME: home,

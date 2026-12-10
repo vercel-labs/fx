@@ -398,6 +398,9 @@ pub const ToolLifecycleEvent = union(enum) {
 };
 
 pub const TurnPhase = enum {
+    /// The turn runs, and its model has not reasoned, written, or called a
+    /// tool in the current request yet.
+    working,
     thinking,
     generating,
     running,
@@ -412,7 +415,7 @@ pub const TurnPhaseUpdate = struct {
 
 pub const StreamState = struct {
     active: bool = false,
-    phase: TurnPhase = .thinking,
+    phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
     chunks: usize = 0,
     read_count: usize = 0,

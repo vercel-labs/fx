@@ -1650,7 +1650,7 @@ test "a wait's grace paints its bullet whatever animation phase the last animate
 
     var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
     defer frame.deinit(alloc);
-    try std.testing.expectEqualStrings("•", frame.label());
+    try std.testing.expectEqualStrings("• Working", frame.label());
 
     var shadow = try vt_emulator.Grid.init(alloc, 80, 24);
     defer shadow.deinit();
@@ -1741,7 +1741,7 @@ test "surface footer measurement preserves the narrow tool activity projection" 
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking", thinking.label);
+            try std.testing.expectEqualStrings("• Working", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1839,7 +1839,7 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking (↑10 ↓20)", thinking.label);
+            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

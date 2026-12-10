@@ -36,7 +36,7 @@ pub const Name = enum {
     /// what it waits for adds the count (`Wait.writeWords`).
     pub fn words(name: Name) []const u8 {
         return switch (name) {
-            .starting_turn => "Starting",
+            .starting_turn => "Working",
             .reading_keychain => "Reading saved sign-in",
             .refreshing_sign_in => "Refreshing sign-in",
             .switching_provider => "Switching provider",
@@ -238,7 +238,7 @@ test "every wait has fixed words in sentence case" {
     try std.testing.expectEqualStrings("Refreshing sign-in", Name.refreshing_sign_in.words());
     try std.testing.expectEqualStrings("Checking Token Pass", Name.checking_token_pass.words());
     try std.testing.expectEqualStrings("Loading models", Name.loading_models.words());
-    try std.testing.expectEqualStrings("Starting", Name.starting_turn.words());
+    try std.testing.expectEqualStrings("Working", Name.starting_turn.words());
     try std.testing.expectEqualStrings("Switching provider", Name.switching_provider.words());
     try std.testing.expectEqualStrings("Switching team", Name.switching_team.words());
     try std.testing.expectEqualStrings("Connecting MCP servers", Name.connecting_mcp.words());

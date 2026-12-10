@@ -1245,6 +1245,10 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
     "  Generating (0s)\n\n┃",
     "Generating (1s)\n\n┃",
+    "• Working\n\n┃",
+    "  Working\n\n┃",
+    "• Working (3s)\n\n┃",
+    "  Working (1m5s) (↑10 ↓20)\n\n┃",
     "• Thinking\n\n┃",
     "  Thinking\n\n┃",
     "• Thinking (3s)\n\n┃",
@@ -1259,7 +1263,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
-    "• Starting (1m5s)\n\n┃",
+    "• Working (1m5s)\n\n┃",
     "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
@@ -1277,6 +1281,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
     "  Thinking about Running a test.\n\n┃",
     "  Starting the server takes a moment.\n\n┃",
+    "  Working on the parser takes a moment.\n\n┃",
   ];
   for (const pane of settledPanes) {
     expect(turnSettled(pane)).toBe(true);

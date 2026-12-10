@@ -138,8 +138,9 @@ fn streamStatusVerb(stream: StreamState) []const u8 {
     };
 }
 
-fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
+pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
     return switch (phase) {
+        .working => "• Working",
         .thinking => "• Thinking",
         .generating => "• Generating",
         .running, .waiting_for_subagent => "• Running",
@@ -467,10 +468,24 @@ test "subagent wait label preserves turn time and token accounting" {
     try std.testing.expectEqualStrings("• Generating (31s) (↑32 ↓253)", buildTurnLabel(&buf, resumed, 32_000).?);
 }
 
-test "buildTurnLabel returns thinking when no tool activity" {
+test "a turn whose model has not reasoned, written, or called a tool says Working" {
     var buf: [32]u8 = undefined;
     const label = buildTurnLabel(&buf, .{ .active = true }, 0);
-    try std.testing.expectEqualStrings("• Thinking", label.?);
+    try std.testing.expectEqualStrings("• Working", label.?);
+}
+
+test "each turn phase has its word" {
+    const cases = [_]struct { types.TurnPhase, []const u8 }{
+        .{ .working, "• Working" },
+        .{ .thinking, "• Thinking" },
+        .{ .generating, "• Generating" },
+        .{ .running, "• Running" },
+        .{ .waiting_for_subagent, "• Running" },
+    };
+    var buf: [32]u8 = undefined;
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case[1], buildTurnLabel(&buf, .{ .active = true, .phase = case[0] }, 0).?);
+    }
 }
 
 test "buildTurnLabel renders turn token suffix with input only" {
@@ -479,7 +494,7 @@ test "buildTurnLabel renders turn token suffix with input only" {
         .active = true,
         .token_progress = .{ .input_tokens = 10 },
     }, 0);
-    try std.testing.expectEqualStrings("• Thinking (↑10 ↓0)", label.?);
+    try std.testing.expectEqualStrings("• Working (↑10 ↓0)", label.?);
 }
 
 test "buildTurnLabel renders turn token suffix with input and output" {
@@ -488,7 +503,7 @@ test "buildTurnLabel renders turn token suffix with input and output" {
         .active = true,
         .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
     }, 0);
-    try std.testing.expectEqualStrings("• Thinking (↑10 ↓20)", label.?);
+    try std.testing.expectEqualStrings("• Working (↑10 ↓20)", label.?);
 }
 
 test "buildTurnLabel renders elapsed seconds for the running turn" {
@@ -497,7 +512,7 @@ test "buildTurnLabel renders elapsed seconds for the running turn" {
         .active = true,
         .turn_started_ms = 1_000,
     }, 6_500);
-    try std.testing.expectEqualStrings("• Thinking (5s)", label.?);
+    try std.testing.expectEqualStrings("• Working (5s)", label.?);
 }
 
 test "buildTurnLabel renders elapsed minutes and seconds for long turns" {
@@ -507,7 +522,7 @@ test "buildTurnLabel renders elapsed minutes and seconds for long turns" {
         .active = true,
         .turn_started_ms = 1_000,
     }, 1_000 + 1_080 * 1_000);
-    try std.testing.expectEqualStrings("• Thinking (18m0s)", label.?);
+    try std.testing.expectEqualStrings("• Working (18m0s)", label.?);
 }
 
 test "buildTurnLabel renders elapsed hours for very long turns" {
@@ -517,7 +532,7 @@ test "buildTurnLabel renders elapsed hours for very long turns" {
         .active = true,
         .turn_started_ms = 1_000,
     }, 1_000 + 3_663 * 1_000);
-    try std.testing.expectEqualStrings("• Thinking (1h1m3s)", label.?);
+    try std.testing.expectEqualStrings("• Working (1h1m3s)", label.?);
 }
 
 test "buildTurnLabel renders elapsed seconds before the token suffix" {
@@ -527,7 +542,7 @@ test "buildTurnLabel renders elapsed seconds before the token suffix" {
         .turn_started_ms = 1_000,
         .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
     }, 13_000);
-    try std.testing.expectEqualStrings("• Thinking (12s) (↑10 ↓20)", label.?);
+    try std.testing.expectEqualStrings("• Working (12s) (↑10 ↓20)", label.?);
 }
 
 test "activity blink relights exactly when the seconds digit advances" {
@@ -540,7 +555,7 @@ test "activity blink relights exactly when the seconds digit advances" {
 
     var label_buf: [64]u8 = undefined;
     const at_relight = buildTurnLabel(&label_buf, stream, 2_000).?;
-    try std.testing.expectEqualStrings("• Thinking (1s)", at_relight);
+    try std.testing.expectEqualStrings("• Working (1s)", at_relight);
 }
 
 test "activity blink has no clock without a running turn" {
@@ -558,13 +573,13 @@ test "turn clock freezes while waiting on user input and excludes the wait" {
     syncWaitingClock(&stream, true, 5_000);
     try std.testing.expectEqual(@as(i64, 5_000), stream.waiting_since_ms);
 
-    try std.testing.expectEqualStrings("• Thinking (4s)", buildTurnLabel(&buf, stream, 900_000).?);
+    try std.testing.expectEqualStrings("• Working (4s)", buildTurnLabel(&buf, stream, 900_000).?);
     try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(stream, 900_000));
 
     syncWaitingClock(&stream, false, 900_000);
     try std.testing.expectEqual(@as(i64, 0), stream.waiting_since_ms);
-    try std.testing.expectEqualStrings("• Thinking (4s)", buildTurnLabel(&buf, stream, 900_000).?);
-    try std.testing.expectEqualStrings("• Thinking (7s)", buildTurnLabel(&buf, stream, 903_000).?);
+    try std.testing.expectEqualStrings("• Working (4s)", buildTurnLabel(&buf, stream, 900_000).?);
+    try std.testing.expectEqualStrings("• Working (7s)", buildTurnLabel(&buf, stream, 903_000).?);
 }
 
 test "waiting clock accumulates across repeated prompts in one turn" {
@@ -580,7 +595,7 @@ test "waiting clock accumulates across repeated prompts in one turn" {
     syncWaitingClock(&stream, true, 11_000);
     syncWaitingClock(&stream, false, 20_000);
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("• Thinking (2s)", buildTurnLabel(&buf, stream, 20_000).?);
+    try std.testing.expectEqualStrings("• Working (2s)", buildTurnLabel(&buf, stream, 20_000).?);
 }
 
 test "waiting clock does not start without an active stream" {
@@ -595,7 +610,7 @@ test "buildTurnLabel hides elapsed seconds when the clock runs behind the mark" 
         .active = true,
         .turn_started_ms = 2_000,
     }, 1_000);
-    try std.testing.expectEqualStrings("• Thinking", label.?);
+    try std.testing.expectEqualStrings("• Working", label.?);
 }
 
 test "buildCompletedTurnLabel renders token progress without approximation markers" {

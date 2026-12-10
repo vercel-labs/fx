@@ -1055,7 +1055,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1084,7 +1084,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1290,7 +1290,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   });
   const { session, gateway } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await press(session, "Up");
@@ -1312,7 +1312,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   expect(bodies[second]?.reasoning).toBe("xhigh");
   // The menu opened over the running turn, above its activity row.
   const views = menuViews(current, "turn");
-  expect(views[0]?.grid.some((row) => row.includes("Thinking"))).toBe(true);
+  expect(views[0]?.grid.some((row) => row.includes("Working"))).toBe(true);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("a short terminal shows one level at a time, ↓ scrolls to the last, and the transcript stays in view", async () => {
@@ -1863,7 +1863,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendKeys("C-p");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
@@ -1893,7 +1893,7 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendHexBytes(["18"]);
   await session.waitForText("Agents 2", 5_000);
   await session.sendLiteral("pro");
@@ -1922,7 +1922,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/help");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -1993,7 +1993,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/agents");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -2016,7 +2016,7 @@ function outOfCredits(): Response {
 /// another model", which lends the composer to the model picker.
 async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
   await session.sendText(prompt);
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendLiteral(draft);
   await session.waitForPane((pane) => pane.includes(`┃ ${draft}`), 5_000);
   release();

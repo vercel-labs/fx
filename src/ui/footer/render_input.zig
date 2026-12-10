@@ -485,7 +485,7 @@ pub const RenderContext = struct {
     stream: StreamState,
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
     pending_prompt_activity: bool = false,
-    /// The wait the activity row names (`wait.shown`), in place of Thinking.
+    /// The wait the activity row names (`wait.shown`), in place of the turn's word.
     shown_wait: ?wait.Wait = null,
     /// A wait exists that has not lasted its grace yet (`wait.wait_grace_ms`).
     wait_pending: bool = false,
@@ -1050,7 +1050,7 @@ pub fn frameOwnedActivityProjection(
     const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
     switch (waitRow(ctx)) {
         .named => |shown| return activity_status.waitProjection(buf, shown, ctx.now_ms),
-        .grace => return .{ .turn_thinking = .{ .label = "•", .tone = .live } },
+        .grace => return .{ .turn_thinking = .{ .label = activity_status.markedTurnPhaseLabel(.working), .tone = .live } },
         .none => {},
     }
     switch (ctx.activity) {
@@ -1141,8 +1141,8 @@ fn waitBulletLit(shown: wait.Wait, now_ms: i64) bool {
     return activity_status.activityBlinkVisible(.{ .turn_started_ms = shown.started_ms }, now_ms) orelse true;
 }
 
-/// How the waits take the activity row: by name, with only the bullet while
-/// the oldest has not lasted the grace, or not at all.
+/// How the waits take the activity row: by name, with Working while the
+/// oldest has not lasted the grace, or not at all.
 const WaitRow = union(enum) {
     none,
     grace,
@@ -1153,8 +1153,9 @@ const WaitRow = union(enum) {
 /// as a retry, says more than its wait. With no turn running, a waiting
 /// prompt's wait takes the row from a status the last turn left. In the
 /// grace, a prompt that waits to start, or a turn that has sent no request
-/// yet, keeps the row with only its bullet, so the row does not move when
-/// the wait shows and never says Thinking before a model runs.
+/// yet, keeps the row with Working, so the first frame after Enter has a word
+/// and never says Thinking before a model runs
+/// (`tests/tla/activity_row/ActivityRow.tla` NoBareDot).
 fn waitRow(ctx: RenderContext) WaitRow {
     if (ctx.compaction.operation) |op| {
         if (op.visible(ctx.now_ms)) return .none;
@@ -1228,7 +1229,7 @@ fn turnActivityProjection(
         return .{ .turn_thinking = .{ .label = label } };
     }
     return .{ .turn_thinking = .{
-        .label = "• Thinking",
+        .label = activity_status.markedTurnPhaseLabel(visible_stream.phase),
     } };
 }
 
@@ -1412,7 +1413,7 @@ test "frame-owned thinking activity projects the thinking label" {
     var shell = TranscriptRuntime{};
     defer shell.deinit(std.testing.allocator);
     const ctx: RenderContext = .{
-        .stream = .{ .active = true },
+        .stream = .{ .active = true, .phase = .thinking },
         .has_api_key = true,
         .model = "gpt-5.1",
         .shimmer_pos = 0,
@@ -1498,14 +1499,14 @@ test "an idle agent waiting on its subagents shows a live row that a turn or que
     ctx.subagent_wait_since_ms = 0;
 
     ctx.pending_prompt_activity = true;
-    try std.testing.expectEqualStrings("•", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.pending_prompt_activity = false;
 
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
     try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
 }
 
-test "a pending prompt keeps the activity row, with only its bullet, before its wait shows and the worker stream starts" {
+test "a pending prompt's activity row says Working before its wait shows and the worker stream starts" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1521,7 +1522,7 @@ test "a pending prompt keeps the activity row, with only its bullet, before its 
     var label_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&label_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("•", thinking.label);
+            try std.testing.expectEqualStrings("• Working", thinking.label);
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
@@ -1533,12 +1534,12 @@ test "a pending prompt keeps the activity row, with only its bullet, before its 
         .tone = .danger,
     } };
     switch (frameOwnedActivityProjection(&label_buf, &shell, retry_ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("•", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 }
 
-test "a waiting prompt's activity row says what it waits for, with seconds, and Thinking only once a model runs" {
+test "a waiting prompt's activity row says what it waits for, with seconds, and Working once its request goes out" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1553,7 +1554,7 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
     };
     var buf: [128]u8 = undefined;
     const cases = [_]struct { name: wait.Name, label: []const u8 }{
-        .{ .name = .starting_turn, .label = "• Starting (2s)" },
+        .{ .name = .starting_turn, .label = "• Working (2s)" },
         .{ .name = .reading_keychain, .label = "• Reading saved sign-in (2s)" },
         .{ .name = .refreshing_sign_in, .label = "• Refreshing sign-in (2s)" },
         .{ .name = .switching_provider, .label = "• Switching provider (2s)" },
@@ -1578,18 +1579,18 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
     ctx.now_ms = 12_600;
     try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
 
-    // The turn's own wait for the model list shows in Thinking's place while the stream runs.
+    // The turn's own wait for the model list shows in the turn's row while the stream runs.
     ctx.pending_prompt_activity = false;
     ctx.stream = .{ .active = true, .turn_started_ms = 17_000 };
     ctx.now_ms = 20_000;
     ctx.shown_wait = .{ .name = .loading_models, .started_ms = 19_000 };
     try std.testing.expectEqualStrings("• Loading models (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    // Once the model list is in, the model runs and the row says Thinking.
+    // Once the model list is in, the request goes out and the row says Working until the model reasons.
     ctx.shown_wait = null;
-    try std.testing.expectEqualStrings("• Thinking (3s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (3s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
 }
 
-test "a turn that has not sent its first request never says Thinking: its bullet, then Starting, then Thinking once a request goes out" {
+test "a turn that has not sent its first request says Working from its first frame, with its seconds after the grace, and once its request goes out" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
     var shell = TranscriptRuntime{};
@@ -1603,9 +1604,9 @@ test "a turn that has not sent its first request never says Thinking: its bullet
         .input = &input,
         .now_ms = 20_000,
     };
-    // In the grace, only the bullet, which does not blink yet.
+    // In the grace, the word with no seconds, and a bullet that does not blink yet.
     const grace = frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking;
-    try std.testing.expectEqualStrings("•", grace.label);
+    try std.testing.expectEqualStrings("• Working", grace.label);
     try std.testing.expectEqual(ActivityProjection.Tone.live, grace.tone);
     try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
     try std.testing.expect(waitHoldsRow(ctx));
@@ -1613,12 +1614,12 @@ test "a turn that has not sent its first request never says Thinking: its bullet
     ctx.wait_pending = false;
     ctx.shown_wait = .{ .name = .starting_turn, .started_ms = 19_900 };
     ctx.now_ms = 22_000;
-    try std.testing.expectEqualStrings("• Starting (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     try std.testing.expect(waitHoldsRow(ctx));
 
     // The request went out: the turn's own row, with the turn's clock.
     ctx.shown_wait = null;
-    try std.testing.expectEqualStrings("• Thinking (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     try std.testing.expect(!waitHoldsRow(ctx));
 }
 
@@ -1709,19 +1710,19 @@ test "MCP servers that connect show on an otherwise empty activity row, and the 
     try std.testing.expectEqualStrings("• Connecting 3 MCP servers (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.background_wait = connecting;
 
-    // A turn that runs says Thinking: the model works, whatever connects.
+    // A turn that runs says its own word, whatever connects.
     var turn = ctx;
     turn.stream = .{ .active = true, .turn_started_ms = 19_000 };
-    try std.testing.expectEqualStrings("• Thinking (1s)", frameOwnedActivityProjection(&buf, &shell, turn, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (1s)", frameOwnedActivityProjection(&buf, &shell, turn, null).turn_thinking.label);
     try std.testing.expect(!waitHoldsRow(turn));
-    // A prompt that waits names its own wait, and only its bullet in its grace.
+    // A prompt that waits names its own wait, and says Working in its grace.
     var prompt = ctx;
     prompt.pending_prompt_activity = true;
     prompt.shown_wait = .{ .name = .loading_skills, .started_ms = 19_000 };
     try std.testing.expectEqualStrings("• Loading skills (1s)", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
     prompt.shown_wait = null;
     prompt.wait_pending = true;
-    try std.testing.expectEqualStrings("•", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&buf, &shell, prompt, null).turn_thinking.label);
     // A status the last turn left, the last words still being written, and a subagent wait keep the row.
     var status = ctx;
     status.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
@@ -1758,7 +1759,7 @@ test "frame-owned activity renders the thinking elapsed counter from the frame c
 
     var counter_buf: [128]u8 = undefined;
     switch (frameOwnedActivityProjection(&counter_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking (3s)", thinking.label),
+        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (3s)", thinking.label),
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
 }
@@ -1788,7 +1789,7 @@ test "frame-owned activity keeps active tools out of the turn status row" {
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking", thinking.label);
+            try std.testing.expectEqualStrings("• Working", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -2068,7 +2069,7 @@ test "frame-owned activity uses clipped command activity label" {
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking (↑10 ↓20)", thinking.label);
+            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

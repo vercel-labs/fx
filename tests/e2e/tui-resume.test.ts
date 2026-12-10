@@ -1077,7 +1077,7 @@ function expectNoRawToolReplay(scrollback: string): void {
 
 function normalizeVolatileStatusRows(grid: string[]): string[] {
   return grid.map((line) =>
-    /^• (?:Thinking|Generating|Running)(?: \(\d+s\))?$/.test(line) ||
+    /^• (?:Working|Thinking|Generating|Running)(?: \(\d+s\))?$/.test(line) ||
       /^• Streaming \([^)]*\)$/.test(line) ||
       isVolatileTokenStatusRow(line)
       ? "<status>"
@@ -7957,7 +7957,7 @@ test.skipIf(!tmuxAvailable())(
       expect(gateway.requests.length).toBe(2);
       const waiting = await active.waitForPane((pane) => {
         const at = pane.lastIndexOf("continuing the turn after the update");
-        return at >= 0 && pane.indexOf("Thinking", at) > at;
+        return at >= 0 && pane.indexOf("Working", at) > at;
       }, UPGRADE_TIMEOUT);
       expect(waiting).not.toContain("Resuming the interrupted request");
       releaseContinued();

@@ -3972,7 +3972,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       // A failure's notice shows once on each screen. An instance launched in
       // place of a closed one is a new screen, even when it takes the same
-      // memory, so its prompt says why it waits instead of only "Thinking".
+      // memory, so its prompt says why it waits instead of only "Working".
       const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
