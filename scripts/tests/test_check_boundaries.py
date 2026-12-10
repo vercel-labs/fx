@@ -2187,16 +2187,48 @@ class ConstantWalkTests(unittest.TestCase):
 
     def test_a_cycle_through_a_join_ends_and_keeps_its_other_names(self) -> None:
         text = (
-            'const a = (if (c) "agent_turn_settings" else a) ++ (if (c) "" else a);\n'
+            'const a = (if (c) "" else a) ++ (if (c) "" else a);\n'
+            'const b = (if (c) "agent_turn_settings" else b) ++ "";\n'
+            "// Each pass makes its names longer, until max_name_bytes.\n"
+            'const g = (if (c) "agent_turn_settings" else g) ++ (if (c) "" else g);\n'
             "fn f(w: anytype) void {\n"
-            "    _ = @field(w, a);\n"
+            '    _ = @field(w, a ++ "agent_turn_settings");\n'
+            "    _ = @field(w, b);\n"
+            "    _ = @field(w, g);\n"
             "}\n"
         )
         repo = Repo(self)
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
         result = repo.check("turn-settings")
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
+        for line in (6, 7, 8):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+    def test_the_joins_of_a_cycle_give_the_same_names_whichever_is_read_first(self) -> None:
+        joins = (
+            "const flag = true;\n"
+            'const n = (if (flag) "agent_turn_settings" else t) ++ "";\n'
+            'const t = (if (flag) n else "q") ++ "";\n'
+        )
+        files = {
+            f"src/core/session/{first}_first.zig": joins
+            + "fn f(w: anytype) void {\n"
+            + f"    _ = @field(w, {first});\n"
+            + f"    _ = @field(w, {second});\n"
+            + "}\n"
+            for first, second in (("n", "t"), ("t", "n"))
+        }
+        # A decoy that reads n inside another join, first.
+        files["src/core/session/decoy_first.zig"] = (
+            joins + 'fn f(w: anytype) void {\n    _ = @field(w, n ++ "z");\n    _ = @field(w, t);\n}\n'
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, **files})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for path in files:
+            for line in (5, 6) if "decoy" not in path else (6,):
+                self.assertIn(f"{path}:{line}: ".encode(), result.stderr)
 
     def test_a_wide_join_graph_is_read_once_for_each_join(self) -> None:
         # d64 names d63 twice, d63 names d62 twice, and so on: 2**64 paths.
@@ -2213,13 +2245,27 @@ class ConstantWalkTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(f"src/core/session/speed.zig:{lines_of(text, '@field')[0]}: ".encode(), result.stderr)
 
-    def test_a_join_that_doubles_its_name_too_often_is_an_error(self) -> None:
-        # d40 is one name of 2**40 bytes.
+    def test_a_long_plain_join_is_read_without_an_error(self) -> None:
+        # Its one name grows past max_name_bytes, which no field reaches.
         text = (
-            'const d0 = "a";\n'
-            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 41))
-            + "fn f(w: anytype) void {\n"
-            + "    _ = @field(w, d40);\n"
+            "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
+            + '    _ = @field(w, "agent_turn_settings");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
+
+    def test_a_file_whose_joins_build_too_much_is_an_error(self) -> None:
+        # Each part doubles the names, up to max_joined, so each step builds
+        # 256 names one byte longer than the step before.
+        text = (
+            "const c = true;\n"
+            "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 1000) + ");\n"
             + "}\n"
         )
         repo = Repo(self)
@@ -2227,7 +2273,6 @@ class ConstantWalkTests(unittest.TestCase):
         result = repo.check("turn-settings")
         self.assertNotEqual(0, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -80,9 +80,10 @@
 //! holds a comment, is one. A chain of branches, constants, or `++` of any
 //! length, nested either way, is read whole. Each node of one argument's
 //! branches is read once, and each `++` once in a file, so constants that
-//! name each other end the walk. A `++` keeps at most `max_joined` distinct
-//! joined names, and a file whose joins build more than `max_joined_bytes`
-//! has an error.
+//! name each other end the walk, and each `++` gives the same names
+//! whichever call reads it first. A `++` keeps at most `max_joined`
+//! distinct joined names, none longer than `max_name_bytes`, and a file
+//! whose joins build more than `max_joined_bytes` has an error.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -833,10 +834,14 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
 /// names, so the joined names of a long `++` could grow without end.
 const max_joined = 256;
 
+/// The longest joined name a `++` keeps. A join only makes a name longer,
+/// and no field is this long, so a longer name can never become one.
+const max_name_bytes = 1024;
+
 /// The most bytes the `++` joins of one file build, counted for each name a
-/// join tries, kept or not. A `++` of constants that doubles at each step
-/// would build a name twice as long at each, so a file that needs more has
-/// an error: the check neither stalls on it nor misses a name in it.
+/// join tries, kept or not. A graph of `++` whose names grow at each step
+/// could build without end, so a file that needs more has an error: the
+/// check neither stalls on it nor misses a name in it.
 const max_joined_bytes = 16 << 20;
 
 const FieldError = Allocator.Error || error{TooManyNames};
@@ -846,10 +851,12 @@ const FieldError = Allocator.Error || error{TooManyNames};
 /// built.
 const FieldWalk = struct {
     source: *const Source,
-    /// A `++`'s names once read; null while it is read, so a `++` that
-    /// reaches itself gives no name at that place.
-    joins: std.AutoHashMapUnmanaged(Ast.Node.Index, ?[]const []const u8) = .empty,
+    joins: std.AutoHashMapUnmanaged(Ast.Node.Index, []const []const u8) = .empty,
     built: usize = 0,
+    /// `fieldLeaves`' own lists, cleared for each walk, so a file of many
+    /// calls does not keep one of each.
+    seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    pending: std.ArrayList(Ast.Node.Index) = .empty,
 };
 
 /// `node` without its parentheses and a `comptime` before it.
@@ -864,7 +871,7 @@ fn withoutComptime(tree: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
 fn fieldNames(walk: *FieldWalk, node: Ast.Node.Index, names: *std.ArrayList([]const u8)) FieldError!void {
     const source = walk.source;
     var leaves: std.ArrayList(Ast.Node.Index) = .empty;
-    try fieldLeaves(source, node, &leaves);
+    try fieldLeaves(walk, node, &leaves);
     for (leaves.items) |leaf| {
         if (source.tree.nodeTag(leaf) == .array_cat) {
             try names.appendSlice(source.gpa, try joinedNames(walk, leaf));
@@ -877,10 +884,13 @@ fn fieldNames(walk: *FieldWalk, node: Ast.Node.Index, names: *std.ArrayList([]co
 /// either side of an `orelse` or a `catch`, and the constants they name.
 /// Each node is read once, so constants that name each other end the walk,
 /// and each branch is read however many constants the ones before it name.
-fn fieldLeaves(source: *const Source, node: Ast.Node.Index, leaves: *std.ArrayList(Ast.Node.Index)) Allocator.Error!void {
+fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(Ast.Node.Index)) Allocator.Error!void {
+    const source = walk.source;
     const tree = &source.tree;
-    var seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
-    var pending: std.ArrayList(Ast.Node.Index) = .empty;
+    const seen = &walk.seen;
+    const pending = &walk.pending;
+    seen.clearRetainingCapacity();
+    pending.clearRetainingCapacity();
     try pending.append(source.gpa, node);
     while (pending.pop()) |next| {
         const inner = withoutComptime(tree, next);
@@ -932,35 +942,119 @@ fn joinedParts(source: *const Source, node: Ast.Node.Index) Allocator.Error![]co
 }
 
 /// The names the `++` chain `root` can give: every name of each part joined
-/// in order. A part can name another `++`, through constants, so the `++`
-/// are a graph: each is read after the ones its parts name, in a loop and
-/// not by recursion, and once in the file, so a graph of any depth, a `++`
-/// that many constants share, and a `++` that reaches itself all end the
-/// walk.
+/// in order. A part can name another `++` through constants, so the `++`
+/// are a graph, and its cycles are found as Tarjan's algorithm finds them,
+/// in a loop and not by recursion. A `++` on no cycle is read once, after
+/// the ones it names. The `++` of a cycle are read together until their
+/// names stop growing (`readCycle`). Each is read once in the file, and its
+/// names do not depend on the `@field` call that reached it first.
 fn joinedNames(walk: *FieldWalk, root: Ast.Node.Index) FieldError![]const []const u8 {
-    const source = walk.source;
-    var stack: std.ArrayList(Ast.Node.Index) = .empty;
-    try stack.append(source.gpa, root);
-    while (stack.items.len > 0) {
-        const join = stack.items[stack.items.len - 1];
-        const entry = try walk.joins.getOrPut(source.gpa, join);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = null;
-            for (try joinedParts(source, join)) |part| {
-                var leaves: std.ArrayList(Ast.Node.Index) = .empty;
-                try fieldLeaves(source, part, &leaves);
-                for (leaves.items) |leaf| {
-                    if (source.tree.nodeTag(leaf) == .array_cat and !walk.joins.contains(leaf)) try stack.append(source.gpa, leaf);
-                }
+    if (walk.joins.get(root)) |names| return names;
+    const gpa = walk.source.gpa;
+    var number: std.AutoHashMapUnmanaged(Ast.Node.Index, u32) = .empty;
+    var open: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+    var unread: std.ArrayList(Ast.Node.Index) = .empty;
+    var visits: std.ArrayList(JoinVisit) = .empty;
+    try visits.append(gpa, try startVisit(walk, root, &number, &open, &unread));
+    while (visits.items.len > 0) {
+        const top = &visits.items[visits.items.len - 1];
+        if (top.at < top.next.len) {
+            const next = top.next[top.at];
+            top.at += 1;
+            if (walk.joins.contains(next)) continue;
+            if (number.get(next)) |index| {
+                if (open.contains(next)) top.low = @min(top.low, index);
+                continue;
             }
+            const visit = try startVisit(walk, next, &number, &open, &unread);
+            try visits.append(gpa, visit);
             continue;
         }
-        _ = stack.pop();
-        if (entry.value_ptr.* != null) continue;
-        const names = try joinOnce(walk, join);
-        try walk.joins.put(source.gpa, join, names);
+        const done = visits.pop().?;
+        if (visits.items.len > 0) {
+            const parent = &visits.items[visits.items.len - 1];
+            parent.low = @min(parent.low, done.low);
+        }
+        if (done.low != done.index) continue;
+        const first = std.mem.findScalarLast(Ast.Node.Index, unread.items, done.join).?;
+        const members = try gpa.dupe(Ast.Node.Index, unread.items[first..]);
+        unread.shrinkRetainingCapacity(first);
+        for (members) |member| _ = open.remove(member);
+        if (members.len == 1 and std.mem.findScalar(Ast.Node.Index, done.next, done.join) == null) {
+            try walk.joins.put(gpa, done.join, try joinOnce(walk, done.join));
+        } else try readCycle(walk, members);
     }
-    return walk.joins.get(root).?.?;
+    return walk.joins.get(root).?;
+}
+
+/// One `++` that `joinedNames` is reading: the `++` its parts name, the next
+/// of them to read, and the numbers Tarjan's algorithm keeps for it.
+const JoinVisit = struct {
+    join: Ast.Node.Index,
+    next: []const Ast.Node.Index,
+    at: usize = 0,
+    index: u32,
+    low: u32,
+};
+
+fn startVisit(
+    walk: *FieldWalk,
+    join: Ast.Node.Index,
+    number: *std.AutoHashMapUnmanaged(Ast.Node.Index, u32),
+    open: *std.AutoHashMapUnmanaged(Ast.Node.Index, void),
+    unread: *std.ArrayList(Ast.Node.Index),
+) Allocator.Error!JoinVisit {
+    const gpa = walk.source.gpa;
+    const index: u32 = number.count();
+    try number.put(gpa, join, index);
+    try open.put(gpa, join, {});
+    try unread.append(gpa, join);
+    var next: std.ArrayList(Ast.Node.Index) = .empty;
+    for (try joinedParts(walk.source, join)) |part| {
+        var leaves: std.ArrayList(Ast.Node.Index) = .empty;
+        try fieldLeaves(walk, part, &leaves);
+        for (leaves.items) |leaf| {
+            if (walk.source.tree.nodeTag(leaf) == .array_cat) try next.append(gpa, leaf);
+        }
+    }
+    return .{ .join = join, .next = next.items, .index = index, .low = index };
+}
+
+/// Reads the `++` of one cycle, which name each other through constants.
+/// Each starts with no names; each pass, in the order of the nodes in the
+/// file, adds to each the names its parts give from what the others have,
+/// until a pass adds none. So every `++` of the cycle has the same names
+/// whichever one a `@field` call named. A `++` keeps at most `max_joined`
+/// names, so the passes end, and `max_joined_bytes` bounds their work.
+fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
+    const gpa = walk.source.gpa;
+    std.mem.sort(Ast.Node.Index, members, {}, struct {
+        fn lessThan(_: void, a: Ast.Node.Index, b: Ast.Node.Index) bool {
+            return @backingInt(a) < @backingInt(b);
+        }
+    }.lessThan);
+    for (members) |member| try walk.joins.put(gpa, member, &.{});
+    var grew = true;
+    while (grew) {
+        grew = false;
+        for (members) |member| {
+            const had = walk.joins.get(member).?;
+            if (had.len == max_joined) continue;
+            const found = try joinOnce(walk, member);
+            var names: std.ArrayList([]const u8) = .empty;
+            try names.appendSlice(gpa, had);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            for (had) |name| try seen.put(gpa, name, {});
+            for (found) |name| {
+                if (names.items.len == max_joined) break;
+                if ((try seen.getOrPut(gpa, name)).found_existing) continue;
+                try names.append(gpa, name);
+            }
+            if (names.items.len == had.len) continue;
+            grew = true;
+            try walk.joins.put(gpa, member, names.items);
+        }
+    }
 }
 
 /// The names of `join` once each `++` its parts name is read: at most
@@ -975,8 +1069,10 @@ fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u
         var longer: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         each: for (joined.items) |first| for (values) |last| {
-            walk.built += first.len + last.len + 1;
+            const length = first.len + last.len;
+            walk.built += @min(length, max_name_bytes) + 1;
             if (walk.built > max_joined_bytes) return error.TooManyNames;
+            if (length > max_name_bytes) continue;
             text.clearRetainingCapacity();
             try text.appendSlice(gpa, first);
             try text.appendSlice(gpa, last);
@@ -993,17 +1089,17 @@ fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u
 }
 
 /// Each distinct name one part of a `++` can give. A part that names a `++`
-/// still being read, because it reaches itself, gets no name from it.
+/// of the cycle being read gets the names that `++` has so far.
 fn partNames(walk: *FieldWalk, part: Ast.Node.Index) FieldError![]const []const u8 {
     const source = walk.source;
     var leaves: std.ArrayList(Ast.Node.Index) = .empty;
-    try fieldLeaves(source, part, &leaves);
+    try fieldLeaves(walk, part, &leaves);
     var values: std.ArrayList([]const u8) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (leaves.items) |leaf| {
         var single: [1][]const u8 = undefined;
         const names: []const []const u8 = if (source.tree.nodeTag(leaf) == .array_cat)
-            (walk.joins.get(leaf) orelse null) orelse &.{}
+            walk.joins.get(leaf) orelse &.{}
         else if (try leafText(source, leaf)) |text| blk: {
             single[0] = text;
             break :blk &single;
