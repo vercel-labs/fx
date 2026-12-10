@@ -5950,6 +5950,122 @@ test "steering while a failed request waits to resend keeps the wait and the try
     }
 }
 
+test "steering while a refused login waits to resend keeps the wait and the try count" {
+    const alloc = std.testing.allocator;
+    const refused = "{\"error\":{\"message\":\"refused for now\"}}";
+    const steering = [_][]const u8{"STEER_DURING_REFUSED_WAIT"};
+    // The first send and its replay after a refresh that worked are both
+    // refused, so the request waits; the person sends a message then.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = refused },
+        .{ .status = .unauthorized, .err_body = refused },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "token-before", "token-before", "token-after", "token-after", "token-after" };
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_REFUSED_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // The module's own resend after its wait carried the message, so the
+    // request recovered on its try 2, and the refused reason showed once.
+    try expectRecovered(&hooks, 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+}
+
+test "steering while a non-gateway request waits to resend saves the turn with the message" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_DURING_CODEX_WAIT"};
+    const completions = [_]FakeCompletion{
+        .{ .status = .too_many_requests, .err_body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.provider = .codex;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "STEER_DURING_CODEX_WAIT");
+    // The message left the queue during the wait, so a crash then keeps it
+    // only through a save before the resend, with one send spent
+    // (`RULES.md` R3.4).
+    const saved = found: {
+        for (hooks.recovery_checkpoints.items) |checkpoint| {
+            if (checkpoint.consumed_provider_attempts != 1) continue;
+            for (checkpoint.execution.steering) |steer| {
+                if (std.mem.find(u8, steer.text, "STEER_DURING_CODEX_WAIT") != null) break :found true;
+            }
+        }
+        break :found false;
+    };
+    try std.testing.expect(saved);
+}
+
+test "steering while a sign-in wait's own resend failed takes the request's place" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    const steering = [_][]const u8{"STEER_DURING_SIGN_IN_WAIT"};
+    // The login expired, so the request waits for a sign-in. The wait's own
+    // resend gets a 503, so it waits for the sign-in again, and the person
+    // sends a message: their answer, which takes the request's place.
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = expired },
+        .{ .status = .service_unavailable, .err_body = "{\"error\":{\"message\":\"try later\"}}" },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{"token-before"};
+    hooks.credential_refresh_fail_force = true;
+    var fixture = PromptFixture{};
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    // The wait after the resend failed, not the resend's own status.
+    hooks.cancel_on_need_user_attempt = 2;
+    hooks.cancel_on_need_user_text = "next try in";
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 2, "STEER_DURING_SIGN_IN_WAIT");
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+    // A new request answered at once; the waiting one never resent with the
+    // message after another sign-in wait.
+    for (hooks.route_recovery_statuses.items) |status| try std.testing.expect(status.kind != .recovered);
+}
+
 test "steering that stops a reply on the wire joins its step, so a one-step turn answers it" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_MID_REPLY"};
@@ -9749,6 +9865,150 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
         try std.testing.expectEqualStrings("\n", texts[ultrafast_at - 1]);
         try std.testing.expect(ultrafast_at + 1 < texts.len);
         try std.testing.expect(std.mem.find(u8, texts[ultrafast_at + 1], case.notice) != null);
+    }
+}
+
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice after a reply with no text" {
+    const alloc = std.testing.allocator;
+    const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+    const repeated = [_]ToolCall{toolCall("provider_publish_repeat", "provider_publish", "{}")};
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{ .tool_calls = &failed, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, provider_tools: bool };
+    const cases = [_]Case{
+        .{ .name = "a reconciliation reply that stops for review", .provider_tools = true, .replies = &.{
+            .{ .streamed_tool_starts = &starts, .stream_error_after_tool_starts = error.ReadFailed },
+            .{ .tool_calls = &repeated, .finish_reason = .provider_error },
+        } },
+        .{ .name = "three unreadable tool calls", .provider_tools = false, .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        if (case.provider_tools) {
+            hooks.tool_registry = provider_publish_registry;
+            hooks.enable_recovery_checkpoint = true;
+        }
+        const ultrafast_capabilities = [_]ModelCapabilityOverride{.{
+            .model = "openai/gpt-6-astra",
+            .capabilities = model_capabilities.resolveCapabilities("openai/gpt-6-astra", .{ .supports_ultrafast_mode = true }),
+        }};
+        hooks.capability_overrides = &ultrafast_capabilities;
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms
+        // Ultrafast. An English prompt makes the language check wait for
+        // text that never comes.
+        fixture.settings.ultrafast_mode = true;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+        job.prompt = @constCast("The lockfile is broken again.");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectShownText(&hooks, "Ultrafast was requested");
+    }
+}
+
+test "processQueuedPrompt adds no blank line before the notice of a cut that ends the turn" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, ultrafast: bool, text: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "after the unconfirmed Ultrafast notice", .ultrafast = true, .text = "The first half" },
+        .{ .name = "after text that ended its line", .ultrafast = false, .text = "The first half\n" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        // No step is left after the cut, so it ends the turn.
+        const replies = [_]FakeCompletion{.{ .chunks = &.{case.text}, .content = case.text, .finish_reason = .length }};
+        var gateway = FakeGateway.init(alloc, &replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = case.ultrafast;
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        const texts = hooks.texts.items;
+        const notice_at = for (texts, 0..) |text, index| {
+            if (std.mem.find(u8, text, "so fx stopped the turn") != null) break index;
+        } else return error.TestExpectedShownText;
+        const before = try std.mem.concat(alloc, u8, texts[0..notice_at]);
+        defer alloc.free(before);
+        if (case.ultrafast) try std.testing.expect(std.mem.find(u8, before, "Ultrafast was requested") != null);
+        try std.testing.expect(std.mem.endsWith(u8, before, "\n"));
+        try std.testing.expect(!std.mem.endsWith(u8, before, "\n\n"));
+    }
+}
+
+test "processQueuedPrompt shows the unconfirmed Ultrafast notice once, after the text the language check held" {
+    const alloc = std.testing.allocator;
+    const accepted = "I will inspect the lockfile next.";
+    const rejected = "我会先检查锁文件和依赖清单。";
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "a completed reply", .shown = accepted, .replies = &.{
+            .{ .chunks = &.{ "I will inspect ", "the lockfile next." }, .content = accepted },
+        } },
+        .{ .name = "cut text the next reply goes on with", .shown = "I will inspect ", .replies = &.{
+            .{ .chunks = &.{"I will inspect "}, .content = "I will inspect ", .finish_reason = .length },
+            .{ .chunks = &.{"the lockfile next."}, .content = "the lockfile next." },
+        } },
+        .{ .name = "a language mismatch retried once", .shown = accepted, .replies = &.{
+            .{ .chunks = &.{rejected}, .content = rejected },
+            .{ .chunks = &.{accepted}, .content = accepted },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.enable_recovery_checkpoint = true;
+        defer hooks.deinit();
+        hooks.default_model_capabilities.supports_ultrafast_mode = true;
+        hooks.default_model_capabilities.supports_fast_mode = true;
+        var fixture = PromptFixture{};
+        // A fake reply names no service tier, so Gateway never confirms Ultrafast.
+        fixture.settings.ultrafast_mode = true;
+        // A reply in another language earlier makes the language check hold
+        // this turn's text until its reply completes.
+        var history = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("Answer in Chinese.") },
+            .assistant = @constCast(rejected),
+        } }};
+        var job = fixture.job();
+        job.model = @constCast("openai/gpt-6-astra");
+        job.prompt = @constCast("The lockfile is broken again.");
+        job.history = &history;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        const texts = hooks.texts.items;
+        var notices: usize = 0;
+        var notice_at: usize = 0;
+        var shown_at: ?usize = null;
+        for (texts, 0..) |text, index| {
+            if (std.mem.startsWith(u8, text, "Ultrafast was requested")) {
+                notices += 1;
+                notice_at = index;
+            }
+            if (shown_at == null and std.mem.find(u8, text, case.shown) != null) shown_at = index;
+            try std.testing.expect(std.mem.find(u8, text, rejected) == null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), notices);
+        try std.testing.expect(shown_at != null);
+        try std.testing.expect(shown_at.? < notice_at);
     }
 }
 
@@ -13897,6 +14157,42 @@ test "processQueuedPrompt ends the turn on a refused login after a refresh when 
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
+test "a cancel during a sign-in wait's own resend saves the line its host decided" {
+    const alloc = std.testing.allocator;
+    const expired = "{\"error\":{\"message\":\"token expired\"}}";
+    for ([_]types.CancelQuestion{ .none, .ask }) |decided| {
+        // The login expired, so the request waits for a sign-in; the person
+        // stops it while the wait's own resend is on the wire.
+        const completions = [_]FakeCompletion{
+            .{ .status = .unauthorized, .err_body = expired },
+            .{ .status = .unauthorized, .err_body = expired },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = &.{"token-before"};
+        hooks.credential_refresh_fail_force = true;
+        hooks.cancel_question = decided;
+        var fixture = PromptFixture{};
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        hooks.cancel_on_need_user_text = "trying again";
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        config.recovery_continue_flag = &continue_flag;
+        var job = fixture.job();
+        job.credential_source = .fx_login;
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        const last = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(last == .interrupted);
+        // The saved turn keeps what the live line asked, so a resume shows
+        // the same line.
+        try std.testing.expectEqual(decided, last.interrupted.cancel_question);
+    }
+}
+
 test "processQueuedPrompt waiting for a sign-in resends on its own and finishes when the login works again" {
     const alloc = std.testing.allocator;
     const expired = "{\"error\":{\"message\":\"token expired\"}}";
@@ -14052,7 +14348,7 @@ test "processQueuedPrompt handles Google daily limit on plan and api-key routes 
         try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
         try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
         try std.testing.expectEqual(@as(?bool, true), hooks.daily_limit_last_offer_api_key);
-        try std.testing.expectEqualStrings("Daily limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
+        try std.testing.expectEqualStrings("Usage limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
         var restored_buf: [256]u8 = undefined;
         const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
         const restore_index = logIndex(&hooks, restored).?;
@@ -15858,9 +16154,9 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, answer_break: bool };
     const cases = [_]Case{
-        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .content = "Wrote it in smaller steps." } } },
-        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
-        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .content = ", and the second half." } } },
+        .{ .name = "dropped tool call", .answer_break = true, .replies = &.{ dropped_call, .{ .chunks = &.{"Wrote it in smaller steps."}, .content = "Wrote it in smaller steps." } } },
+        .{ .name = "cut text", .answer_break = false, .replies = &.{ cut_text, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
+        .{ .name = "cut text, then an empty cut", .answer_break = false, .replies = &.{ cut_text, cut_empty, .{ .chunks = &.{", and the second half."}, .content = ", and the second half." } } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -15873,7 +16169,7 @@ test "processQueuedPrompt tells the host a cut reply's next answer is new, but n
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
         try std.testing.expectEqual(case.replies.len, gateway.request_bodies.items.len);
-        try std.testing.expectEqual(case.answer_break, logIndex(&hooks, "text:answer_break") != null);
+        try std.testing.expectEqual(case.answer_break, test_support.answerBreakBetweenTexts(&hooks));
     }
 }
 

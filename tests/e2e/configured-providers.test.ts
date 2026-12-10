@@ -10,7 +10,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { endedLogLines, holdChildAnswer, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote, answeredToolRun } from "./tmux-helpers";
+import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { bunSpawnFx } from "./fx-spawn";
@@ -1179,6 +1179,37 @@ describe("custom connection options", () => {
       expect(result.stdout + result.stderr).not.toContain("own-provider-token");
     } finally { f.close(); }
   }, 15000);
+
+  test.each([
+    ["plain", "own-provider-token", "org-fixture-123"],
+    ["as JSON escapes", "\\u006fwn-provider-token", "\\u006frg-fixture-123"],
+  ])("request: a key and a header value that a Responses error event quotes %s reach no output, trace, or saved session", async (_form, quotedKey, quotedHeader) => {
+    // The reply is a 200 whose stream ends on the error event.
+    const event = { type: "error", code: "invalid_api_key", message: `refused ${quotedKey} hdr=${quotedHeader}`, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event).replaceAll("\\\\u", "\\u")}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      connection(f, "remote").headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TEST_PROVIDER_ORG: "org-fixture-123", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(f.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+      expect(result.code).toBe(1);
+      expect(f.requests.filter(request => request.path === responsesFake.path)).toHaveLength(1);
+      // The server's own words still reach every place, without the secrets.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) {
+        expect(place).not.toContain("own-provider-token");
+        expect(place).not.toContain("org-fixture-123");
+      }
+    } finally { f.close(); }
+  }, 20000);
 
   test.each([
     ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
@@ -2630,13 +2661,6 @@ function killHelperPids(pids: HelperPids) {
   }
 }
 
-/** Whether `pid` runs; a process that was killed but not yet reaped counts as gone. */
-function processRuns(pid: number): boolean {
-  const ps = answeredToolRun(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }), `ps -o stat= -p ${pid}`);
-  const stat = (ps.stdout ?? "").trim();
-  return stat.length > 0 && !stat.startsWith("Z");
-}
-
 describe("outbound proxy", () => {
   const user = "fixture-user-7741";
   const password = "fixture-pw-7741";
@@ -3271,6 +3295,67 @@ describe("a custom connection as a run's choice", () => {
       expect(last()).toEqual({ model: "local-model", authorization: null });
     } finally { f.close(); }
   });
+
+  // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
+  // choice since then is the person's own: FX_PROVIDER never moves a session
+  // this launch resumes to its provider (R4.7).
+  test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
+    const f = fixture();
+    let tui: TmuxSession | null = null;
+    const chats = (model: string) => f.requests.filter((request) => request.path === "/v1/chat/completions" && request.body.model === model).length;
+    const settle = async (session: TmuxSession, prompt: string, before: number) => {
+      await session.sendText(prompt);
+      await session.waitForPane(() => f.requests.filter((request) => request.path === "/v1/chat/completions").length > before, 15000);
+      await session.waitForComposer(15000);
+    };
+    try {
+      const start = async (args: string, extraEnv: Record<string, string>) => {
+        const session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}`, cwd: f.workspace, env: { ...f.env, ...extraEnv, TMPDIR: f.home }, width: 200, height: 40 });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      tui = await start("--provider local", {});
+      await settle(tui, "first local prompt", 0);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+      expect(chats("local-model")).toBe(1);
+
+      tui = await start("--provider local", { FX_PROVIDER: "remote" });
+      await tui.sendText("/model local-model");
+      await tui.waitForText("local-model", 10000);
+      // This launch saved no turn yet, so the picker lists the local session only.
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "second local prompt", 1);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(2);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      // A `/provider` switch is the person's choice the same way.
+      tui = await start("", { FX_PROVIDER: "remote" });
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      await tui.sendText("/resume");
+      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("session resumed", 15000);
+      await tui.waitForComposer(10000);
+      await settle(tui, "third local prompt", 2);
+      expect(chats("remote-model")).toBe(0);
+      expect(chats("local-model")).toBe(3);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("the terminal app's launch says, as fx ask does, that it keeps neither a --model under FX_PROVIDER nor a --provider with no model of its own", async () => {
     const f = fixture();

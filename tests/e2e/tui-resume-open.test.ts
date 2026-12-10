@@ -24,6 +24,7 @@ import {
   fakeShellRun,
   hasEmptyComposer,
   isComposerLine,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -819,6 +820,18 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
 
 const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
 
+/// Whether `line` shows in the pane's text, also where fx wrapped it onto
+/// more rows: the folder lines wrap where the paths are long, as macOS's temp
+/// folders are. A row break may stand for a space or fall inside a word;
+/// every other character must match.
+function includesAcrossRows(text: string, line: string): boolean {
+  const rowBreak = " *\\n +";
+  const pattern = [...line]
+    .map((char) => (char === " " ? `(?: |${rowBreak})` : `${char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:${rowBreak})?`))
+    .join("");
+  return new RegExp(pattern).test(text);
+}
+
 test.skipIf(!tmuxAvailable())(
   "a session from another folder asks where to work, and n opens it here with the line that says it moved (D112)",
   async () => {
@@ -836,10 +849,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        // The line wraps where the folder paths are long, as macOS's temp
-        // folders are, so its rows are joined before it is read.
-        const joined = text.replace(/\n +/g, "");
-        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
+        return includesAcrossRows(text, `this session worked in ${fixture.first} · it now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
@@ -914,10 +924,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
       await active.sendLiteral("n");
-      await active.waitForPane((pane) => {
-        const joined = stripAnsi(pane).replace(/\n +/g, "");
-        return joined.includes(`this session worked in ${fixture.first} · it now works in ${fixture.other}`);
-      }, TIMEOUT);
+      await active.waitForPane(
+        (pane) => includesAcrossRows(stripAnsi(pane), `this session worked in ${fixture.first} · it now works in ${fixture.other}`),
+        TIMEOUT,
+      );
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -1297,7 +1307,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes(movedLine(fixture)) && hasEmptyComposer(text);
+        return includesAcrossRows(text, movedLine(fixture)) && hasEmptyComposer(text);
       }, TIMEOUT);
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
@@ -1366,7 +1376,7 @@ test.skipIf(!tmuxAvailable())(
       active = await launchResumeInOther(fixture);
       const opened = await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes(`${fixture.first} no longer exists · this session now works in ${fixture.other}`) && hasEmptyComposer(text);
+        return includesAcrossRows(text, `${fixture.first} no longer exists · this session now works in ${fixture.other}`) && hasEmptyComposer(text);
       }, TIMEOUT);
       expect(stripAnsi(opened)).toContain("FOLDER_STARTED");
       expect(stripAnsi(opened)).not.toContain("Restart fx there?");
@@ -1402,7 +1412,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteral("n");
       await active.waitForPane((pane) => {
         const text = stripAnsi(pane);
-        return text.includes(movedLine(fixture)) && text.includes("PWD_DONE") && hasEmptyComposer(text);
+        return includesAcrossRows(text, movedLine(fixture)) && text.includes("PWD_DONE") && hasEmptyComposer(text);
       }, TIMEOUT);
       const afterShell = pwdRequests(fixture).find((request) => request.body.includes("pwd_1"));
       // The prompt went into the resumed session, and `pwd` ran here.
@@ -1539,6 +1549,83 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(await sessionFolders(fixture)).toEqual([[fixture.id, fixture.first]]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a prompt given to a bare fx --resume waits for the picker and goes to the composer of the session it opens, unsent (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --resume -- FOLDER_PWD`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("enter resume") && text.includes("OTHER_START");
+      }, TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("session resumed: OTHER_START") && (lastComposerLine(text) ?? "").includes("FOLDER_PWD");
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a launch prompt that meets text typed before fx started is not sent, and a notice says so (R3.8)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // The keys reach the terminal before fx starts, so the composer holds
+      // them when the launch prompt would be sent.
+      active = await TmuxSession.create({
+        cmd: `sh -c ${shellQuote(`sleep 2; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+        startupWaitMs: 0,
+      });
+      await active.sendLiteral("TYPED_EARLY");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return (
+          text.includes("the first prompt of the launch was not sent: the composer held text") &&
+          (lastComposerLine(text) ?? "").includes("TYPED_EARLY")
+        );
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {

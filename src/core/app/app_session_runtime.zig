@@ -38,6 +38,11 @@ const session_runtime = @import("../session/session.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
 const continuation = @import("../continuation/continuation.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
+
+/// What `/fork` says when a damaged line in the session's log hides the
+/// prompts its menu would offer (D39).
+const fork_unreadable_notice = "/fork can't read this session's prompts because a line of its log is damaged. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.";
 const js_host_session_store = @import("../session/js_host_session_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const result_store = @import("../session/result_store.zig");
@@ -435,69 +440,6 @@ fn interruptedTurnEnd(entry: types.InterruptedHistoryTurn, wrote_cancelled_call:
         .cancelled => if (entry.cancelled_command == null and !wrote_cancelled_call and entry.cancellation_origin == .turn) .cancellation else .none,
         .failed => .notice,
     };
-}
-
-/// Whether a replayed cancel asks what fx can do differently, as it did
-/// live (`input_interrupt_runtime.zig` `cancelQuestion`). Live, a cancel asks
-/// nothing while the status line shows a request that failed: fx waits to
-/// send it again or for the user, or sends it again on its own and no answer
-/// came yet. The turn's last model call says the same: it failed, or it was
-/// such a resend and was cancelled before it showed text.
-fn interruptedTurnCancelQuestion(model_calls: []const types.ModelCallRecord) transcript_runtime.CancelQuestion {
-    var index = model_calls.len;
-    while (index > 0) {
-        index -= 1;
-        const call = model_calls[index];
-        if (call.purpose != .turn) continue;
-        return switch (call.outcome) {
-            .failed => .none,
-            .cancelled => if (call.resent_as_try != null and !call.showed_text) .none else .ask,
-            .completed => .ask,
-        };
-    }
-    return .ask;
-}
-
-test "a replayed cancel asks what fx can do differently unless it stopped a request fx was retrying" {
-    const call: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "moonshotai/kimi-k3.1-pro" };
-    const failed: types.ModelCallRecord = blk: {
-        var record = call;
-        record.outcome = .failed;
-        record.failure = "rate_limited";
-        break :blk record;
-    };
-    const resend_cancelled: types.ModelCallRecord = blk: {
-        var record = call;
-        record.outcome = .cancelled;
-        record.resent_as_try = 3;
-        break :blk record;
-    };
-    const resend_cancelled_after_text: types.ModelCallRecord = blk: {
-        var record = resend_cancelled;
-        record.showed_text = true;
-        break :blk record;
-    };
-    const first_cancelled: types.ModelCallRecord = blk: {
-        var record = call;
-        record.outcome = .cancelled;
-        break :blk record;
-    };
-    const compaction: types.ModelCallRecord = blk: {
-        var record = call;
-        record.purpose = .compaction;
-        break :blk record;
-    };
-    const cases = [_]struct { calls: []const types.ModelCallRecord, question: transcript_runtime.CancelQuestion }{
-        .{ .calls = &.{}, .question = .ask },
-        .{ .calls = &.{call}, .question = .ask },
-        .{ .calls = &.{first_cancelled}, .question = .ask },
-        .{ .calls = &.{failed}, .question = .none },
-        .{ .calls = &.{ failed, compaction }, .question = .none },
-        .{ .calls = &.{ failed, resend_cancelled }, .question = .none },
-        .{ .calls = &.{ failed, resend_cancelled_after_text }, .question = .ask },
-        .{ .calls = &.{ failed, call }, .question = .ask },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.question, interruptedTurnCancelQuestion(case.calls));
 }
 
 /// What a JavaScript host snapshot does with the recovery checkpoint it saves.
@@ -1963,6 +1905,15 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// A bare `fx --resume` names no session, so its first prompt is
+        /// for none (D112): it waits while the picker shows, and then goes to
+        /// the composer of the session the person opens, unsent.
+        fn launchPromptWaitsForPick(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            agent.submission.launch_prompt_waits = agent.submission.launch_prompt != null;
+            agent.submission.launch_prompt_session = .{};
+        }
+
         fn writeLaunchFolderGone(app: *App, saved: []const u8) !void {
             var line: std.Io.Writer.Allocating = .init(app.alloc);
             defer line.deinit();
@@ -2069,6 +2020,7 @@ pub fn Runtime(comptime App: type) type {
             const v2_target: session_adapter.Target = switch (target) {
                 .pick => {
                     try openSessionPicker(app, agent);
+                    launchPromptWaitsForPick(agent);
                     return .on_pick;
                 },
                 .last => .last,
@@ -2725,7 +2677,17 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .neutral,
                 .body = "/fork is available once the current turn finishes",
             }, true);
-            const points = try v2.forkPoints(app.alloc);
+            const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // A damaged line hides prompts the menu would offer; the
+                // session itself stays open, and the person hears why.
+                error.InvalidSessionFormat => return app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = fork_unreadable_notice,
+                }, true),
+                else => |other| return other,
+            };
             if (points.len == 0) {
                 session_adapter.Session.freeForkPoints(app.alloc, points);
                 return app.writeDomainNotice(.{
@@ -6308,7 +6270,7 @@ pub fn Runtime(comptime App: type) type {
                         // it did live.
                         switch (interruptedTurnEnd(entry, wrote_cancelled_call)) {
                             .none => {},
-                            .cancellation => try sink.appendTurnCancellation(interruptedTurnCancelQuestion(entry.execution.model_calls)),
+                            .cancellation => try sink.appendTurnCancellation(entry.cancel_question),
                             .notice => try sink.appendNotice(
                                 session_runtime.interruptedTurnNotice(entry),
                             ),
@@ -7932,11 +7894,23 @@ pub fn Runtime(comptime App: type) type {
                 const persistence = &agent.session_persistence;
                 if (persistence.process_model_override != null or persistence.process_provider_override != null) return null;
             }
-            if (config_runtime.providerEnvOverride() != null) return null;
+            if (envProviderMovesResume(agent)) return null;
             var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
             defer settings.deinit(app.alloc);
             const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
             return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
+        }
+
+        /// Whether `FX_PROVIDER` moves a session `agent` resumes to its
+        /// provider: only until the person chose the provider and model in a
+        /// session of this launch, after which a resumed session stays on
+        /// its own provider (R4.7).
+        fn envProviderMovesResume(agent: *AppAgent) bool {
+            if (config_runtime.providerEnvOverride() == null) return false;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.chose_pair) return false;
+            }
+            return true;
         }
 
         fn restoreRuntimePreferences(
@@ -7957,7 +7931,7 @@ pub fn Runtime(comptime App: type) type {
                 // --provider pins the provider for this resumed launch; the
                 // resolved model arrives through process_model_override below.
                 .{ .provider = override_provider, .model = preferences.model }
-            else if (config_runtime.providerEnvOverride() != null) env: {
+            else if (envProviderMovesResume(agent)) env: {
                 settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
                 const selected = settings.?.provider orelse return error.InvalidProviderValue;
                 const model = settings.?.models.get(selected) orelse fallback: {
@@ -10047,6 +10021,42 @@ test "/fork waits for the turn and a prompt, then opens on the newest prompt (D5
     try std.testing.expectEqual(@as(usize, 3), menu.points.len);
     try std.testing.expectEqualStrings("first", menu.points[0].prompt);
     try std.testing.expectEqualStrings("third", menu.points[menu.selected].prompt);
+}
+
+test "/fork on a session with a damaged line says why it can't list the prompts, and fx goes on (D39)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    for ([_][]const u8{ "DAMAGE_ME first", "second" }) |prompt| {
+        try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast(prompt) },
+            .assistant = @constCast("answer"),
+        } }, types.ConversationLanguage.default());
+    }
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ paths.home, ".fx", "sessions", "v2", app.agent().session_persistence.v2.?.id(), "log.jsonl" });
+    defer alloc.free(log_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    const at = std.mem.find(u8, bytes, "DAMAGE_ME") orelse return error.TestUnexpectedResult;
+    bytes[at] ^= 0x01;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = bytes });
+
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+    try std.testing.expectEqualStrings("⚠ session: " ++ fork_unreadable_notice, app.notices.last().?);
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 }
 
 test "the startup session keeps its store, and the store's notice the app, after App.init copies the app" {
@@ -14174,7 +14184,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!flag.load(.seq_cst));
     // The user's Ctrl+C stops it.
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(flag.load(.seq_cst));
     worker.finishProcessing();
 }

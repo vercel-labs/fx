@@ -300,14 +300,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent.submission.launch_prompt_waits = false;
             defer app.alloc.free(prompt);
             if (step == .to_composer) return placeLaunchPromptInComposer(app, prompt);
-            if (app.input_runtime.edit_state.input.items.len != 0) {
-                debug_trace.logf(
-                    "input",
-                    "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}",
-                    .{prompt.len},
-                );
-                return;
-            }
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_submit prompt_bytes={d}", .{prompt.len});
             try app.input_runtime.edit_state.setText(app.alloc, prompt);
             try submit(app, max_prompt_history);
@@ -318,17 +311,22 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// holds the person's own text keeps it, and a notice says the
         /// prompt was not sent (R3.8).
         fn placeLaunchPromptInComposer(app: *App, prompt: []const u8) !void {
-            if (app.input_runtime.edit_state.input.items.len != 0) {
-                debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
-                return app.writeDomainNotice(.{
-                    .topic = "session",
-                    .tone = .warning,
-                    .body = "the first prompt of the launch was not sent: the composer held text",
-                }, true);
-            }
+            if (app.input_runtime.edit_state.input.items.len != 0) return noteComposerHeldText(app, prompt);
             debug_trace.logf("input", "event=launch_prompt_to_composer prompt_bytes={d}", .{prompt.len});
             try app.input_runtime.edit_state.setText(app.alloc, prompt);
             app.shell.render_requests.request(.footer);
+        }
+
+        /// The composer holds the person's own text, such as keys typed
+        /// before fx started, so the launch prompt is neither sent nor put
+        /// over it, and a notice says so (R3.8).
+        fn noteComposerHeldText(app: *App, prompt: []const u8) !void {
+            debug_trace.logf("input", "event=launch_prompt_dropped reason=composer_not_empty prompt_bytes={d}", .{prompt.len});
+            return app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "the first prompt of the launch was not sent: the composer held text",
+            }, true);
         }
 
         /// Frees a launch prompt that was never sent, such as when fx exits
@@ -1211,7 +1209,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     display_skill_tokens,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
-            if (own_turn) app.openSubagentTurnWork();
+            if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);
             if (visual_text.text.len > 0) {
@@ -1685,6 +1683,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             agent.submission.pending = PendingSubmission.init(draft);
+            // Taken here, before the composer empties, which forgets the draft refresh.
+            if (comptime @hasDecl(App, "takeDraftSkillRefresh")) {
+                agent.submission.pending.?.skill_refresh_generation = App.takeDraftSkillRefresh(app);
+            }
             noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1692,8 +1694,13 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "input",
                 "pending_prompt_installed",
                 .{ .turn_id = draft.turn_id },
-                "prompt_bytes={d} images={d} skill_spans={d}",
-                .{ draft.prompt.len, draft.images.len, draft.skill_display_spans.len },
+                "prompt_bytes={d} images={d} skill_spans={d} draft_skill_refresh={d}",
+                .{
+                    draft.prompt.len,
+                    draft.images.len,
+                    draft.skill_display_spans.len,
+                    agent.submission.pending.?.skill_refresh_generation orelse 0,
+                },
             );
             return .installed;
         }
@@ -1739,6 +1746,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             const body = std.mem.print(&body_buf, "{d} prompts already wait behind one that has not started, so this one {s}", .{ submission_state.held_prompt_cap, outcome }) catch
                 "Too many prompts already wait behind one that has not started.";
             try app.writeDomainNotice(.{ .topic = "prompt", .tone = .neutral, .body = body }, true);
+        }
+
+        /// The turn the prompt that `admission` admitted runs as, so the work
+        /// it opens names the turn a stop of it stops; null when it was refused.
+        fn admittedTurnId(agent: *AppAgent, admission: PromptAdmission) ?u64 {
+            if (comptime !agents.hasAgentField(App, "submission") or !agents.hasAgentField(App, "last_prompt_turn_id")) return null;
+            return switch (admission) {
+                .rejected, .held_list_full => null,
+                .pending => if (agent.submission.pending) |pending| pending.draft.turn_id else null,
+                .held => if (agent.submission.held.items.len > 0) agent.submission.held.items[agent.submission.held.items.len - 1].turn_id else null,
+                .enqueued => agent.last_prompt_turn_id,
+            };
         }
 
         /// Whether Enter keeps the composer's text: the prompt was refused. A full held list says why.
@@ -2939,6 +2958,10 @@ const PendingLifecycleFake = struct {
     credential: CredentialReadiness = .current,
     token_pass: enum { pending, current } = .current,
     skill_refresh_checks: usize = 0,
+    /// The refreshes a prompt asked for itself, and the one that ran while the
+    /// prompt was written, which the next installed prompt takes.
+    skill_refresh_requests: usize = 0,
+    draft_skill_refresh: ?u64 = null,
     /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
     /// null reads the real one.
     awake_now_ms: ?i64 = null,
@@ -3038,6 +3061,7 @@ const PendingLifecycleFake = struct {
     ) !PendingSkillRefresh {
         self.skill_refresh_checks += 1;
         if (pending.skill_refresh_generation == null) {
+            self.skill_refresh_requests += 1;
             pending.skill_refresh_generation = 1;
         }
         return switch (self.skill_refresh) {
@@ -3056,6 +3080,11 @@ const PendingLifecycleFake = struct {
         if (self.mcp_reload_changing) return false;
         self.mcp_reload_held_past_turn += 1;
         return true;
+    }
+
+    pub fn takeDraftSkillRefresh(self: *PendingLifecycleFake) ?u64 {
+        defer self.draft_skill_refresh = null;
+        return self.draft_skill_refresh;
     }
 
     pub fn awakeNowMs(self: *PendingLifecycleFake) i64 {
@@ -3619,6 +3648,36 @@ test "Ctrl+C on a waiting prompt puts the first prompt held behind it in its pla
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(third, app.held_admissions[0].turn_id);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+}
+
+test "a prompt sent after its skill refresh ran while it was written waits on that refresh and asks for none" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .draft_skill_refresh = 9 };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "written first", &.{}));
+    try std.testing.expectEqual(@as(?u64, 9), app.agent().submission.pending.?.skill_refresh_generation);
+    try std.testing.expectEqual(@as(?u64, null), app.draft_skill_refresh);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_checks);
+    try std.testing.expectEqual(@as(usize, 0), app.skill_refresh_requests);
+}
+
+test "a prompt sent with no skill refresh from its writing asks for one of its own" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "pasted and sent", &.{}));
+    try std.testing.expectEqual(@as(?u64, null), app.agent().submission.pending.?.skill_refresh_generation);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
 }
 
 test "a waiting prompt says what it waits for at each step, and each wait starts when it begins" {

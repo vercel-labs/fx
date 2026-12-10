@@ -42,6 +42,7 @@
     {"name": "profile_parse", "module": "fx", "test": "profile parsing stays bounded on fuzzed settings and prompts", "iterations": 1000000},
     {"name": "subagent_started_with", "module": "fx", "test": "a saved profile block stays canonical for fuzzed spawn data", "iterations": 1000000},
     {"name": "image_dimensions", "module": "fx", "test": "image dimension parsing stays bounded on arbitrary bytes", "iterations": 5000000},
+    {"name": "still_image_first_frame", "module": "fx", "test": "a first-frame cut stays bounded on arbitrary bytes and its copy is still", "iterations": 2000000},
     {"name": "image_route", "module": "fx", "test": "the core keeps the model's laws on arbitrary event sequences", "iterations": 5000000},
     {"name": "clipboard_read", "module": "fx", "test": "clipboard reads keep one read at a time on fuzzed step sequences", "iterations": 50000},
     {"name": "earlier_image_notes", "module": "fx", "test": "earlier images withheld from a request always leave a note", "iterations": 100000},
@@ -155,7 +156,9 @@
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 3000000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
+    {"name": "snapshot_name_words", "module": "fx", "test": "the startup name check flags a defined name however its letters are quoted, on fuzzed commands", "iterations": 300000},
     {"name": "mcp_error_data", "module": "fx", "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes", "iterations": 8000},
+    {"name": "tool_input_repair", "module": "fx", "test": "fuzzed arguments are repaired only into a call that passes its check", "iterations": 300000},
     {"name": "mcp_json_depth", "module": "fx", "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes", "iterations": 100000},
     {"name": "mcp_call_wire_lines", "module": "fx", "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws", "iterations": 100000},
     {"name": "mcp_owner_wire", "module": "fx", "test": "an owner wire frame decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 300000},
@@ -209,6 +212,8 @@
     {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000},
     {"name": "base64_decode", "module": "fx", "test": "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes", "iterations": 2000000},
     {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000},
-    {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000}
+    {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000},
+    {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 100000},
+    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 1000000}
   ]
 }

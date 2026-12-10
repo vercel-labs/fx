@@ -567,6 +567,15 @@ pub const RequestRecovery = struct {
         return self.deliverAnswer(.user_continue, "host");
     }
 
+    /// Whether the request waits for the user rather than for time
+    /// (`recovery.waitsForUser`).
+    pub fn waitsForUser(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.waitsForUser(&self.state);
+    }
+
     /// Whether the request ended because its `retry_budget_ms` passed.
     pub fn budgetExhausted(self: *RequestRecovery) bool {
         const io = io_mod.getIo();

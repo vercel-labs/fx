@@ -937,12 +937,41 @@ pub const Session = struct {
         session.snapshot_base = live.log.end;
     }
 
-    /// The snapshot an open writes for what an older one lacked (D114). A
-    /// cache, so a write that fails is cut back to where it began and
-    /// reported, and the session goes on as if it was never tried: the open
-    /// keeps what it counted, and the next open writes it. Fails only when
-    /// the cut fails too, since the log's end is then unknown.
-    fn writeOpenSnapshot(session: *Session, live: *Live, ts: u64) AppendError!void {
+    /// Whether the session names any child, and where a read of its report
+    /// lines may start (D115), without copying the state.
+    pub fn reportsStart(session: *Session) ReportsStart {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        const from: ?Cursor = if (session.state.reports_from) |kept| .{ .offset = kept.offset, .seq = kept.seq } else null;
+        return .{ .has_children = session.state.children.items.len > 0, .from = from };
+    }
+
+    /// Keeps `from` as where a read of the report lines may start, when it
+    /// is past the line kept, and writes a snapshot that holds it, as a
+    /// cache (D115). The host names a line before which no work it started
+    /// is open and no report is owed.
+    pub fn keepReportsFrom(session: *Session, from: Cursor) AppendError!void {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        const live = switch (session.phase) {
+            .live => |*live| live,
+            else => return,
+        };
+        if (from.seq < 2 or from.seq > session.state.last_seq) return;
+        if (session.state.reports_from) |kept| if (kept.seq >= from.seq) return;
+        session.state.reports_from = .{ .offset = from.offset, .seq = from.seq };
+        try session.writeCacheSnapshot(live, session.timestamp());
+    }
+
+    /// A snapshot written only to keep what a load found: what an older
+    /// one lacked (D114), or where the report lines may be read from
+    /// (D115). A cache, so a write that fails is cut back to where it began
+    /// and reported, and the session goes on as if it was never tried: it
+    /// keeps what it found, and a later load writes it. Fails only when the
+    /// cut fails too, since the log's end is then unknown.
+    fn writeCacheSnapshot(session: *Session, live: *Live, ts: u64) AppendError!void {
         const gpa = session.env.gpa;
         const seq = live.log.next_seq;
         if (seq > schema.max_seq) return;
@@ -1507,7 +1536,7 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
     // no sync of its own: the next one, at the latest the close's, covers
     // it, and a crash before it leaves a cut line the next open repeats. A
     // write that fails is cut back and the open goes on.
-    if (upgrade) session.writeOpenSnapshot(&session.phase.live, session.timestamp()) catch |err| {
+    if (upgrade) session.writeCacheSnapshot(&session.phase.live, session.timestamp()) catch |err| {
         session.abandon();
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -1729,6 +1758,12 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         if (snap.seq <= fork_seq) {
             state.clearChildren(gpa);
             state.forgetOpenInputs(gpa);
+        }
+        // Where the report lines may be read from names a line before the
+        // snapshot, and a fork's copied snapshot names its source's; any
+        // other reads from line 1 (D115).
+        if (state.reports_from) |reports_from| {
+            if (snap.seq <= fork_seq or reports_from.seq >= snap.seq or reports_from.offset >= snap.end) state.reports_from = null;
         }
         // A snapshot an older fx wrote does not say how many turns continue
         // earlier ones (D111), or which inputs are open; nor does a fork's
@@ -2033,6 +2068,10 @@ fn childHasLog(env: *const Env, child: []const u8) bool {
 
 // ---------------------------------------------------------------------------
 // Reading (lock-free)
+
+/// `Session.reportsStart`: whether there are report lines to read, and from
+/// where; null reads from line 1.
+pub const ReportsStart = struct { has_children: bool, from: ?Cursor };
 
 /// A position between two lines.
 pub const Cursor = struct {
@@ -3917,6 +3956,91 @@ const session_tests = struct {
         try testing.expectEqual(before, recounts());
         try testing.expectEqual(len, try logLen(&t, id));
         try closeAndDestroy(first);
+    }
+
+    /// The place of the line `id`'s log holds at `seq`.
+    fn lineAt(t: *TestEnv, id: []const u8, seq: u64) !session_mod.Cursor {
+        var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+        defer page.deinit();
+        for (page.entries) |entry| {
+            if (entry.seq == seq) return .{ .offset = entry.offset, .seq = entry.seq };
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    test "a kept place for the report lines is written once in a snapshot, read back by the next open, and not by a fork (D115)" {
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1 << 30 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .{ .child_spawned = .{ .child = "c", .work_id = "w" } }, .{ .child_finished = .{ .child = "c", .work_id = "w", .outcome = .ok } } });
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        const finish = try lineAt(&t, id, 6);
+        try s.keepReportsFrom(finish);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed, .child_spawned, .child_finished, .turn_started, .item, .turn_committed, .snapshot });
+        // The same place, or one before it, writes nothing more.
+        try s.keepReportsFrom(finish);
+        try s.keepReportsFrom(try lineAt(&t, id, 5));
+        {
+            const kinds = try t.kinds(id);
+            defer gpa.free(kinds);
+            try testing.expectEqual(@as(usize, 10), kinds.len);
+        }
+        try closeAndDestroy(s);
+
+        const r = try resumeRoot(&t, id);
+        {
+            var state = try r.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expectEqual(fold.ReportsFrom{ .offset = finish.offset, .seq = finish.seq }, state.reports_from.?);
+        }
+        try closeAndDestroy(r);
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+
+        // A fork's lines are its own: it keeps no place of its source's.
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        const fr = try resumeRoot(&t, fork_id);
+        {
+            var state = try fr.stateCopy(gpa);
+            defer state.deinit(gpa);
+            try testing.expectEqual(@as(?fold.ReportsFrom, null), state.reports_from);
+        }
+        try closeAndDestroy(fr);
+    }
+
+    test "a kept place whose snapshot fails to write, on a full disk or an I/O error, is cut back and the session goes on (D115)" {
+        if (!hooks) return error.SkipZigTest;
+        for ([_]storage.Error{ error.NoSpace, error.Io }) |cause| {
+            var t: TestEnv = undefined;
+            t.init(.{ .snapshot_every_bytes = 1 << 30 });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .{ .child_spawned = .{ .child = "c", .work_id = "w" } }, .{ .child_finished = .{ .child = "c", .work_id = "w", .outcome = .ok } } });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            const len = try logLen(&t, id);
+            t.fault.fail_error = cause;
+            t.fault.next_write = .{ .keep = 40, .then = .fail };
+            try s.keepReportsFrom(try lineAt(&t, id, 6));
+            try testing.expectEqual(@as(?storage.Fault.WritePlan, null), t.fault.next_write);
+            try testing.expectEqual(@as(usize, 1), t.recorder.count(.snapshot_write_failed));
+            try testing.expectEqual(len, try logLen(&t, id));
+            // The session still writes whole lines.
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            try closeAndDestroy(s);
+            var page = try session_mod.readPage(&t.env, gpa, id, .start, .forward, 1 << 20);
+            defer page.deinit();
+            try testing.expect(!page.damaged);
+            try testing.expectEqual(schema.Kind.closed, page.entries[page.entries.len - 1].kind.?);
+        }
     }
 
     test "with no message types named, damage behind the snapshot still reads the created time (D110)" {
