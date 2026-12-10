@@ -4538,6 +4538,58 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  test("another repository's rule file that the read rules deny never reaches the model", async () => {
+    const root = createFixtureRoot("other-repo-denied-rules");
+    const tracePath = join(root.root, "trace.log");
+    const workspace = join(root.home, "code", "api");
+    const front = join(root.home, "code", "front");
+    const siteDir = join(front, "site");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(front, ".git"), { recursive: true });
+    mkdirSync(siteDir, { recursive: true });
+    const frontRule = "DENIED_RULES_FRONT_ROOT_RULE";
+    const siteRule = "DENIED_RULES_FRONT_SITE_RULE_MUST_BE_ABSENT";
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(front, "AGENTS.md"), `${frontRule}\n`);
+    writeFileSync(join(siteDir, "AGENTS.md"), `${siteRule}\n`);
+    writeFileSync(join(siteDir, "app.ts"), "export const app = 1;\n");
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { read: { [join(siteDir, "AGENTS.md")]: "deny" } } }),
+    );
+
+    const readCallId = "denied_rules_read";
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(readCallId, "read_file", { path: join(siteDir, "app.ts") });
+        case 1:
+          return fakeGatewayFinalText("denied rules read complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read the app file in the front checkout."],
+        { cwd: workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      const readResult = toolResultOutput(gateway.requests[1]!.body, readCallId);
+      expect(readResult).toContain("export const app = 1;");
+      expect(readResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
+      expect(readResult).toContain("the permission policy does not allow reading it");
+      for (const request of gateway.requests) expect(request.body).not.toContain(siteRule);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("late scoped instructions defer a same-batch read until it is reissued", async () => {
     const root = createFixtureRoot("late-scoped-read");
     const tracePath = join(root.root, "trace.log");

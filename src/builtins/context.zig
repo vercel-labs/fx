@@ -214,6 +214,9 @@ const SelectionOptions = struct {
     instruction_files: context_contract.InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?context_contract.InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads. Null
+    /// loads none of them.
+    outside_read_policy: ?context_contract.InstructionReadPolicy = null,
     context_limits: context_limits.Values = .{},
 };
 
@@ -334,6 +337,7 @@ fn selectApplicableProjectContextWithHome(
         .initial = false,
         .instruction_files = input.instruction_files,
         .instruction_filter = input.instruction_filter,
+        .outside_read_policy = input.outside_read_policy,
         .context_limits = input.context_limits,
     });
 }
@@ -413,6 +417,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
                 .body => |body| {
+                    if (!try outsideReadAllowed(&scratch, options, candidate.*)) continue;
                     if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) continue;
                     candidate.body = body.text;
                     candidate.observed_bytes = body.observed_bytes;
@@ -536,6 +541,18 @@ fn renderRuleReminders(alloc: Allocator, root: []const u8, sources: []const []co
     return out.toOwnedSlice();
 }
 
+/// A rule file outside the workspace that a target reaches loads only when the
+/// read policy allows reading it, so the model never gets as rules a file the
+/// person denied reading or wants to be asked about. Without a policy none of
+/// them loads. A "no" records a `read_not_allowed` omission.
+fn outsideReadAllowed(scratch: *SelectionScratch, options: SelectionOptions, candidate: RuleCandidate) !bool {
+    if (candidate.class != .target or pathing.pathInside(options.workspace_root, candidate.source)) return true;
+    const policy = options.outside_read_policy orelse return false;
+    if (policy.allows(policy.context, candidate.source)) return true;
+    try scratch.addOmission(candidate.source, .read_not_allowed);
+    return false;
+}
+
 /// Asks the caller's instruction filter whether `path` may load. A "no" records a `hook_denied`
 /// omission for it and returns false. With no filter every file may load, and nothing is read.
 fn mayLoadInstruction(
@@ -630,7 +647,8 @@ const WalkTop = struct {
 /// another checkout follows that repository's rules. The walk never reaches
 /// the home folder, as launch ancestors stop before it, so a dotfiles
 /// repository there gives no rules. A host reads only `AGENTS.md` files and
-/// cannot see a repository root, so its outside targets get none.
+/// cannot see a repository root, and a caller without a read policy cannot
+/// check that fx may read the files, so their outside targets get none.
 fn targetWalkTop(
     arena: Allocator,
     options: SelectionOptions,
@@ -641,7 +659,7 @@ fn targetWalkTop(
     if (pathing.pathInside(options.workspace_root, endpoint)) {
         return .{ .folder = options.workspace_root, .loads_own_rules = false };
     }
-    if (files != .filesystem) return null;
+    if (files != .filesystem or options.outside_read_policy == null) return null;
     const repository = try pathing.repositoryRoot(arena, endpoint) orelse return null;
     if (home) |home_root| {
         const below_home = pathing.pathInside(home_root, repository) and !std.mem.eql(u8, repository, home_root);
@@ -1086,6 +1104,7 @@ fn writeOmissionRepair(writer: *std.Io.Writer, reason: context_contract.Omission
         .selection_cap => try writer.writeAll("reduce applicable AGENTS.md files"),
         .host_unreadable => try writer.writeAll("add readFile to the host workspace adapter"),
         .hook_denied => try writer.writeAll("check the hook that left it out"),
+        .read_not_allowed => try writer.writeAll("allow reading it in the permission rules"),
     }
 }
 
@@ -2041,11 +2060,13 @@ test "a later target outside the workspace and outside any repository gets no ru
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/file.txt");
     defer alloc.free(target);
 
+    var read_policy: TestReadPolicy = .{};
     var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
     }, home);
     defer context.deinit(alloc);
 
@@ -2084,6 +2105,7 @@ test "a later added-root target outside any repository gets no rules" {
         .active = true,
     }};
 
+    var read_policy: TestReadPolicy = .{};
     var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = primary,
         .access_scope = .{
@@ -2093,6 +2115,7 @@ test "a later added-root target outside any repository gets no rules" {
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
     }, home);
     defer context.deinit(alloc);
 
@@ -2125,12 +2148,14 @@ test "a later target in another repository gets its rules from the repository ro
     defer alloc.free(front);
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
     defer alloc.free(target);
+    var read_policy: TestReadPolicy = .{};
 
     var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
     }, home);
     defer context.deinit(alloc);
 
@@ -2146,6 +2171,86 @@ test "a later target in another repository gets its rules from the repository ro
     try std.testing.expect(std.mem.find(u8, visible, "RULE_ABOVE_REPOSITORY_MUST_NOT_ATTACH") == null);
     try std.testing.expect(std.mem.find(u8, visible, "RULE_API") == null);
     try std.testing.expectEqual(@as(usize, 2), context.delivered_sources.len);
+}
+
+const TestReadPolicy = struct {
+    /// A path that ends with this is not readable; empty allows every path.
+    denied_suffix: []const u8 = "",
+    asked: usize = 0,
+
+    fn allows(context: *anyopaque, path: []const u8) bool {
+        const self: *TestReadPolicy = @ptrCast(@alignCast(context));
+        self.asked += 1;
+        return self.denied_suffix.len == 0 or !std.mem.endsWith(u8, path, self.denied_suffix);
+    }
+
+    fn policy(self: *TestReadPolicy) context_contract.InstructionReadPolicy {
+        return .{ .context = self, .allows = allows };
+    }
+};
+
+fn writeSiblingRepositoryFixture(dir: std.Io.Dir) !void {
+    try writeTestFile(dir, "code/api/AGENTS.md", "RULE_API");
+    try writeTestFile(dir, "code/front/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(dir, "code/front/AGENTS.md", "RULE_FRONT_ROOT");
+    try writeTestFile(dir, "code/front/site/AGENTS.md", "RULE_FRONT_SITE");
+    try writeTestFile(dir, "code/front/site/app.ts", "");
+}
+
+test "a rule file in another repository that the read policy denies is left out with a notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeSiblingRepositoryFixture(tmp.dir);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+    defer alloc.free(workspace);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+    defer alloc.free(target);
+    var read_policy: TestReadPolicy = .{ .denied_suffix = "front/site/AGENTS.md" };
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
+    }, home);
+    defer context.deinit(alloc);
+
+    const visible = context.modelVisibleBytes();
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_ROOT") != null);
+    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_SITE") == null);
+    try std.testing.expect(std.mem.find(u8, visible, "reason=\"the permission policy does not allow reading it\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
+    try std.testing.expectEqual(@as(usize, 2), read_policy.asked);
+}
+
+test "without a read policy a later target in another repository gets no rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeSiblingRepositoryFixture(tmp.dir);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+    defer alloc.free(workspace);
+    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+    defer alloc.free(target);
+
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+        .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+    }, home);
+    defer context.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), context.modelVisibleBytes().len);
+    try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
 }
 
 test "a repository at the home folder itself gives no rules to a later target below it" {
@@ -2165,11 +2270,13 @@ test "a repository at the home folder itself gives no rules to a later target be
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "notes/todo.md");
     defer alloc.free(target);
 
+    var read_policy: TestReadPolicy = .{};
     var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
         .delivered_sources = &.{},
         .evaluated_endpoints = &.{},
+        .outside_read_policy = read_policy.policy(),
     }, home);
     defer context.deinit(alloc);
 
