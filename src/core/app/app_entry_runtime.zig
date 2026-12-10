@@ -858,7 +858,8 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
 fn terminalWriteMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
-        // of a full redraw, such as a resize's or a theme change's.
+        // of a full redraw, such as a resize's or a theme change's, and fx
+        // could not keep the redraw's unsent tail owed.
         error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
         // `terminal_diff.recoverPartialFrame`: fx could not follow what a
         // busy terminal took of a frame.

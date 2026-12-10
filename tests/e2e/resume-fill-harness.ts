@@ -44,7 +44,49 @@ const RESIZE_RECORD = 3;
 
 /// How a cut frame's cleanup starts: CAN, then the hyperlink and style reset.
 const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
+/// How an OSC 9;4 progress report starts.
+const PROGRESS_REPORT = "\x1b]9;4;";
 export const TRANSCRIPT_VIEW_HINT = "esc close · pgup/pgdn scroll";
+
+/// One tape write of fx's output, with the end of the writes before it in
+/// front. fx's output is one byte stream, and a busy terminal can take a
+/// sequence's first bytes in one write and the rest in the next, so a
+/// sequence counts in the write that finishes it. `from` is where the
+/// write's own bytes start in `text`.
+type StreamWrite = { text: string; from: number };
+
+/// The most of a sequence the harness looks for that earlier writes can hold.
+const CARRY_BYTES = Math.max(SYNC_START.length, SYNC_END.length, RECOVERY_START.length, PROGRESS_REPORT.length) - 1;
+
+/// Reads fx's output writes, in order, as one stream.
+function outputStream(): (payload: string) => StreamWrite {
+  let carry = "";
+  return (payload) => {
+    const text = carry + payload;
+    const from = carry.length;
+    carry = text.slice(Math.max(0, text.length - CARRY_BYTES));
+    return { text, from };
+  };
+}
+
+/// Where the first `mark` that this write finishes starts in its text, at or
+/// after `after`; -1 when there is none.
+function firstMark(write: StreamWrite, mark: string, after = 0): number {
+  return write.text.indexOf(mark, Math.max(after, write.from - mark.length + 1));
+}
+
+/// Where the last `mark` that this write finishes starts in its text; -1
+/// when there is none.
+function lastMark(write: StreamWrite, mark: string): number {
+  const at = write.text.lastIndexOf(mark);
+  return at !== -1 && at + mark.length > write.from ? at : -1;
+}
+
+function countMarks(write: StreamWrite, mark: string): number {
+  let count = 0;
+  for (let at = firstMark(write, mark); at !== -1; at = firstMark(write, mark, at + mark.length)) count++;
+  return count;
+}
 
 export type Scenario = {
   lines: number;
@@ -433,6 +475,7 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   let resizedInside = false;
   let straddled = 0;
   let screenBefore = "";
+  const stream = outputStream();
   for (const write of records) {
     // A resize the terminal took while a frame's owed tail was still going
     // out: the rest of that frame was planned for the old size, so its end
@@ -444,9 +487,9 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     }
     if (write.kind !== 1) continue;
     largest = Math.max(largest, write.payload.length);
-    const payload = write.payload.toString("latin1");
-    const lastStart = payload.lastIndexOf(SYNC_START);
-    const lastEnd = payload.lastIndexOf(SYNC_END);
+    const output = stream(write.payload.toString("latin1"));
+    const lastStart = lastMark(output, SYNC_START);
+    const lastEnd = lastMark(output, SYNC_END);
     const closes = lastEnd !== -1;
     if (lastStart !== -1 || closes) open = lastStart > lastEnd;
     const grid = grids.get(write.index) ?? [];
@@ -462,13 +505,13 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
       straddled++;
       // A whole later frame in the same write, after the straddled frame's
       // end, is checked as any frame is.
-      const laterFrameEnds = lastStart > payload.indexOf(SYNC_END) && lastEnd > lastStart;
+      const laterFrameEnds = lastStart > firstMark(output, SYNC_END) && lastEnd > lastStart;
       if (!laterFrameEnds) continue;
     }
     if (paintsNothing) continue;
     // A cut frame's cleanup (`terminal_diff` recoveryBytes) ends no frame:
     // the frame after it is the one that must show the live view.
-    if (payload.includes(RECOVERY_START)) continue;
+    if (firstMark(output, RECOVERY_START) !== -1) continue;
     if (grid.some((row) => row.includes(DONE))) ended = true;
     // Ctrl+O's transcript view covers the live view on purpose.
     if (grid.some((row) => row.includes(TRANSCRIPT_VIEW_HINT))) continue;
@@ -501,10 +544,13 @@ function progressSent(tapePath: string, from: number, to: number): number {
   const start = Number(readFileSync(tapePath).readBigInt64LE(9));
   let at = start;
   let reports = 0;
+  const stream = outputStream();
   for (const frame of readTapeFrames(tapePath, { ignoreTruncatedTail: true })) {
     at += frame.deltaMs;
-    if (frame.kind !== 1 || at < from || at > to) continue;
-    reports += frame.payload.toString("latin1").split("\x1b]9;4;").length - 1;
+    if (frame.kind !== 1) continue;
+    const output = stream(frame.payload.toString("latin1"));
+    if (at < from || at > to) continue;
+    reports += countMarks(output, PROGRESS_REPORT);
   }
   return reports;
 }
