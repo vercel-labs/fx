@@ -489,24 +489,32 @@ test "cache markers follow the model family" {
     }
 }
 
+const anthropic_million_context_tokens: u32 = 1_000_000;
+const anthropic_default_context_tokens: u32 = 200_000;
+const first_claude_million_context: ModelVersion = .{ .major = 4, .minor = 6 };
+const million_context_claude_families = [_][]const u8{
+    "anthropic/claude-opus-",
+    "anthropic/claude-sonnet-",
+    "anthropic/claude-fable-",
+};
+
+fn isAnthropicMillionContext(model: []const u8) bool {
+    for (million_context_claude_families) |prefix| {
+        if (!std.mem.startsWith(u8, model, prefix)) continue;
+        const rest = model[prefix.len..];
+        if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return false;
+        const version = claudeVersionAnyForm(rest) orelse return false;
+        return version.atLeast(first_claude_million_context);
+    }
+    return false;
+}
+
 pub fn contextWindowSize(model: []const u8) ?u32 {
     if (std.mem.startsWith(u8, model, "anthropic/")) {
-        const million_context_models = [_][]const u8{
-            "anthropic/claude-fable-5",
-            "anthropic/claude-opus-4.6",
-            "anthropic/claude-opus-4-6",
-            "anthropic/claude-opus-4.7",
-            "anthropic/claude-opus-4-7",
-            "anthropic/claude-opus-4.8",
-            "anthropic/claude-opus-4-8",
-            "anthropic/claude-sonnet-5",
-            "anthropic/claude-sonnet-4.6",
-            "anthropic/claude-sonnet-4-6",
-        };
-        for (million_context_models) |candidate| {
-            if (std.mem.eql(u8, model, candidate)) return 1_000_000;
-        }
-        return 200_000;
+        return if (isAnthropicMillionContext(model))
+            anthropic_million_context_tokens
+        else
+            anthropic_default_context_tokens;
     }
     if (std.mem.startsWith(u8, model, "openai/")) {
         if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
@@ -541,4 +549,49 @@ test "fallback context window covers every GPT major from 5" {
         try std.testing.expectEqual(@as(?u32, 256_000), contextWindowSize(model));
     }
     try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/gpt-4o"));
+}
+
+test "fallback context window gives 1M to Claude Opus, Sonnet, and Fable 4.6 and later, including variants, and 200K to older and Haiku models" {
+    for ([_][]const u8{
+        "anthropic/claude-opus-4.6",
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-opus-4.7",
+        "anthropic/claude-opus-4-7",
+        "anthropic/claude-opus-4.8",
+        "anthropic/claude-opus-4-8",
+        "anthropic/claude-opus-4.8-fast",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-fast",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5.5-fast",
+        "anthropic/claude-opus-5.5-batch",
+        "anthropic/claude-fable-5",
+        "anthropic/claude-fable-5.1",
+        "anthropic/claude-fable-5.2",
+        "anthropic/claude-fable-5.2-fast",
+        "anthropic/claude-sonnet-4.6",
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-sonnet-5.5",
+        "anthropic/claude-sonnet-5.5-fast",
+    }) |model| {
+        errdefer std.debug.print("failed 1M model: {s}\n", .{model});
+        try std.testing.expectEqual(@as(?u32, 1_000_000), contextWindowSize(model));
+    }
+    for ([_][]const u8{
+        "anthropic/claude-opus-4",
+        "anthropic/claude-opus-4-20250514",
+        "anthropic/claude-opus-4.5",
+        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-4.5",
+        "anthropic/claude-sonnet-4-5",
+        "anthropic/claude-haiku-4.5",
+        "anthropic/claude-haiku-5.5",
+        "anthropic/claude-3-haiku",
+        "anthropic/claude-beta",
+        "anthropic/claude-opus-test-5.5",
+    }) |model| {
+        errdefer std.debug.print("failed 200K model: {s}\n", .{model});
+        try std.testing.expectEqual(@as(?u32, 200_000), contextWindowSize(model));
+    }
 }

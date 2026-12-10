@@ -7,6 +7,8 @@ const tu = @import("text_util.zig");
 const bp = @import("block_parse.zig");
 const payload = @import("payload.zig");
 const inline_render = @import("inline_render.zig");
+const theme_retint = @import("../../shared/theme_retint.zig");
+const terminal_engine = @import("../../terminal/engine.zig");
 
 pub fn writeHeading(
     alloc: Allocator,
@@ -638,4 +640,87 @@ test "builtin markdown structure keeps its terminal attributes" {
     var link_id: u32 = 0;
     try std.testing.expect(try writeListLine(alloc, "- water", false, .as_written, &out, null, &link_id, .committed));
     try std.testing.expect(std.mem.startsWith(u8, out.items, ansi.dim_open ++ ansi.bullet_marker ++ ansi.dim_close));
+}
+
+test "a live switch retints a heading or a link drawn with inline styles as a render in the new theme draws it" {
+    // From #5311's deep review (T5a, T5b, T6a, T6b, T7a, in 256 colors): the
+    // retint paired a link's `ESC[24m` and an emphasis's `ESC[23m` with no
+    // open, and sixteen inline code spans in a heading filled its span
+    // stack, so the close of the link's or the heading's new open was never
+    // written, and bold or italic leaked past it into the next paragraph.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist_bytes = shared_theme.namedTheme("geist").?.bytes(false);
+    const geist = try shared_theme.parse(alloc, geist_bytes, .{ .truecolor = false });
+    var boldlink = geist;
+    boldlink.name = "boldlink";
+    boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+    var italichead = geist;
+    italichead.name = "italichead";
+    italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+    var plainhead = geist;
+    plainhead.name = "plainhead";
+    plainhead.heading_open = "\x1b[38;5;250m";
+    // A heading style that sets no bold of its own, so only the level's
+    // `ESC[1m` makes the heading bold, and nothing draws it again after a
+    // link: a stray `ESC[22m` there shows.
+    var boldlink_plainhead = boldlink;
+    boldlink_plainhead.name = "boldlink-plainhead";
+    boldlink_plainhead.heading_open = plainhead.heading_open;
+
+    const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, level: usize, text: []const u8 };
+    for ([_]Case{
+        .{ .name = "T5a", .from = geist, .to = boldlink, .level = 0, .text = "before [docs](https://example.com) after_link" },
+        .{ .name = "T5b", .from = boldlink_plainhead, .to = plainhead, .level = 2, .text = "Title [docs](https://example.com) heading_tail" },
+        .{ .name = "T6a", .from = geist, .to = italichead, .level = 2, .text = "Head ~~strike~~ tail" },
+        .{ .name = "T6b", .from = plainhead, .to = geist, .level = 3, .text = "Head *em* tail" },
+        .{ .name = "T7a", .from = plainhead, .to = geist, .level = 3, .text = "`a` `b` `c` `d` `e` `f` `g` `h` `i` `j` `k` `l` `m` `n` `o` `p` end" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const drawn = try renderLineThenDone(alloc, case.from, case.level, case.text);
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const retinted = (try theme_retint.rewrite(alloc, drawn, theme_retint.tokens(case.from, case.to, &buf))) orelse drawn;
+        const direct = try renderLineThenDone(alloc, case.to, case.level, case.text);
+        try expectSameCellsOnRows(alloc, direct, retinted, 2);
+    }
+}
+
+/// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
+/// level 0, then a next paragraph, "DONE", on the row below. Test helper.
+fn renderLineThenDone(alloc: Allocator, theme: shared_theme.Theme, level: usize, text: []const u8) ![]u8 {
+    shared_theme.activate(theme);
+    var out: std.ArrayList(u8) = .empty;
+    var link_id: u32 = 0;
+    if (level == 0) {
+        try inline_render.writeInline(alloc, text, &out, false, null, &link_id, .committed);
+    } else {
+        try writeHeading(alloc, level, text, &out, null, &link_id, .committed);
+    }
+    try out.appendSlice(alloc, "\r\nDONE");
+    return out.toOwnedSlice(alloc);
+}
+
+/// Checks that `got` draws the cells of `want`, each with its whole style,
+/// on the first `rows` rows. Test helper.
+fn expectSameCellsOnRows(alloc: Allocator, want: []const u8, got: []const u8, rows: u16) !void {
+    const cols: u16 = 200;
+    var want_grid = try terminal_engine.Grid.init(alloc, cols, rows);
+    defer want_grid.deinit();
+    try want_grid.feed(want);
+    var got_grid = try terminal_engine.Grid.init(alloc, cols, rows);
+    defer got_grid.deinit();
+    try got_grid.feed(got);
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= cols) : (col += 1) {
+            const expected = want_grid.cellAt(row, col).?;
+            const actual = got_grid.cellAt(row, col).?;
+            errdefer std.debug.print("row {d} col {d} '{u}': want {any} got {any}\n", .{ row, col, expected.codepoint, expected.style, actual.style });
+            try std.testing.expectEqual(expected.codepoint, actual.codepoint);
+            try std.testing.expect(expected.style.eql(actual.style));
+        }
+    }
 }
