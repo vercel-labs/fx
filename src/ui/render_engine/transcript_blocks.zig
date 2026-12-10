@@ -8873,9 +8873,10 @@ fn tableOfCellsForTest(alloc: Allocator, rows: []const []const []const u8) !assi
     return .{ .rows = owned_rows, .alignments = alignments, .column_count = rows[0].len };
 }
 
-/// `out` is UTF-8, every escape in it is a style or a link with no control
-/// between its introducer and its end, and no other control is in it but
-/// the line breaks between rows.
+/// `out` is UTF-8, every escape in it is a style with only parameter and
+/// intermediate bytes between `ESC [` and `m`, or a link with no control
+/// between its introducer and its end, as `styleEscapeEnd` keeps them, and
+/// no other control is in it but the line breaks between rows.
 fn expectOnlyTableEscapes(out: []const u8) !void {
     try std.testing.expect(std.unicode.utf8ValidateSlice(out));
     var index: usize = 0;
@@ -8890,6 +8891,11 @@ fn expectOnlyTableEscapes(out: []const u8) !void {
             const link = std.mem.startsWith(u8, sequence, "\x1b]8;") and terminator > 0;
             try std.testing.expect(sgr or link);
             const body = if (sgr) sequence[2 .. sequence.len - 1] else sequence[2 .. sequence.len - terminator];
+            if (sgr) {
+                for (body) |body_byte| try std.testing.expect(body_byte >= 0x20 and body_byte <= 0x3f);
+                index = end;
+                continue;
+            }
             var body_index: usize = 0;
             while (body_index < body.len) {
                 const rune = display_width.decodeNextRune(body, body_index);
@@ -8931,6 +8937,7 @@ test "a table writes no control from its cells at any width, and keeps its own s
         "\x1b]8;;https://a\x1bcb\x07K",
         "\x1b]8;;https://a\x00b\x1b\\K",
         "\x1b[1\u{85}mK",
+        "\x1b[1\u{e4}mK",
         "\x1b]8;;https://a\u{9b}b\x1b\\K",
         "\x1b]8;;https://a\x9cb\x1b\\K",
     };
