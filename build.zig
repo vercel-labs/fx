@@ -128,7 +128,10 @@ pub fn build(b: *std.Build) void {
         .filters = test_filters,
     });
     const run_exe_tests = runTests(b, exe_tests);
-    run_exe_tests.step.dependOn(b.getInstallStep());
+    // CI's unit test shards put the fx that its build job made from the same
+    // commit in the install prefix, so they do not build fx again.
+    const prebuilt_fx = b.option(bool, "prebuilt-fx", "Run the unit tests against the fx already in the install prefix instead of building it") orelse false;
+    if (!prebuilt_fx) run_exe_tests.step.dependOn(b.getInstallStep());
     // Tests launch the installed fx binary, and the session boundary test
     // walks the source tree.
     const test_paths = b.addOptions();
@@ -474,6 +477,12 @@ pub fn build(b: *std.Build) void {
         );
         pgso_ir_step.dependOn(&missing_artifact.step);
     }
+
+    // A CI shard compiles its tests while the build job makes fx, then runs
+    // `test` or `test-fx`, which finds them in the cache. These come last, so
+    // they see every test that the two steps run.
+    addCompileOnlyStep(b, "test-compile", "Compile the tests that `test` runs, without running them", test_step);
+    addCompileOnlyStep(b, "test-fx-compile", "Compile the tests that `test-fx` runs, without running them", test_fx_step);
 
     refuseTestRunsWithTmux(b);
 }
@@ -964,6 +973,19 @@ fn addFuzzStep(
 /// was started in. `src/ui/tmux_command.zig` also gives every test call a
 /// private socket. Every test run goes through here, and
 /// `refuseTestRunsWithTmux` stops the build at a test run that does not.
+/// A step that compiles the test binary of each test run that `runs` depends
+/// on, and runs none of them.
+fn addCompileOnlyStep(b: *std.Build, name: []const u8, description: []const u8, runs: *std.Build.Step) void {
+    const step = b.step(name, description);
+    for (runs.dependencies.items) |dependency| {
+        const run = dependency.cast(std.Build.Step.Run) orelse
+            std.debug.panic("{s} depends on {s}, which is not a test run", .{ runs.name, dependency.name });
+        const tests = run.producer orelse
+            std.debug.panic("{s} depends on {s}, which runs no compiled test", .{ runs.name, dependency.name });
+        step.dependOn(&tests.step);
+    }
+}
+
 fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
     const run = b.addRunArtifact(tests);
     for (test_env.removed) |name| run.removeEnvironmentVariable(name);

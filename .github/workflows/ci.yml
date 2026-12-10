@@ -48,10 +48,17 @@ jobs:
   # fx's own unit tests run in shards: scripts/unit_test_shards.py splits them
   # by test name, and each shard compiles only its own tests. The first shard
   # also runs the session manager, fuzz seed, flight recorder lab, and benchmark tests.
+  # The tests launch the fx that Build fx made from the same commit, so a
+  # shard does not build fx again. It compiles its tests while that job
+  # builds fx, then waits for fx, so it does not finish later for it.
   zig_mode:
     name: Build & Test (ReleaseSafe, unit ${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # The wait for fx reads this run's jobs and artifacts.
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -65,8 +72,12 @@ jobs:
     env:
       UNIT_SHARD: ${{ matrix.shard }}
       # The whole suite in one job took 940 to 1720 seconds, so this limit
-      # catches a hang, not a slow runner, for a shard of about a third.
+      # catches a hang, not a slow runner, for a shard of about a third. It
+      # bounds the compile and the run together, not the wait for fx.
       TEST_TIMEOUT_SECONDS: 2100
+      # Build fx stops after 30 minutes.
+      FX_WAIT_SECONDS: 1800
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -113,7 +124,50 @@ jobs:
             step="test"
           fi
           printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
-          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all
+          compile_started_at=$SECONDS
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step-compile" -Doptimize=ReleaseSafe -Dprebuilt-fx=true "${filters[@]}" --summary all
+          compile_seconds=$((SECONDS - compile_started_at))
+          printf 'Unit tests compiled: %ss\n' "$compile_seconds"
+          # The run gets what the compile left of the limit. timeout reads 0
+          # as no limit at all.
+          run_limit=$((TEST_TIMEOUT_SECONDS - compile_seconds))
+          if [ "$run_limit" -le 0 ]; then
+            printf '::error title=Unit tests::the compile used the whole %ss limit\n' "$TEST_TIMEOUT_SECONDS"
+            exit 1
+          fi
+
+          # Wait for the fx artifact of Build fx (ReleaseSafe) in this run,
+          # and stop at once when that job fails.
+          wait_started_at=$SECONDS
+          artifacts="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=fx-linux-x86_64"
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100"
+          until [ "$(gh api "$artifacts" --jq .total_count || echo 0)" -gt 0 ]; do
+            build_result=$(gh api --paginate "$jobs" --jq '.jobs[] | select(.name | endswith("Build fx (ReleaseSafe)")) | .conclusion // "running"' || true)
+            case "$build_result" in
+              "" | running | success) ;;
+              *)
+                printf '::error title=Unit tests::Build fx (ReleaseSafe) ended with %s, so there is no fx to test\n' "$build_result"
+                exit 1
+                ;;
+            esac
+            if [ "$((SECONDS - wait_started_at))" -ge "$FX_WAIT_SECONDS" ]; then
+              printf '::error title=Unit tests::no fx artifact after %ss\n' "$FX_WAIT_SECONDS"
+              exit 1
+            fi
+            sleep 10
+          done
+          gh run download "$GITHUB_RUN_ID" --name fx-linux-x86_64 --dir zig-out/bin
+          chmod +x zig-out/bin/fx
+          printf 'Waited for fx: %ss\n' "$((SECONDS - wait_started_at))"
+          revision=$(HOME="$(mktemp -d)" zig-out/bin/fx status --json | jq -r .build_revision)
+          if [ "$revision" != "$(git rev-parse --short=12 HEAD)" ]; then
+            printf '::error title=Unit tests::fx comes from %s, not from this commit\n' "$revision"
+            exit 1
+          fi
+
+          run_started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss, without the wait for fx: %ss\n" "$((SECONDS - started_at))" "$((compile_seconds + SECONDS - run_started_at))"' EXIT
+          timeout "${run_limit}s" zig build "$step" -Doptimize=ReleaseSafe -Dprebuilt-fx=true "${filters[@]}" --summary all
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
