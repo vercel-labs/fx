@@ -1835,7 +1835,8 @@ fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
         }
     };
     var uninstaller = Uninstaller{};
-    const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
+    // An owned task, awaited below (RULES.md R3.9).
+    var task = try std.testing.io.concurrent(Uninstaller.run, .{&uninstaller});
     while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
         // A failed yield only makes this wait look again sooner.
         std.Thread.yield() catch {};
@@ -1843,7 +1844,7 @@ fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
     const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
     // Gives the claim back, as only a test can, so the uninstall ends.
     closer.resetForTest();
-    thread.join();
+    task.await(std.testing.io);
     return held;
 }
 
