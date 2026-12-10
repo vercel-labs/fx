@@ -144,7 +144,8 @@ export type Scenario = {
 /// that, and the file `held` in its folder then says so; SIGUSR2 reads again.
 /// It writes fx's process id to `fx.pid` and its own to `relay.pid`, reads
 /// what fx left once fx ends,
-/// and then writes fx's exit status to `exit`.
+/// and then writes fx's exit status to `exit` through a rename, so `exit`
+/// holds the whole status from the moment it shows.
 const READ_HOLDING_RELAY = String.raw`
 import fcntl, os, pty, select, signal, subprocess, sys, termios, tty
 folder, argv = sys.argv[1], sys.argv[2:]
@@ -184,10 +185,21 @@ while True:
         if not out: break
         os.write(1, out)
 status = fx.wait()
-with open(os.path.join(folder, "exit"), "w") as f: f.write(str(status))
+exit_file = os.path.join(folder, "exit")
+with open(exit_file + ".tmp", "w") as f: f.write(str(status))
+os.replace(exit_file + ".tmp", exit_file)
 sys.exit(0)
 `;
 
+
+/// fx's exit status from the relay's `exit` file, or undefined while the file
+/// holds no whole status. `Number("")` is 0, so a file read before its status
+/// would otherwise pass for a clean exit.
+export function exitStatus(exitFile: string): number | undefined {
+  if (!existsSync(exitFile)) return undefined;
+  const text = readFileSync(exitFile, "utf8");
+  return /^-?\d+$/.test(text) ? Number(text) : undefined;
+}
 
 /// CPU seconds `pid` has used: from `/proc` on Linux, from `ps` elsewhere.
 function cpuSeconds(pid: number): number {
@@ -616,7 +628,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         const owedAtQuit = owesTerminal(trace());
         const pressed = performance.now();
         await terminal.sendKeys("C-c");
-        await waitFor(() => existsSync(exitFile), "fx to end after the second Ctrl+C", TIMEOUT);
+        await waitFor(() => exitStatus(exitFile) !== undefined, "fx to end after the second Ctrl+C", TIMEOUT);
         const secondsToEnd = (performance.now() - pressed) / 1000;
         const ended = await terminal.waitForSessionEnd(TIMEOUT);
         if (ended) terminal = undefined;
@@ -625,7 +637,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
           quit: {
             ended,
             owed_at_quit: owedAtQuit,
-            status: Number(readFileSync(exitFile, "utf8")),
+            status: exitStatus(exitFile),
             seconds_to_end: secondsToEnd,
             stderr: readFileSync(stderrPath, "utf8"),
             frames_while_owed: owedFrameTails(trace()).frames_while_owed,
