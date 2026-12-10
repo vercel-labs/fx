@@ -36,6 +36,13 @@ pub const Engine = struct {
         return false;
     }
 
+    /// `wants` for `ev`: any builtin, or any hook that matches either of its names.
+    pub fn wantsEvent(self: *const Engine, hooks: []const *const config.Hook, ev: event.Event) bool {
+        if (self.wants(hooks, ev.name, ev.match_value)) return true;
+        const alt = ev.alt_match_value orelse return false;
+        return self.wants(hooks, ev.name, alt);
+    }
+
     /// How many of `hooks` fit this event and match `match_value`. A caller that ran only the
     /// trusted hooks uses it to count the waiting ones it skipped.
     pub fn countMatching(hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) usize {
@@ -81,7 +88,9 @@ pub const Engine = struct {
         var stopped_by_cancel = false;
 
         for (hooks) |hook| {
-            if (!hookMatches(hook, ev.name, ev.match_value)) continue;
+            const on_name = hookMatches(hook, ev.name, ev.match_value);
+            const on_alt = !on_name and if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
+            if (!on_name and !on_alt) continue;
             if (cancel) |flag| {
                 if (flag.load(.acquire)) {
                     stopped_by_cancel = true;
@@ -133,7 +142,7 @@ pub const Engine = struct {
             });
             const finished = self.host.now_ms(self.host.ctx);
 
-            const result: answer.Result = switch (ended) {
+            const given: answer.Result = switch (ended) {
                 .exited => |exited| if (exited.stdout_overflow)
                     failure(.output_too_large, null, "")
                 else
@@ -151,6 +160,8 @@ pub const Engine = struct {
                 .timed_out => failure(.timed_out, null, ""),
                 .cancelled => failure(.cancelled, null, ""),
             };
+            // A hook that matched only a name another tool could have can deny or ask, but not allow.
+            const result = if (on_alt and !ev.alt_allows) withoutAllow(given) else given;
 
             const elapsed = finished -| started;
             try results.append(arena, .{
@@ -192,6 +203,18 @@ fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]
         .tool_name => hook.matcher.matchesTool(value),
         else => hook.matcher.matches(value),
     };
+}
+
+/// `result` with an allow turned into no decision.
+fn withoutAllow(result: answer.Result) answer.Result {
+    var kept = result;
+    switch (kept) {
+        .answer => |*given| if (given.decision == .allow) {
+            given.decision = .proceed;
+        },
+        else => {},
+    }
+    return kept;
 }
 
 fn failure(kind: answer.FailureKind, exit_code: ?u8, detail: []const u8) answer.Result {
@@ -296,6 +319,39 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqual(@as(usize, 2), outcome.ran);
     try std.testing.expectEqualStrings("one", fake.calls.items[0].argv[0]);
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
+}
+
+test "a hook that matches only the second name fires, and its allow stands only when that name is one tool's" {
+    const alloc = std.testing.allocator;
+    const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
+    const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"mcp_files_read_page\",\"hooks\":[{\"type\":\"command\",\"command\":[\"by-name\"]}]}]}}";
+    for ([_]struct { stdout: []const u8, alt_allows: bool, decision: answer.Decision }{
+        .{ .stdout = allow, .alt_allows = true, .decision = .allow },
+        .{ .stdout = allow, .alt_allows = false, .decision = .proceed },
+        .{ .stdout = deny, .alt_allows = false, .decision = .deny },
+    }) |case| {
+        const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        const ev: event.Event = .{
+            .name = .pre_tool_use,
+            .scope = testScope(),
+            .match_value = "mcp_files_read_page_1ab767d02ee36b6a",
+            .alt_match_value = "mcp_files_read_page",
+            .alt_allows = case.alt_allows,
+        };
+        try std.testing.expect(runner.wantsEvent(hooks, ev));
+        var outcome = try runner.run(alloc, hooks, ev, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+        try std.testing.expectEqual(case.decision, outcome.decision);
+    }
 }
 
 test "every hook gets the same input and environment" {

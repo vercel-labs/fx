@@ -3117,6 +3117,10 @@ const App = struct {
         return self.permissionTargetForCall(agent, arena, call, advertised_dynamic_tool_names);
     }
 
+    pub fn mcpPermissionForCallWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+        return AgentAppRuntime.mcpPermissionForCall(self, agent, arena, call, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    }
+
     pub fn preparePermissionStateAction(
         self: *App,
         agent: *agents.Agent,

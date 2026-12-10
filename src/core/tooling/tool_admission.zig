@@ -1752,6 +1752,14 @@ pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocat
     return resolved;
 }
 
+/// The names of the MCP tool `call` runs, directly or through a toolbox run
+/// (`withMcpPermission`), for the hooks that match it. Null for any other
+/// call, and for a toolbox open, which the hooks match as `toolbox`.
+pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpPermission {
+    if (call.toolbox_lookup != null) return null;
+    return (try withMcpPermission(input, arena, call)).mcp_permission;
+}
+
 /// The alias of the MCP tool `call` runs or opens; null for any other call,
 /// such as an open of a server.
 fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {

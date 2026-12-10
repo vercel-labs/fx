@@ -11599,6 +11599,53 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an exact PermissionRequest allow for mcp_files_read_page answers for read_page, and the person is asked about read.page, which shares that name (#40)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-shared-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const toolsFile = join(root.root, "files-tools.json");
+      const callLog = join(root.root, "files-calls.jsonl");
+      writeFileSync(toolsFile, JSON.stringify(["read_page", "read.page"]));
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const allow = JSON.stringify({ hookSpecificOutput: { decision: { behavior: "allow" } } });
+      writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+        hooks: { PermissionRequest: [{ matcher: "mcp_files_read_page", hooks: [{ type: "command", command: `printf '%s' '${allow}'` }] }] },
+      }));
+      const trusted = await runFx(["hook", "trust"], { cwd: root.workspace, env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }, timeoutMs: 30_000 });
+      expect(trusted.code).toBe(0);
+      const servers = [{ name: "files", command: process.execPath, args: [listedFixture], env: [{ name: "FX_MCP_TOOLS_FILE", value: toolsFile }, { name: "FX_MCP_CALL_LOG", value: callLog }] }];
+      const dotted = "mcp_files_read_page_" + createHash("sha256").update("5:filesread.page").digest("hex").slice(0, 16);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("plain", "toolbox", { run: "mcp_files_read_page", arguments: { text: "plain" } }),
+        fakeGatewayToolCall("dotted", "toolbox", { run: dotted, arguments: { text: "dotted" } }),
+        finalText("ACP_HOOK_SHARED_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("reject_once");
+        const prompt = await runPrompt(client, "Read both pages.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        const asked = prompt.messages.filter((message) => message.method === "session/request_permission").map((message) => message.params.toolCall.toolCallId);
+        expect(asked).toEqual(["dotted"]);
+        const ran = existsSync(callLog) ? readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+        expect(ran).toEqual(["read_page"]);
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "ACP names a toolbox run of an alias fx never had as an MCP tool, live and on session/load, and keeps a direct call's name as typed",
     async () => {
       // A toolbox run runs an MCP tool, so its card never shows the alias,

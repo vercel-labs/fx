@@ -360,7 +360,7 @@ pub const Runtime = struct {
             .trust_required = trust_required,
         };
         var engine = hooks.Engine{ .host = gate.host(), .builtins = self.builtins };
-        if (!engine.wants(runnable, ev.name, ev.match_value)) return null;
+        if (!engine.wantsEvent(runnable, ev)) return null;
         const outcome = try engine.run(alloc, runnable, ev, cancel);
         // Background runs come through here too, so one call logs both.
         if (outcome.ran > 0 or outcome.changed > 0) self.logRun(ev, &outcome);
