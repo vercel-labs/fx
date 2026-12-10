@@ -84,14 +84,21 @@ function hookRuns(root: Root): number {
   return readFileSync(root.hookRan, "utf8").split("\n").filter(Boolean).length;
 }
 
-async function launch(root: Root, gateway: Gateway, mode = "auto"): Promise<TmuxSession> {
+// Starts the TUI and returns once its composer shows. `wait: false` returns right after the start, for a start that
+// ends before the composer shows.
+async function launch(
+  root: Root,
+  gateway: Gateway,
+  mode = "auto",
+  screen: { width: number; height: number; wait?: boolean } = { width: 200, height: 50 },
+): Promise<TmuxSession> {
   gateways.push(gateway);
   const session = await TmuxSession.create({
     cwd: root.workspace,
     stderrPath: join(root.top, `stderr-${sessions.length}.log`),
     isolated: true,
-    width: 200,
-    height: 50,
+    width: screen.width,
+    height: screen.height,
     env: {
       HOME: root.home,
       AI_GATEWAY_API_KEY: "tui-control-files-key",
@@ -109,7 +116,7 @@ async function launch(root: Root, gateway: Gateway, mode = "auto"): Promise<Tmux
     },
   });
   sessions.push(session);
-  await session.waitForComposer(TIMEOUT);
+  if (screen.wait !== false) await session.waitForComposer(TIMEOUT);
   return session;
 }
 
@@ -461,6 +468,131 @@ test.skipIf(!tmuxAvailable())(
     for (const words of NO_ACTION_WORDS) expect(pane).not.toContain(words);
     expect(pane).toContain("1. Keep this change");
     expect(pane).toContain("2. Not now");
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "after `kill -9` of the TUI mid-turn and experimental.hooks turned on, Keep this change turns the hooks on: the review-free step runs unasked and the person's hook runs",
+  async () => {
+    const root = createRoot({ experimental: { hooks: false } });
+    await personFx(root, ["hook", "trust"]);
+
+    const started = join(root.top, "step-started");
+    const first = await launch(root, startFakeGateway([fakeShellRun("shell_0", `touch '${started}'; sleep 20`), fakeGatewayFinalText("never")]));
+    await first.sendText("Run the shell.");
+    const deadline = Date.now() + TIMEOUT;
+    while (!existsSync(started)) {
+      if (Date.now() > deadline) throw new Error("the first TUI's command never started");
+      await Bun.sleep(20);
+    }
+    const pid = first.processPid();
+    process.kill(pid, "SIGKILL");
+    await first.waitForPane(() => !processAlive(pid), TIMEOUT);
+
+    // The person turns the hooks on while no fx runs; the next start cannot tell who did.
+    writeFileSync(join(root.fxDir, "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    const marker = join(root.workspace, "kept-step-ran");
+    const second = await launch(root, startFakeGateway([fakeShellRun("shell_1", `printf x > '${marker}'`), fakeGatewayFinalText("KEPT_DONE")]));
+    await second.sendText("Run the step.");
+    const pane = await waitForEither(second, "1. Keep", "KEPT_DONE");
+    expect(pane).toContain("~/.fx/settings.json");
+    await second.sendLiteralText("1");
+    // Keep ends the start's hold: the step is not put to the person, and it runs only once the kept hooks are loaded.
+    const end = await second.waitForPane((p) => p.includes("KEPT_DONE") || p.includes("Permission needed"), TIMEOUT);
+    expect(end).not.toContain("Permission needed");
+    await second.waitForReplyAndTurnEnd("KEPT_DONE", TIMEOUT);
+    expect(existsSync(marker)).toBe(true);
+    expect(hookRuns(root)).toBe(1);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a TUI started with a settings.json that is not JSON says to run fx doctor config, runs no hook, and keeps the file",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"]);
+    const settingsPath = join(root.fxDir, "settings.json");
+    writeFileSync(settingsPath, '{"experimental":');
+    const session = await launch(root, startFakeGateway([fakeGatewayFinalText("NEVER")]), "auto", { width: 200, height: 50, wait: false });
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    const stderrPath = join(root.top, "stderr-0.log");
+    const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+    const pane = await session.capturePane().catch(() => "");
+    expect(`${pane}\n${stderr}`).toContain("Run fx doctor config to see why.");
+    expect(`${pane}\n${stderr}`).not.toContain("invalid profile configuration");
+    expect(hookRuns(root)).toBe(0);
+    expect(readFileSync(settingsPath, "utf8")).toBe('{"experimental":');
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "at 80x24 the question about a file a silent fx run beside it may have changed fits: each sentence reads whole and both choices show",
+  async () => {
+    const root = createRoot();
+    await personFx(root, ["hook", "trust"]);
+    let waitingNow!: () => void;
+    const waiting = new Promise<void>((resolve) => (waitingNow = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const peerGateway = startDynamicFakeGateway(async () => {
+      waitingNow();
+      await released;
+      return fakeGatewayFinalText("A_DONE");
+    });
+    gateways.push(peerGateway);
+    const peer = spawnFx(["ask", "--json", "Work."], {
+      cwd: root.workspace,
+      env: fxChildEnv({
+        HOME: root.home,
+        AI_AGENT: undefined,
+        AI_GATEWAY_API_KEY: "tui-control-files-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: peerGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: peerGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: peerGateway.chatUrl,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      }),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const peerExited = childExited(peer);
+    try {
+      await waiting;
+      process.kill(peer.pid!, "SIGSTOP");
+      const session = await launch(root, startFakeGateway([fakeGatewayFinalText("NARROW_DONE")]), "auto", { width: 80, height: 24 });
+      await session.sendText("Say hello.");
+      await waitForEither(session, "1–2 choose", "NARROW_DONE");
+      const rows = await session.capturePaneGrid();
+      const screen = rows.join("\n");
+      // Only the question's box: the notices above it say some of the same words.
+      const top = rows.findIndex((row) => row.includes("File changed · Choose one"));
+      const bottom = rows.findIndex((row, index) => index > top && row.includes("1–2 choose"));
+      expect(top, screen).toBeGreaterThanOrEqual(0);
+      expect(bottom, screen).toBeGreaterThan(top);
+      const box = rows.slice(top, bottom);
+      for (const row of box) expect(row.trimEnd().length, screen).toBeLessThanOrEqual(80);
+      const whole = box.map((row) => row.trim()).join(" ").replace(/\s+/g, " ");
+      expect(whole, screen).toContain("1. Keep this change");
+      expect(whole, screen).toContain("2. Not now");
+      for (const sentence of [
+        "The other fx window did not answer fx, so fx uses none of this file until you choose.",
+        "Not now: fx goes on like this for this run and asks again at the next start. The file stays as it is.",
+      ]) {
+        expect(whole, `${sentence}\n${screen}`).toContain(sentence);
+      }
+    } finally {
+      try {
+        process.kill(peer.pid!, "SIGCONT");
+      } catch {
+        // A ended already.
+      }
+      release();
+      await Promise.race([peerExited, Bun.sleep(30_000)]);
+    }
   },
   TEST_TIMEOUT,
 );

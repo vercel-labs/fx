@@ -846,6 +846,8 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
         defer alloc.free(message);
         return std.mem.print(buffer, "fx: {s}\n", .{message});
     }
+    // The same sentence `fx ask` prints; it names fx itself, so it takes no `fx: ` before it.
+    if (err == error.InvalidProfileConfiguration) return std.mem.print(buffer, "{s}\n", .{config_runtime.settings_unusable_message});
     var words: [128]u8 = undefined;
     const message = terminalWriteMessage(err) orelse
         config_runtime.modelNotSelectedMessage(err) orelse
@@ -1445,6 +1447,13 @@ const TestApp = struct {
         return &self.main_agent;
     }
 };
+
+test "a settings file fx cannot use ends the terminal with the words fx ask prints, which name fx doctor config" {
+    var buffer: [512]u8 = undefined;
+    const text = try formatUnexpectedError(&buffer, error.InvalidProfileConfiguration);
+    try std.testing.expectEqualStrings(config_runtime.settings_unusable_message ++ "\n", text);
+    try std.testing.expect(std.mem.find(u8, text, "Run fx doctor config to see why.") != null);
+}
 
 test "app entry returns after handled CLI success without initializing app" {
     const alloc = std.testing.allocator;

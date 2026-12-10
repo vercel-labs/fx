@@ -1725,9 +1725,7 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     };
 }
 
-/// A settings file fx cannot use (not JSON, too large, an unsafe path, or a model fx does not know) stops the start:
-/// it cannot tell where prompts may go or what the person allows. `fx doctor config` names the cause.
-const settings_unusable_notice = "fx could not use your settings file, so it sent nothing and ran nothing. Run fx doctor config to see why.";
+const settings_unusable_notice = config_runtime.settings_unusable_message;
 
 /// The notice `fx ask --json` keeps for an error that stopped the start, or null.
 fn startErrorJsonNotice(err: anyerror) ?[]const u8 {

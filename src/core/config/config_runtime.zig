@@ -519,6 +519,11 @@ pub fn connectionAuthHome(alloc: Allocator, definition: ?*const configured_provi
     return alloc.dupe(u8, profile_paths.displayText("~/.fx/settings.json"));
 }
 
+/// A settings file fx cannot use (not JSON, too large, an unsafe path, or a model fx does not know) stops the start:
+/// fx cannot tell where prompts may go or what the person allows. `fx doctor config` names the cause. `fx ask` and the
+/// terminal both say it in these words.
+pub const settings_unusable_message = "fx could not use your settings file, so it sent nothing and ran nothing. Run fx doctor config to see why.";
+
 /// User-facing guidance for a `ModelSelectionError`, or null for any other error.
 pub fn modelNotSelectedMessage(err: anyerror) ?[]const u8 {
     const for_this_run = "or set a model for this run with --model or FX_MODEL";
