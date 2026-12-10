@@ -691,7 +691,7 @@ class NoReachTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
-    """A module that decides never acts above its tests."""
+    """A module that decides never acts outside its tests."""
 
     def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
         acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
@@ -796,6 +796,58 @@ class ScanTests(unittest.TestCase):
                     repo.write({f"{folder}/plan.zig": text})
                     result = repo.check(name)
                     self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
+        # FXC-3706: these rules read only the bytes before a file's first
+        # top-level test, so code after it, outside every test, went
+        # unchecked.
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/core/regex/regex.zig")]
+        for name, path in files:
+            for text, line, shown in (
+                ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
+                ('test "t" {}\nvar bad: u32 = 0;\n', 2, "var bad: u32 = 0;"),
+                ('const std = @import("std");\ntest "a" {}\nconst io = std.Io;\ntest "b" {}\n', 3, "const io = std.Io;"),
+                ('test "a" {\n    var x: u8 = 0;\n    _ = &x;\n}\nvar bad: u32 = 0; test "b" {}\n', 5, 'var bad: u32 = 0; test "b" {}'),
+            ):
+                with self.subTest(name, path=path, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({path: text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
+                    self.assertIn(b"outside its tests:", result.stderr)
+            # A later test's own code and state are still the test's.
+            text = 'const std = @import("std");\ntest "a" {}\ntest "b" {\n    const S = struct {\n        var n: u8 = 0;\n    };\n    _ = S;\n    _ = std.Io;\n}\n'
+            with self.subTest(name, path=path, text=text):
+                self.assertTrue(zig_accepts(text.encode()), text)
+                repo = Repo(self)
+                repo.write({path: text})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_listing_files_start_no_process_after_their_first_test(self) -> None:
+        # FXC-3706: the rule read only the code above each file's first test.
+        # The helpers that set up a git repository for the tests are allowed
+        # by name, each in its own file.
+        helper = 'test "t" {}\nfn runGitForTest() void {\n    _ = std.process.run;\n}\n'
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/filesystem/grep_files.zig": 'test "t" {}\nfn listByHand() void {\n    _ = std.process.run;\n}\n',
+                "src/core/workspace/file_index.zig": helper,
+                "src/core/workspace/grep_search.zig": helper,
+                "src/tools/filesystem/glob_files.zig": helper,
+                "src/core/workspace/tool_files.zig": helper,
+            }
+        )
+        result = repo.check("indexer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/tools/filesystem/grep_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        # tool_files.zig's helper of that name is not one the rule allows.
+        self.assertIn(b"\nsrc/core/workspace/tool_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        for allowed in ("src/core/workspace/file_index.zig", "src/core/workspace/grep_search.zig", "src/tools/filesystem/glob_files.zig"):
+            self.assertNotIn(allowed.encode(), result.stderr)
 
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
