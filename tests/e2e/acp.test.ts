@@ -1788,7 +1788,8 @@ describe("configured provider ACP session pairs from their own sources", () => {
 // remote-model; the other workspace names w-local-model and w-remote-model.
 describe("ACP session pair rule, row by row against fx ask", () => {
   type Fixture = ReturnType<typeof createConfiguredProviderFixture>;
-  type Outcome = { sent: string; saved: string } | { refused: string };
+  // `shown`: the model ACP's client shows. `changed`: whether a refusal left a session or a settings change behind.
+  type Outcome = { sent: string; shown?: string; saved: string } | { refused: string; code?: number; changed: boolean };
   type Row = {
     row: string;
     where: "launch" | "other";
@@ -1820,9 +1821,9 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     { row: "L5", where: "other", saved: "model", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/saved-model" }, acp: { sent: "env-model@remote", saved: "remote/saved-model" } },
     { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "w-local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "w-local-model@local", saved: "remote/(no model selected)" } },
     // Refusals name only what failed, before anything changes.
-    { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection" }, acp: { refused: "no model is selected for this connection" } },
-    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection" }, acp: { refused: "no model is selected for this connection" } },
-    { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing" }, acp: { refused: "unknown provider missing" } },
+    { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing", changed: false }, acp: { refused: "unknown provider missing", code: -32602, changed: false } },
   ];
   // A refusal's first clause, without the command's own prefix.
   const refusal = (text: string) => text.trim().replace(/^fx ask: /, "").split(";")[0]!;
@@ -1831,6 +1832,10 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     const value = (endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
     return `${value.provider?.name ?? value.provider}/${value.model}`;
   };
+  // The saved sessions and the settings file, to show a refusal changed neither.
+  const state = (f: Fixture) => JSON.stringify([ids(f), readFileSync(join(f.home, ".fx", "settings.json"), "utf8")]);
+  // ACP's expected outcome: a pair the client shows as the model it sends.
+  const acpExpected = (outcome: Outcome): Outcome => "sent" in outcome ? { ...outcome, shown: outcome.sent.split("@")[0]! } : outcome;
   const sent = (f: Fixture, since: number) => f.requests.slice(since).filter((r) => r.path === "/v1/chat/completions")
     .map((r) => `${r.body?.model}@${r.authorization ? "remote" : "local"}`).join(",");
   function configure(f: Fixture, other: string, otherProvider: boolean, settings?: Row["settings"]) {
@@ -1860,24 +1865,27 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   }
   async function cliOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
     const before = new Set(ids(f));
+    const unchanged = state(f);
     const since = f.requests.length;
     const run = await runFx(["ask", "--auto", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
-    if (run.code !== 0) return { refused: refusal(run.stderr) };
+    if (run.code !== 0) return { refused: refusal(run.stderr), changed: state(f) !== unchanged };
     return { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
   }
   async function acpOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const unchanged = state(f);
     const client = await AcpClient.create({ cwd: f.workspace, args: ["acp", ...(row.flags ?? [])], env: { ...f.env, ...row.env } });
     try {
       const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
-      if (initialized.error) return { refused: refusal(initialized.error.message) };
+      if (initialized.error) return { refused: refusal(initialized.error.message), code: initialized.error.code, changed: state(f) !== unchanged };
       const before = new Set(ids(f));
       const opened = await client.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd, mcpServers: [] }) as any;
-      if (opened.error) return { refused: refusal(opened.error.message) };
+      if (opened.error) return { refused: refusal(opened.error.message), code: opened.error.code, changed: state(f) !== unchanged };
       const sessionId = savedId ?? opened.result.sessionId;
+      const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
       const since = f.requests.length;
       const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
       if (prompted.error) return { refused: prompted.error.message };
-      const outcome = { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+      const outcome = { sent: sent(f, since), shown, saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
       client.endStdin();
       await client.waitForExit();
       return outcome;
@@ -1900,7 +1908,7 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         const acpSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
         const acp = await acpOutcome(f, row, cwd, acpSaved);
         results[row.row] = { cli, acp };
-        expected[row.row] = { cli: row.cli, acp: row.acp };
+        expected[row.row] = { cli: row.cli, acp: acpExpected(row.acp) };
       } finally { f.close(); }
     }
     expect(results).toEqual(expected);
@@ -1910,32 +1918,46 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   // nothing chose one. A team with Token Pass starts on the Token Pass
   // default, in the workspace fx acp started in and in any other that names
   // no AI Gateway model of its own (row C); a workspace's own model wins.
-  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default the CLI starts on", async () => {
+  // The profile turns fast mode on, and a session on the Token Pass default
+  // runs at standard speed. When the credits check fails, the catalog's marks
+  // answer for the team.
+  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default and speed the CLI starts on", async () => {
     const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
     // fx's own AI Gateway default, for a team without Token Pass.
     const builtinDefault = "google/gemini-4-neon";
     const results: Record<string, unknown> = {};
     const expected: Record<string, unknown> = {};
+    type Case = { hasPass: boolean; launchModel: string | null; otherModel: string | null; credits: "answer" | "503" };
+    const cases: Case[] = [];
     for (const hasPass of [true, false]) for (const launchModel of [null, "zai/glm-5.3"]) for (const otherModel of [null, "moonshotai/kimi-k3"]) {
+      cases.push({ hasPass, launchModel, otherModel, credits: "answer" });
+    }
+    for (const hasPass of [true, false]) cases.push({ hasPass, launchModel: null, otherModel: null, credits: "503" });
+    // Every model takes fast mode, so only the Token Pass rule turns it off.
+    const fastCatalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
+      .map((model) => ({ ...model, fast_options: [{ type: "toggle" }], pricing: { fast: { input: "0.1", output: "0.2" } } }));
+    const speed = (request: { body: string }) => JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard";
+    for (const { hasPass, launchModel, otherModel, credits } of cases) {
       const root = createIsolatedRoot("fx-acp-pair-token-pass-");
       const gateway = startDynamicFakeGateway(() => finalText("PAIR_ROW_OK"), {
-        models: tokenPassCatalog(hasPass),
-        usage: tokenPassCreditsReply(hasPass),
+        models: fastCatalog(hasPass),
+        usage: credits === "answer" ? tokenPassCreditsReply(hasPass) : (url: URL) => url.pathname === "/coding-agent/v1/credits" ? new Response("unavailable", { status: 503 }) : null,
         titleResponses: Array.from({ length: 8 }, () => finalText("Pair Row Title")),
       } as any);
       try {
         const workspaces: Record<string, unknown> = {};
         if (launchModel) workspaces[root.workspace] = { models: { gateway: launchModel } };
         if (otherModel) workspaces[root.external] = { models: { gateway: otherModel } };
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, workspaces }));
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true, workspaces }));
         const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
-        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}`;
+        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}${credits === "503" ? " credits=503" : ""}`;
         for (const [where, cwd, own] of [["launch", root.workspace, launchModel], ["other", root.external, otherModel]] as const) {
           const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+          const expectedSpeed = !own && hasPass ? "standard" : "fast";
           const cliSince = gateway.requests.length;
           const ask = await runFx(["ask", "--no-save", "row"], { cwd, env, timeoutMs: 20_000 });
           expect(ask.code).toBe(0);
-          const cliSent = gateway.requests.slice(cliSince).map((request) => request.headers.get("ai-language-model-id"));
+          const cliSent = gateway.requests.slice(cliSince).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
           const acp = await AcpClient.create({ cwd: root.workspace, env });
           try {
             await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -1945,9 +1967,9 @@ describe("ACP session pair rule, row by row against fx ask", () => {
             const since = gateway.requests.length;
             const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
             if (prompted.error) throw new Error(JSON.stringify(prompted));
-            const acpSent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+            const acpSent = gateway.requests.slice(since).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
             results[`${key} ${where}`] = { cli: cliSent, acpShown: shown, acp: acpSent };
-            expected[`${key} ${where}`] = { cli: [model], acpShown: model, acp: [model] };
+            expected[`${key} ${where}`] = { cli: [`${model} ${expectedSpeed}`], acpShown: model, acp: [`${model} ${expectedSpeed}`] };
             acp.endStdin();
             await acp.waitForExit();
           } finally { await acp.close(); }
