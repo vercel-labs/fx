@@ -7636,6 +7636,62 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2q: Switch to another model over the agent list and a $ draft shows the model picker, not the draft's skill list, and the picker takes the keys",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2Q_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2q"')) {
+            return toolCall("main_s2q", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2Q_CHILD" } });
+          }
+          return text("main_s2q_done", "WAIT_S2Q_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2Q_TASK");
+          await session.waitForText("WAIT_S2Q_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2Q_DRAFT $s1");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1") && pane.includes(S1C_SKILL), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // As in S2d, the agent list opens over the draft before the picker
+          // takes the composer, and closing it gives the `$` draft back.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          await session.waitForPane(
+            (pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT) && !pane.includes(S1C_SKILL),
+            15_000,
+          );
+          // Down and Enter reach the model picker, not a skill list.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2e: the out-of-credits picker's Switch to another model closes the help a /help shortcut opened, and Enter picks a model",
     async () => {
       const secondModel = "openai/gpt-5-mini";
