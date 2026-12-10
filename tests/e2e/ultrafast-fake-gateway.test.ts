@@ -310,6 +310,10 @@ function latestUserIsReport(raw: string): boolean {
 }
 
 /** The model menu row that shows `id`, or "" when no row does. */
+/** The footer's Ultrafast yellow, in truecolor or in 256 colors, which also marks Ultrafast in the Models menu. */
+const ULTRAFAST_YELLOW = /\x1b\[38;(?:2;255;204;0|5;220)m/;
+const ULTRAFAST_MARK = new RegExp(`${ULTRAFAST_YELLOW.source}⚡︎`);
+
 function menuRow(pane: string, id: string): string {
   return pane.split("\n").find((line) => line.includes(id)) ?? "";
 }
@@ -1236,7 +1240,7 @@ describe("ultrafast fake Gateway", () => {
             TIMEOUT,
           );
           expect(catalog).toContain(ULTRA_MODEL);
-          expect(catalog).toContain("Ultra");
+          expect(menuRow(await session.capturePaneEscapes(), ULTRA_MODEL)).toMatch(ULTRAFAST_MARK);
           await session.sendKeys("Enter");
           await session.waitForPane(
             (pane) => composerContains(pane, `/model ${ULTRA_MODEL}`) && pane.includes("xhigh"),
@@ -1615,10 +1619,12 @@ describe("ultrafast fake Gateway", () => {
 
           await session.sendKeys("C-p");
           const menu = await session.waitForPane(
-            (pane) => menuRow(pane, offRoute) !== "" && menuRow(pane, ULTRA_MODEL).includes("Ultrafast mode"),
+            (pane) => menuRow(pane, offRoute) !== "" && menuRow(pane, ULTRA_MODEL).includes("⚡︎"),
             TIMEOUT,
           );
-          expect(menuRow(menu, ULTRA_MODEL)).toContain("Ultrafast mode");
+          const escapes = await session.capturePaneEscapes();
+          expect(menuRow(escapes, ULTRA_MODEL)).toMatch(ULTRAFAST_MARK);
+          expect(menuRow(escapes, offRoute)).not.toMatch(ULTRAFAST_YELLOW);
           expect(menuRow(menu, offRoute)).not.toContain("Ultrafast");
           await session.sendKeys("Escape");
           await session.waitForPane(
@@ -1938,8 +1944,7 @@ describe.skipIf(TMUX_SKIP)("interactive /fast for Codex, Grok, and Google catalo
   test(
     "google: /fast on for a model with no fast mode says it does not come with one, with a Gemini API key",
     async () => {
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      const root = createIsolatedRoot({ experimental: { google: true } });
+      const root = createIsolatedRoot();
       const chatRequests: string[] = [];
       const google = Bun.serve({
         hostname: "127.0.0.1",

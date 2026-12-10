@@ -948,9 +948,9 @@ pub const Session = struct {
     }
 
     /// Keeps `from` as where a read of the report lines may start, when it
-    /// is past the line kept, and writes a snapshot that holds it, as a
-    /// cache (D115). The host names a line before which no work it started
-    /// is open and no report is owed.
+    /// is past the line kept and past the fork point, and writes a snapshot
+    /// that holds it, as a cache (D115). The host names a line before which
+    /// no work it started is open and no report is owed.
     pub fn keepReportsFrom(session: *Session, from: Cursor) AppendError!void {
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
@@ -959,10 +959,24 @@ pub const Session = struct {
             .live => |*live| live,
             else => return,
         };
-        if (from.seq < 2 or from.seq > session.state.last_seq) return;
+        if (from.seq < 2 or from.seq > session.state.last_seq or from.seq <= session.identity.forkSeq()) return;
         if (session.state.reports_from) |kept| if (kept.seq >= from.seq) return;
         session.state.reports_from = .{ .offset = from.offset, .seq = from.seq };
         try session.writeCacheSnapshot(live, session.timestamp());
+    }
+
+    /// Forgets `place`, the place kept for the report lines, when the host
+    /// found that it starts no line and read them from line 1, so the next
+    /// place the host keeps replaces it (D115, `ResumeSnapshot.tla`
+    /// `UnreadMarkReplaced`). Writes nothing: a snapshot written before
+    /// then holds no place, which reads from line 1 too.
+    pub fn forgetReportsFrom(session: *Session, place: Cursor) void {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        const kept = session.state.reports_from orelse return;
+        if (kept.seq != place.seq or kept.offset != place.offset) return;
+        session.state.reports_from = null;
     }
 
     /// A snapshot written only to keep what a load found: what an older
@@ -1759,11 +1773,24 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
             state.clearChildren(gpa);
             state.forgetOpenInputs(gpa);
         }
-        // Where the report lines may be read from names a line before the
-        // snapshot, and a fork's copied snapshot names its source's; any
-        // other reads from line 1 (D115).
-        if (state.reports_from) |reports_from| {
-            if (snap.seq <= fork_seq or reports_from.seq >= snap.seq or reports_from.offset >= snap.end) state.reports_from = null;
+        // Where the report lines may be read from names a line past the
+        // fork point and before the snapshot; a fork's copied snapshot names
+        // its source's. Any other, and one in a shape this fx can't read,
+        // reads from line 1 (D115).
+        const dropped: ?[]const u8 = if (decoded.reports_from_unreadable)
+            "unreadable_shape"
+        else if (state.reports_from) |reports_from|
+            if (snap.seq <= fork_seq or reports_from.seq <= fork_seq)
+                "fork_point"
+            else if (reports_from.seq >= snap.seq or reports_from.offset >= snap.end)
+                "past_snapshot"
+            else
+                null
+        else
+            null;
+        if (dropped) |reason| {
+            state.reports_from = null;
+            diag.report(env.diagnostics, .{ .kind = .reports_from_dropped, .session_id = identity.id, .offset = snap.end, .err = reason });
         }
         // A snapshot an older fx wrote does not say how many turns continue
         // earlier ones (D111), or which inputs are open; nor does a fork's
@@ -1924,6 +1951,34 @@ pub fn testLogWithOlderSnapshots(gpa: std.mem.Allocator, log: []const u8) error{
         @memcpy(line, framed.items);
     }
     return out;
+}
+
+/// For tests: `log` with `old` in its newest snapshot's payload replaced by
+/// `new`, and that line framed again with a valid checksum, as another
+/// program that edits the snapshot would write it. Lines after it move.
+/// Caller owns the result.
+pub fn testLogWithNewestSnapshotEdited(gpa: std.mem.Allocator, log: []const u8, old: []const u8, new: []const u8) error{ OutOfMemory, Corrupt }![]u8 {
+    var newest: ?[2]usize = null;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, log, at, '\n')) |nl| : (at = nl + 1) {
+        const checked = log_mod.checkFrame(log[at .. nl + 1]) catch return error.Corrupt;
+        const header = schema.parseHeader(checked) catch return error.Corrupt;
+        if (header.kind == .snapshot) newest = .{ at, nl + 1 };
+    }
+    const line = newest orelse return error.Corrupt;
+    const payload = log_mod.checkFrame(log[line[0]..line[1]]) catch return error.Corrupt;
+    if (std.mem.find(u8, payload, old) == null) return error.Corrupt;
+    const edited = try std.mem.replaceOwned(u8, gpa, payload, old, new);
+    defer gpa.free(edited);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, log[0..line[0]]);
+    log_mod.appendFramed(gpa, &out, edited) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.Corrupt,
+    };
+    try out.appendSlice(gpa, log[line[1]..]);
+    return out.toOwnedSlice(gpa);
 }
 
 /// Spaces over the field `name` starts and its value, a number, a word or
@@ -4013,6 +4068,81 @@ const session_tests = struct {
             try testing.expectEqual(@as(?fold.ReportsFrom, null), state.reports_from);
         }
         try closeAndDestroy(fr);
+    }
+
+    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115, FXC-3593)" {
+        for ([_][]const u8{ "[1,0]", "[2]", "[-1,0]", "[18446744073709551616,0]", "\"bad\"", "null", "{}" }) |shape| {
+            var t: TestEnv = undefined;
+            t.init(.{ .snapshot_every_bytes = 1 << 30 });
+            defer t.deinit();
+            const s = try newRoot(&t);
+            _ = try s.append(&.{ .turn_started, item, .turn_committed });
+            _ = try s.append(&.{ .{ .child_spawned = .{ .child = "c", .work_id = "w" } }, .{ .child_finished = .{ .child = "c", .work_id = "w", .outcome = .ok } } });
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            const finish = try lineAt(&t, id, 6);
+            try s.keepReportsFrom(finish);
+            crash(&t, s);
+
+            var path_buffer: [300]u8 = undefined;
+            const path = try std.mem.print(&path_buffer, "{s}/log.jsonl", .{id});
+            const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+            defer gpa.free(bytes);
+            var field_buffer: [64]u8 = undefined;
+            var shape_buffer: [64]u8 = undefined;
+            const edited = try session_mod.testLogWithNewestSnapshotEdited(
+                gpa,
+                bytes,
+                try std.mem.print(&field_buffer, "\"reports_from\":[{d},{d}]", .{ finish.seq, finish.offset }),
+                try std.mem.print(&shape_buffer, "\"reports_from\":{s}", .{shape}),
+            );
+            defer gpa.free(edited);
+            try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = edited });
+
+            const r = try resumeRoot(&t, id);
+            {
+                var state = try r.stateCopy(gpa);
+                defer state.deinit(gpa);
+                try testing.expectEqual(@as(?fold.ReportsFrom, null), state.reports_from);
+                try expectFullFold(&t, id, &state);
+            }
+            try testing.expectEqual(@as(usize, 1), t.recorder.count(.reports_from_dropped));
+            try closeAndDestroy(r);
+        }
+    }
+
+    test "a fork keeps no place for the report lines at or before its fork point, only one past it (D115)" {
+        var t: TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = 1 << 30 });
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .{ .child_spawned = .{ .child = "c", .work_id = "w" } }, .{ .child_finished = .{ .child = "c", .work_id = "w", .outcome = .ok } } });
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        const before = try t.kinds(fork_id);
+        defer gpa.free(before);
+        // The source's finish line, which the fork's log holds before its fork point.
+        try testing.expect(f.identity.forkSeq() >= 6);
+        try f.keepReportsFrom(try lineAt(&t, fork_id, 6));
+        {
+            const kinds = try t.kinds(fork_id);
+            defer gpa.free(kinds);
+            try testing.expectEqual(before.len, kinds.len);
+            try testing.expectEqual(@as(?fold.ReportsFrom, null), f.state.reports_from);
+        }
+        // A line of the fork's own is kept.
+        _ = try f.append(&.{ .turn_started, item, .turn_committed });
+        const own = try lineAt(&t, fork_id, f.state.last_seq);
+        try f.keepReportsFrom(own);
+        try testing.expectEqual(fold.ReportsFrom{ .offset = own.offset, .seq = own.seq }, f.state.reports_from.?);
+        try closeAndDestroy(f);
     }
 
     test "a kept place whose snapshot fails to write, on a full disk or an I/O error, is cut back and the session goes on (D115)" {

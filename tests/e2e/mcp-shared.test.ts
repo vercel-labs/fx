@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
-import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -39,7 +39,7 @@ let tuis: TmuxSession[] = [];
 afterEach(async () => {
   for (const tui of tuis) await tui.kill();
   tuis = [];
-  for (const pid of cleanupPids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+  for (const pid of cleanupPids) if (processRuns(pid)) process.kill(pid, "SIGKILL");
   cleanupPids = new Set();
   for (const gateway of gateways) gateway.stop();
   gateways = [];
@@ -238,13 +238,6 @@ function toolResultText(body: string, callId: string): string {
   return contentText(part.output);
 }
 
-function isRunning(pid: number): boolean {
-  // A killed process stays visible until its parent reaps it, so a running
-  // one must also have a state. `ps` names both.
-  const out = answeredToolRun(Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { timeout: 10_000 }), `ps -o stat= -p ${pid}`).stdout.toString().trim();
-  return out.length > 0 && !out.startsWith("Z");
-}
-
 async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -273,7 +266,7 @@ function ownerPids(fxHome: string): number[] {
     const [pidText, stat] = line.trim().split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    if (stat.startsWith("Z")) continue;
+    if (!psStateRuns(stat)) continue;
     found.push(pid);
   }
   return found;
@@ -319,11 +312,11 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   const unique = [...new Set(pids)].filter((pid) => pid > 0);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (unique.every((pid) => !isRunning(pid))) return;
+    if (unique.every((pid) => !processRuns(pid))) return;
     // Polls each process's exit, bounded by the deadline.
     await Bun.sleep(25);
   }
-  throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
+  throw new Error(`processes did not exit: ${unique.filter(processRuns).join(", ")}`);
 }
 
 test("an owner line counts only for its own exact fx home", () => {
@@ -721,6 +714,56 @@ describe("shared MCP servers", () => {
     expect(serverStarts(root.wire).length).toBeGreaterThan(startsBefore);
     for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
   }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("a session that first sees a shared server ready never counts its reconnect as connecting", async () => {
+    const root = createRoot("first-seen-ready");
+    const flakyWire = join(root.root, "flaky-wire.jsonl");
+    const session = async (reply: string) => {
+      const gateway = startFakeGateway([fakeGatewayFinalText(reply)], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 30, startupWaitMs: 200, env: envFor(root, gateway) });
+      tuis.push(tui);
+      await tui.waitForComposer(15_000);
+      return tui;
+    };
+    const a = await session("A_RELOADED");
+    const b = await session("B_RELOADED");
+    // A server joins the profile. Each start of it takes a while, so a count in the status line would be seen.
+    const profile = JSON.parse(readFileSync(root.profile, "utf8"));
+    profile.mcp.flaky = {
+      command: process.execPath,
+      args: [FIXTURE],
+      enabled: true,
+      environment: { FX_MCP_WIRE_LOG: flakyWire, FX_MCP_PID_PATH: join(root.root, "flaky.pid"), FX_MCP_DISCOVER_DELAY_MS: "1500" },
+    };
+    writeFileSync(root.profile, JSON.stringify(profile));
+    // A prompt reloads the config: A's owner starts the server, and B joins it once it is ready.
+    await a.sendText("reload");
+    await a.waitForText(/A_RELOADED/, 20_000);
+    await waitFor("the shared server's first start", () => serverStarts(flakyWire).length === 1);
+    await a.sendText("/mcp");
+    await a.waitForText(/flaky +ready · 1 tool/, 20_000);
+    for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire), ...serverPids(flakyWire)]) cleanupPids.add(pid);
+    await b.sendText("reload");
+    await b.waitForText(/B_RELOADED/, 20_000);
+    expect(serverStarts(flakyWire).length).toBe(1);
+
+    for (const pid of serverPids(flakyWire)) process.kill(pid, "SIGKILL");
+    // B's status line is read through the reconnect: until A's row leaves ready, the owner starts the server
+    // again, which takes 1.5 s, and A's row is ready once more.
+    const statusLines: string[] = [];
+    let left = false;
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      statusLines.push(...(await b.capturePane()).split("\n").filter((line) => /MCP/.test(line)));
+      const ready = /flaky +ready · 1 tool/.test(await a.capturePane());
+      if (!ready) left = true;
+      if (left && ready && serverStarts(flakyWire).length === 2) break;
+    }
+    expect(left && serverStarts(flakyWire).length === 2).toBe(true);
+    for (const pid of serverPids(flakyWire)) cleanupPids.add(pid);
+    expect(statusLines.filter((line) => /MCP: connecting/.test(line))).toEqual([]);
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("fx mcp list shows what the owner runs, and starts nothing", async () => {
     const root = createRoot("list-peek");

@@ -480,6 +480,9 @@ function writeHostSwitchSkill(home: string, name: string) {
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill named ${name}.\n---\n\n# ${name}\n`);
 }
 
+// The skill S1c's `$s1` lists, named so that only its list row shows it.
+const S1C_SKILL = "s1c-skill";
+
 // The releases of every held reply not yet released. `withFx` releases them
 // when its test ends, so a test that fails before its own `release` leaves no
 // fake gateway handler parked. The tests in this file run one at a time.
@@ -7432,6 +7435,72 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S1c: a $ skill list shows on the screen of the agent whose draft has the $ word, at every switch",
+    async () => {
+      const childWaits = held();
+      // The list's row for the skill; the composer only ever holds "$s1".
+      const listShown = (pane: string) => pane.includes(S1C_SKILL);
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1c"')) {
+            return toolCall("main_s1c", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1C_CHILD" } });
+          }
+          return text("main_s1c_done", "WAIT_S1C_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1C_MAIN_DONE", 30_000);
+          await session.sendLiteral("MAIN_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && listShown(pane), 10_000);
+
+          // The card opens the subagent's screen, whose draft is empty: no list.
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          const arrived = await session.waitForPane(
+            (pane) => pane.includes("WAIT_S1C_CHILD") && !pane.includes("Open reviewer's screen") && !composerContains(pane, "MAIN_S1C"),
+            15_000,
+          );
+          expect(listShown(arrived)).toBe(false);
+          await session.waitForPane((pane) => pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 "), 10_000);
+
+          // The subagent's own `$` word opens its list; Esc hides it there.
+          await session.sendLiteral("CHILD_S1C $s1");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Back on main, the subagent's wait shows its card again, and Esc
+          // ends that wait (S1b). Main's draft shows its own list on its own word.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes("Open reviewer's screen") && composerContains(pane, "MAIN_S1C $s1") && listShown(pane),
+            15_000,
+          );
+
+          // Esc hides main's list; the subagent's draft still shows its own.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await showAgent(session, "reviewer");
+          await session.waitForPane((pane) => composerContains(pane, "CHILD_S1C $s1") && listShown(pane), 10_000);
+
+          // Main's list stays hidden on return, until main's next edit.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s1") && !listShown(pane), 10_000);
+          await session.sendKeys("BSpace");
+          await session.waitForPane((pane) => composerContains(pane, "MAIN_S1C $s") && listShown(pane), 10_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2: the out-of-credits picker changes the subagent's model, and main's stays",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -7562,6 +7631,62 @@ describe("a subagent's wait shows in the view the person is on", () => {
         },
       );
       expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2q: Switch to another model over the agent list and a $ draft shows the model picker, not the draft's skill list, and the picker takes the keys",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2Q_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2q"')) {
+            return toolCall("main_s2q", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2Q_CHILD" } });
+          }
+          return text("main_s2q_done", "WAIT_S2Q_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2Q_TASK");
+          await session.waitForText("WAIT_S2Q_MAIN_DONE", 30_000);
+          await session.sendLiteral("WAIT_S2Q_DRAFT $s1");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1") && pane.includes(S1C_SKILL), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          // As in S2d, the agent list opens over the draft before the picker
+          // takes the composer, and closing it gives the `$` draft back.
+          await session.sendKeys(`${cardDigit(picker, "Switch to another model")} C-x`);
+          await session.waitForPane(
+            (pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT) && !pane.includes(S1C_SKILL),
+            15_000,
+          );
+          // Down and Enter reach the model picker, not a skill list.
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+        },
+        (home) => writeHostSwitchSkill(home, S1C_SKILL),
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
     },
     TIMEOUT,
   );
