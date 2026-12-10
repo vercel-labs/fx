@@ -2813,17 +2813,23 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 
 /// `span`, grown to the end of each known secret that starts inside it and
 /// runs past it. Masking resumes after a span, so without this a span that
-/// ends inside `API_TOKEN="x y"` would hide the key and show the value.
+/// ends inside `API_TOKEN="x y"` would hide the key and show the value. Like
+/// the main scan, it goes on after each secret it finds, so it reads each
+/// byte about once.
 fn coverKnownSecrets(text: []const u8, span: SecretSpan) SecretSpan {
     var covered = span;
     var at = span.prefix_end;
-    while (at < covered.prefix_end + covered.value_len) : (at += 1) {
-        const inner = findKnownSecretSpan(text, at) orelse continue;
+    while (at < covered.prefix_end + covered.value_len) {
+        const inner = findKnownSecretSpan(text, at) orelse {
+            at += 1;
+            continue;
+        };
         const inner_end = inner.prefix_end + inner.value_len;
         if (inner_end > covered.prefix_end + covered.value_len) {
             covered.value_len = inner_end - covered.prefix_end;
             covered.quote = inner.quote;
         }
+        at = @max(at + 1, inner_end);
     }
     return covered;
 }
@@ -3019,29 +3025,45 @@ fn matchesNetrcPassword(text: []const u8, start: usize) ?SecretSpan {
 
 /// Where a field such as `password: value` may sit: its line, or the quoted
 /// string on that line that the field starts, as in
-/// `echo 'machine h login u password p' >> ~/.netrc`. `end` is the first quote
-/// after the field that no backslash escapes, such as the `"` that closes a
-/// JSON tool payload, the quote that closes the field's string, or else the
-/// line's end.
+/// `echo 'machine h login u password p' >> ~/.netrc`. A tool's JSON arguments
+/// keep a shell's `"` as the escape `\"`, so that opens a string too. `end` is
+/// the quote that closes that string, or with no string the first unescaped
+/// quote, such as the `"` that ends a JSON tool payload, or else the line's end.
 const FieldSegment = struct { begin: usize, end: usize, in_string: bool };
 
 fn fieldSegment(text: []const u8, start: usize) ?FieldSegment {
     const line_start = lineStartWithin(text, start) orelse return null;
     const line_end = lineEndWithin(text, start) orelse return null;
-    var open: ?usize = null;
-    for (line_start..start) |at| {
-        if (isUnescapedQuote(text, at)) open = at;
-    }
+    const open = openQuoteBefore(text, line_start, start);
     var end = start;
-    while (end < line_end) : (end += 1) {
-        if (isUnescapedQuote(text, end) and (open == null or text[end] == text[open.?])) break;
-    }
-    if (open) |at| return .{ .begin = at + 1, .end = end, .in_string = true };
+    while (end < line_end and !closesQuote(text, end, open)) end += 1;
+    // An escaped closing quote's backslash belongs to the escape.
+    if (end < line_end and end > start and text[end - 1] == '\\') end -= 1;
+    if (open) |quote| return .{ .begin = quote.at + 1, .end = end, .in_string = true };
     return .{ .begin = line_start, .end = end, .in_string = false };
 }
 
-fn isUnescapedQuote(text: []const u8, at: usize) bool {
-    return (text[at] == '\'' or text[at] == '"') and (at == 0 or text[at - 1] != '\\');
+/// A quote that opens a string: a shell's own, or one that JSON escapes as
+/// `\"` or `\'` in a tool's arguments.
+const OpenQuote = struct { at: usize, char: u8, escaped: bool };
+
+/// The last quote in `text[from..to]`, escaped or not.
+fn openQuoteBefore(text: []const u8, from: usize, to: usize) ?OpenQuote {
+    var open: ?OpenQuote = null;
+    for (from..to) |at| {
+        if (text[at] == '\'' or text[at] == '"') open = .{ .at = at, .char = text[at], .escaped = at > 0 and text[at - 1] == '\\' };
+    }
+    return open;
+}
+
+/// Whether the quote at `at` closes `open`: the same quote, escaped the same
+/// way, or for an escaped string the unescaped `"` that ends the JSON string
+/// around it. With no open string, any unescaped quote ends the field.
+fn closesQuote(text: []const u8, at: usize, open: ?OpenQuote) bool {
+    if (text[at] != '\'' and text[at] != '"') return false;
+    const escaped = at > 0 and text[at - 1] == '\\';
+    const quote = open orelse return !escaped;
+    return (text[at] == quote.char and escaped == quote.escaped) or (quote.escaped and !escaped and text[at] == '"');
 }
 
 /// The value of a `Cookie:` or `Set-Cookie:` header, in any case, as curl,
@@ -3072,10 +3094,19 @@ fn matchesCookieHeader(text: []const u8, start: usize) ?SecretSpan {
     if (name_end == at or name_end >= text.len or text[name_end] != '=') return null;
     // A cookie value may hold quotes, as `access_token="x"`, so it ends only at
     // its line's end or at the unescaped quote that closes the string it is in.
-    const closing = quote orelse stringQuoteBefore(text, start);
+    const open: ?OpenQuote = if (quote) |q|
+        .{ .at = at - 1, .char = q, .escaped = false }
+    else if (lineStartWithin(text, start)) |line_start|
+        openQuoteBefore(text, line_start, start)
+    else
+        null;
     var end = name_end;
     while (end < text.len and text[end] != '\r' and lineBreakLen(text, end) == 0) : (end += 1) {
-        if (closing) |q| if (text[end] == q and isUnescapedQuote(text, end)) break;
+        if (open != null and closesQuote(text, end, open)) {
+            // An escaped closing quote's backslash belongs to the escape.
+            if (text[end - 1] == '\\' and end - 1 >= name_end) end -= 1;
+            break;
+        }
     }
     const value = std.mem.trimEnd(u8, text[at..end], " \t");
     return .{ .prefix_end = at, .value_len = value.len, .kind = "cookie", .quote = quote };
@@ -3145,9 +3176,20 @@ fn matchesPasswordField(text: []const u8, start: usize) ?SecretSpan {
 }
 
 /// The value that starts at `value_start`: the text inside a `'` or `"`
-/// quote that opens it, or else the run up to the next space or quote.
+/// quote that opens it, or inside a quote that JSON escapes as `\"`, or else
+/// the run up to the next space or quote.
 fn wordValueSpan(text: []const u8, value_start: usize, kind: []const u8) ?SecretSpan {
     if (value_start >= text.len) return null;
+    if (escapedQuoteAt(text, value_start)) {
+        const quote = text[value_start + 1];
+        const content_start = value_start + 2;
+        var end = content_start;
+        while (end < text.len and text[end] != '\r' and lineBreakLen(text, end) == 0 and
+            !(escapedQuoteAt(text, end) and text[end + 1] == quote)) : (end += 1)
+        {}
+        if (end == content_start) return null;
+        return .{ .prefix_end = content_start, .value_len = end - content_start, .kind = kind };
+    }
     const first = text[value_start];
     if (first == '\'' or first == '"') {
         const content_start = value_start + 1;
@@ -3158,7 +3200,7 @@ fn wordValueSpan(text: []const u8, value_start: usize, kind: []const u8) ?Secret
     }
     var end = value_start;
     while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'' and
-        lineBreakLen(text, end) == 0 and !std.mem.startsWith(u8, text[end..], "\\r")) : (end += 1)
+        lineBreakLen(text, end) == 0 and !std.mem.startsWith(u8, text[end..], "\\r") and !escapedQuoteAt(text, end)) : (end += 1)
     {}
     if (end == value_start) return null;
     return .{ .prefix_end = value_start, .value_len = end - value_start, .kind = kind };
@@ -3200,15 +3242,9 @@ fn lineEndWithin(text: []const u8, index: usize) ?usize {
     return null;
 }
 
-/// The quote that opens the string `start` is in, on its line: the last one
-/// before it that no backslash escapes, or null.
-fn stringQuoteBefore(text: []const u8, start: usize) ?u8 {
-    const line_start = lineStartWithin(text, start) orelse return null;
-    var quote: ?u8 = null;
-    for (line_start..start) |at| {
-        if (isUnescapedQuote(text, at)) quote = text[at];
-    }
-    return quote;
+/// Whether `at` holds a backslash that escapes a quote, as JSON writes `\"`.
+fn escapedQuoteAt(text: []const u8, at: usize) bool {
+    return text[at] == '\\' and at + 1 < text.len and (text[at + 1] == '"' or text[at + 1] == '\'');
 }
 
 /// Whether `at` comes right after a line break, a tab, or the JSON escape of
@@ -3788,6 +3824,53 @@ test "maskSecrets masks a quoted cookie value and the token assignment inside it
     }
     const json = "{\"output\":\"> Cookie: access_token=\\\"" ++ token ++ "\\\"\\nok\"}";
     try std.testing.expect(try std.json.validate(arena, try maskSecrets(arena, json)));
+}
+
+test "maskSecrets masks netrc and password fields in shell quotes inside JSON tool arguments" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { input: []const u8, want: []const u8 }{
+        .{
+            .input = "{\"command\":\"echo \\\"machine h.example login alice password N3trcPassw0rd\\\" >> ~/.netrc\"}",
+            .want = "{\"command\":\"echo \\\"machine h.example login alice password [redacted]\\\" >> ~/.netrc\"}",
+        },
+        .{
+            .input = "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
+            .want = "{\"command\":\"echo 'machine h.example login alice password [redacted]' >> ~/.netrc\"}",
+        },
+        .{
+            .input = "{\"command\":\"printf \\\"password: hunter2\\\" | app\"}",
+            .want = "{\"command\":\"printf \\\"password: [redacted]\\\" | app\"}",
+        },
+        .{
+            .input = "{\"command\":\"printf 'password: hunter2' | app\"}",
+            .want = "{\"command\":\"printf 'password: [redacted]' | app\"}",
+        },
+        .{
+            .input = "{\"command\":\"curl -H \\\"Cookie: sid=abc123\\\" https://example.com\"}",
+            .want = "{\"command\":\"curl -H \\\"Cookie: [redacted]\\\" https://example.com\"}",
+        },
+    };
+    var buf: [512]u8 = undefined;
+    for (cases) |case| {
+        const masked = try maskSecrets(arena, case.input);
+        try std.testing.expectEqualStrings(case.want, masked);
+        try std.testing.expect(try std.json.validate(arena, masked));
+        try std.testing.expectEqualStrings(case.want, maskSecretsInto(&buf, case.input));
+    }
+}
+
+test "maskSecrets masks a long cookie line of concatenated token assignments in one pass" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const unit = "a_token=x";
+    const count = (256 * 1024) / unit.len;
+    const text = try arena.alloc(u8, "Cookie: ".len + count * unit.len);
+    @memcpy(text[0.."Cookie: ".len], "Cookie: ");
+    for (0..count) |i| @memcpy(text["Cookie: ".len + i * unit.len ..][0..unit.len], unit);
+    try std.testing.expectEqualStrings("Cookie: [redacted]", try maskSecrets(arena, text));
 }
 
 test "the password and cookie rules read at most max_field_line_bytes of a line" {

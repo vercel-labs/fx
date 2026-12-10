@@ -2906,6 +2906,22 @@ fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
 }
 
+test "trace tool arguments mask netrc and password fields in double and single shell quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_][]const u8{
+        "{\"command\":\"echo \\\"machine h.example login alice password N3trcPassw0rd\\\" >> ~/.netrc\"}",
+        "{\"command\":\"echo 'machine h.example login alice password N3trcPassw0rd' >> ~/.netrc\"}",
+        "{\"command\":\"printf \\\"password: N3trcPassw0rd\\\" | app\"}",
+        "{\"command\":\"printf 'password: N3trcPassw0rd' | app\"}",
+    };
+    for (args) |arg| {
+        const masked = try maskToolText(arena, arg);
+        try std.testing.expect(std.mem.find(u8, masked, "N3trcPassw0rd") == null);
+    }
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
