@@ -3472,7 +3472,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         approved.release();
         await session.waitForText("SWITCH_MAIN_DONE", 30_000);
         // And after, it never said the person was needed.
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain("needs approval");
         expect(pane).not.toContain("needs permission");
         expect(writerRecords().filter((record) => record.state === "blocked")).toEqual([]);
@@ -6835,7 +6835,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           } else {
             expect(existsSync(join(workspace, file))).toBe(false);
           }
-          const pane = await session.capturePaneGrid();
+          const pane = await session.capturePane();
           expect(pane).not.toContain("Subagent writer needs permission");
         }, writeSpikeWriter);
       },
@@ -7291,7 +7291,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         await session.waitForText("SPIKE_E5_BOTH_ANSWERED", 30_000);
         await until("the writer's write", () => existsSync(join(workspace, "spike-e5-writer.txt")));
         await until("the helper's write", () => existsSync(join(workspace, "spike-e5-helper.txt")));
-        const pane = await session.capturePaneGrid();
+        const pane = await session.capturePane();
         expect(pane).not.toContain("needs permission");
       }, (home) => {
         writeSpikeProfile(home, "writer");
