@@ -279,7 +279,11 @@ pub const Context = struct {
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
     /// The sandbox policy for shell commands. Null when sandbox execution is off.
-    sandbox_policy: ?*const sandbox_policy.Policy = null,
+    sandbox_policy: ?*sandbox_policy.Policy = null,
+    /// Separate person-only capability for the sandbox copy question. Set only by
+    /// the TUI main agent, an ACP client with forms, and `fx ask` with terminal
+    /// stdin and stderr. Never set for subagents, auto reviewer, or grants.
+    copy_consent_asker: ?sandbox_policy.CopyConsent.Asker = null,
     model_capability_resolver: ?model_capabilities.Resolver = null,
     model_override_resolver: ?subagent_tool_host.ModelOverrideResolver = null,
     /// False when running outside an interactive TUI (e.g. ACP). Tools
@@ -321,6 +325,17 @@ pub const Context = struct {
         return identity;
     }
 
+    pub fn copyConsentContext(self: Context) sandbox_policy.CopyConsent.Context {
+        const is_subagent = !self.remote_setup_allowed or self.lifecycle_scope.kind == .subagent;
+        return .{
+            .asker = if (is_subagent) null else self.copy_consent_asker,
+            .is_subagent = is_subagent,
+            .session_key = self.lifecycle_scope.session_id orelse process_setup_key,
+            .turn_id = if (self.user_turn_id != 0) self.user_turn_id else self.worker.activeTurnId(),
+            .cancel_flag = self.cancel_flag,
+        };
+    }
+
     /// Projects only the borrowed capabilities consumed by admission.
     pub fn admissionInput(self: Context) tool_admission.Input {
         const observer = self.observer orelse if (self.permission_review_turn) |review| review.observer else null;
@@ -350,6 +365,7 @@ pub const Context = struct {
             },
             .host_sandbox_default = self.host_sandbox_default,
             .sandbox_policy = self.sandbox_policy,
+            .copy_consent = self.copyConsentContext(),
         };
         if (self.permission_state_override != null) {
             input.session_permission_state_provider = null;
@@ -2450,6 +2466,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .allocator = arena,
         .observer = ctx.observer,
         .sandbox_policy = ctx.sandbox_policy,
+        .copy_consent = ctx.copyConsentContext(),
         .remote_setup = remoteSetupContext(ctx),
         .permission_mode = ctx.permission_mode,
         .workspace_root = ctx.workspace_root,
@@ -2899,6 +2916,25 @@ fn toolRunCommand(
         std.meta.activeTag(request.environment) != .workspace_clean,
         null,
     )) orelse return error.CommandAdmissionChanged;
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (command_ctx.placement == .remote) {
+            if (ctx.sandbox_policy) |sandbox| {
+                const consent = try sandbox.ensureCopyConsent(arena, ctx.workspace_root, ctx.copyConsentContext());
+                switch (consent) {
+                    .refused => |texts| {
+                        tool_admission.traceRefusal("tool_run_command_consent", texts.display orelse texts.model);
+                        return .{
+                            .status = .failure,
+                            .model_output = try arena.dupe(u8, texts.model),
+                            .display_output = texts.display,
+                        };
+                    },
+                    .allowed => {},
+                }
+            }
+            return error.RemoteRunnerUnavailable;
+        }
+    }
     const timeout = try effectiveCommandTimeout(
         request.timeout_ms,
         ctx.command_timeout_ms,

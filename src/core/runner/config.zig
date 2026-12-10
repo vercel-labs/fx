@@ -5,6 +5,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const pathing = @import("../workspace/pathing.zig");
+const copy_scope = @import("copy_scope.zig");
 
 /// Where a command runs.
 pub const Target = struct {
@@ -56,6 +57,8 @@ pub const Config = struct {
     bring_back: []const FolderPaths = &.{},
     /// Sandbox size for the built-in runner. Null means Vercel's default.
     vcpus: ?u8 = null,
+    /// The folders whose worktrees fx may copy with no question, or all of them.
+    copy: copy_scope.Copy = .{},
 };
 
 const default_grace_ms: u32 = 5000;
@@ -64,9 +67,44 @@ const max_grace_ms: i64 = 60000;
 const max_env_name_len = 64;
 const max_path_entries = 50;
 const max_path_bytes = 1024;
-const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus" };
+const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy" };
 /// Names that `env` refuses, so a config never passes a Vercel token to a run.
 const vercel_token_names = [_][]const u8{ "VERCEL_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_OIDC_TOKEN" };
+
+test "copy lists folders, expanding ~/, or says all" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var diagnostic: Diagnostic = .{};
+    const all = try parse(arena_state.allocator(), "{\"copy\":\"all\"}", "/Users/example", &diagnostic);
+    try std.testing.expect(all.copy.all);
+    const listed = try parse(arena_state.allocator(), "{\"copy\":[\"/Users/example/code\",\"~/work\"]}", "/Users/example", &diagnostic);
+    try std.testing.expect(!listed.copy.all);
+    try std.testing.expectEqual(@as(usize, 2), listed.copy.folders.len);
+    try std.testing.expectEqualStrings("/Users/example/code", listed.copy.folders[0]);
+    try std.testing.expectEqualStrings("/Users/example/work", listed.copy.folders[1]);
+    const none = try parse(arena_state.allocator(), "{\"copy\":[]}", "/Users/example", &diagnostic);
+    try std.testing.expect(!none.copy.all);
+    try std.testing.expectEqual(@as(usize, 0), none.copy.folders.len);
+    const absent = try parse(arena_state.allocator(), "{}", "/Users/example", &diagnostic);
+    try std.testing.expect(!absent.copy.all);
+    try std.testing.expectEqual(@as(usize, 0), absent.copy.folders.len);
+}
+
+test "copy refuses any other shape, and names the field" {
+    const cases = [_]struct { text: []const u8, message: []const u8 }{
+        .{ .text = "{\"copy\":\"some\"}", .message = "copy: must be \"all\" or a list of folders" },
+        .{ .text = "{\"copy\":{}}", .message = "copy: must be \"all\" or a list of folders" },
+        .{ .text = "{\"copy\":[1]}", .message = "copy[0]: must be a folder string" },
+        .{ .text = "{\"copy\":[\"code\"]}", .message = "copy[0]: folder must be absolute or start with ~/" },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    for (cases) |case| {
+        var diagnostic: Diagnostic = .{};
+        try std.testing.expectError(error.InvalidSandboxConfig, parse(arena_state.allocator(), case.text, "/Users/example", &diagnostic));
+        try std.testing.expectEqualStrings(case.message, diagnostic.message);
+    }
+}
 
 /// Parses the config text. On failure, `diagnostic` names the field that is
 /// wrong and the error is `InvalidSandboxConfig`. `home` expands `~/`. The
@@ -119,6 +157,10 @@ pub fn parse(
         try parseVcpus(diagnostic, value)
     else
         null;
+    const copy: copy_scope.Copy = if (object.get("copy")) |value|
+        try parseCopy(arena, diagnostic, home, value)
+    else
+        .{};
 
     return .{
         .grace_ms = grace_ms,
@@ -128,6 +170,7 @@ pub fn parse(
         .include = include,
         .bring_back = bring_back,
         .vcpus = vcpus,
+        .copy = copy,
     };
 }
 
@@ -257,6 +300,35 @@ fn parseWorkspaces(
         };
     }
     return workspaces;
+}
+
+/// `copy` is "all" or a list of folders. Each folder is normalized like the
+/// other folder keys, so `~/` expands with `home`.
+fn parseCopy(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    home: []const u8,
+    value: std.json.Value,
+) ParseError!copy_scope.Copy {
+    switch (value) {
+        .string => |text| {
+            if (std.mem.eql(u8, text, "all")) return .{ .all = true };
+            return fail(diagnostic, "copy: must be \"all\" or a list of folders");
+        },
+        .array => |items| {
+            const folders = try arena.alloc([]const u8, items.items.len);
+            for (items.items, 0..) |item, index| {
+                const label = try fmt_rt.allocPrint(arena, "copy[{d}]", .{index});
+                const raw = switch (item) {
+                    .string => |text| text,
+                    else => return failLabel(arena, diagnostic, label, ": must be a folder string"),
+                };
+                folders[index] = try normalizeFolder(arena, diagnostic, home, raw, label);
+            }
+            return .{ .folders = folders };
+        },
+        else => return fail(diagnostic, "copy: must be \"all\" or a list of folders"),
+    }
 }
 
 /// An absolute, normalized folder. `~/` expands with `home`. Empty and `.`

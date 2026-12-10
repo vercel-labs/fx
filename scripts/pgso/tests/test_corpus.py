@@ -120,6 +120,7 @@ VERIFICATION_E2E_TESTS = (
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
     "tui-slow-terminal.test.ts",
+    "sandbox-copy-consent.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
