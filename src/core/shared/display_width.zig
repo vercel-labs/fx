@@ -663,11 +663,15 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
     return false;
 }
 
-/// True when an RGI emoji sequence that starts before `index` runs past it,
-/// so no character starts at `index`. No such sequence is longer than
+/// False when no RGI emoji sequence that starts before `index` can run past
+/// it. True when one that starts at any of the codepoints before `index`
+/// does, even if that codepoint is itself inside an earlier character, as in
+/// a run of overlapping flags such as 🇪🇪🇪🇪 or a chain of overlapping ZWJ
+/// sequences. So only `false` is an answer: then no emoji sequence keeps a
+/// character from starting at `index`. No sequence is longer than
 /// `max_rgi_sequence_codepoints`, so only that many codepoints back can start
 /// one.
-pub fn isInsideEmojiSequence(text: []const u8, index: usize) bool {
+pub fn mayBeInsideEmojiSequence(text: []const u8, index: usize) bool {
     var start = @min(index, text.len);
     var looked: usize = 0;
     while (start > 0 and looked < unicode_data.max_rgi_sequence_codepoints) : (looked += 1) {
@@ -691,16 +695,24 @@ fn boundedPreviousRuneStart(text: []const u8, end: usize) usize {
     return start;
 }
 
-test "a codepoint is inside an emoji sequence only when one that starts before it covers it" {
+test "a codepoint may be inside an emoji sequence only when one that starts before it can cover it" {
     const family = "👨\u{200d}👩\u{200d}👧";
-    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}".len));
-    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
-    try std.testing.expect(isInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
-    try std.testing.expect(!isInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
-    try std.testing.expect(!isInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
-    try std.testing.expect(!isInsideEmojiSequence("か\u{3099}", "か".len));
-    try std.testing.expect(!isInsideEmojiSequence("abc", 0));
-    try std.testing.expect(!isInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("か\u{3099}", "か".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("abc", 0));
+    try std.testing.expect(!mayBeInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+
+    // A character starts at each of these, but a sequence from a codepoint
+    // inside the character before could cover it, so the answer is maybe.
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇪🇪🇪", "🇪🇪".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇸🇸🇪", "🇪🇸".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇬🇧🇧🇷", "🇬🇧".len));
+    const chain = "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨\u{200d}\u{2695}\u{fe0f}";
+    try std.testing.expect(mayBeInsideEmojiSequence(chain, "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨".len));
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {
