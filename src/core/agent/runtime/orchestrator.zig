@@ -1521,6 +1521,10 @@ test "the response language hold reads text the request still carries, and not t
     try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &kept, 1)));
     // The durable history a compaction replaced is not in the request.
     try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&kept, &suffix, handoff, &.{}, 1)));
+    // fx's summary reaches the request as an assistant message, so a summary
+    // in another script holds the reply, as later turns already do.
+    const assistant_summary: ChatMessage = .{ .role = .assistant, .content = han };
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, assistant_summary, &.{}, 1)));
 }
 
 test "legacy exec argument projection releases temporary allocations" {
@@ -5129,6 +5133,10 @@ test "compacted request keeps the pending user prompt after the handoff" {
 /// The bytes `response_language_context_conflicts` gave `evidence`, counted
 /// in test builds only, so a test can bound the scan.
 var test_language_probe_bytes: usize = 0;
+
+/// The hold the turn loop last decided for a request it built; test builds
+/// only, so a test can drive the real call site.
+pub var test_last_language_hold: ?bool = null;
 
 fn response_language_context_conflicts(
     expected: ?response_language.Script,
@@ -11020,12 +11028,6 @@ fn processQueuedPromptLoop(
         last_gateway_message_count = gateway_instructions.items.len + gateway_messages.items.len +
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
-        const response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-            response_language_expectation,
-            stable_prefix,
-            ephemeral_overlay.items,
-            requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
-        );
 
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
@@ -11038,7 +11040,8 @@ fn processQueuedPromptLoop(
             .turn_id = turn_id,
             .step_id = step_ctx.step_id,
             .response_language_expected = response_language_expectation,
-            .response_language_hold_until_completion = response_language_hold_until_completion,
+            // Each attempt decides it from the request it builds.
+            .response_language_hold_until_completion = false,
             .provisional_statuses = .{
                 .presentation_group_id = presentation_group_id,
             },
@@ -11253,6 +11256,15 @@ fn processQueuedPromptLoop(
             gateway_instructions = provider_prompt.instructions;
             gateway_messages = provider_prompt.messages;
             current_user_message_index = provider_prompt.current_user_index;
+            // The hold follows the request just built, also after a
+            // compaction inside this step cut text out of it.
+            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+                response_language_expectation,
+                stable_prefix,
+                ephemeral_overlay.items,
+                requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
+            );
+            if (builtin.is_test) test_last_language_hold = stream_ctx.response_language_hold_until_completion;
             debug_trace.eventf("agent", "before_provider_preflight", step_ctx, "model={s} messages={d}", .{ gateway_model, gateway_instructions.items.len + gateway_messages.items.len });
             try appendRecoveryConversationContext(
                 overlay_arena,
@@ -11967,13 +11979,8 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            // The steering is new context for the response language.
-                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-                                response_language_expectation,
-                                stable_prefix,
-                                ephemeral_overlay.items,
-                                requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
-                            );
+                            // The steering is new context for the response
+                            // language: the rebuilt request decides the hold.
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
