@@ -668,16 +668,43 @@ pub fn appendWithoutControls(
 ) error{OutOfMemory}!void {
     var index: usize = 0;
     while (index < raw.len) {
-        const rune = display_width.decodeNextRune(raw, index);
-        const bytes = raw[index .. index + rune.len];
-        index += rune.len;
-        if (rune.codepoint < 0x20 or (rune.codepoint >= 0x7F and rune.codepoint < 0xA0)) continue;
-        if (rune.codepoint == replacement_character and bytes.len == 1) {
-            try out.appendSlice(alloc, "\u{fffd}");
-            continue;
-        }
-        try out.appendSlice(alloc, bytes);
+        const drawn = drawnCodepoint(raw, index);
+        try out.appendSlice(alloc, drawn.bytes);
+        index += drawn.source_len;
     }
+}
+
+/// `appendWithoutControls` to a writer.
+pub fn writeWithoutControls(writer: *std.Io.Writer, raw: []const u8) std.Io.Writer.Error!void {
+    var index: usize = 0;
+    while (index < raw.len) {
+        const drawn = drawnCodepoint(raw, index);
+        try writer.writeAll(drawn.bytes);
+        index += drawn.source_len;
+    }
+}
+
+/// `appendWithoutControls` as an owned copy, for text that is measured and
+/// cut before it is drawn. Caller owns it.
+pub fn dupeWithoutControls(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try appendWithoutControls(alloc, &out, raw);
+    return out.toOwnedSlice(alloc);
+}
+
+const DrawnCodepoint = struct { bytes: []const u8, source_len: usize };
+
+fn drawnCodepoint(raw: []const u8, index: usize) DrawnCodepoint {
+    const rune = display_width.decodeNextRune(raw, index);
+    const bytes = raw[index .. index + rune.len];
+    if (rune.codepoint < 0x20 or (rune.codepoint >= 0x7F and rune.codepoint < 0xA0)) {
+        return .{ .bytes = "", .source_len = rune.len };
+    }
+    if (rune.codepoint == replacement_character and bytes.len == 1) {
+        return .{ .bytes = "\u{fffd}", .source_len = 1 };
+    }
+    return .{ .bytes = bytes, .source_len = rune.len };
 }
 
 const replacement_character: u21 = 0xFFFD;
@@ -688,6 +715,50 @@ test "text drawn without controls keeps its columns and starts no escape" {
     defer out.deinit(alloc);
     try appendWithoutControls(alloc, &out, "pre\u{85}\x1b[31m\x7f\u{9b}2Jpost\xff\xc2 \u{fffd}é\u{301}");
     try std.testing.expectEqualStrings("pre[31m2Jpost\u{fffd}\u{fffd} \u{fffd}é\u{301}", out.items);
+}
+
+test "text drawn without controls keeps the edges of each control range" {
+    const alloc = std.testing.allocator;
+    const Case = struct { raw: []const u8, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = "", .drawn = "" },
+        .{ .raw = "\x00a\x1f", .drawn = "a" },
+        .{ .raw = " ~", .drawn = " ~" },
+        .{ .raw = "~\x7f", .drawn = "~" },
+        .{ .raw = "\u{80}x\u{9f}", .drawn = "x" },
+        .{ .raw = "\u{a0}\u{a1}", .drawn = "\u{a0}\u{a1}" },
+        .{ .raw = "a\xe2\x82", .drawn = "a\u{fffd}\u{fffd}" },
+        .{ .raw = "\xc2", .drawn = "\u{fffd}" },
+        .{ .raw = "漢\u{85}é\u{301}🙂", .drawn = "漢é\u{301}🙂" },
+    };
+    for (cases) |case| {
+        const drawn = try dupeWithoutControls(alloc, case.raw);
+        defer alloc.free(drawn);
+        try std.testing.expectEqualStrings(case.drawn, drawn);
+
+        var buffer: [64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        try writeWithoutControls(&writer, case.raw);
+        try std.testing.expectEqualStrings(case.drawn, writer.buffered());
+    }
+}
+
+test "text drawn without controls is valid UTF-8 with no control on any bytes" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5294);
+    const random = prng.random();
+    var raw: [48]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = random.uintAtMost(usize, raw.len);
+        random.bytes(raw[0..len]);
+        const drawn = try dupeWithoutControls(alloc, raw[0..len]);
+        defer alloc.free(drawn);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(drawn));
+        var view = std.unicode.Utf8View.initUnchecked(drawn).iterator();
+        while (view.nextCodepoint()) |codepoint| {
+            try std.testing.expect(codepoint >= 0x20 and !(codepoint >= 0x7F and codepoint < 0xA0));
+        }
+    }
 }
 
 /// `appendTerminalSafeText` as an owned copy, for outside text that goes
