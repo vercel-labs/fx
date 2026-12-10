@@ -241,6 +241,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         request.cancel_flag,
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        request.credential.secret(),
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -443,6 +444,58 @@ test "a host-managed completed reply keeps the detail its error event sent, whic
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@import("../core/shared/types.zig").ProviderFinishReason.provider_error, result.completed.completion.finish_reason.?);
     try std.testing.expectEqualStrings("invalid_api_key: refused SECRET_MARK", result.completed.completion.provider_failure_detail.?);
+}
+
+/// The Gateway client's cut of a failure detail (`client.zig`
+/// `provider_failure_detail_max_bytes`); the tests below check that it stays.
+const test_gateway_detail_cut = 600;
+const test_cut_key = "SECRET_MARK_0123456789";
+
+/// The detail of a completed reply whose error event's message is `message`,
+/// from a request that sent `test_cut_key`. The caller frees it.
+fn testCompletedDetail(alloc: Allocator, message: []const u8) ![]u8 {
+    const wire = try alloc.print("data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n{s}", .{ message, test_error_finish });
+    defer alloc.free(wire);
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = wire }} };
+    defer fake.deinit();
+    var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+    var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = test_cut_key, .source = .ai_gateway_api_key } }));
+    defer result.deinit(alloc);
+    return alloc.dupe(u8, result.completed.completion.provider_failure_detail.?);
+}
+
+test "a completed reply's detail cut inside the key it quotes shows none of the key's bytes" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const stars: [test_cut_key.len]u8 = @splat('*');
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, test_cut_key.len - 1 }) |before_cut| {
+        // The detail reads `invalid_api_key: <message>`, and the key starts
+        // `before_cut` bytes before the cut.
+        const at = test_gateway_detail_cut - before_cut - "invalid_api_key: ".len;
+        const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, at, escaped, 40);
+        defer alloc.free(message);
+        const detail = try testCompletedDetail(alloc, message);
+        defer alloc.free(detail);
+        try std.testing.expectEqual(@as(usize, test_gateway_detail_cut), detail.len);
+        // The cut keeps the key's first bytes as asterisks, as a whole key's mask shows them.
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+    };
+}
+
+test "a completed reply's detail with no key near its cut keeps every byte it showed before" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    // The key sits near the start and the cut falls in the trailing words.
+    const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, 40, false, 2000);
+    defer alloc.free(message);
+    const detail = try testCompletedDetail(alloc, message);
+    defer alloc.free(detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [test_cut_key.len]u8 = @splat('*');
+    const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
+    const tail: [test_gateway_detail_cut - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail, detail);
 }
 
 test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {

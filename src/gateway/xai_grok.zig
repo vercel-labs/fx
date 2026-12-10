@@ -393,6 +393,7 @@ pub fn completeFromStream(
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
     var events = request.events;
+    var key_slot: [1][]const u8 = undefined;
     var completion = try consumeSse(
         alloc,
         reader,
@@ -405,6 +406,7 @@ pub fn completeFromStream(
         request.content_capture_limit,
         progress,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
     );
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -433,9 +435,12 @@ fn consumeSse(
     content_capture_limit: ?usize,
     progress: ?sse_stream.Progress,
     conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
 ) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
+    reducer.secrets = secrets;
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .max_total_bytes = max_sse_aggregate_bytes, .progress = progress };
     defer sse.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
@@ -695,6 +700,7 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
         null,
         null,
         .{},
+        &.{},
     );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
@@ -1058,6 +1064,38 @@ test "xAI Grok masks the token that a reply's error event quotes" {
     }
 }
 
+test "xAI Grok shows none of the bytes of a token that the detail's cut splits" {
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const stars: [token.len]u8 = @splat('*');
+    // The detail keeps its first 253 bytes and marks the cut with "...".
+    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/responses");
+        defer alloc.free(url);
+        const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+        defer environment.deinit();
+        var delivery = stream_provider.DeliveryCertainty.init();
+        var evidence: stream_provider.AttemptEvidence = .{};
+        var cancelled = std.atomic.Value(bool).init(false);
+        var callback_context: u8 = 0;
+        const streamed = agent_stream_provider.stream(alloc, testModelRequest(token, .grok_subscription, "acct_grok_test", &delivery, &evidence, &cancelled, &callback_context));
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        defer result.deinit(alloc);
+        const detail = result.completed.completion.provider_failure_detail.?;
+        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
+}
+
 fn deinitTestCompletion(completion: *types.ModelCompletion) void {
     if (completion.content) |value| std.testing.allocator.free(@constCast(value));
     if (completion.generation_id) |value| std.testing.allocator.free(@constCast(value));
@@ -1082,6 +1120,7 @@ fn consumeTestSse(bytes: []const u8) !types.ModelCompletion {
         null,
         null,
         .{},
+        &.{},
     );
 }
 
