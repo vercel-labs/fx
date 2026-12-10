@@ -11,7 +11,7 @@
   { "file": "provider-compaction.test.ts", "weight": 17 },
   { "file": "config-persistence.test.ts", "weight": 74 },
   { "file": "configured-providers.test.ts", "weight": 15 },
-  { "file": "mods.test.ts", "weight": 188 },
+  { "file": "mods.test.ts", "weight": 215 },
   { "file": "context-limits-live.test.ts", "weight": 1 },
   { "file": "doctor.test.ts", "weight": 34 },
   { "file": "theme-cli.test.ts", "weight": 1 },
@@ -102,6 +102,5 @@
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
   { "file": "sandbox-provider.test.ts", "weight": 2 },
   { "file": "runner.test.ts", "weight": 134 },
-  { "file": "agent-profile-escalation.test.ts", "weight": 1 },
-  { "file": "zig-build.test.ts", "weight": 1 }
+  { "file": "agent-profile-escalation.test.ts", "weight": 1 }
 ]

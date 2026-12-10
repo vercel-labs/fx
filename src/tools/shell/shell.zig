@@ -1806,10 +1806,11 @@ fn callInteract(
 /// its output or its end from the events that carry them.
 fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
     const registry = ctx.monitors orelse return null;
-    if (!registry.contains(session_id)) return null;
+    const monitor_id = (try registry.monitorIdForExecution(ctx.allocator, session_id)) orelse return null;
+    defer ctx.allocator.free(monitor_id);
     return .{ .failure = try ctx.allocator.print(
-        "{f} is a monitor. Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={f} to end it.",
-        .{ text_utils.terminalSafe(session_id), text_utils.terminalSafe(session_id) },
+        "{f} is a monitor ({s}). Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={s} to end it.",
+        .{ text_utils.terminalSafe(session_id), monitor_id, monitor_id },
     ) };
 }
 

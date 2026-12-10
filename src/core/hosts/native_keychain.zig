@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const bounded_process = @import("../shared/bounded_process.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
@@ -58,16 +59,44 @@ pub const keychain_process_timeout: std.Io.Timeout = .{
     },
 };
 
+/// Largest value `security add-generic-password -w` accepts via its prompt.
+/// Apple `SecurityTool/macOS/keychain_add.c` calls `getpass(3)`, and Apple
+/// `Libc/gen/FreeBSD/readpassphrase.c` allocates `_PASSWORD_LEN + 1` bytes
+/// (`128 + 1` in macOS `<pwd.h>`), keeping at most 128 bytes before NUL and
+/// stopping at CR or LF.
+pub const max_prompt_value_bytes: usize = 128;
+/// Largest stored API key read back from a Keychain item, matching the 8 KiB
+/// profile-file cap in `native_secret_store` and `gemini_api_key`.
+pub const max_stored_key_bytes: usize = 8 * 1024;
+/// Largest stdout accepted from `security find-generic-password -w`: the
+/// largest stored value plus its trailing newline.
+pub const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
+const max_key_stderr_bytes: usize = 4 * 1024;
+
 pub const Error = error{
     Cancelled,
     UnsupportedPlatform,
     KeychainDisabled,
+    KeychainValueUnsupported,
+    KeychainReadTimedOut,
+    KeychainReplyTooLarge,
     UserNotSet,
     KeychainItemNotFound,
     KeychainReadFailed,
     KeychainWriteFailed,
     KeychainDeleteFailed,
 };
+
+/// Pure check for the `security add-generic-password -w` prompt transport:
+/// empty values fail the write, while values longer than `max_prompt_value_bytes`
+/// or containing CR, LF, or NUL are refused before any process starts.
+pub fn validatePromptValue(value: []const u8) Error!void {
+    if (value.len == 0) return error.KeychainWriteFailed;
+    if (value.len > max_prompt_value_bytes) return error.KeychainValueUnsupported;
+    for (value) |byte| {
+        if (byte == '\r' or byte == '\n' or byte == 0) return error.KeychainValueUnsupported;
+    }
+}
 
 /// Pure decision: whether a raw `FX_DISABLE_KEYCHAIN` value turns off Keychain use.
 pub fn switchDisablesKeychain(env_value: ?[]const u8) bool {
@@ -271,21 +300,50 @@ fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
 }
 
 /// Runs `argv`, a Keychain read that prints the secret, and returns its
-/// output without the trailing newline. The caller owns the result and frees
-/// it with `secret.zeroAndFree` and `alloc`. Public for
+/// output without the trailing newline. Enforces `keychain_call_ms` and
+/// `max_key_reply_bytes` via `bounded_process.run`. The caller owns the result
+/// and frees it with `secret.zeroAndFree` and `alloc`. Public for
 /// `native_keychain_reply_tests.zig`, which runs a fake child in its place.
 pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
-    // The reply buffer grows by realloc as the child prints, and every block it
-    // outgrows holds the secret, so it grows through an allocator that wipes
-    // the blocks it gives back. Its blocks come straight from `alloc`.
+    return loadFromChildWithTimeout(alloc, argv, @intCast(keychain_call_ms));
+}
+
+/// Same as `loadFromChild` with an explicit timeout in milliseconds so tests
+/// can exercise the deadline without waiting the full `keychain_call_ms`.
+pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) !?[]u8 {
+    // The reply buffer grows by realloc as the child prints, and on timeout or
+    // output-cap refusal it is freed unread, so every block goes through an
+    // allocator that wipes what it releases. Its blocks come straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
-    const result = process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
+    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
-    }) catch |err| {
-        debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
-        return error.KeychainReadFailed;
+        .stdout_limit = max_key_reply_bytes,
+        .stderr_limit = max_key_stderr_bytes,
+        .timeout_ms = timeout_ms,
+        .scrub_abandoned_stdout = true,
+    });
+    const result = switch (outcome) {
+        .finished => |finished| finished catch |err| switch (err) {
+            error.Timeout => {
+                debug_trace.logf("keychain", "load failed step=read err=KeychainReadTimedOut", .{});
+                return error.KeychainReadTimedOut;
+            },
+            error.StreamTooLong => {
+                debug_trace.logf("keychain", "load failed step=read err=KeychainReplyTooLarge", .{});
+                return error.KeychainReplyTooLarge;
+            },
+            else => {
+                debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+                return error.KeychainReadFailed;
+            },
+        },
+        .cancelled => return error.Cancelled,
+        .unavailable => |err| {
+            debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+            return error.KeychainReadFailed;
+        },
     };
-    defer alloc.free(result.stderr);
+    defer secret.zeroAndFree(alloc, result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
         secret.zeroAndFree(alloc, result.stdout);
         if (std.mem.find(u8, result.stderr, "could not be found") != null) {
@@ -300,6 +358,11 @@ pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 
     if (trimmed.len == 0) {
         secret.zeroAndFree(alloc, result.stdout);
         return null;
+    }
+    if (trimmed.len > max_stored_key_bytes) {
+        secret.zeroAndFree(alloc, result.stdout);
+        debug_trace.logf("keychain", "load failed step=read err=KeychainReplyTooLarge", .{});
+        return error.KeychainReplyTooLarge;
     }
     if (trimmed.len == result.stdout.len) return result.stdout;
 
@@ -444,7 +507,7 @@ fn runInteractiveStore(argv: [8][]const u8) Error!void {
 
 pub fn storeValue(value: []const u8) Error!void {
     try requireKeychainAllowed();
-    if (value.len == 0) return error.KeychainWriteFailed;
+    try validatePromptValue(value);
 
     if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(service_name), value);
     return error.UnsupportedPlatform;
@@ -452,7 +515,7 @@ pub fn storeValue(value: []const u8) Error!void {
 
 pub fn storeGeminiApiKey(value: []const u8) Error!void {
     try requireKeychainAllowed();
-    if (value.len == 0) return error.KeychainWriteFailed;
+    try validatePromptValue(value);
 
     if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(gemini_api_key_service_name), value);
     return error.UnsupportedPlatform;
@@ -558,6 +621,7 @@ fn writeFailedTerm(step: []const u8, term: std.process.Child.Term) Error {
 
 fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     try requireKeychainAllowed();
+    try validatePromptValue(value);
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
@@ -1116,6 +1180,48 @@ test "account name resolves from the operating system when USER is unset" {
     const account = try accountName(&buf);
     try std.testing.expect(account.len > 0);
     try std.testing.expectEqual(@intFromPtr(&buf), @intFromPtr(account.ptr));
+}
+
+test "validatePromptValue enforces the security -w prompt limit and rejects control breaks" {
+    try std.testing.expectEqual(@as(usize, 128), max_prompt_value_bytes);
+    try std.testing.expectError(error.KeychainWriteFailed, validatePromptValue(""));
+
+    const at_limit: [max_prompt_value_bytes]u8 = @splat('a');
+    try validatePromptValue(&at_limit);
+
+    const past_limit: [max_prompt_value_bytes + 1]u8 = @splat('a');
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue(&past_limit));
+
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\rdef"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\ndef"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\x00def"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\r"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\n"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\x00"));
+}
+
+test "macOS Keychain value store round-trips at max_prompt_value_bytes and refuses one byte more" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!mayUseKeychain()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const too_long: [max_prompt_value_bytes + 1]u8 = @splat('k');
+    // Refused before any account lookup or subprocess spawn.
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValue(&too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeGeminiApiKey(&too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, &too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "line1\nline2"));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "line1\rline2"));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "nul\x00byte"));
+
+    const at_limit: [max_prompt_value_bytes]u8 = @splat('k');
+    storeValueMac(test_service_name, &at_limit) catch return error.SkipZigTest;
+    defer deleteTestServiceItem(alloc);
+
+    const read_back = (try loadFromService(alloc, test_service_name)) orelse
+        return error.KeychainItemNotFound;
+    defer secret.zeroAndFree(alloc, read_back);
+    try std.testing.expectEqualStrings(&at_limit, read_back);
 }
 
 test "stored key round-trips byte-identically with USER unset" {
