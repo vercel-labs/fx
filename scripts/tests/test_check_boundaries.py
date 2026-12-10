@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
@@ -71,6 +72,8 @@ NAMED_FILES = (
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # The files whose test fixtures a rule allows by their declaration.
+    *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules for path, _name in getattr(rule, "allowed_decls", ())),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
     # The transcript's write door and the files the transcript-write rule allows.
@@ -115,6 +118,12 @@ def git(cwd: pathlib.Path, *args: str) -> None:
 LONG_IF_CHAIN = " else ".join(f'if (c{i}) "n{i}"' for i in range(100)) + ' else "agent_turn_settings"'
 LONG_CAT_CHAIN = '"agent_turn_settings"' + ' ++ ""' * 1000
 LONG_ORELSE_CHAIN = " orelse ".join(f"s{i}" for i in range(1000)) + " orelse sink"
+# "agent_turn_settings" split into parts, each `++` inside the parentheses of
+# the one before it, 100 deep.
+RIGHT_NESTED_CAT = "".join(f'"{part}" ++ (' for part in ["agent_", "turn_"] + [""] * 98) + '"settings"' + ")" * 100
+# Two names, one of them the field's, joined with 300 parts that each give
+# the same empty name twice: 2^300 joinings, two of them distinct.
+REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else "")' * 300
 
 class Repo:
     """A repository with the boundary checks and the files a case writes."""
@@ -691,7 +700,7 @@ class NoReachTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
-    """A module that decides never acts above its tests."""
+    """A module that decides never acts outside its tests."""
 
     def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
         acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
@@ -796,6 +805,58 @@ class ScanTests(unittest.TestCase):
                     repo.write({f"{folder}/plan.zig": text})
                     result = repo.check(name)
                     self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
+        # FXC-3706: these rules read only the bytes before a file's first
+        # top-level test, so code after it, outside every test, went
+        # unchecked.
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/core/regex/regex.zig")]
+        for name, path in files:
+            for text, line, shown in (
+                ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
+                ('test "t" {}\nvar bad: u32 = 0;\n', 2, "var bad: u32 = 0;"),
+                ('const std = @import("std");\ntest "a" {}\nconst io = std.Io;\ntest "b" {}\n', 3, "const io = std.Io;"),
+                ('test "a" {\n    var x: u8 = 0;\n    _ = &x;\n}\nvar bad: u32 = 0; test "b" {}\n', 5, 'var bad: u32 = 0; test "b" {}'),
+            ):
+                with self.subTest(name, path=path, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({path: text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
+                    self.assertIn(b"outside its tests:", result.stderr)
+            # A later test's own code and state are still the test's.
+            text = 'const std = @import("std");\ntest "a" {}\ntest "b" {\n    const S = struct {\n        var n: u8 = 0;\n    };\n    _ = S;\n    _ = std.Io;\n}\n'
+            with self.subTest(name, path=path, text=text):
+                self.assertTrue(zig_accepts(text.encode()), text)
+                repo = Repo(self)
+                repo.write({path: text})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_listing_files_start_no_process_after_their_first_test(self) -> None:
+        # FXC-3706: the rule read only the code above each file's first test.
+        # The helpers that set up a git repository for the tests are allowed
+        # by name, each in its own file.
+        helper = 'test "t" {}\nfn runGitForTest() void {\n    _ = std.process.run;\n}\n'
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/filesystem/grep_files.zig": 'test "t" {}\nfn listByHand() void {\n    _ = std.process.run;\n}\n',
+                "src/core/workspace/file_index.zig": helper,
+                "src/core/workspace/grep_search.zig": helper,
+                "src/tools/filesystem/glob_files.zig": helper,
+                "src/core/workspace/tool_files.zig": helper,
+            }
+        )
+        result = repo.check("indexer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/tools/filesystem/grep_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        # tool_files.zig's helper of that name is not one the rule allows.
+        self.assertIn(b"\nsrc/core/workspace/tool_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        for allowed in ("src/core/workspace/file_index.zig", "src/core/workspace/grep_search.zig", "src/tools/filesystem/glob_files.zig"):
+            self.assertNotIn(allowed.encode(), result.stderr)
 
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
@@ -1032,6 +1093,19 @@ class ScanTests(unittest.TestCase):
                     # in the test is the test's.
                     'test "same line" {} fn sameLine(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
                     'fn before() void {} test "after" { _ = @field(w, "agent_turn_settings"); }\n'
+                    # A constant bound to `++`, `comptime`, or `if`, a `++`
+                    # nested to the right past any limit, and a `++` whose
+                    # repeated names would fill its limit.
+                    'const joined_name = "agent_" ++ "turn_settings";\n'
+                    'const comptime_name = comptime "agent_turn_settings";\n'
+                    'const picked_name = if (flag) "agent_turn_settings" else "x";\n'
+                    "fn throughConstants(w: anytype) void {\n"
+                    "    _ = @field(w, joined_name);\n"
+                    "    _ = @field(w, comptime_name);\n"
+                    "    _ = @field(w, picked_name);\n"
+                    f"    _ = @field(w, {RIGHT_NESTED_CAT});\n"
+                    f"    _ = @field(w, {REPEATED_CAT});\n"
+                    "}\n"
                 ),
             }
         )
@@ -1046,7 +1120,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62, 64):
+        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
@@ -1239,6 +1313,7 @@ class SessionStoreTests(unittest.TestCase):
         # them behind the sink: no site of src/acp may reach a store now.
         for check in check_boundaries.RULES["session-store"]:
             self.assertEqual((), getattr(check, "allowed_in", ()))
+            self.assertEqual((), getattr(check, "allowed_decls", ()))
 
     def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
         repo = Repo(self)
@@ -1411,6 +1486,33 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(b"worker.zig:16:", result.stderr)
         self.assertNotIn(listed_path.encode(), result.stderr)
 
+    def test_a_start_after_the_first_test_is_found_unless_a_test_holds_it(self) -> None:
+        # FXC-3695: the rule read only the code above a file's first test, so
+        # a start in a function after it, outside every test, was never seen.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    'test "first" {}\n'
+                    "fn later() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    'test "second" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertNotIn(b"worker.zig:8:", result.stderr)
+        self.assertNotIn(b"worker.zig:9:", result.stderr)
+
 
 class WorkerWaitTests(unittest.TestCase):
     def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:
@@ -1454,6 +1556,87 @@ class WorkerWaitTests(unittest.TestCase):
         self.assertIn(b"src/core/subagent/owner.zig:3:", result.stderr)
         for line in (b"worker_runtime.zig:3:", b"worker_runtime.zig:6:", b"worker_runtime.zig:9:", b"worker_runtime.zig:15:", b"owner.zig:4:", b"owner.zig:5:"):
             self.assertNotIn(line, result.stderr)
+
+
+class CallRulesBelowTheFirstTestTests(unittest.TestCase):
+    """#5335's review: request-door, session-log-writer, and worker-wait read
+    only the calls above each file's first test, so production code after it
+    was never checked."""
+
+    def test_a_request_after_the_first_test_is_found_but_not_in_a_fixture_the_rule_lists(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/gateway/client.zig": (
+                    "fn open(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    'test "first" {\n'
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    "const RequestOpenProbe = struct {\n"
+                    "    fn open(self: *@This(), client: *Client) !void {\n"
+                    "        _ = try client.request(.GET, uri, .{});\n"
+                    "    }\n"
+                    "};\n"
+                    "fn later(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/gateway/client.zig:13:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        # The listed fixture's method shares a name with the file's own open,
+        # which the rule still checks.
+        self.assertIn(b"src/gateway/client.zig:2:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        self.assertNotIn(b"client.zig:5:", result.stderr)
+        self.assertNotIn(b"client.zig:9:", result.stderr)
+
+    def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/session/importer.zig": (
+                    'test "first" {}\n'
+                    "fn importLater(handle: *sm.Session, events: []const Event) !u64 {\n"
+                    "    return handle.append(events);\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("session-log-writer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/importer.zig:3:     return handle.append(events);", result.stderr)
+
+    def test_a_worker_wait_after_the_first_test_is_found_but_not_in_a_helper_the_rule_lists(self) -> None:
+        wait = "    worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/subagent/owner.zig": 'test "first" {}\nfn waitLater(worker: *W) void {\n' + wait + "}\n",
+                "src/core/subagent/tool_host.zig": 'test "first" {}\nfn waitForBlockedOnUser(worker: *W) void {\n' + wait + "}\n",
+            }
+        )
+        result = repo.check("worker-wait")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:3:     worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};", result.stderr)
+        self.assertNotIn(b"tool_host.zig", result.stderr)
+
+    def test_a_rule_that_reads_only_calls_reads_no_code_view(self) -> None:
+        # #5335's review: the thread-start check read the code view of every
+        # file of src/ and never used it, about 2 s and 175 MB on fx's tree.
+        repo = Repo(self)
+        repo.write({"src/core/worker.zig": 'const std = @import("std");\nfn f() void {}\n'})
+        git(repo.path, "add", "-A")
+        rule = check_boundaries.RULES["thread-start"][0]
+        tree = check_boundaries.Tree(repo.path)
+        self.assertEqual([], check_boundaries.door_scan(tree, rule))
+        self.assertIsNone(tree.facts["src/core/worker.zig"].code)
+        with_pattern = check_boundaries.Tree(repo.path)
+        check_boundaries.door_scan(with_pattern, dataclasses.replace(rule, patterns=(r"never_here",)))
+        self.assertIsNotNone(with_pattern.facts["src/core/worker.zig"].code)
 
 
 class StartDoorTests(unittest.TestCase):
@@ -1827,6 +2010,50 @@ class RulesTests(unittest.TestCase):
             with self.subTest(name):
                 text = (ROOT / "scripts" / f"check-{name}-boundary.sh").read_text(encoding="utf-8")
                 self.assertIn(f"exec python3 -B -m scripts.check_boundaries {name}\n", text)
+
+
+class SameLineTestTests(unittest.TestCase):
+    """A top-level test and production code on one line, which zig fmt
+    keeps out of src/: FieldSwitchScan skips only what Zig's parser puts
+    inside the test (#5165)."""
+
+    def test_the_turn_settings_field_rule_skips_only_the_field_inside_a_test(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/agent/worker_runtime.zig": "fn fastMode(self: *W) bool {\n    return self.agent_turn_settings.fast_mode;\n}\n",
+                "src/core/session/speed.zig": (
+                    'fn before(w: anytype) void { _ = @field(w, "agent_turn_settings"); } test "t" {}\n'
+                    'test "t2" {} fn after(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'test "t3" { _ = @field(w, "agent_turn_settings"); } fn mixed(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'test "t4" { _ = @field(w, "agent_turn_settings"); }\n'
+                ),
+            }
+        )
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 2, 3):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"speed.zig:4:", result.stderr)
+
+    def test_the_session_store_switch_rule_skips_only_the_switch_inside_a_test(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": (
+                    'fn before(s: anytype) void { switch (s.sink) {} } test "t" {}\n'
+                    'test "t2" {} fn after(s: anytype) void { switch (s.sink) {} }\n'
+                    'test "t3" { switch (s.sink) {} } fn mixed(s: anytype) void { switch (s.sink) {} }\n'
+                    'test "t4" { switch (s.sink) {} }\n'
+                ),
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        result = repo.check("session-store")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (1, 2, 3):
+            self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
+        self.assertNotIn(b"new.zig:4:", result.stderr)
 
 
 if __name__ == "__main__":

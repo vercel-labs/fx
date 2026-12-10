@@ -600,6 +600,43 @@ pub const State = struct {
         return true;
     }
 
+    /// Where a backward run scan from `cursor` stops, as
+    /// `text_boundaries.previousRunStart` does, when it also stops at the end
+    /// of a registered entity and gives the entity's start. A scan reaches an
+    /// entity end at the cursor, and before it only one that starts a
+    /// character; the entity's own last character is never a space, so it
+    /// stops at the last such end it meets.
+    pub fn previousRunStart(
+        self: *const State,
+        input: []const u8,
+        cursor: usize,
+        lower_bound: usize,
+        run: text_boundaries.Run,
+    ) usize {
+        const upper_cursor = @min(cursor, input.len);
+        var upper = upper_cursor;
+        const lower = @min(lower_bound, upper);
+        while (self.lastEntityEndingWithin(input, lower, upper)) |entity| {
+            const entity_end = entity.span.raw_end;
+            if (entity_end == upper_cursor or text_boundaries.isCharacterStart(input, entity_end)) {
+                const start = text_boundaries.previousRunStart(input, cursor, entity_end, run);
+                return if (start == entity_end) entity.span.raw_start else start;
+            }
+            upper = entity_end - 1;
+        }
+        return text_boundaries.previousRunStart(input, cursor, lower, run);
+    }
+
+    /// The registered entity with the last end after `lower` and at or before
+    /// `upper` that `entityEndingAt` finds there.
+    fn lastEntityEndingWithin(self: *const State, input: []const u8, lower: usize, upper: usize) ?Entity {
+        var last: ?Entity = null;
+        for (self.pasted_blocks.items) |block| last = laterEntityEnding(self, input, lower, upper, block.span.raw_end, last);
+        for (self.image_tokens.items) |token| last = laterEntityEnding(self, input, lower, upper, token.span.raw_end, last);
+        for (self.skill_tokens.items) |token| last = laterEntityEnding(self, input, lower, upper, token.raw_end, last);
+        return last;
+    }
+
     pub fn atomicForwardDeleteEnd(
         self: *const State,
         input: []const u8,
@@ -661,6 +698,19 @@ pub const State = struct {
         return null;
     }
 };
+
+fn laterEntityEnding(
+    state: *const State,
+    input: []const u8,
+    lower: usize,
+    upper: usize,
+    end: usize,
+    last: ?Entity,
+) ?Entity {
+    if (end <= lower or end > upper) return last;
+    if (last) |entity| if (end <= entity.span.raw_end) return last;
+    return state.entityEndingAt(input, end) orelse last;
+}
 
 fn validImageToken(input: []const u8, token: entity_spans.ImageTokenSpan) bool {
     if (!token.span.isValid(input.len)) return false;

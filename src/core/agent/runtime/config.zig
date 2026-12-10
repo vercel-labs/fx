@@ -63,7 +63,6 @@ pub const Config = struct {
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
-    review_enabled: bool = false,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,

@@ -92,6 +92,7 @@ test {
     _ = @import("core/agent/tool_preparation.zig");
     _ = @import("core/agent/wait_card.zig");
     _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("core/agents/agent.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
     _ = @import("core/agents/mcp_call_agent.zig");
@@ -101,6 +102,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
+    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
     _ = @import("core/app/app_hook_gate_runtime.zig");
@@ -109,6 +111,7 @@ test {
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
     _ = @import("core/app/app_lifecycle.zig");
+    _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
@@ -122,10 +125,10 @@ test {
     _ = @import("core/app/app_upgrade_runtime.zig");
     _ = @import("core/app/app_worker_runtime.zig");
     _ = @import("core/app/app_workspace_runtime.zig");
+    _ = @import("core/app/composer_menu.zig");
     _ = @import("core/app/copy_targets.zig");
     _ = @import("core/app/crash_panic.zig");
     _ = @import("core/app/host_record.zig");
-    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
@@ -289,6 +292,7 @@ test {
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
     _ = @import("core/images/image_route.zig");
+    _ = @import("core/images/still_image.zig");
     _ = @import("core/indexer/bounded_read.zig");
     _ = @import("core/indexer/git_config.zig");
     _ = @import("core/indexer/git_index.zig");
@@ -335,6 +339,7 @@ test {
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
     _ = @import("core/mcp/catalog_state.zig");
+    _ = @import("core/mcp/config_stamp.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/elicitation_interaction.zig");
     _ = @import("core/mcp/features/tools.zig");
@@ -554,6 +559,7 @@ test {
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");
     _ = @import("core/shared/self_exe.zig");
+    _ = @import("core/shared/signal_disposition.zig");
     _ = @import("core/shared/sort_utils.zig");
     _ = @import("core/shared/terminal_env.zig");
     _ = @import("core/shared/terminal_hangup.zig");

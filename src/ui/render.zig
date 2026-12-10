@@ -255,6 +255,7 @@ pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
 // Explicit theme overrides skip OSC 11, leaving `rgb` null for fallback shading.
 pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
 pub const detectTheme = theme_detection.detectTheme;
+pub const environmentTerminalMode = theme_detection.environmentMode;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
 
@@ -959,6 +960,17 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
         buffer,
         "{s}Resume this session with:\nfx --resume {s}{s}\n",
         .{ dim_style, session_id, reset_style },
+    );
+}
+
+/// The resume line in fx's own theme for the terminal's mode, as the exit
+/// prints it once it released a named theme: for the line a cut of the exit
+/// writes, kept before that release.
+pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    return std.mem.print(
+        buffer,
+        "{s}Resume this session with:\nfx --resume {s}{s}\n",
+        .{ shared_theme.builtin(is_light).dim_style, session_id, reset_style },
     );
 }
 

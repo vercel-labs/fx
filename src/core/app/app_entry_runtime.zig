@@ -5,6 +5,7 @@ const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
 const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const acp_runner = @import("../cli/acp_runner.zig");
 const cli_surface = @import("../cli/cli_surface.zig");
@@ -25,6 +26,8 @@ const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
+const terminal_contracts = @import("../terminal/contracts.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -46,35 +49,6 @@ else
     struct {};
 
 const Allocator = std.mem.Allocator;
-
-const GracefulExitSigintGuard = if (host_target.is_wasm) struct {
-    fn install(_: bool) @This() {
-        return .{};
-    }
-
-    fn deinit(_: *@This()) void {}
-} else struct {
-    saved_action: ?std.posix.Sigaction = null,
-
-    fn install(enabled: bool) @This() {
-        if (!enabled) return .{};
-
-        const ignore_action: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.IGN },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        var saved_action: std.posix.Sigaction = undefined;
-        std.posix.sigaction(std.posix.SIG.INT, &ignore_action, &saved_action);
-        return .{ .saved_action = saved_action };
-    }
-
-    fn deinit(self: *@This()) void {
-        const saved_action = self.saved_action orelse return;
-        std.posix.sigaction(std.posix.SIG.INT, &saved_action, null);
-        self.saved_action = null;
-    }
-};
 
 pub const Config = struct {
     version: []const u8 = "",
@@ -240,6 +214,12 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
+/// A launch in a terminal larger than fx's grids hold (`ui_terminal.layoutFromSize`).
+const terminal_too_large_message = std.fmt.comptimePrint(
+    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows.\n",
+    .{ terminal_contracts.max_render_cells, ui_terminal.max_side },
+);
+
 /// The exit for an interactive launch whose app could not start.
 fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
     // This thread is the main loop's: the only one besides agents' workers
@@ -257,6 +237,10 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
         },
         error.TerminalTooSmall => {
             writeStderr(deps, "fx needs at least 5 terminal rows.\n");
+            return .returned;
+        },
+        error.TerminalTooLarge => {
+            writeStderr(deps, terminal_too_large_message);
             return .returned;
         },
         error.RecordingStartFailed,
@@ -379,7 +363,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         } else {
             var shutdown = app.shutdownForProcessExit();
             defer shutdown.deinit(alloc);
-            writeUnsentPrompts(deps, shutdown.unsent_prompts);
+            if (app_lifecycle.claimExitLines()) writeUnsentPrompts(deps, shutdown.unsent_prompts);
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
@@ -476,7 +460,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // Frees the restart's launch prompt and flags on every return: a restart
     // that starts replaces the process and never returns.
     defer if (folder_relaunch) |*relaunch| relaunch.deinit(alloc);
-    const relaunches = relaunch_request != null or folder_relaunch != null;
     // A quit the user chose removes the terminal's resume record. A relaunch
     // keeps it, since the process and its pid continue. A hang-up or a signal
     // never reaches this line.
@@ -491,16 +474,16 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         // resumed session can tell the agent.
         if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
-    var graceful_exit_sigint_guard = GracefulExitSigintGuard.install(
-        !cooperative and !relaunches,
-    );
-    defer graceful_exit_sigint_guard.deinit();
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit();
-    writeUnsentPrompts(deps, shutdown.unsent_prompts);
+    // The exit's last words appear once: a close signal from here on ends fx
+    // at once, and its handler writes them when this did not take them first
+    // (`app_lifecycle.claimExitLines`).
+    const writes_last_words = cooperative or app_lifecycle.claimExitLines();
+    if (writes_last_words) writeUnsentPrompts(deps, shutdown.unsent_prompts);
     const handoff_value = shutdown.handoff;
     if (shutdown.failure) |err| {
         if (handoff_value) |value| {
@@ -577,7 +560,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
         debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
-        deps.write_stdout(deps.stdout_ctx, message) catch {};
+        if (writes_last_words) deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
     debug_trace.logf("shutdown", "exit_ready", .{});
     return .returned;
@@ -586,21 +569,23 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
 /// Says how many prompts the exit dropped before they started, on the resume
 /// line's stream and before it, so none is dropped in silence (R3.8).
 fn writeUnsentPrompts(deps: RunDeps, count: usize) void {
-    if (count == 0) return;
     var buffer: [96]u8 = undefined;
-    const text = if (count == 1)
-        "1 prompt had not started, so it was not sent.\n"
-    else
-        std.mem.print(&buffer, "{d} prompts had not started, so they were not sent.\n", .{count}) catch return;
+    const text = app_lifecycle.unsentPromptsLine(&buffer, count) orelse return;
     // fx is on its way out and the terminal is already restored, so a failed write has no one left to tell.
     deps.write_stdout(deps.stdout_ctx, text) catch {};
 }
 
 /// Gives the terminal back on an error path, before the shutdown that follows: restoring a terminal can wait, so
-/// the trace names the step first.
+/// the trace names the step first. It keeps the close handlers, as the exit's own release does: the bounded exit
+/// that follows removes them once it took its end, so a close signal until then still cuts it
+/// (`tests/tla/tui_close/TuiClose.tla` KeyExit).
 fn releaseTerminalNamed(comptime App: type, app: *App) void {
     debug_trace.logf("shutdown", "stage_begin name=terminal_release", .{});
-    app.releaseTerminal();
+    if (comptime @hasDecl(App, "releaseTerminalForProcessExit")) {
+        app.releaseTerminalForProcessExit();
+    } else {
+        app.releaseTerminal();
+    }
 }
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
@@ -858,7 +843,8 @@ fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
 fn terminalWriteMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         // `terminal_diff.recoverPartialFrame`: a busy terminal took only part
-        // of a full redraw, such as a resize's or a theme change's.
+        // of a full redraw, such as a resize's or a theme change's, and fx
+        // could not keep the redraw's unsent tail owed.
         error.TerminalRedrawCut => "the terminal was too busy to take a full redraw, so fx stopped",
         // `terminal_diff.recoverPartialFrame`: fx could not follow what a
         // busy terminal took of a frame.
@@ -1594,7 +1580,9 @@ test "app entry writes exact resume handoff after interactive teardown" {
     });
 }
 
-test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
+// The exit no longer holds SIGINT ignored: in the app, its close handler cuts the exit, as a third Ctrl+C does
+// (`tests/tla/tui_close/TuiClose.tla` KeyExit).
+test "app entry leaves SIGINT to its handler during the exit, so a Ctrl+C then reaches it" {
     const alloc = std.testing.allocator;
     var original_action: std.posix.Sigaction = undefined;
     const test_action: std.posix.Sigaction = .{
@@ -1618,9 +1606,6 @@ test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
         "Resume this session with:\nfx --resume session-123\n",
         capture.stdout.written(),
     );
-    try std.testing.expectEqual(@as(usize, 0), test_sigint_count.load(.seq_cst));
-
-    _ = std.c.raise(std.posix.SIG.INT);
     try std.testing.expectEqual(@as(usize, 1), test_sigint_count.load(.seq_cst));
 }
 
@@ -2027,6 +2012,28 @@ test "app entry reports an error that ends startup in plain words, not its name"
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+}
+
+test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { err: anyerror, stderr: []const u8 }{
+        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
+        .{
+            .err = error.TerminalTooLarge,
+            .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows.\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.init_error = case.err;
+        // A saved report would add its own line to stderr.
+        capture.crash_report_path = "/tmp/example-crash.jsonl";
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunOutcome.returned, outcome);
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
 }
 
 test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the error" {

@@ -1971,6 +1971,86 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "the MCP servers that connect at launch show in the status line, not on an activity row, and the footer stays on the last row of a full screen",
+    async () => {
+      const root = realpathSync(mkdtempSync(join("/tmp", "fx-activity-row-goes-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      tempDirs.push(root);
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      const markers = Array.from(
+        { length: 40 },
+        (_, index) => `ACTIVITY_ROW_MARKER_${String(index).padStart(3, "0")}`,
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText(markers.map((marker) => `${marker} fills the screen above the footer.`).join("\n")),
+      ]);
+      gateways.push(gateway);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-activity-row-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+      };
+      session = await createResizeSession({ cmd: shellQuote(FX_BIN), cwd: workspace, env, width: 100, height: 30 });
+      await session.waitForComposer(10_000);
+      await session.sendText("render the activity row transcript");
+      await session.waitForReplyAndTurnEnd(markers.at(-1)!, 30_000);
+      await session.waitForStableComposer(10_000);
+      await session.kill();
+      session = null;
+
+      // A server that is slow to start keeps the status line's count up
+      // until it is ready. Before, an activity row above the composer said
+      // it, and its removal left the footer two rows up with blank rows under it.
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            slow: {
+              command: process.execPath,
+              args: [join(import.meta.dir, "fixtures", "mcp-modern-stdio.mjs")],
+              env: { FX_MCP_DISCOVER_DELAY_MS: "3000" },
+            },
+          },
+        }),
+      );
+      session = await createResizeSession({
+        cmd: `${shellQuote(FX_BIN)} --continue`,
+        cwd: workspace,
+        env,
+        width: 100,
+        height: 30,
+        stderrPath,
+        remainOnExit: true,
+      });
+      const lastRow = (text: string) => text.replace(/\n$/, "").split("\n").at(-1)!;
+      const connecting = await session.waitForPane((text) => text.includes("MCP: connecting 1") && text.includes(markers.at(-1)!), 15_000);
+      expect(lastRow(connecting)).toContain("MCP: connecting 1");
+      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
+      const settled = (await session.waitForPane(
+        (text) => !text.includes("MCP: connecting") && lastRow(text).trim() !== "",
+        15_000,
+      )).replace(/\n$/, "").split("\n");
+      expect(settled).toHaveLength(30);
+      expect(findFooterBlocks(settled)).toHaveLength(1);
+      expect(settled.join("\n")).toContain(markers.at(-1)!);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    60_000,
+  );
+
+  test(
     "live command resize preserves current grouped scrollback while output is folded",
     async () => {
       const root = realpathSync(
@@ -5510,6 +5590,150 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expectEmptyStderr(stderrPath);
     },
     60_000,
+  );
+
+  test(
+    "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background, also inside a heading",
+    async () => {
+      // From #5239's deep review: a heading with inline code's or the link's
+      // color, and an inline code slot with a background and bold but no
+      // color, opened each later pacer tick with their parts as escapes of
+      // their own, which the transcript's retint does not map, so after
+      // /theme those ticks' cells kept the old colors; such a code span
+      // inside a heading kept its old background. An italic heading and a
+      // code span leave the pacer over several ticks; the trace's whole
+      // restores show it.
+      const words = numberedWords("PACE", 40);
+      const cases = [
+        {
+          name: "heading-shares-inline-code",
+          colors: [
+            { inline_code: { fg: "#ff0000", bg: "#112233" }, heading: { fg: "#ff0000", bold: true } },
+            { inline_code: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
+            { inline_code: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
+          ],
+          markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
+          looks: [
+            { fg: "2;255;0;0", bg: "", bold: true },
+            { fg: "2;0;0;255", bg: "", bold: true },
+            { fg: "2;0;255;255", bg: "", bold: true },
+          ],
+        },
+        {
+          name: "heading-shares-link",
+          colors: [
+            { link: { fg: "#ff0000", bg: "#112233" }, heading: { fg: "#ff0000", bold: true } },
+            { link: { fg: "#00ff00", bg: "#224466" }, heading: { fg: "#0000ff", bold: true } },
+            { link: { fg: "#ffff00", bg: "#664422" }, heading: { fg: "#00ffff", bold: true } },
+          ],
+          markdown: `## *${words}*\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
+          looks: [
+            { fg: "2;255;0;0", bg: "", bold: true },
+            { fg: "2;0;0;255", bg: "", bold: true },
+            { fg: "2;0;255;255", bg: "", bold: true },
+          ],
+        },
+        {
+          name: "background-only-inline-code",
+          colors: [
+            { inline_code: { bg: "#112233", bold: true } },
+            { inline_code: { bg: "#224466", bold: true } },
+            { inline_code: { bg: "#664422", bold: true } },
+          ],
+          markdown: `\`${words}\`\n\n`,
+          restore: "[pacer] restore_whole_escape count=1 ",
+          looks: [
+            { fg: "", bg: "2;17;34;51", bold: true },
+            { fg: "", bg: "2;34;68;102", bold: true },
+            { fg: "", bg: "2;102;68;34", bold: true },
+          ],
+        },
+        {
+          name: "background-only-inline-code-inside-a-heading",
+          colors: [
+            { heading: { fg: "#ff0000", bold: true }, inline_code: { bg: "#112233", bold: true } },
+            { heading: { fg: "#0000ff", bold: true }, inline_code: { bg: "#224466", bold: true } },
+            { heading: { fg: "#00ffff", bold: true }, inline_code: { bg: "#664422", bold: true } },
+          ],
+          markdown: `## *Heading \`${words}\`*\n\n`,
+          restore: "[pacer] restore_whole_escape count=2 ",
+          looks: [
+            { fg: "2;255;0;0", bg: "2;17;34;51", bold: true },
+            { fg: "2;0;0;255", bg: "2;34;68;102", bold: true },
+            { fg: "2;0;255;255", bg: "2;102;68;34", bold: true },
+          ],
+        },
+      ];
+      for (const paced of cases) {
+        const root = mkdtempSync(join(tmpdir(), `fx-paced-slot-${paced.name}-`));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        tempDirs.push(root);
+        mkdirSync(join(home, ".fx", "themes"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        paced.colors.forEach((colors, index) => {
+          const name = `paced-${index + 1}`;
+          writeFileSync(join(home, ".fx", "themes", `${name}.json`), JSON.stringify({ type: "dark", name, colors }));
+        });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ theme: "paced-1" }));
+        writeFileSync(stderrPath, "");
+
+        const held = heldFakeGatewayFinalText();
+        const gateway = startFakeGateway([() => held.response]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          cwd: workspace,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-paced-slot-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            COLORTERM: "truecolor",
+            COLORFGBG: "15;0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "pacer",
+          },
+          stderrPath,
+          width: 60,
+          height: 40,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Stream a long styled span.");
+        held.send(paced.markdown);
+        await session.waitForText("PACE40", TIMEOUT);
+        held.release("PACED_SLOT_DONE\n");
+        await session.waitForReplyAndTurnEnd("PACED_SLOT_DONE", TIMEOUT);
+        expectWordCells(await session.capturePaneEscapes(), "PACE", 40, paced.looks[0]!);
+
+        for (const index of [1, 2]) {
+          const name = `paced-${index + 1}`;
+          await session.sendText(`/theme ${name}`);
+          await session.waitForText(`theme: ${name}`, TIMEOUT);
+          const switched = await waitForStableEscapes(session, (escapes) => sameStyle(styleOfWord(escapes, "PACE01"), paced.looks[index]!));
+          try {
+            expectWordCells(switched, "PACE", 40, paced.looks[index]!);
+          } catch (error) {
+            throw new Error(`${paced.name} after /theme ${name}: ${(error as Error).message}`);
+          }
+        }
+        // Later ticks opened with the slots' whole escapes, so the span did
+        // cross ticks.
+        expect(countOccurrences(readFileSync(tracePath, "utf8"), paced.restore)).toBeGreaterThanOrEqual(2);
+        expect(session.isPaneAlive()).toBe(true);
+        expectEmptyStderr(stderrPath);
+        await session.kill();
+        session = null;
+      }
+    },
+    90_000,
   );
 
   test(

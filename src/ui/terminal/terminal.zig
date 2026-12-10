@@ -5,6 +5,7 @@ const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
+const contracts = @import("../../core/terminal/contracts.zig");
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
 pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
@@ -93,8 +94,14 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     return layoutFromSize(ws.row, ws.col, footer_rows);
 }
 
+/// The most rows or columns fx draws. The frame's loops count one past the
+/// last row or column in a `u16` (`frame_surface.FrameSurface.initFromShadow`),
+/// so neither may reach `maxInt(u16)`.
+pub const max_side: u16 = std.math.maxInt(u16) - 1;
+
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
     if (rows <= footer_rows) return error.TerminalTooSmall;
+    if (!sizeFitsGrids(rows, cols)) return error.TerminalTooLarge;
 
     return .{
         .rows = rows,
@@ -107,8 +114,17 @@ pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
     };
 }
 
+/// Whether every grid fx builds at the terminal's size fits: at most
+/// `contracts.max_render_cells` cells, and at most `max_side` rows and columns.
+fn sizeFitsGrids(rows: u16, cols: u16) bool {
+    if (rows > max_side or cols > max_side) return false;
+    return @as(usize, rows) * cols <= contracts.max_render_cells;
+}
+
+/// A size fx cannot read or draw. A live resize to one keeps the last layout
+/// and holds frames until a size fits (`resize_runtime.handleInvalidResize`).
 pub fn isInvalidLayoutError(err: anyerror) bool {
-    return err == error.UnableToReadTerminalSize or err == error.TerminalTooSmall;
+    return err == error.UnableToReadTerminalSize or err == error.TerminalTooSmall or err == error.TerminalTooLarge;
 }
 
 pub fn moveCursorSequence(buf: []u8, row: u16, col: u16) ![]const u8 {
@@ -137,6 +153,20 @@ test "layoutFromSize derives shared native and WASM terminal geometry" {
     try std.testing.expectEqual(@as(u16, 23), layout.divider_bottom_row);
     try std.testing.expectEqual(@as(u16, 24), layout.hint_row);
     try std.testing.expectError(error.TerminalTooSmall, layoutFromSize(4, 80, 4));
+}
+
+test "layoutFromSize refuses a size fx's grids cannot hold, and takes the largest that fits" {
+    // 5 x 52,429 is 262,145 cells, one past `contracts.max_render_cells`.
+    const widest = contracts.max_render_cells / 5;
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(5, widest + 1, 4));
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(5, std.math.maxInt(u16), 4));
+    // 65,535 x 4 holds fewer cells than the limit, but the frame's row loops
+    // cannot count past its last row.
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(std.math.maxInt(u16), 4, 4));
+    try std.testing.expect(isInvalidLayoutError(error.TerminalTooLarge));
+
+    try std.testing.expectEqual(@as(u16, widest), (try layoutFromSize(5, widest, 4)).cols);
+    try std.testing.expectEqual(@as(u16, 65534), (try layoutFromSize(65534, 4, 4)).rows);
 }
 
 test "alternate screen leave sequence includes active mouse modes exactly once" {
