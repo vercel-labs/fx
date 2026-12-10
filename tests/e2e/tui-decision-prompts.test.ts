@@ -1405,6 +1405,12 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
+function expectNoC1Drawn(grid: string[]) {
+  const drawn = grid.join("\n");
+  expect(drawn).not.toContain("\u0085");
+  expect(drawn).not.toContain("\u009b");
+}
+
 function hasApprovalSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`❯ ${ordinal}. ${selectedLabel}`));
 }
@@ -3149,6 +3155,120 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         handledMarker: "question ctrl-u isolation handled",
         draftMarker: "question ctrl-u draft handled",
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a pasted question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control paste");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      await ctx.session.pasteText(answer);
+      await waitForQuestionPane(ctx.session, "question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control paste handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control typing");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(answer)) await ctx.session.sendLiteralText(key);
+      await waitForQuestionPane(ctx.session, "typed question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed approval amendment draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openApprovalPrompt("approval control typing");
+      const amendment = "apre\u0085apost\u009b31m";
+      await ctx.session.sendKeys("Tab");
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(amendment)) await ctx.session.sendLiteralText(key);
+      await waitForPaneState(ctx.session, "typed approval amendment drawn without controls", (value) =>
+        hasApprovalSelection(value, 1, "Yes, apreapost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("approval control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, amendment)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the answer cursor shows on a pasted control right after a full row",
+    async () => {
+      const ctx = await openQuestionPrompt("question full row cursor");
+      await ctx.session.resizeWindow(40, 20);
+      await ctx.session.sendLiteralText("3");
+      const fullRow = "a".repeat(33);
+      const cases: { answer: string; leftMoves: number; cell: RegExp }[] = [
+        { answer: `${fullRow}\u0085hello`, leftMoves: 6, cell: /\x1b\[[0-9;]*7mh/ },
+        { answer: `${fullRow}\u009b`, leftMoves: 1, cell: /\x1b\[[0-9;]*7m / },
+      ];
+      for (const { answer, leftMoves, cell } of cases) {
+        await ctx.session.sendKeys("End");
+        await ctx.session.sendHexBytes(["15"]);
+        await waitForQuestionPane(ctx.session, "question full row cleared", (value) => {
+          const text = stripAnsi(value);
+          return !text.includes("aaaa") && !text.includes("hello");
+        });
+        await ctx.session.pasteText(answer);
+        await waitForQuestionPane(ctx.session, "question full row pasted", (value) =>
+          stripAnsi(value).includes(fullRow),
+        );
+        for (let move = 0; move < leftMoves; move++) await ctx.session.sendKeys("Left");
+        await waitForQuestionPane(ctx.session, "question cursor on the control", (value) => cell.test(value));
+      }
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question full row cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the answer cursor shows on the first letter after a pasted leading C1 control",
+    async () => {
+      const ctx = await openQuestionPrompt("question control cursor");
+      await ctx.session.sendLiteralText("3");
+      await ctx.session.pasteText("\u0085hello");
+      await waitForQuestionPane(ctx.session, "question answer pasted", (value) =>
+        hasQuestionSelection(value, 3, "hello"),
+      );
+      await ctx.session.sendHexBytes(["01"]);
+      await waitForQuestionPane(ctx.session, "question cursor on the first letter", (value) =>
+        /\x1b\[[0-9;]*7mh/.test(value),
+      );
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
     },
     TIMEOUT,
   );

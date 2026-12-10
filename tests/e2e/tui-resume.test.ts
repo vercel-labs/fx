@@ -16179,6 +16179,61 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   );
 }
 
+// A parent that starts fx with a close signal ignored, as `nohup` does SIGHUP, expects fx not to take it. An ignored
+// signal never arrives, so fx keeps the terminal and gives it back at its own end
+// (`src/core/shared/signal_disposition.zig`).
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `an outside ${signal} that the parent ignored leaves fx running, and the reply in flight finishes`,
+    async () => {
+      const fixture = resumeFixture(`fx-ignored-${signal.toLowerCase()}-`);
+      const prompt = `Keep running through ${signal}.`;
+      const reply = `KEPT_RUNNING_${signal}`;
+      let reached: () => void = () => {};
+      const requested = new Promise<void>((resolve) => (reached = resolve));
+      let release: () => void = () => {};
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return fakeGatewayFinalText("UNRELATED");
+        reached();
+        await released;
+        return fakeGatewayFinalText(reply);
+      });
+      const pidPath = join(fixture.root, "fx.pid");
+      const stderrPath = join(fixture.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      let session: TmuxSession | null = null;
+      try {
+        // `exec` keeps the pid the shell writes: it is fx's own.
+        const launch = `trap '' ${signal.slice("SIG".length)}; echo $$ > ${shellQuote(pidPath)}; exec ${shellQuote(FX_BIN)}`;
+        session = await TmuxSession.create({
+          cmd: `/bin/sh -c ${shellQuote(launch)}`,
+          cwd: fixture.workspace,
+          env: gatewayEnv(fixture.home, gateway),
+          stderrPath,
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText(prompt);
+        // The request proves the gateway's address reached fx itself.
+        await requested;
+        const pid = Number(readFileSync(pidPath, "utf8").trim());
+        process.kill(pid, signal);
+        release();
+        await session.waitForText(reply, TIMEOUT);
+        expect(processAlive(pid)).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        await session?.kill();
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+}
+
 for (const [signal, expectedStatus] of [
   ["SIGTERM", 143],
   ["SIGHUP", 129],
@@ -16331,10 +16386,10 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "SIGINT during normal /exit shutdown stays ignored and exits 0 with normal mode",
+  "SIGINT during normal /exit shutdown cuts the exit: it exits 130 with normal mode and the resume line",
   async () => {
-    const fixture = resumeFixture("fx-shutdown-int-guard-");
-    const { gateway } = holdingGateway("Unused.");
+    const fixture = resumeFixture("fx-shutdown-int-cut-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("Answered before the exit.")]);
     const heldPath = join(fixture.root, "shutdown.held");
     const releasePath = join(fixture.root, "shutdown.release");
     let active: TmuxSession | null = null;
@@ -16346,14 +16401,22 @@ test.skipIf(!tmuxAvailable())(
         },
       });
       active = run.session;
+      await active.sendText("Answer before the exit.");
+      await active.waitForText("Answered before the exit.", TIMEOUT);
+      const sessionId = sessionIdFromHome(fixture.home);
       await active.sendText("/exit");
+      // The exit holds while it gives the terminal back; the SIGINT then
+      // cuts it, so the closer gives the terminal back and ends fx by it.
       await waitForMarkerFile(heldPath, TIMEOUT);
       process.kill(singleWrapperChildPid(active), "SIGINT");
-      writeFileSync(releasePath, "go");
       await run.session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT);
-      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(0);
+      writeFileSync(releasePath, "go");
+      expect(Number(readFileSync(run.statusPath, "utf8").trim())).toBe(130);
       expect(enabledTtyFlags(readFileSync(run.ttyAfterPath, "utf8"))).toEqual(NORMAL_TTY_FLAGS);
       expect(alternateScreenOn(active)).toBe(false);
+      const scrollback = stripAnsi(await active.captureFullScrollback());
+      expect(countOccurrences(scrollback, `${RESUME_LABEL}\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
+      expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();
@@ -16924,7 +16987,7 @@ const RESTORE_SINGULAR_NOTICE =
 const RESTORE_PLURAL_NOTICE =
   "2 prompts you sent before fx stopped were not delivered. They are back in the composer.";
 const SWITCH_SINGULAR_NOTICE =
-  "1 queued prompt was not sent. It comes back when you reopen this session.";
+  "1 queued prompt was not sent. It comes back when you reopen the session you left.";
 
 function hasQueuedRow(pane: string, marker: string): boolean {
   return pane
@@ -18217,8 +18280,7 @@ function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
       permission: {},
       provider: "google",
       model: `google/${GEMINI_MODEL}`,
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      experimental: { google: true, ...(workspaceCapture ? { workspace_capture: true } : {}) },
+      ...(workspaceCapture ? { experimental: { workspace_capture: true } } : {}),
     }),
   );
 }

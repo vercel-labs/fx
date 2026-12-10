@@ -70,12 +70,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-
-/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
-function turnOnGoogle(home: string): void {
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }) + "\n", { mode: 0o600 });
-}
+import { waitForFileState } from "./fixtures/shared-helpers";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -123,20 +118,10 @@ const MODERN_MCP_FIXTURE = join(
 
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
 
-/** Resolves once `path` exists. It waits on a file-system event; the test's own timeout ends a wait that never sees one. */
-function fileAppears(path: string): Promise<boolean> {
-  if (existsSync(path)) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const watcher = watch(dirname(path), () => {
-      if (!existsSync(path)) return;
-      watcher.close();
-      resolve(true);
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve(true);
-    }
-  });
+/** Resolves true once `path` exists, and fails with what is there when it does not appear within `waitForFileState`'s limit. */
+async function fileAppears(path: string): Promise<boolean> {
+  await waitForFileState(path, (state) => state !== null, { describe: "the file" });
+  return true;
 }
 
 function maxLineWidth(text: string): number {
@@ -1372,7 +1357,6 @@ describe("cli: closed terminal", () => {
     "fx login --api-key with stdin closed exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       try {
         for (const argv of [["login", "--api-key"], ["login", "google", "--api-key"]]) {
           const result = await runInPty({
@@ -1404,7 +1388,6 @@ describe("cli: closed terminal", () => {
     "fx login google with stdin closed exits 129 with empty stderr without hanging",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -2203,7 +2186,7 @@ describe("cli: closed terminal", () => {
    * Returns the sign-in's path.
    */
   function writeGoogleLogin(home: string, refresh: string): string {
-    turnOnGoogle(home);
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const nowS = Math.floor(Date.now() / 1000);
     const sub = "10769150350006150715113082367";
@@ -2772,7 +2755,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-logout-google-pty-kept-hangup-")));
       try {
-        turnOnGoogle(home);
         const kept = writeKeptSignOuts(home, "google-revocations.json", { refresh_token: "kept-google-refresh" });
         const paths = await expectQuietExitWhileHeld({
           argv: ["logout", "google"],
@@ -3503,7 +3485,6 @@ describe("cli: closed terminal", () => {
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-google-pty-exchange-race-")));
       try {
-        turnOnGoogle(home);
         const paths = await expectQuietExitWhenBrowserSignInFailsAtHangUp("google", home, (base) => ({
           ...localSubscriptionEnv(home, base),
           FX_TEST_GOOGLE_AUTH_URL: `${base}/o/oauth2/v2/auth`,
@@ -4002,13 +3983,11 @@ describe("cli: closed terminal", () => {
         servers[`s${index}`] = { command: ["/bin/sh", "-c", `echo $$ > '${pid}.tmp' && mv '${pid}.tmp' '${pid}.pid'; exec /bin/sleep 600`] };
       }
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
-      const childStarted = new Promise<void>((resolve) => {
-        const watcher = watch(pids, () => {
-          if (!readdirSync(pids).some((name) => name.endsWith(".pid"))) return;
-          watcher.close();
-          resolve();
-        });
-      });
+      // A server's PID file appears only by its rename, once its whole PID is written.
+      const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
+        timeoutMs: 10_000,
+        describe: "a server's .pid file",
+      }).then(() => {});
       const vercel = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -4197,7 +4176,6 @@ describe("cli: closed terminal", () => {
     "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
-      turnOnGoogle(home);
       const google = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -14698,7 +14676,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -14739,7 +14716,6 @@ describe("fx login Token Pass status", () => {
       const settingsPath = join(home, ".fx", "settings.json");
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       settings.provider = "google";
-      settings.experimental = { google: true };
       writeFileSync(settingsPath, JSON.stringify(settings) + "\n", { mode: 0o600 });
 
       const switched = await runFx(["teams"], { env });
@@ -15470,6 +15446,206 @@ describe("cli: ask stream events", () => {
     },
     TIMEOUT,
   );
+
+  // A shell starts a background job with SIGINT ignored, and `nohup` and `trap '' <signal>` start a program with
+  // the signal ignored; that parent expects fx not to take it (`src/core/shared/signal_disposition.zig`).
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    test(
+      `fx ask started with ${signal} ignored keeps running through a ${signal} and finishes its reply`,
+      async () => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        let reached: () => void = () => {};
+        const requested = new Promise<void>((resolve) => (reached = resolve));
+        let release: () => void = () => {};
+        const released = new Promise<void>((resolve) => (release = resolve));
+        const reply = `KEPT_THROUGH_${signal}`;
+        const gateway = startDynamicFakeGateway(async () => {
+          reached();
+          await released;
+          return fakeGatewayFinalText(reply);
+        });
+        // `exec` keeps the pid: the signal goes to fx itself, which starts with it ignored.
+        const proc = Bun.spawn(
+          [
+            "/bin/sh",
+            "-c",
+            `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+            FX_BIN,
+            "ask",
+            "--no-save",
+            "--full-access",
+            "--model",
+            FAKE_GATEWAY_MODEL,
+            "Answer once.",
+          ],
+          {
+            cwd: workspace,
+            env: fxChildEnv({
+              AI_GATEWAY_API_KEY: "fake-ask-ignored-signal-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            }),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        try {
+          // The request proves the gateway's address reached fx itself.
+          await requested;
+          proc.kill(signal);
+          release();
+          const [exitCode, stdout, stderr] = await Promise.all([
+            proc.exited,
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+          ]);
+          expect(proc.signalCode, stderr).toBeNull();
+          expect(exitCode, stderr).toBe(0);
+          expect(stdout).toContain(reply);
+        } finally {
+          proc.kill("SIGKILL");
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  // The ignore is for fx alone: every program fx starts gets the close signals at their default, as it would from
+  // fx's own handlers, since an exec keeps an ignored signal (`src/core/shared/signal_disposition.zig`
+  // `child_default_signals`).
+  describe("fx ask started with a close signal ignored", () => {
+    // A program that prints which close signals it started with ignored: perl's %SIG reads each one as IGNORE, on
+    // Linux and macOS alike, and reading it changes nothing. It runs as a command of its own, since an interactive
+    // shell's subshell ignores the job-control signals itself. The marker is printed in two parts, so the echo of the
+    // command in a terminal session cannot match it.
+    const IGNORED_PROBE =
+      `perl -e 'print "IGN", "ORED=", join(",", grep { ($SIG{$_} // "") eq "IGNORE" } qw(INT TERM HUP QUIT TSTP)), "\n"'`;
+
+    function ignoredCloseSignals(output: string): string {
+      const match = output.match(/IGNORED=([A-Z,]*)/);
+      if (!match) throw new Error(`no ignored-signal report in: ${JSON.stringify(output)}`);
+      return match[1]!;
+    }
+
+    /** What the shell tool returned to the model in the request `body`. */
+    function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
+      const request = JSON.parse(body);
+      const last = (request.prompt ?? request.messages).at(-1);
+      return JSON.parse(last.content[0].output.value);
+    }
+
+    /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
+    async function askIgnoring(signal: string, home: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const proc = Bun.spawn(
+        [
+          "/bin/sh",
+          "-c",
+          `trap '' ${signal.slice("SIG".length)}; exec "$0" "$@"`,
+          FX_BIN,
+          "ask",
+          "--full-access",
+          "--model",
+          FAKE_GATEWAY_MODEL,
+          "Probe the signals.",
+        ],
+        {
+          cwd: workspace,
+          env: fxChildEnv({
+            AI_GATEWAY_API_KEY: "fake-ask-child-signal-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          }),
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+        return { exitCode, stderr };
+      } finally {
+        proc.kill("SIGKILL");
+      }
+    }
+
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      test(
+        `fx ask started with ${signal} ignored runs a shell command with no close signal ignored`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          // The request with the tool's answer proves the gateway's address reached fx itself.
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("probe_signals")) return fakeShellRun("probe_signals", IGNORED_PROBE);
+            answers.push(lastShellAnswer(body));
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(1);
+            expect(ignoredCloseSignals(answers[0]!.output_delta ?? "")).toBe("");
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+
+      test(
+        `fx ask started with ${signal} ignored runs a terminal session with no close signal ignored, and Ctrl+C stops its command`,
+        async () => {
+          const home = createIsolatedTestHome();
+          const answers: ReturnType<typeof lastShellAnswer>[] = [];
+          const gateway = startDynamicFakeGateway(async (body) => {
+            if (answers.length === 0 && !body.includes("tty_probe")) {
+              return fakeShellRun("tty_probe", `${IGNORED_PROBE}; sleep 30 && echo SLEPT`, { tty: true, yield_time_ms: 2_000 });
+            }
+            const answer = lastShellAnswer(body);
+            answers.push(answer);
+            if (answers.length === 1) {
+              return fakeGatewayToolCall("tty_interrupt", "shell", {
+                request: { action: "interact", session_id: answer.session_id, chars: "\u0003", yield_time_ms: 5_000 },
+              });
+            }
+            return fakeGatewayFinalText("PROBED");
+          });
+          try {
+            const { exitCode, stderr } = await askIgnoring(signal, home, gateway);
+            expect(exitCode, stderr).toBe(0);
+            expect(answers.length, stderr).toBe(2);
+            const [started, interrupted] = answers;
+            expect(started!.state).toBe("running");
+            expect(ignoredCloseSignals(started!.output_delta ?? "")).toBe("");
+            // Ctrl+C reached `sleep` as SIGINT at its default, so the command ended before its 30 seconds. `&&` prints
+            // SLEPT only after a sleep that ran out; a macOS shell goes on with the rest of a `;` list after Ctrl+C.
+            expect(interrupted!.state).toBe("completed");
+            expect(interrupted!.output_delta ?? "").not.toContain("SLEPT");
+          } finally {
+            gateway.stop();
+            cleanupIsolatedTestHome(home);
+          }
+        },
+        TIMEOUT,
+      );
+    }
+  });
 
   test(
     "fx ask --stream-events emits result line on error exits with diagnostics on stderr",

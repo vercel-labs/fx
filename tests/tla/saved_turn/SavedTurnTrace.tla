@@ -24,7 +24,7 @@ TraceTop == Top /\ requests < Len(Observed.sent) /\ sent' = Observed.sent[reques
 
 TraceNext ==
     \/ ContextChange \/ TraceTop \/ ToolStep \/ EmptyReply \/ HookReply \/ SteerReply
-    \/ FinalReply \/ Cancel \/ ReviewStep \/ GoOn \/ FinalizingSteer \/ StepLimit \/ Ended
+    \/ FinalReply \/ Cancel \/ GoOn \/ FinalizingSteer \/ StepLimit \/ Ended
 
 TraceSpec == Init /\ [][TraceNext]_vars
 

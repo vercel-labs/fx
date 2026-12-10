@@ -575,11 +575,12 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch something that takes time. Start a command, and its new output arrives as messages: you never poll it with shell or a subagent. To watch CI checks, logs, deploys or health checks, or to tell the user when something happens, start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+    "Watch something that takes time. Start a command, and its new output arrives as messages: you never poll it with shell or a subagent. To watch CI checks, logs, deploys or health checks, or to tell the user when something happens, start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
     .{ .name = "command", .json_type = .string, .description = "For start: a shell command that prints a line for each event, such as gh pr checks 123 --watch." },
+    .{ .name = "until", .json_type = .string, .description = "For start: a case-sensitive regex for one whole line; the first matching line ends the monitor. Literals, . [...] ^ $ ( ) | * + ? \\d \\w \\s; no (?i), \\b, {n} or lookaround." },
     .{ .name = "label", .json_type = .string, .description = "For start: a short name for its messages." },
     .{ .name = "id", .json_type = .string, .description = "For stop: the id start returned." },
 };
@@ -987,9 +988,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "d924d0646fde4940f5fd973b78d8ee5d01a49d27fbb0ffb1f44f915bfe0364f7"
+            "48730f356e40f374cb8f2dec317ac243482cd5ebccc02256a89b59eaf93105f7"
         else
-            "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
+            "12d01dcef2bf695b230f0e093073f74693c81013a1f6ab36322f6d7d21f7d186",
         &actual_hex,
     );
 }
@@ -1883,4 +1884,36 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
         try std.testing.expect(found);
     }
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
+}
+
+/// Runs intake's validate-then-repair on one call of a real built-in tool.
+fn intakeRepair(arena: std.mem.Allocator, tool: ToolSpec, arguments_json: []const u8) !@import("../core/tool_repair/tool_repair.zig").Outcome {
+    return @import("../core/tooling/tool_input_repair.zig").validateThenRepair(arena, tool, .{ .allocator = arena }, arguments_json);
+}
+
+test "intake keeps every call a built-in tool accepts, even where its schema is stricter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // read_tool_result reads a bare string as one search; "[0]" and "null"
+    // are searches, not an array or a missing value.
+    for ([_][]const u8{ "{\"search\":\"[0]\"}", "{\"search\":\"null\"}", "{\"search\":\"none\"}" }) |arguments| {
+        try std.testing.expect(try intakeRepair(arena, read_tool_result, arguments) == .valid);
+    }
+}
+
+test "intake uses a repair only when the tool accepts the repaired call" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Agents are names, so "[1]" is no list of them.
+    try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
+}
+
+test "intake unwraps a shell cwd written as a link to itself" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
+    try std.testing.expect(outcome == .repaired);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
 }
