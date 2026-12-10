@@ -24,7 +24,7 @@
 //!      "starts": [[LINE, IN_TEST, FUNCTION, TESTING, [PART, ...]], ...],
 //!      "fields": [[LINE, IN_TEST, [NAME, ...]], ...],    each @field call
 //!      "switches": [[LINE, IN_TEST, [NAME, ...]], ...],  each switch
-//!      "calls": [[LINE, FN, CALLEE, [ARG, ...]], ...],   only with --calls
+//!      "calls": [[LINE, FN, CALLEE, [ARG, ...], START], ...],  only with --calls
 //!      "functions": [[FIRST, LAST, HEX], ...],          only with --calls
 //!      "code": HEX,                        only with --code
 //!      "strings": HEX}                     only with --strings
@@ -54,8 +54,9 @@
 //! `calls` holds every call, in source order: the line of its first token,
 //! the name of the innermost function it is in ("" outside one), and its
 //! callee and each argument as their tokens joined, without the spaces and
-//! comments between them, each cut to its first 256 bytes. A call that
-//! zig fmt splits over several lines is one call. `functions` holds every
+//! comments between them, each cut to its first 256 bytes, and the byte its
+//! first token starts at. A call that zig fmt splits over several lines is
+//! one call. `functions` holds every
 //! named function, in source order: its first and last lines and its name.
 //!
 //! `starts` holds each call that starts a process (`startsProcess`): a std
@@ -676,7 +677,7 @@ fn writeCalls(gpa: Allocator, out: *Writer, source: *const Source) !void {
             if (k > 0) try out.writeByte(',');
             try writeHex(out, try tokenText(gpa, tree, param));
         }
-        try out.writeAll("]]");
+        try out.print("],{d}]", .{tree.tokenStart(at)});
     }
     try out.writeAll("],\"functions\":[");
     for (functions.items, 0..) |function, n| {
