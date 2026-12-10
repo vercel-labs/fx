@@ -1415,9 +1415,15 @@ pub const WorkerRuntime = struct {
         if (self.handed_off_turn_id == self.active_turn_id) self.handed_off_turn_id = 0;
     }
 
-    pub fn requestInteractiveCancel(self: *WorkerRuntime) void {
+    /// The person cancels the running turn. `question` is what its
+    /// "Cancelled" line asks, which the turn's saved end keeps so a resume
+    /// shows the same line (`cancelQuestion`); every place the person can
+    /// cancel decides it, from the status line it shows
+    /// (`worker_status.State.cancelQuestion`).
+    pub fn requestInteractiveCancel(self: *WorkerRuntime, question: types.CancelQuestion) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        self.cancel_asks_nothing_turn_id = if (question == .none) self.active_turn_id else null;
 
         const steering_pending = for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() == self.active_turn_id or
@@ -1595,25 +1601,18 @@ pub const WorkerRuntime = struct {
             self.steering_cancel_turn_id != self.active_turn_id;
     }
 
-    /// Whether the running turn `turn_id` ends because it was explicitly
-    /// cancelled, as by Escape, rather than because steering ended it to
-    /// hand off to an image or `$skill`.
-    /// The person's cancel of turn `turn_id` decided `question`, which the
-    /// turn's end saves (`cancelQuestion`). Called before the cancel itself.
-    pub fn noteCancelQuestion(self: *WorkerRuntime, turn_id: u64, question: types.CancelQuestion) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.cancel_asks_nothing_turn_id = if (question == .none) turn_id else null;
-    }
-
-    /// What the person's cancel of turn `turn_id` decided; `ask` when no
-    /// cancel of it said otherwise.
+    /// What the person's cancel of turn `turn_id` decided its "Cancelled"
+    /// line asks (`requestInteractiveCancel`); `ask` when no cancel of it
+    /// said otherwise.
     pub fn cancelQuestion(self: *WorkerRuntime, turn_id: u64) types.CancelQuestion {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return if (turn_id != 0 and self.cancel_asks_nothing_turn_id == turn_id) .none else .ask;
     }
 
+    /// Whether the running turn `turn_id` ends because it was explicitly
+    /// cancelled, as by Escape, rather than because steering ended it to
+    /// hand off to an image or `$skill`.
     pub fn turnEndsByExplicitCancel(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -5168,7 +5167,7 @@ test "a person's cancel sets the flag the turn's session marks by, a shutdown ne
     defer runtime.deinit(alloc);
     try std.testing.expect(runtime.beginDirectProcessing(1));
     runtime.noteDurableCancel();
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.cancel_intent.load(.seq_cst));
     // The turn's session stores the turn's id once the mark is synced.
     runtime.cancel_mark_synced.store(1, .seq_cst);
@@ -5688,7 +5687,7 @@ test "compaction activity survives worker finish without allocating a permission
     try std.testing.expect(runtime.beginDirectProcessing(17));
     const first = runtime.beginCompactionActivity(.automatic, 17);
     runtime.runCompactionActivity(first, .publication);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.compactionActivitySnapshot().operation.?.phase == .stopping);
     runtime.settleCompactionActivity(first, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
     runtime.finishProcessing();
@@ -6424,7 +6423,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
         if (!shutdown) {
             // A cancel leaves the finished summary to be saved.
-            runtime.requestInteractiveCancel();
+            runtime.requestInteractiveCancel(.ask);
             runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
             thread.join();
             joined = true;
@@ -6505,7 +6504,7 @@ test "a cancel that stops a turn before its first request clears its wait, and a
         try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
         switch (cancel) {
             // Esc.
-            .interactive => runtime.requestInteractiveCancel(),
+            .interactive => runtime.requestInteractiveCancel(.ask),
             // A session change, a closed subagent, or shutdown.
             .request => runtime.requestCancel(),
             .approval => runtime.cancelApprovalTurn(),
@@ -6536,7 +6535,7 @@ test "model-list holds that cross leave no wait behind, and none takes over a ca
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     // A cancel ends the hold taken before it, and a hold asked for after it shows nothing.
     const before = runtime.holdTurnWait(.loading_models);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     const after = runtime.holdTurnWait(.loading_models);
     try std.testing.expectEqual(@as(?wait.TurnWait.Hold, null), after);
@@ -7623,7 +7622,7 @@ test "a steer or a hand-off that interrupts the model is not a turn cancel; the 
         try std.testing.expectEqual(@as(u64, 41), runtime.handed_off_turn_id);
         try std.testing.expect(!runtime.isTurnCancelRequested());
         switch (cancel) {
-            .interactive => runtime.requestInteractiveCancel(),
+            .interactive => runtime.requestInteractiveCancel(.ask),
             .request => runtime.requestCancel(),
             .approval => runtime.cancelApprovalTurn(),
         }
@@ -7726,7 +7725,7 @@ test "explicit interrupt overrides immediate steering cancellation" {
     runtime.active_turn_id = 41;
 
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer", "model"));
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.cancellationStopsTurn());
     var batch = runtime.takeEventBatch();
     defer freeEventList(alloc, &batch.events);
@@ -7748,7 +7747,7 @@ test "interactive prompt after explicit cancellation starts a new visible turn" 
         var runtime = WorkerRuntime{};
         defer runtime.deinit(alloc);
         try std.testing.expect(runtime.beginDirectProcessing(41));
-        runtime.requestInteractiveCancel();
+        runtime.requestInteractiveCancel(.ask);
 
         var prompt = try makePrompt(alloc, "ok", "model");
         prompt.turn_id = 42;
@@ -8494,7 +8493,7 @@ test "promoted steering keeps rich trailing guidance for its own turn" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
     const boundary = try runtime.takeSteeringBoundary(alloc, promoted.turn_id, .model);
     try std.testing.expect(boundary == .none);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
 
     runtime.finishProcessing();
     const trailing = (try runtime.tryTakeNextPrompt(alloc)).?;
@@ -8593,7 +8592,7 @@ test "steered prompt stays visible through finishProcessing, next-turn claim, an
     }
 
     // An ordinary user prompt queued behind an explicit cancel stays visible too.
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
     try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
     {
@@ -9183,12 +9182,12 @@ test "a turn ended for an image or $skill is a hand-off, and an explicit cancel 
 
     // Esc on the turn the image starts leaves the hand-off before it.
     runtime.active_turn_id = 10;
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.handedOff(9));
 
     // Esc while the turn is still ending makes it a cancel.
     runtime.active_turn_id = 9;
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(!runtime.handedOff(9));
 }
 
@@ -10236,7 +10235,7 @@ test "explicit cancellation keeps targeted steering runnable" {
     runtime.active_turn_id = 17;
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer now", "model"));
 
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.isCancelRequested());
 
     runtime.finishProcessing();
@@ -12468,7 +12467,7 @@ test "a held turn that is cancelled ends cancelled even after the release" {
     defer runtime.deinit(std.testing.allocator);
     askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, runtime.holdForRestart());
 }
 

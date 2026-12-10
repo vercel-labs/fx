@@ -200,7 +200,8 @@ def call_text(code: str, start: int) -> str:
 
 def timeout_values(call: str) -> list[str]:
     """The value of each `timeout:` in `call`, up to its `,` or the end of
-    its object at depth 0, so `(0)` and `f(a, b)` are read whole."""
+    its object at depth 0, so `(0)`, `f(a, b)` and a value that goes on to
+    the next line, such as `null` then `?? 500`, are read whole."""
     values = []
     for key in TIMEOUT_KEY.finditer(call):
         depth = 0
@@ -213,23 +214,56 @@ def timeout_values(call: str) -> list[str]:
                 if depth == 0:
                     break
                 depth -= 1
-            elif depth == 0 and char in ",\n":
+            elif depth == 0 and char == ",":
                 break
             index += 1
         values.append(call[key.end() : index])
     return values
 
 
-def wrapped(value: str) -> bool:
-    """Whether the `(` that starts `value` closes at its end."""
-    depth = 0
+def closing_parens(value: str) -> dict[int, int]:
+    """The index of the `)` that closes each `(` in `value`, in one pass."""
+    closes: dict[int, int] = {}
+    opened: list[int] = []
     for index, char in enumerate(value):
         if char == "(":
+            opened.append(index)
+        elif char == ")" and opened:
+            closes[opened.pop()] = index
+    return closes
+
+
+def unwrapped(value: str) -> str:
+    """`value` with its signs, outer parentheses and spaces taken off, as
+    `( - (0) )` gives `0`. Each `(` is matched once, so a deep value takes
+    one pass."""
+    closes = closing_parens(value)
+    low, high = 0, len(value)
+    while True:
+        while low < high and value[low].isspace():
+            low += 1
+        while high > low and value[high - 1].isspace():
+            high -= 1
+        if low < high and value[low] in "+-":
+            low += 1
+        elif low < high and value[low] == "(" and closes.get(low) == high - 1:
+            low += 1
+            high -= 1
+        else:
+            return value[low:high]
+
+
+def has_top_level_choice(value: str) -> bool:
+    """Whether `value` holds `||`, `??`, `&&` or `?` outside parentheses:
+    then `void 0 || 500` is `500`, not `void`'s undefined."""
+    depth = 0
+    for index, char in enumerate(value):
+        if char in "([{":
             depth += 1
-        elif char == ")":
+        elif char in ")]}":
             depth -= 1
-            if depth == 0:
-                return index == len(value) - 1
+        elif depth == 0 and (char == "?" or value.startswith(("||", "&&"), index)):
+            return True
     return False
 
 
@@ -237,20 +271,14 @@ def gives_no_deadline(value: str) -> bool:
     """Whether `value`, a timeout's value, leaves the call with no deadline,
     as Node then runs it: nothing, a number literal that is zero in any form
     (0, 0_000, 0x0, 0.0), also with a sign or in parentheses (-0, + 0, (0)),
-    `undefined`, `null`, or `void` with anything. A name or another
-    expression, such as -LIMIT or nullTimeout, counts as a deadline: the scan
-    does not work out what it holds."""
-    value = value.strip()
-    while True:
-        before = value
-        if value[:1] in ("+", "-"):
-            value = value[1:].strip()
-        if value.startswith("(") and wrapped(value):
-            value = value[1:-1].strip()
-        if value == before:
-            break
-    if value in ("", "undefined", "null") or re.fullmatch(r"void\b.*", value, re.DOTALL):
+    `undefined`, `null`, or `void` with one operand. A name or another
+    expression, such as -LIMIT, nullTimeout or `void 0 || 500`, counts as a
+    deadline: the scan does not work out what it holds."""
+    value = unwrapped(value)
+    if value in ("", "undefined", "null"):
         return True
+    if re.match(r"void\b", value):
+        return not has_top_level_choice(value[4:])
     if not NUMBER.fullmatch(value):
         return False
     digits = value.removesuffix("n").replace("_", "")
@@ -263,13 +291,44 @@ def has_deadline(call: str) -> bool:
     return any(not gives_no_deadline(value) for value in timeout_values(call))
 
 
-def shell_command(text: str, start: int) -> str:
-    """The text of the string that opens at `text[start]`."""
+def string_end(text: str, start: int) -> int:
+    """The index just after the string that opens at `text[start]`. In a
+    template, each `${...}` is read through its matching `}`, with any
+    string or template inside it, so a nested backtick does not end it."""
     quote = text[start]
     index = start + 1
-    while index < len(text) and text[index] != quote and (quote == "`" or text[index] != "\n"):
-        index += 2 if text[index] == "\\" else 1
-    return text[start + 1 : index]
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == quote:
+            return index + 1
+        elif char == "\n" and quote != "`":
+            return index
+        elif quote == "`" and text.startswith("${", index):
+            index += 2
+            depth = 1
+            while index < len(text) and depth:
+                inner = text[index]
+                if inner in "\"'`":
+                    index = string_end(text, index)
+                    continue
+                if inner == "{":
+                    depth += 1
+                elif inner == "}":
+                    depth -= 1
+                index += 1
+        else:
+            index += 1
+    return index
+
+
+def shell_command(text: str, start: int) -> str:
+    """The text of the string that opens at `text[start]`, with the text of
+    any `${...}` in a template."""
+    end = string_end(text, start)
+    closed = end > start + 1 and text[end - 1] == text[start]
+    return text[start + 1 : end - 1 if closed else end]
 
 
 # How far before its "Sync(" each call name starts: Bun.spawnSync,
@@ -415,6 +474,15 @@ class PsDeadlineTests(unittest.TestCase):
             'execFileSync("bash", ["-c", "git status"], { encoding: "utf8" });',
             'spawnSync("sh", ["-c", "curl -s https://example.com/psql"]);',
             'execSync("git log -1", { encoding: "utf8" });',
+            # The #5163 gate: a value that goes on to the next line, and
+            # void in a choice, give a deadline.
+            'execFileSync("ps", ["-p", "1"], {\n  timeout: null\n    ?? 500,\n});',
+            'execFileSync("ps", ["-p", "1"], {\n  timeout: (0)\n    || 500,\n});',
+            'execFileSync("ps", ["-p", "1"], {\n  timeout: +\n    LIMIT,\n});',
+            'execFileSync("ps", ["-p", "1"], {\n  timeout: undefined\n    ?? 500\n});',
+            'execFileSync("ps", ["-p", "1"], { timeout: void 0 || 500 });',
+            'execFileSync("ps", ["-p", "1"], { timeout: void 0 ?? 500 });',
+            'execFileSync("ps", ["-p", "1"], { timeout: void 0 ? 0 : 500 });',
         ]
         for text in clean:
             with self.subTest(text=text):
@@ -424,7 +492,7 @@ class PsDeadlineTests(unittest.TestCase):
         # The #5132 gate: -0, +0, undefined and null passed as a deadline, and
         # Node then runs the call with none.
         for value in ("-0", "+0", "- 0", "+ 0", "(0)", "-(0)", "( - 0 )", "((0))", "-0x0", "+0.0", "-0_000",
-                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT"):
+                      "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0"):
             with self.subTest(value=value, form="one line"):
                 self.assertEqual(1, len(ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')))
             with self.subTest(value=value, form="lines of their own"):
@@ -434,6 +502,32 @@ class PsDeadlineTests(unittest.TestCase):
                       "f(0)", "options.timeout", "ms ?? 10_000", "10_000"):
             with self.subTest(value=value):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
+
+    def test_deep_parentheses_take_one_pass(self) -> None:
+        # The #5163 gate: each `(` taken off read the whole value again, so
+        # thousands of them took a time that grew with the square of the
+        # depth.
+        import time
+
+        value = "(" * 4000 + "0" + ")" * 4000
+        started = time.perf_counter()
+        found = ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n')
+        self.assertEqual(1, len(found))
+        self.assertLess(time.perf_counter() - started, 0.1)
+
+    def test_a_shell_template_with_a_nested_template_is_read_whole(self) -> None:
+        # The deep review of #5132: shell_command ended the `sh -c` template
+        # at the backtick of a template inside `${...}`, so the lsof after it
+        # was not seen.
+        for text in (
+            'spawnSync("sh", ["-c", `echo ${`hi`} | lsof -ti tcp:80`]);',
+            'spawnSync("sh", ["-c", `echo ${a ? `x` : "y"} | ps -p 1`]);',
+            'execSync(`echo ${`a ${`b`}`} && pgrep -f fx`);',
+            'spawnSync("bash", ["-c", `echo ${ {a: 1}.a } | lsof -ti tcp:80`]);',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(1, len(ps_calls_without_a_deadline(text + "\n")))
+        self.assertEqual([], ps_calls_without_a_deadline('spawnSync("sh", ["-c", `echo ${`hi`} | lsof -ti tcp:80`], { timeout: 10_000 });\n'))
 
     def test_a_call_after_strings_comments_and_regex_literals_is_still_found(self) -> None:
         # The masking must not swallow code: a string, a block comment, a
