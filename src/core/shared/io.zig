@@ -29,6 +29,16 @@ var global_raw_environ: ?RawEnviron = null;
 // each use and no pointer to it is kept.
 var global_libc_environ: bool = false;
 
+/// The `async_limit` of every process Io: the native binary's and the Node
+/// addon's. std's default, one less than the CPU count, lets only that many
+/// `io.async` calls run on workers, and runs each one past it inline on its
+/// caller. `HostName.connect` starts one `io.async` for each address, so with
+/// a low limit it tries a host's addresses one at a time and waits on an
+/// unreachable address instead of returning the reachable one; on 2 CPUs it
+/// does so with nothing else running. fx's own `io.concurrent` tasks count
+/// against the same limit.
+pub const process_async_limit: std.Io.Limit = .unlimited;
+
 pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
@@ -3548,4 +3558,38 @@ pub fn reserveClosedStandardStreams() void {
             _ = std.c.close(held);
         }
     }
+}
+
+test "an async call on a process Io runs on a worker while fx's own tasks hold every CPU" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = process_async_limit });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // As many held tasks as the CPU count, past std's default limit of one
+    // less, as fx's helper tasks can be while a request connects.
+    var release: std.Io.Event = .unset;
+    const Hold = struct {
+        fn run(gate: *std.Io.Event, held_io: std.Io) void {
+            gate.wait(held_io) catch {};
+        }
+    };
+    var held: [64]std.Io.Future(void) = undefined;
+    const count = @min(std.Thread.getCpuCount() catch 1, held.len);
+    var started: usize = 0;
+    defer {
+        release.set(io);
+        for (held[0..started]) |*future| future.await(io);
+    }
+    while (started < count) : (started += 1) {
+        held[started] = try io.concurrent(Hold.run, .{ &release, io });
+    }
+
+    const Probe = struct {
+        fn run() std.Thread.Id {
+            return std.Thread.getCurrentId();
+        }
+    };
+    var probe = io.async(Probe.run, .{});
+    try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
 }
