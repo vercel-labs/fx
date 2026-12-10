@@ -12107,7 +12107,6 @@ fn heldTurns(a: Allocator, prompts: []const ?[]const u8) ![]types.HistoryTurn {
 }
 
 fn expectTurnLines(shown: *const TurnLines, want: []const []const u8) !void {
-    errdefer for (shown.lines.items) |line| std.debug.print("shown: {s}\n", .{line});
     try testing.expectEqual(want.len, shown.lines.items.len);
     for (shown.lines.items, want) |line, expected| try testing.expectEqualStrings(expected, line);
 }
