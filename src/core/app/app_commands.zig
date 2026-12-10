@@ -46,6 +46,7 @@ const image_commands = @import("../images/image_commands.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 const app_folder_trust_runtime = @import("app_folder_trust_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const skill_commands = @import("../skills/skill_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -1547,8 +1548,9 @@ pub fn Handlers(comptime App: type) type {
         /// the draft back. What the composer still holds is the picker's
         /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
         /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back. False when no
-        /// picker holds a draft.
+        /// model lets go of that agent, so its card comes back, and a worker's
+        /// Gemini API key prompt leaves its key field, as Esc on it does.
+        /// False when no picker holds a draft.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
@@ -1557,11 +1559,15 @@ pub fn Handlers(comptime App: type) type {
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            // Cleared before the draft comes back: a draft that itself reads
-            // `/model ...` would keep the picker's target, so the card would
-            // never return.
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (picker == .agent_choice) app.model_choice_target = null;
+            switch (picker) {
+                // Cleared before the draft comes back: a draft that itself
+                // reads `/model ...` would keep the picker's target, so the
+                // card would never return.
+                .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
+                    app.model_choice_target = null;
+                },
+                .google_api_key => provider_picker_runtime.Runtime(App).abandon(app),
+                .ctrl_p => {},
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
@@ -4058,6 +4064,8 @@ test "takeStartupTrustNotice emits once on first load and never repeats on reloa
 
     state.host_reload_requested.store(true, .release);
     try std.testing.expect(state.refreshHost(alloc, home, root, registry, .requested));
+    state.host_reload.awaitForTest();
+    try std.testing.expect(state.takeReload());
     try std.testing.expectEqual(@as(?[]const u8, null), try state.takeStartupTrustNotice(alloc, root));
 }
 

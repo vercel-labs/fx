@@ -9,6 +9,7 @@ const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_health = @import("../core/mcp/health.zig");
 const project_config = @import("../core/mcp/project_config.zig");
 const workspace_config = @import("../core/mcp/workspace_config.zig");
+const config_stamp = @import("../core/mcp/config_stamp.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const config_file = @import("../core/mcp_host/config_file.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -116,6 +117,19 @@ pub fn loadModServersForProfile(
 }
 
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
+    return loadNativeConfigsStamped(alloc, workspace_root, null);
+}
+
+/// `loadNativeConfigs`, which also sets `stamp` to the stamp of what it read (`config_stamp.zig`): each input's bytes
+/// as it read them, so a change after a read, such as a server another session removes while the mod pins wait,
+/// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
+/// not get to as they are then, so the next check loads again only after a change, and the failure is said once.
+pub fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
+    var parts: config_stamp.Parts = .{};
+    const home = io_mod.homeDir();
+    errdefer if (stamp) |out| {
+        out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
+    };
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
     var mod_configs: std.ArrayList(McpServerConfig) = .empty;
@@ -124,36 +138,96 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
     // project's notes.
     var loaded: NativeConfigs = .{};
     errdefer loaded.deinit(alloc);
-    if (io_mod.homeDir()) |home| {
-        const config_path = try configPathFromHome(alloc, home);
+    if (home) |dir| {
+        const config_path = try configPathFromHome(alloc, dir);
         defer alloc.free(config_path);
-        profile = try readProfile(alloc, config_path, &loaded.diagnostics);
+        profile = try readProfileStamped(alloc, config_path, &loaded.diagnostics, &parts.profile);
         if (comptime !build_options.libfx) {
-            mod_configs = try loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
+            mod_configs = try loadModServersForProfile(alloc, dir, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
+            // The mods as the pins took them; when they could not be pinned, none loads, and the mods stamp as
+            // they are now.
+            if (experiments.on(.mods)) parts.mods = if (loaded.mod_pins) |pinned| pinned.stamp else modsOnDisk(alloc, dir);
         }
     }
 
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
-        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
-        loaded.configs = try project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace);
-        try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
+        if (home != null) parts.choices = config_stamp.failure(err);
+        var empty_workspace: project_config.WorkspaceParseResult = .{};
+        try mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &empty_workspace);
+        // Without the choices the project's file is not read; it stamps as it is now.
+        if (stamp) |out| out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
         return loaded;
     };
     defer choice_load.deinit(alloc);
     traceChoiceDiagnostics(choice_load.diagnostics.items);
+    if (home != null) parts.choices = choicesStamp(choice_load.choices);
 
-    var workspace = try workspace_config.load(
+    var workspace = try workspace_config.loadStamped(
         alloc,
         workspace_root,
         .workspace,
         choice_load.choices,
+        &parts.project,
     );
     defer workspace.deinit(alloc);
     traceWorkspaceDiagnostics(workspace.diagnostics.items);
     try mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &workspace);
+    if (stamp) |out| out.* = parts.final();
     return loaded;
+}
+
+/// The stamp of the MCP config files of `workspace_root` as they are now, read the way `loadNativeConfigsStamped`
+/// reads them: equal to the stamp of a load that read what they hold now. `home` is the home folder the load reads
+/// the profile from.
+pub fn configStamp(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8) u64 {
+    return partsOnDisk(alloc, home, workspace_root, .{}).final();
+}
+
+/// `read`, with each input it has no stamp of stamped as it is now.
+fn partsOnDisk(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, read: config_stamp.Parts) config_stamp.Parts {
+    var parts = read;
+    if (parts.project == null) parts.project = projectOnDisk(alloc, workspace_root);
+    const dir = home orelse return parts;
+    if (parts.profile == null) parts.profile = profileOnDisk(alloc, dir);
+    if (parts.choices == null) parts.choices = choicesOnDisk(alloc, dir, workspace_root);
+    if (parts.mods == null) parts.mods = modsOnDisk(alloc, dir);
+    return parts;
+}
+
+fn profileOnDisk(alloc: Allocator, home: []const u8) u64 {
+    const path = configPathFromHome(alloc, home) catch |err| return config_stamp.failure(err);
+    defer alloc.free(path);
+    const read = config_file.read(alloc, path);
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |_| {};
+    return config_stamp.file(read);
+}
+
+fn projectOnDisk(alloc: Allocator, workspace_root: []const u8) u64 {
+    const read = workspace_config.readFile(alloc, workspace_root);
+    defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |_| {};
+    return config_stamp.file(read);
+}
+
+fn choicesOnDisk(alloc: Allocator, home: []const u8, workspace_root: []const u8) u64 {
+    var load = config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| return config_stamp.failure(err);
+    defer load.deinit(alloc);
+    return choicesStamp(load.choices);
+}
+
+fn choicesStamp(choices: project_config.ProjectMcpChoices) u64 {
+    return config_stamp.choices(choices.enable_all, choices.approved, choices.rejected);
+}
+
+/// The installed mods as they are now (`mod_pins.computeStamp`), or null where no mod loads: in libfx, or with
+/// `experimental.mods` off.
+fn modsOnDisk(alloc: Allocator, home: []const u8) ?u64 {
+    if (comptime build_options.libfx) return null;
+    if (!experiments.on(.mods)) return null;
+    const mods_dir = profile_paths.modsDir(alloc, home) catch |err| return config_stamp.failure(err);
+    defer alloc.free(mods_dir);
+    return mods_mod.mod_pins.computeStamp(io_mod.getIo(), mods_dir);
 }
 
 /// Merges the profile's servers and the project's into `loaded`.
@@ -240,6 +314,10 @@ fn skipUnprintableNames(
     }
 }
 
+/// The stamp a load reports when the control-file guard held it and it read nothing: no config's stamp is this word
+/// but by a 2^-64 chance, so the owner's next refresh sees a change and loads again.
+const refused_load_stamp: u64 = 0;
+
 /// The MCP host for the workspace, or null when no server is configured and
 /// there is nothing to report. Its servers start when the model first needs
 /// them.
@@ -250,11 +328,13 @@ pub fn loadHost(
     extras: mcp_host.Extras,
 ) !?*mcp_host.Host {
     if (!mcp_host.configMayLoad()) {
-        // The servers that run now keep running; the changed config waits for the person (put back or kept).
+        // The servers that run now keep running; the changed config waits for the person (put back or kept). The load
+        // read nothing, so the stamp it reports matches no config, and the next refresh loads again.
         debug_trace.logf("mcp", "MCP config not loaded reason=control_file_changed kept_current={}", .{extras.reuse != null});
+        if (extras.read_stamp) |stamp| stamp.* = refused_load_stamp;
         return extras.reuse;
     }
-    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;
     // Read only while the host starts.
@@ -266,6 +346,9 @@ pub fn loadHost(
     // leased calls (`tests/tla/mcp_host/HostSwap.tla` NoUseOfStoppedHost); when it
     // stops after its leases end, `Runtime.shutdown` collects its mod versions
     // (`tests/tla/mods/ModServe.tla` RemovedVersionsGo).
+    // Reading the config can wait on busy mod pins. A load cancelled by then
+    // changes no host and leaves no pin held (`loaded` releases them).
+    if (extras.before_change) |hook| try hook.wait(hook.context);
     if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
     if (extras.reuse) |h| reuse: {
         // Only the servers whose config changed restart. The host owns the
@@ -293,6 +376,7 @@ pub fn loadHost(
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
+        if (extras.before_change) |hook| try hook.wait(hook.context);
     }
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     errdefer {
@@ -609,21 +693,36 @@ fn dropModsChangedSinceTheirCheck(alloc: Allocator, configs: *std.ArrayList(McpS
 }
 
 pub fn readProfile(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
+    var stamp: ?u64 = null;
+    return readProfileStamped(alloc, path, skipped, &stamp);
+}
+
+/// `readProfile`, which also sets `stamp` to the stamp of the bytes it read (`config_stamp.file`), also when it fails.
+fn readProfileStamped(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic), stamp: *?u64) !std.ArrayList(McpServerConfig) {
     // The servers fx starts come from the file as the person accepted it, never from a write after the guard's check
     // (`tests/tla/control_files/ControlGuard.tla` gap-load-reads-after-check).
     control_files.checkBeforeLoad();
-    switch (try control_files.guardedRead(alloc, path, null)) {
+    const read = config_file.read(alloc, path);
+    // The stamp is of the disk, so a reload waits for the disk to change again; a guard decision reloads on its own
+    // (`App.reapplyControlFiles`).
+    stamp.* = config_stamp.file(read);
+    const disk: ?[]u8 = read catch null;
+    switch (try control_files.guardedRead(alloc, path, disk)) {
         .disk => {},
-        .absent => return .empty,
+        .absent => {
+            if (disk) |bytes| alloc.free(bytes);
+            return .empty;
+        },
         .bytes => |bytes| {
             defer alloc.free(bytes);
+            if (disk) |text| alloc.free(text);
             return project_config.parseProfileServers(alloc, bytes, skipped) catch |err| {
                 logConfigFailure("load", path, err);
                 return err;
             };
         },
     }
-    const json_text = (config_file.read(alloc, path) catch |err| {
+    const json_text = (read catch |err| {
         logConfigFailure("read", path, err);
         // Named for this file, so a caller that has only the error, such as
         // `fx ask` at startup, can say what's wrong with ~/.fx/mcp.json.
@@ -1820,6 +1919,137 @@ test "loadHost reuse when last mod server is removed clears pins so host stop co
         io_mod.sleep(20 * std.time.ns_per_ms);
     }
     try std.testing.expect(collected);
+}
+
+test "a reload waits at its hook after it read the config, and one cancelled there fails with error.Canceled and changes no host" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+    defer {
+        h.retire();
+        h.destroy();
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+
+    // The hook a reload off the UI thread waits at: here it says fx closes, as it does once exit cancels the reload.
+    const Hook = struct {
+        cancelled: bool,
+        calls: usize = 0,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.cancelled) return error.Canceled;
+        }
+    };
+    var hook: Hook = .{ .cancelled = true };
+    const extras: mcp_host.Extras = .{ .reuse = h, .before_change = .{ .context = &hook, .wait = Hook.wait } };
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // A config with no server left is not taken either.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
+    try std.testing.expectError(error.Canceled, loadHost(alloc, workspace, @import("tools.zig").registry, extras));
+    try std.testing.expectEqual(@as(usize, 1), h.runtime.servers().len);
+
+    // Once the hook lets it go, the same reload takes the change in place.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    hook.cancelled = false;
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, extras);
+    try std.testing.expect(next == h);
+    try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
+}
+
+test "a load stamps the bytes it read: the files' stamp while they stay so, not once a server goes after the read, and also when it fails" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    // No file yet.
+    var empty: ?u64 = null;
+    var none = try loadNativeConfigsStamped(alloc, workspace, &empty);
+    none.deinit(alloc);
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), empty.?);
+
+    // Every input: the profile, the project's file and its approval, and a mod.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{workspace});
+    defer alloc.free(approved);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    const before = configStamp(alloc, home, workspace);
+
+    // Once the load read the config, as while it waits on a mod pin, `fx mcp remove b` runs in another session.
+    const Remove = struct {
+        dir: std.Io.Dir,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" }) catch return error.Canceled;
+        }
+    };
+    var remove: Remove = .{ .dir = tmp.dir };
+    var read: ?u64 = null;
+    const extras: mcp_host.Extras = .{ .before_change = .{ .context = &remove, .wait = Remove.wait }, .read_stamp = &read };
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, extras)) orelse return error.TestExpectedNonNull;
+    defer {
+        h.retire();
+        h.destroy();
+    }
+    // The host runs `b`, and its stamp says it read `b`: the files' stamp is not it now, so the next check loads.
+    const has_b = for (h.runtime.servers()) |s| {
+        if (std.mem.eql(u8, s.name, "b")) break true;
+    } else false;
+    try std.testing.expect(has_b);
+    try std.testing.expectEqual(before, read.?);
+    try std.testing.expect(configStamp(alloc, home, workspace) != before);
+
+    // A profile that is not JSON fails the load, which still stamps it: the files' stamp while it stays so.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{" });
+    var failed: ?u64 = null;
+    if (loadNativeConfigsStamped(alloc, workspace, &failed)) |loaded| {
+        var unexpected = loaded;
+        unexpected.deinit(alloc);
+        return error.TestExpectedError;
+    } else |_| {}
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), failed.?);
+
+    // Settings fx can't read: the choices stamp as their error, and the project's file, not read then, as it is.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "[]" });
+    var no_choices: ?u64 = null;
+    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices);
+    without.deinit(alloc);
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), no_choices.?);
 }
 
 test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {

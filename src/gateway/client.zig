@@ -489,9 +489,11 @@ const UsageGetOperation = struct {
         if (req.connection) |conn| try conn.flush();
 
         var response = try req.receiveHead(&.{});
+        // A refusal's body can quote the bearer, so it is read and freed
+        // wiped, and the transfer buffer that held it is wiped too.
         var transfer_buffer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buffer);
         const reader = response.reader(&transfer_buffer);
-        // A refusal's body can quote the bearer, so it is read and freed wiped.
         const body = secret.allocRemaining(
             self.alloc,
             reader,
@@ -3389,7 +3391,9 @@ fn readFetchResponseBody(
     };
     defer if (options.decompress_buffer == null) client_alloc.free(decompress_buffer);
 
+    // A token answer, or a refusal that quotes the key, passes through it.
     var small_transfer_buffer: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &small_transfer_buffer);
     const zstd_transfer_buffer: ?[]u8 = if (response.head.content_encoding == .zstd) try client_alloc.alloc(u8, zstd_transfer_buffer_bytes) else null;
     defer if (zstd_transfer_buffer) |buffer| client_alloc.free(buffer);
     const transfer_buffer: []u8 = zstd_transfer_buffer orelse &small_transfer_buffer;
@@ -4410,18 +4414,18 @@ const SseCallIds = struct {
     /// Gives a call that repeats a call from an earlier reply, the same id,
     /// tool, and arguments, that id back (`tool_call_ids.ReplyIds.sameCallAgain`).
     /// The id fx gave it as it arrived stays its provisional id, so its live
-    /// start and its replay part still find it.
-    fn restoreCallsSentAgain(self: *SseCallIds, alloc: std.mem.Allocator, calls: []SseToolCallAccumulator) !void {
-        for (calls) |*call| {
-            if (call.provenance != .fx_local or call.final_identity != .valid) continue;
-            // Its streamed input already names another id.
-            if (call.provisional_id.items.len != 0) continue;
-            const source = self.renamed.get(call.id.items) orelse continue;
-            if (!try self.reply.sameCallAgain(source, call.name.items, call.arguments.items)) continue;
-            try call.provisional_id.appendSlice(alloc, call.id.items);
-            call.id.clearRetainingCapacity();
-            try call.id.appendSlice(alloc, source);
-        }
+    /// start and its replay part still find it. It runs as each finished call
+    /// arrives, in order, so every check during the stream reads the id the
+    /// reply ends with.
+    fn restoreCallSentAgain(self: *SseCallIds, alloc: std.mem.Allocator, call: *SseToolCallAccumulator) !void {
+        if (call.provenance != .fx_local or call.final_identity != .valid) return;
+        // Its streamed input already names another id.
+        if (call.provisional_id.items.len != 0) return;
+        const source = self.renamed.get(call.id.items) orelse return;
+        if (!try self.reply.sameCallAgain(source, call.name.items, call.arguments.items)) return;
+        try call.provisional_id.appendSlice(alloc, call.id.items);
+        call.id.clearRetainingCapacity();
+        try call.id.appendSlice(alloc, source);
     }
 
     fn rememberRename(self: *SseCallIds, alloc: std.mem.Allocator, id: []const u8, source: []const u8) !void {
@@ -6122,6 +6126,7 @@ fn consumeSseStreamTraced(
                 }
             }
 
+            try scope.call_ids.?.restoreCallSentAgain(alloc, &acc);
             try scope.tool_accumulators.append(alloc, acc);
             acc_owned = false;
             if (stream_index) |index| {
@@ -6242,7 +6247,6 @@ fn consumeSseStreamTraced(
         completion.content = try scope.content_buf.toOwnedSlice(alloc);
     }
 
-    try scope.call_ids.?.restoreCallsSentAgain(alloc, scope.tool_accumulators.items);
     completion.tool_calls = try materializeToolCalls(alloc, scope.tool_accumulators.items);
     // Anthropic ends an on-demand compaction reply with its own stop reason,
     // and the block it wrote is replayed like any finished reply.
@@ -9436,6 +9440,49 @@ test "an AI Gateway call sent again with an earlier call's id, tool, and argumen
     );
 }
 
+test "a provider result is not handed over early when a call sent again takes back a duplicate id" {
+    const alloc = std.testing.allocator;
+    const earlier = [_]types.ToolCall{.{ .id = "dup_call", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "dup_call", .content = "read" },
+    };
+    const sent_again =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"dup_call\",\"toolName\":\"read_file\",\"input\":{\"path\":\"a\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"dup_call\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"q\"},\"providerExecuted\":true}\n\n";
+    const Case = struct { name: []const u8, rest: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "result of the colliding search", .rest = "data: {\"type\":\"tool-result\",\"toolCallId\":\"dup_call\",\"result\":{\"final\":true}}\n\n" },
+        .{ .name = "result of a later search", .rest = "data: {\"type\":\"tool-call\",\"toolCallId\":\"c3\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"r\"},\"providerExecuted\":true}\n\n" ++
+            "data: {\"type\":\"tool-result\",\"toolCallId\":\"c3\",\"result\":{\"final\":true}}\n\n" },
+    };
+    const Recorder = struct {
+        results: usize = 0,
+
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+
+        fn providerResult(raw: *anyopaque, _: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.results += 1;
+        }
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.name});
+        const payload = try std.mem.concat(alloc, u8, &.{ sent_again, case.rest, test_tool_calls_finish });
+        defer alloc.free(payload);
+        var recorder = Recorder{};
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStreamTraced(alloc, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{ .messages = &messages });
+        defer deinitGatewayCompletion(alloc, &completion);
+
+        // The call sent again takes back its earlier id, so the reply holds
+        // that id twice and its end refuses the reply whole.
+        try std.testing.expect(types.authoritativeToolAdmission(completion) != .admitted);
+        try std.testing.expectEqual(@as(usize, 0), recorder.results);
+    }
+}
+
 test "a call the AI Gateway provider runs keeps its own id, even one already used" {
     const alloc = std.testing.allocator;
     const earlier = [_]types.ToolCall{.{ .id = "ws_1", .name = "web_search", .arguments_json = "{}" }};
@@ -9888,6 +9935,7 @@ test "consumeSseStream hands over no provider result after an earlier call of th
         .{ .name = "non-string id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":123,\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" },
         .{ .name = "malformed provider arguments", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"exa_search\",\"input\":\"{bad\",\"providerExecuted\":true}\n\n" },
         .{ .name = "blank id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"  \",\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" },
+        .{ .name = "unstorable id", .first = "data: {\"type\":\"tool-call\",\"toolCallId\":\"" ++ text_utils.repeat("u", 300) ++ "\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"a\"},\"providerExecuted\":true}\n\n" },
     };
     const Recorder = struct {
         results: usize = 0,
@@ -9962,18 +10010,14 @@ fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
     const Noop = struct {
         fn chunk(_: *anyopaque, _: []const u8) void {}
         fn toolStart(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8, _: ?[]const u8) void {}
+        fn providerResult(_: *anyopaque, _: types.ToolCall) void {}
     };
 
     var reader = std.Io.Reader.fixed(payload);
     var cancel_flag = std.atomic.Value(bool).init(false);
-    var completion = try consumeSseStream(
-        alloc,
-        &reader,
-        undefined,
-        Noop.chunk,
-        Noop.toolStart,
-        &cancel_flag,
-    );
+    // The provider result callback makes the stream check the reply's
+    // admission at each final result, an allocation of its own.
+    var completion = try consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, Noop.toolStart, null, null, null, Noop.providerResult, &cancel_flag, null, null, null, null, .{});
     defer deinitGatewayCompletion(alloc, &completion);
 
     try std.testing.expectEqualStrings("hello", completion.content.?);

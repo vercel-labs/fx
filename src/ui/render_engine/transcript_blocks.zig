@@ -4658,10 +4658,9 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
         }
     }
     try std.testing.expectEqualStrings("Openfeedback form", linked_text.items);
-    try std.testing.expectEqual(@as(u32, 0), narrow_grid.current_style.hyperlink_id);
     // Each row a link wraps onto is underlined too, and nothing after it.
     try expectUnderlinedExactlyWhereLinked(&narrow_grid);
-    try std.testing.expect(!narrow_grid.current_style.flags.underline);
+    try std.testing.expect(narrow_grid.current_style.eql(.{}));
 }
 
 const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
@@ -7055,9 +7054,12 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     var ruled_grid = try vt_emulator.Grid.init(alloc, 6, 24);
     defer ruled_grid.deinit();
     try ruled_grid.feed(ruled);
-    try ruled_grid.feed("z");
+    // The next entry's first character, which nothing in the block draws:
+    // the panel's header draws the language, zig, dim.
+    try ruled_grid.feed("Z");
 
     var ruled_wide_rune: ?vt_emulator.Cell = null;
+    var ruled_next: ?vt_emulator.Cell = null;
     var row: u16 = 1;
     while (row <= 24) : (row += 1) {
         var col: u16 = 1;
@@ -7067,10 +7069,12 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
             if (cell.codepoint == '\u{2508}' or cell.codepoint == ' ') {
                 try std.testing.expect(cell.style.fg.eql(.default));
             }
-            if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+            if (cell.codepoint == 'Z') ruled_next = cell;
         }
     }
     try std.testing.expect(ruled_wide_rune != null);
+    try std.testing.expect(ruled_next != null);
+    try std.testing.expect(ruled_next.?.style.eql(.{}));
     try std.testing.expect(ruled_wide_rune.?.style.fg.eql(.{ .indexed = 245 }));
 
     const unboxed = try renderCodeBlockForTranscript(alloc, block, 1);
@@ -7078,16 +7082,19 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     var unboxed_grid = try vt_emulator.Grid.init(alloc, 1, 24);
     defer unboxed_grid.deinit();
     try unboxed_grid.feed(unboxed);
-    try unboxed_grid.feed("z");
+    try unboxed_grid.feed("Z");
 
     var unboxed_fallback: ?vt_emulator.Cell = null;
+    var unboxed_next: ?vt_emulator.Cell = null;
     row = 1;
     while (row <= 24) : (row += 1) {
         const cell = unboxed_grid.cellAt(row, 1).?;
         if (cell.codepoint == '?') unboxed_fallback = cell;
-        if (cell.codepoint == 'z') try std.testing.expect(cell.style.fg.eql(.default));
+        if (cell.codepoint == 'Z') unboxed_next = cell;
     }
     try std.testing.expect(unboxed_fallback != null);
+    try std.testing.expect(unboxed_next != null);
+    try std.testing.expect(unboxed_next.?.style.eql(.{}));
     try std.testing.expect(unboxed_fallback.?.style.fg.eql(.{ .indexed = 245 }));
 }
 

@@ -24,6 +24,7 @@ pub const Notify = runtime_mod.Notify;
 pub const Notice = runtime_mod.Notice;
 pub const Status = runtime_mod.Status;
 pub const signalServersForExit = runtime_mod.signalServersForExit;
+pub const serversLeftForExit = runtime_mod.serversLeftForExit;
 pub const waitRetired = runtime_mod.waitRetired;
 pub const retiredGoneWithin = runtime_mod.retiredGoneWithin;
 pub const menu = @import("menu.zig");
@@ -40,6 +41,20 @@ pub const Extras = struct {
     /// The host the config changed under: it takes the new config in place
     /// (`Host.reload`) and is returned, unless no server is left.
     reuse: ?*Host = null,
+    /// Called after the config was read, right before the load changes a host
+    /// or builds one. A reload off the UI thread waits there until it may
+    /// change the host, and fails with `error.Canceled` once fx closes; the
+    /// load then returns that error and has changed no host.
+    before_change: ?BeforeChange = null,
+    /// Where the load writes the stamp of the config it read (`config_stamp.zig`), once it read it, also when it
+    /// then fails. The caller keeps it as the stamp of what its host serves, never one it reads again later, so a
+    /// change after the read reads as a change at the next check.
+    read_stamp: ?*?u64 = null,
+};
+
+pub const BeforeChange = struct {
+    context: *anyopaque,
+    wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
 
 /// Whether a `LoadFn` may read the MCP config from disk now: false while a change to `~/.fx/mcp.json`, or to the MCP

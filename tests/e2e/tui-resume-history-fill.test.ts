@@ -296,6 +296,54 @@ describe.skipIf(!existsSync(FX_BIN))("LiveShown checks the frames that paint, fr
     }
   }
 
+  function factsOfRecords(records: Buffer[]) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-live-shown-"));
+    try {
+      const header = Buffer.alloc(5 + 2 + 2 + 8 + 1);
+      header.write("FXTP\x01", 0, "latin1");
+      header.writeUInt16LE(40, 5);
+      header.writeUInt16LE(6, 7);
+      const tape = join(dir, "t.fxtape");
+      writeFileSync(tape, Buffer.concat([header, ...records]));
+      return frameFacts(tape, join(dir, "frames"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  function resizeRecord(): Buffer {
+    const resize = Buffer.alloc(4);
+    resize.writeUInt16LE(30, 0);
+    resize.writeUInt16LE(6, 2);
+    return record(3, resize);
+  }
+  // A busy terminal can take the first bytes of a sequence in one write and
+  // the rest in the next, so a frame starts and ends in fx's output stream,
+  // not in one write.
+  const cutAt = (text: string, fromEnd: number) => [text.slice(0, text.length - fromEnd), text.slice(text.length - fromEnd)];
+
+  test("a frame whose end is split across two writes is closed, so a later resize straddles nothing", () => {
+    const [head, tail] = cutAt(screen(["history", "no prompt here"]), 3);
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(head!)),
+      record(1, Buffer.from(tail!)),
+      resizeRecord(),
+      record(1, Buffer.from(screen(["history", "still no prompt after the resize"]))),
+    ])).toMatchObject({ hidden: 2, straddled: 0 });
+  });
+
+  test("a frame whose start is split across two writes is open, so a resize inside it straddles it", () => {
+    const [before, start] = cutAt(`\r\n${SYNC_START}`, 3);
+    expect(factsOfRecords([
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]))),
+      record(1, Buffer.from(before!)),
+      record(1, Buffer.from(`${start}\x1b[H\x1b[2Jold size row`)),
+      resizeRecord(),
+      record(1, Buffer.from(`\r\nold size row${SYNC_END}`)),
+      record(1, Buffer.from(screen(["history", PROMPT_ROW]).replace("\x1b[2J", "\x1b[3J\x1b[2J"))),
+    ])).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
+  });
+
   test("the cursor probe paints nothing, so it ends no frame", () => {
     expect(factsOf(CURSOR_PROBE)).toMatchObject({ shown: true, hidden: 0, straddled: 1 });
   });
@@ -605,6 +653,21 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     });
     expect(result.quit).toMatchObject({ ended: true, owed_at_quit: true, status: 0, stderr: "", frames_while_owed: 0 });
     expect(result.quit!.seconds_to_end).toBeLessThan(2);
+  }, TIMEOUT * 4);
+
+  test.skipIf(!Bun.which("python3"))("Ctrl+Z while a terminal that reads nothing is owed a redraw: fx stops at once and redraws after it continues", async () => {
+    // fx runs under job control, as under a login shell, and the terminal
+    // never reads before fx stops. Ctrl+Z still stops it at once: on macOS,
+    // whose pty queues that output, restoring the terminal's mode once
+    // waited for it to drain (FXC-3566, FXC-3570).
+    const result = await resumeWithLiveTurn({
+      lines: 3000,
+      send: "launch",
+      busyTerminal: true,
+      heldRedraw: { suspend: true },
+    });
+    expect(result.suspend).toMatchObject({ owed_at_suspend: true, resumed_before_continue: false, ended: true, status: 0, stderr: "" });
+    expect(result.suspend!.seconds_to_stop).toBeLessThan(2);
   }, TIMEOUT * 4);
 
   test("a resize during the fill keeps its one-frame replay: every row lands once, in order", async () => {

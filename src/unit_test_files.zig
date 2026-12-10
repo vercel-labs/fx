@@ -92,6 +92,7 @@ test {
     _ = @import("core/agent/tool_preparation.zig");
     _ = @import("core/agent/wait_card.zig");
     _ = @import("core/agent/worker_runtime.zig");
+    _ = @import("core/agents/agent.zig");
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
     _ = @import("core/agents/mcp_call_agent.zig");
@@ -111,6 +112,7 @@ test {
     _ = @import("core/app/app_input_runtime.zig");
     _ = @import("core/app/app_instances_runtime.zig");
     _ = @import("core/app/app_lifecycle.zig");
+    _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
@@ -352,6 +354,7 @@ test {
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
     _ = @import("core/mcp/catalog_state.zig");
+    _ = @import("core/mcp/config_stamp.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/elicitation_interaction.zig");
     _ = @import("core/mcp/features/tools.zig");

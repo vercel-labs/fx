@@ -2130,7 +2130,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
-                const owned = try types.dupeModelCallRecord(self.alloc, call);
+                const owned = try types.dupeModelCallRecord(self.alloc, call.*);
                 errdefer types.freeModelCallRecordStrings(self.alloc, owned);
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
@@ -2227,7 +2227,7 @@ pub const FakeAgentRuntimeDeps = struct {
         event: types.ToolLifecycleEvent,
     ) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = event });
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = &event });
         switch (event) {
             .provisional, .authoritative_started => try self.record("status:started", .{}),
             .terminal => |terminal| {

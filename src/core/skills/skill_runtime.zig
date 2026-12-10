@@ -4763,12 +4763,21 @@ test "a refresh asked for whose scan cannot start still forgets the draft refres
     try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 }
 
+/// How the scan that `finishedRefreshForTest` hands over ended.
+const FinishedScanForTest = enum { failed, unchanged };
+
 /// Tests only: hands `runtime` a refresh of `generation` whose scan already
-/// ended, failed or with the catalog unchanged, for `pollRefresh` to take as a
-/// real scan's result. The poll frees it.
-fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8, generation: u64, failed: bool) !void {
-    const task = try CatalogRefreshTask.create(alloc, home, home, runtime.dir, test_root_policy, generation, runtime.acquireCatalog());
-    if (failed) task.failure = error.AccessDenied else task.unchanged = true;
+/// ended as `outcome` says, for `pollRefresh` to take as a real scan's result.
+/// The poll frees it.
+fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8, generation: u64, outcome: FinishedScanForTest) !void {
+    std.debug.assert(runtime.refresh_task == null);
+    var base_catalog = runtime.acquireCatalog();
+    errdefer base_catalog.deinit();
+    const task = try CatalogRefreshTask.create(alloc, home, home, runtime.dir, test_root_policy, generation, base_catalog);
+    switch (outcome) {
+        .failed => task.failure = error.AccessDenied,
+        .unchanged => task.unchanged = true,
+    }
     task.done.store(true, .release);
     runtime.refresh_task = task;
 }
@@ -4786,10 +4795,10 @@ test "two scans that fail in a row answer both prompts at once, and a later scan
     defer runtime.deinit(alloc);
 
     const first = runtime.nextGeneration();
-    try finishedRefreshForTest(&runtime, alloc, home, first, true);
+    try finishedRefreshForTest(&runtime, alloc, home, first, .failed);
     try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
     const second = runtime.nextGeneration();
-    try finishedRefreshForTest(&runtime, alloc, home, second, true);
+    try finishedRefreshForTest(&runtime, alloc, home, second, .failed);
     try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
     // A prompt that waited on the first scan reads it failed, also after the second one failed.
     try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(first));
@@ -4798,7 +4807,7 @@ test "two scans that fail in a row answer both prompts at once, and a later scan
     try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
 
     const third = runtime.nextGeneration();
-    try finishedRefreshForTest(&runtime, alloc, home, third, false);
+    try finishedRefreshForTest(&runtime, alloc, home, third, .unchanged);
     try std.testing.expectEqual(RefreshCompletion.unchanged, try runtime.pollRefresh(alloc, home, test_root_policy));
     for ([_]u64{ first, second, third }) |generation| {
         try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(generation));

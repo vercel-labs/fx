@@ -715,6 +715,56 @@ describe("shared MCP servers", () => {
     for (const pid of serverPids(root.wire)) cleanupPids.add(pid);
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("a session that first sees a shared server ready never counts its reconnect as connecting", async () => {
+    const root = createRoot("first-seen-ready");
+    const flakyWire = join(root.root, "flaky-wire.jsonl");
+    const session = async (reply: string) => {
+      const gateway = startFakeGateway([fakeGatewayFinalText(reply)], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateways.push(gateway);
+      const tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 30, startupWaitMs: 200, env: envFor(root, gateway) });
+      tuis.push(tui);
+      await tui.waitForComposer(15_000);
+      return tui;
+    };
+    const a = await session("A_RELOADED");
+    const b = await session("B_RELOADED");
+    // A server joins the profile. Each start of it takes a while, so a count in the status line would be seen.
+    const profile = JSON.parse(readFileSync(root.profile, "utf8"));
+    profile.mcp.flaky = {
+      command: process.execPath,
+      args: [FIXTURE],
+      enabled: true,
+      environment: { FX_MCP_WIRE_LOG: flakyWire, FX_MCP_PID_PATH: join(root.root, "flaky.pid"), FX_MCP_DISCOVER_DELAY_MS: "1500" },
+    };
+    writeFileSync(root.profile, JSON.stringify(profile));
+    // A prompt reloads the config: A's owner starts the server, and B joins it once it is ready.
+    await a.sendText("reload");
+    await a.waitForText(/A_RELOADED/, 20_000);
+    await waitFor("the shared server's first start", () => serverStarts(flakyWire).length === 1);
+    await a.sendText("/mcp");
+    await a.waitForText(/flaky +ready · 1 tool/, 20_000);
+    for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire), ...serverPids(flakyWire)]) cleanupPids.add(pid);
+    await b.sendText("reload");
+    await b.waitForText(/B_RELOADED/, 20_000);
+    expect(serverStarts(flakyWire).length).toBe(1);
+
+    for (const pid of serverPids(flakyWire)) process.kill(pid, "SIGKILL");
+    // B's status line is read through the reconnect: until A's row leaves ready, the owner starts the server
+    // again, which takes 1.5 s, and A's row is ready once more.
+    const statusLines: string[] = [];
+    let left = false;
+    const deadline = Date.now() + 20_000;
+    while (Date.now() < deadline) {
+      statusLines.push(...(await b.capturePane()).split("\n").filter((line) => /MCP/.test(line)));
+      const ready = /flaky +ready · 1 tool/.test(await a.capturePane());
+      if (!ready) left = true;
+      if (left && ready && serverStarts(flakyWire).length === 2) break;
+    }
+    expect(left && serverStarts(flakyWire).length === 2).toBe(true);
+    for (const pid of serverPids(flakyWire)) cleanupPids.add(pid);
+    expect(statusLines.filter((line) => /MCP: connecting/.test(line))).toEqual([]);
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("fx mcp list shows what the owner runs, and starts nothing", async () => {
     const root = createRoot("list-peek");
     // A server's share key holds the TERM it inherits, so the list and the
