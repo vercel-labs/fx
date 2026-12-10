@@ -37,6 +37,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
@@ -399,7 +400,8 @@ const ending_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
 /// thread looks at it after each child it starts and in `wait`, stops every
 /// check, and then ends by it with the handler removed.
 var stop_signal: std.atomic.Value(@typeInfo(std.posix.SIG).@"enum".tag_type) = .init(0);
-var previous_actions: [ending_signals.len]std.posix.Sigaction = undefined;
+/// Null for a signal doctor was started to ignore, which stays ignored (`signal_disposition.zig`).
+var previous_actions: [ending_signals.len]?std.posix.Sigaction = @splat(null);
 var handles_ending_signals = false;
 
 /// Only doctor's own thread calls this, before it starts a child.
@@ -411,17 +413,17 @@ fn installStopHandler() void {
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    for (ending_signals, &previous_actions) |sig, *previous| {
-        std.posix.sigaction(sig, &action, previous);
-        // A signal doctor was started to ignore stays ignored.
-        if (previous.handler.handler == std.posix.SIG.IGN) std.posix.sigaction(sig, previous, null);
-    }
+    for (ending_signals, &previous_actions) |sig, *previous| previous.* = signal_disposition.installUnlessIgnored(sig, &action);
 }
 
 fn restoreSignalActions() void {
     if (!handles_ending_signals) return;
     handles_ending_signals = false;
-    for (ending_signals, previous_actions) |sig, previous| std.posix.sigaction(sig, &previous, null);
+    for (ending_signals, &previous_actions) |sig, *previous| {
+        const old = previous.* orelse continue;
+        std.posix.sigaction(sig, &old, null);
+        previous.* = null;
+    }
 }
 
 /// Async-signal-safe: one atomic compare-and-swap, on whichever thread the
