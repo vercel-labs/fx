@@ -187,6 +187,10 @@
 #   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
 #                            mark settles an earlier turn whose end failed
 #                            to save                                         ShownCancelKept
+#   mutation-supersede-earlier-host  the first fix of current-stale-label: a
+#                            later host turn supersedes the open log turn
+#                            even when its writes match, so a crashed
+#                            turn's continuation is dropped                  MatchingTurnContinues
 #
 # No trace driver runs fx along it: the tests that name it in
 # managed_owner.zig, tool_host.zig, worker_runtime.zig and
@@ -331,6 +335,7 @@ TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
 TurnStop turn-stop-mutation-counted StopOnlyItsTurn
 TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
 TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
+TurnStop turn-stop-mutation-supersede-earlier-host MatchingTurnContinues
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock
