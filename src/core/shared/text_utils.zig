@@ -1221,7 +1221,7 @@ const SecretSpans = struct {
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
             if (span) |whole| {
-                const covered = if (whole.structured) coverKnownSecrets(self.text, whole) else whole;
+                const covered = if (whole.structured) coverSecrets(reader.seg, whole) else whole;
                 if (reader.inJsonString(covered)) |kept| {
                     self.at = kept.prefix_end + kept.value_len;
                     self.returned_end = self.at;
@@ -2934,7 +2934,7 @@ test "terminal-safe text shows tag characters and supplementary variation select
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     if (findKnownSecretSpan(text, start)) |span| return span;
     const span = matchesPasswordOrCookie(.plain(text, start)) orelse return null;
-    return coverKnownSecrets(text, span);
+    return coverSecrets(.plain(text), span);
 }
 
 /// The keys, tokens, and URL credentials that need no context around them.
@@ -2948,25 +2948,39 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     return null;
 }
 
-/// `span`, grown to the end of each known secret that starts inside it and
-/// runs past it. Masking resumes after a span, so without this a span that
-/// ends inside `API_TOKEN="x y"` would hide the key and show the value. Like
-/// the main scan, it goes on after each secret it finds, so it reads each
-/// byte about once.
-fn coverKnownSecrets(text: []const u8, span: SecretSpan) SecretSpan {
+/// `span`, a password or cookie value in `seg`, grown to the end of each
+/// secret that starts inside it and runs past it: a key or token
+/// (`findKnownSecretSpan`) or another password or cookie field
+/// (`matchesPasswordOrCookie`). Masking resumes after a span, so without this
+/// a span that ends inside `API_TOKEN="x y"`, or a quoted value that runs
+/// into the next line and ends at the next field's opening quote, would hide
+/// that field's key and show its value. It reads the span's units once; a
+/// line inside it starts after each line break it reads, and an inner secret
+/// it finds is stepped over, not searched again, so a run such as
+/// `TOKEN=TOKEN=...` costs time in proportion to its length.
+fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
     var covered = span;
     var at = span.prefix_end;
-    while (at < covered.prefix_end + covered.value_len) {
-        const inner = findKnownSecretSpan(text, at) orelse {
-            at += 1;
-            continue;
-        };
-        const inner_end = inner.prefix_end + inner.value_len;
-        if (inner_end > covered.prefix_end + covered.value_len) {
-            covered.value_len = inner_end - covered.prefix_end;
-            covered.quote = inner.quote;
+    var prev: ?u8 = null;
+    var line_start: ?usize = null;
+    var skip_to = at;
+    while (at < covered.prefix_end + covered.value_len and at < seg.end) {
+        if (at >= skip_to) {
+            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = line_start };
+            const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
+            if (inner) |found| {
+                const inner_end = found.prefix_end + found.value_len;
+                if (inner_end > covered.prefix_end + covered.value_len) {
+                    covered.value_len = inner_end - covered.prefix_end;
+                    covered.quote = found.quote;
+                }
+                skip_to = inner_end;
+            }
         }
-        at = @max(at + 1, inner_end);
+        const unit = seg.unitAt(at);
+        prev = unit.byte;
+        if (unit.byte == '\n') line_start = at + unit.len;
+        at += unit.len;
     }
     return covered;
 }
@@ -4885,6 +4899,27 @@ test "a quoted password that spans lines is masked to its closing quote" {
     );
     // With no closing quote, as when a cut ends the value, it ends with its line.
     try expectMaskedEverywhere(arena, "mysql -p\"abcS3cret\nnext line", "mysql -p\"[redacted]\nnext line");
+}
+
+test "a quoted value that runs into the next line also masks the field that starts there" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "mysql -p\"abc\npassword: \"S3cretXyz\"\n",
+        "psql --password \"abc\n--password \"S3cretXyz\" -h db",
+        "mysql -p'abc\nmachine h login u password 'S3cretXyz'\n",
+        "{\"output\":\"mysql -p\\\"abc\\npassword: \\\"S3cretXyz\\\"\\n\"}",
+        "{\"output\":\"psql --password \\\"abc\\n--password \\\"S3cretXyz\\\" -h db\"}",
+    }) |input| {
+        const masked = try maskSecrets(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
+        const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
+        var out: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(masked, maskSecretsInto(&out, input));
+        if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
+    }
 }
 
 test "secretSafeSuffixStart skips a cookie value that starts after an escaped line break" {
