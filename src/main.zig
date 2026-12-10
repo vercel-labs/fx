@@ -17270,7 +17270,9 @@ fn expectAgentSwitchClosesAuthField(field: SwitchedAuthField) !void {
     // Frees a key a failed check left typed in the field.
     defer app.auth.closePicker(alloc);
     // Main comes back before the children are freed, even after a failed check.
-    defer App.AgentsAppRuntime.show(&app, null) catch |err| std.debug.print("main not shown again: {t}\n", .{err});
+    // The passing path shows main itself with `try`, so this runs only after a
+    // check already failed the test, and its own error cannot change that.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
     const reviewer = try addTestChildAgent(&app, "reviewer-id");
     reviewer.name = try alloc.dupe(u8, "reviewer");
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
