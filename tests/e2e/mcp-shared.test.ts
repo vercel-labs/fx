@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
-import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -39,7 +39,7 @@ let tuis: TmuxSession[] = [];
 afterEach(async () => {
   for (const tui of tuis) await tui.kill();
   tuis = [];
-  for (const pid of cleanupPids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+  for (const pid of cleanupPids) if (processRuns(pid)) process.kill(pid, "SIGKILL");
   cleanupPids = new Set();
   for (const gateway of gateways) gateway.stop();
   gateways = [];
@@ -238,13 +238,6 @@ function toolResultText(body: string, callId: string): string {
   return contentText(part.output);
 }
 
-function isRunning(pid: number): boolean {
-  // A killed process stays visible until its parent reaps it, so a running
-  // one must also have a state. `ps` names both.
-  const out = answeredToolRun(Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { timeout: 10_000 }), `ps -o stat= -p ${pid}`).stdout.toString().trim();
-  return out.length > 0 && !out.startsWith("Z");
-}
-
 async function waitFor(label: string, predicate: () => boolean, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -273,7 +266,7 @@ function ownerPids(fxHome: string): number[] {
     const [pidText, stat] = line.trim().split(/\s+/);
     const pid = Number(pidText);
     if (!Number.isInteger(pid) || pid <= 0) continue;
-    if (stat.startsWith("Z")) continue;
+    if (!psStateRuns(stat)) continue;
     found.push(pid);
   }
   return found;
@@ -319,11 +312,11 @@ async function expectExited(pids: Iterable<number>, timeoutMs = 5_000) {
   const unique = [...new Set(pids)].filter((pid) => pid > 0);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (unique.every((pid) => !isRunning(pid))) return;
+    if (unique.every((pid) => !processRuns(pid))) return;
     // Polls each process's exit, bounded by the deadline.
     await Bun.sleep(25);
   }
-  throw new Error(`processes did not exit: ${unique.filter(isRunning).join(", ")}`);
+  throw new Error(`processes did not exit: ${unique.filter(processRuns).join(", ")}`);
 }
 
 test("an owner line counts only for its own exact fx home", () => {
