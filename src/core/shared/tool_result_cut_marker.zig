@@ -13,8 +13,8 @@ pub const cut_marker_end = " bytes]\n";
 /// Head-only cut marker format: tool name, original bytes, and cap bytes.
 pub const cut_marker_format = cut_marker_start ++ "{s}: original {d} bytes; cap is {d}" ++ cut_marker_end;
 
-/// Head+tail cut marker format for unsaved results: tool name, omitted bytes, total bytes, and cap bytes.
-pub const head_tail_cut_marker_format = cut_marker_start ++ "{s}: omitted {d} of {d} bytes; cap is {d}" ++ cut_marker_end;
+/// Head+tail cut marker format for unsaved results: tool name, omitted bytes, original bytes, and cap bytes.
+pub const head_tail_cut_marker_format = cut_marker_start ++ "{s}: omitted {d} bytes; original {d} bytes; cap is {d}" ++ cut_marker_end;
 
 /// What the stored-preview head+tail omission marker starts with.
 pub const omission_marker_start = "\n... [omitted ";

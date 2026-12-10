@@ -887,7 +887,7 @@ fn serialize_cut(
     return try build_truncated_envelope(alloc, server_name, tool_name, inner, original_bytes, max_tool_result_bytes);
 }
 
-/// The longest start of `text`, ending in the cut marker, whose truncated
+/// The longest head+tail of `text`, joined by the cut marker, whose truncated
 /// envelope fits `max_tool_result_bytes`, or the marker alone when none does.
 /// Each try is measured from the slices it would join, so the search builds
 /// and traces only the text it returns (test "the cut of an answer over the
@@ -910,9 +910,19 @@ fn fitted_text(
     var best_bytes: ?usize = null;
     while (low <= high) {
         const mid = low + (high - low) / 2;
-        const parts = tool_result_limits.truncatedParts(truncation_source, mid, marker);
-        const pieces: []const []const u8 = if (parts.cut) &.{ parts.kept, marker } else &.{parts.kept};
-        if (truncated_envelope_length(server_name, tool_name, pieces, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes) {
+        const fits = if (truncation_source.len <= mid)
+            truncated_envelope_length(server_name, tool_name, &.{truncation_source}, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes
+        else if (tool_result_limits.planHeadTailSplit(truncation_source, mid, marker.len)) |split|
+            truncated_envelope_length(
+                server_name,
+                tool_name,
+                &.{ truncation_source[0..split.head_end], marker, truncation_source[split.tail_start..] },
+                original_bytes,
+                max_tool_result_bytes,
+            ) <= max_tool_result_bytes
+        else
+            truncated_envelope_length(server_name, tool_name, &.{marker}, original_bytes, max_tool_result_bytes) <= max_tool_result_bytes;
+        if (fits) {
             best_bytes = mid;
             low = mid + 1;
         } else {
@@ -921,12 +931,17 @@ fn fitted_text(
         }
     }
     const fitting_bytes = best_bytes orelse return marker;
-    return tool_result_limits.truncateText(arena, .{
-        .text = truncation_source,
-        .max_bytes = fitting_bytes,
-        .marker = marker,
-        .trace_scope = "mcp",
-        .trace_label = tool_name,
+    if (truncation_source.len <= fitting_bytes) return truncation_source;
+    debug_trace.logfDynamic(
+        "mcp",
+        "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
+        .{ tool_name, truncation_source.len, fitting_bytes },
+    );
+    const split = tool_result_limits.planHeadTailSplit(truncation_source, fitting_bytes, marker.len) orelse return marker;
+    return std.mem.concat(arena, u8, &.{
+        truncation_source[0..split.head_end],
+        marker,
+        truncation_source[split.tail_start..],
     });
 }
 
@@ -2616,4 +2631,23 @@ test "a command's data is the whole envelope's data, the text items beside struc
 
 test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_command_data, mcp_command_data_buffer_bytes);
+}
+
+test "capped MCP result keeps both head and tail when over the cap" {
+    const alloc = std.testing.allocator;
+    const payload = "MCP_HEAD_SENTINEL\\n" ++ text_utils.repeat("m", 30 * 1024) ++ "\\nMCP_TAIL_SENTINEL";
+    const response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"" ++ payload ++ "\"}]}}";
+    var extracted = try extract(alloc, .{
+        .server_name = "fixture",
+        .tool_name = "dump",
+        .response = response,
+        .max_tool_result_bytes = 16 * 1024,
+        .protocol = .legacy,
+    });
+    defer extracted.deinit(alloc);
+    try std.testing.expect(extracted.status == .success);
+    try std.testing.expect(extracted.model_output.len <= 16 * 1024);
+    try std.testing.expect(std.mem.find(u8, extracted.model_output, "MCP_HEAD_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, extracted.model_output, "MCP_TAIL_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, extracted.model_output, "[mcp tool result truncated for fixture/dump:") != null);
 }

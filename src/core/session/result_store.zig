@@ -197,6 +197,7 @@ fn prepareStoredResult(
             .preview = saved_preview,
             .output_bytes = output_bytes,
             .stored_output_bytes = durable_output.len,
+            .view_cap_bytes = inline_cap,
             .truncated = true,
         },
     };

@@ -4517,6 +4517,9 @@ pub const Session = struct {
             if (display) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, tool_display_output_type, data) });
             }
+            if (try encodeToolResultViewCap(a, event)) |data| {
+                try batch.append(a, .{ .item = try self.itemAs(a, tool_result_view_cap_type, data) });
+            }
             if (event == .user and author != .user) {
                 try batch.append(a, .{ .item = try self.itemAs(a, author_type, try encodeAuthor(a, author)) });
             }
@@ -8391,6 +8394,10 @@ noinline fn replay(
                         try noteToolDisplayOutput(src, pa, &builder, piece);
                         continue;
                     }
+                    if (std.mem.eql(u8, piece.type, tool_result_view_cap_type)) {
+                        try noteToolResultViewCap(src, pa, &builder, piece);
+                        continue;
+                    }
                     if (std.mem.eql(u8, piece.type, author_type)) {
                         try builder.setUserAuthor(try decodeAuthor(pa, try src.pieceData(pa, piece)));
                         continue;
@@ -8609,12 +8616,16 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
 }
 
 /// Rebuilds the model-facing head+tail preview from the stored blob when a
-/// truncated v2 result exceeded the default model cap; falls back to the saved
-/// 4 KiB event preview when the blob is absent or for legacy/small-cap results.
+/// truncated v2 result saved a `tool_result_view_cap` above the 4 KiB saved
+/// preview; falls back to the saved preview for caps <= 4 KiB, pre-cap
+/// sessions, or when the blob is absent.
 fn restoredTruncatedBody(src: Source, alloc: Allocator, handle: []const u8, result: types.PersistedToolResult) ![]u8 {
-    const restore_cap = tool_result_limits.effectiveInlineCapForTool(result.tool_name, tool_result_limits.default_max_tool_result_bytes);
+    const saved_preview = result.preview orelse "";
+    const restore_cap = result.view_cap_bytes orelse
+        return result_store.formatStoredResultOutput(alloc, handle, saved_preview, result.stored_output_bytes);
     if (artifact_digest.blobHash(handle) != null and
-        result.stored_output_bytes > restore_cap and
+        restore_cap > result_store.summary_preview_bytes and
+        result.stored_output_bytes > saved_preview.len and
         result.stored_output_bytes <= result_store.stored_text_max_bytes)
     {
         if (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
@@ -8628,7 +8639,7 @@ fn restoredTruncatedBody(src: Source, alloc: Allocator, handle: []const u8, resu
             return result_store.formatStoredResultOutput(alloc, handle, preview, bytes.len);
         }
     }
-    return result_store.formatStoredResultOutput(alloc, handle, result.preview orelse "", result.stored_output_bytes);
+    return result_store.formatStoredResultOutput(alloc, handle, saved_preview, result.stored_output_bytes);
 }
 
 /// A stored result's whole body, from the blob its handle names, or the
@@ -9756,6 +9767,60 @@ fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?T
     return value;
 }
 
+/// The configured cap in bytes of a truncated tool result whose live head+tail
+/// view exceeded the 4 KiB saved preview, saved right after `tool_result` so
+/// older fx versions skip it while new fx rebuilds the exact view on restore.
+const tool_result_view_cap_type = "tool_result_view_cap";
+
+const ToolResultViewCapData = struct { call_id: []const u8, cap_bytes: u64 };
+
+fn encodeToolResultViewCap(a: Allocator, event: Event) !?[]u8 {
+    const result = switch (event) {
+        .tool_result => |value| value,
+        else => return null,
+    };
+    if (result.completeness == .complete) return null;
+    const cap_bytes = result.view_cap_bytes orelse return null;
+    if (cap_bytes <= result_store.summary_preview_bytes or cap_bytes > result_store.stored_text_max_bytes) return null;
+    if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    try std.json.Stringify.value(
+        ToolResultViewCapData{ .call_id = result.call_id, .cap_bytes = cap_bytes },
+        .{},
+        &out.writer,
+    );
+    return try out.toOwnedSlice();
+}
+
+fn noteToolResultViewCap(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+    const data = src.pieceData(a, piece) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_unreadable session={s} err={s} dropped=tool_result_view_cap", .{ src.id, @errorName(err) });
+            return;
+        },
+    };
+    const value = try decodeToolResultViewCap(a, data) orelse {
+        debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_invalid session={s} dropped=tool_result_view_cap", .{src.id});
+        return;
+    };
+    const cap_bytes = std.math.cast(usize, value.cap_bytes) orelse return;
+    if (!builder.attachViewCap(value.call_id, cap_bytes)) {
+        debug_trace.logf("session", "event=sessions_v2_tool_result_view_cap_unmatched session={s} dropped=tool_result_view_cap", .{src.id});
+    }
+}
+
+fn decodeToolResultViewCap(a: Allocator, data: []const u8) error{OutOfMemory}!?ToolResultViewCapData {
+    const value = json_decode.text_only.parseFromSliceLeaky(ToolResultViewCapData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (value.call_id.len == 0 or value.call_id.len > session_event.max_conversation_identity_bytes) return null;
+    if (value.cap_bytes <= result_store.summary_preview_bytes or value.cap_bytes > result_store.stored_text_max_bytes) return null;
+    return value;
+}
+
 /// An edit's full-diff rows, saved right after its `tool_result` item rather
 /// than inside it. Older fx versions reject unknown fields in a piece but
 /// skip unknown item types, so they still read the result and show the
@@ -10226,6 +10291,11 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(display.call_id.len > 0 and display.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(display.display_output.len > 0 and display.display_output.len <= session_event.max_conversation_text_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
+    }
+    // A truncated result's view cap names one call and stays bounded.
+    if (try decodeToolResultViewCap(arena_state.allocator(), buffer[0..len])) |view_cap| {
+        try std.testing.expect(view_cap.call_id.len > 0 and view_cap.call_id.len <= session_event.max_conversation_identity_bytes);
+        try std.testing.expect(view_cap.cap_bytes > result_store.summary_preview_bytes and view_cap.cap_bytes <= result_store.stored_text_max_bytes);
     }
     // An own resend names a try after the first, and a cause Ctrl+O may show.
     if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |resend| {
@@ -24048,6 +24118,7 @@ test "a truncated v2 result saves a 4 KiB preview for older fx and rebuilds its 
         .output_handle = @constCast(prepared.memory.output_handle.?),
         .preview = @constCast(prepared.memory.preview.?),
         .stored_output_bytes = body.len,
+        .view_cap_bytes = prepared.memory.view_cap_bytes,
         .truncated = true,
     }};
     var steps: [1]types.ToolExecutionStep = undefined;
@@ -24060,6 +24131,56 @@ test "a truncated v2 result saves a 4 KiB preview for older fx and rebuilds its 
     try testing.expect(out.len > 4 * 1024 and out.len <= cap);
     try testing.expect(std.mem.find(u8, out, "HEAD_RESTORE") != null);
     try testing.expect(std.mem.find(u8, out, "TAIL_RESTORE") != null);
+}
+
+test "a truncated v2 result with a non-default 8 KiB cap restores the exact 8 KiB head+tail view while saving a 4 KiB preview" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    try s.beginTurn();
+
+    const body = "HEAD_8K_CAP\n" ++ @import("../shared/text_utils.zig").repeat("q", 24 * 1024) ++ "\nTAIL_8K_CAP";
+    const cap: usize = 8 * 1024;
+    const prepared = try result_store.prepareManaged(alloc, try s.childCapability(), "call-1", "read_file", body.len, body, cap);
+    defer alloc.free(prepared.model_output);
+    defer alloc.free(@constCast(prepared.memory.output_handle.?));
+    defer alloc.free(@constCast(prepared.memory.preview.?));
+
+    try testing.expect(prepared.model_output.len > 4 * 1024 and prepared.model_output.len <= cap);
+    try testing.expect(prepared.memory.preview.?.len <= 4 * 1024);
+
+    var calls = [_]types.ToolCall{.{ .id = "call-1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast(prepared.model_output),
+        .output_bytes = body.len,
+        .output_handle = @constCast(prepared.memory.output_handle.?),
+        .preview = @constCast(prepared.memory.preview.?),
+        .stored_output_bytes = body.len,
+        .view_cap_bytes = prepared.memory.view_cap_bytes,
+        .truncated = true,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("read big.txt") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &steps },
+    } };
+    try s.commitTurn(turn, types.ConversationLanguage.default());
+
+    var restored = try s.restore(alloc);
+    defer restored.deinit(alloc);
+    const out = restored.history[0].assistant.execution.tool_steps[0].tool_results[0].output;
+    try testing.expectEqualStrings(prepared.model_output, out);
+    try testing.expect(out.len > 4 * 1024 and out.len <= cap);
+    try testing.expect(std.mem.find(u8, out, "HEAD_8K_CAP") != null);
+    try testing.expect(std.mem.find(u8, out, "TAIL_8K_CAP") != null);
 }
 
 test "an older format's inline result converts as v1's migration stores it: under v1's handle, truncated (D61)" {

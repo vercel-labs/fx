@@ -2934,6 +2934,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .subagent_started = result.subagent_started,
         .opened_record = result.opened_record,
         .display_output = result.display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 

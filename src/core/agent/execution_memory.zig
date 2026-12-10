@@ -63,6 +63,7 @@ pub fn makePersistedToolResult(
         .subagent_started = if (memory) |info| info.subagent_started else false,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = if (memory) |info| info.view_cap_bytes else null,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {

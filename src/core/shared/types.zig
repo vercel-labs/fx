@@ -1566,6 +1566,9 @@ pub const PersistedToolResult = struct {
     /// Plain human-facing output when it differs from the scalar-encoded
     /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
     display_output: ?[]u8 = null,
+    /// Configured model-facing cap in bytes for a truncated result, saved as a
+    /// separate v2 `tool_result_view_cap` item so resume rebuilds the exact view.
+    view_cap_bytes: ?usize = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1821,6 +1824,7 @@ pub const ToolResultMemory = struct {
     notice: ?[]const u8 = null,
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
+    view_cap_bytes: ?usize = null,
     truncated: bool = false,
     model_view_covers_full_file: ?bool = null,
     committed_file_presentation: ?CommittedFilePresentation = null,

@@ -228,11 +228,14 @@ pub const ConversationToolResult = struct {
     /// Never in the piece either: a v2 session saves it as a
     /// `tool_display_output` item right after it when it differs from output.
     display_output: ?[]const u8 = null,
+    /// Never in the piece either: a v2 session saves it as a
+    /// `tool_result_view_cap` item right after it when truncated above 4 KiB.
+    view_cap_bytes: ?usize = null,
 
     /// The fields only their own items carry. The piece never holds one, and
     /// a piece that does is refused as any unknown field, so a name in it
     /// cannot skip its item's checks (`OpenedRecord.validTarget`).
-    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output" };
+    const item_fields = [_][]const u8{ "subagent_started", "opened_record", "display_output", "view_cap_bytes" };
 
     fn isItemField(comptime name: []const u8) bool {
         return isNamed(&item_fields, name);
@@ -962,6 +965,7 @@ pub fn appendExecutionConversationEvents(
                     if (!std.mem.eql(u8, d, result.output)) d else null
                 else
                     null,
+                .view_cap_bytes = result.view_cap_bytes,
             } });
         }
         const completed_steps = step_index + 1;

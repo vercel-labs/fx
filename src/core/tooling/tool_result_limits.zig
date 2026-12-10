@@ -126,7 +126,7 @@ pub fn prepareModelOutputHeadTailWithTruncation(
     const total_digits = decimalDigitCount(sanitized.len);
     const cap_digits = decimalDigitCount(max_bytes);
     const marker_max_bytes = tool_result_cut_marker.cut_marker_start.len +
-        tool_name.len + ": omitted ".len + total_digits + " of ".len +
+        tool_name.len + ": omitted ".len + total_digits + " bytes; original ".len +
         total_digits + " bytes; cap is ".len + cap_digits +
         tool_result_cut_marker.cut_marker_end.len;
     const split = planHeadTailSplit(sanitized, max_bytes, marker_max_bytes) orelse {
