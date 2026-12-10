@@ -2530,6 +2530,7 @@ const ExitGate = struct {
         // again; the test runs again when it does not.
         const deadline = io_mod.milliTimestamp() + 15_000;
         while (process.isSame() and io_mod.milliTimestamp() < deadline) {
+            // A yield that fails only makes the next look come sooner.
             std.Thread.yield() catch {};
         }
         if (process.isSame()) {

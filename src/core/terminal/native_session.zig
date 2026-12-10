@@ -6711,6 +6711,7 @@ test "the exit close leaves another program's session alone when the launcher's 
     var line: [32]u8 = undefined;
     const line_len = try std.posix.read(reports, &line);
     const leader = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, line[0..line_len], "\n"), 10);
+    // Cleanup: the leader may have ended already; its own alarm ends it anyway.
     defer std.posix.kill(leader, std.posix.SIG.KILL) catch {};
 
     // The host's entry still holds the pid it started its launcher at.
