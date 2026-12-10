@@ -2149,11 +2149,12 @@ test "a /provider column follows its text whatever edits and picker keys made it
     const rt = Runtime(ColumnTestApp);
     const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
     // Texts a walk starts from, as typed or pasted, so it reaches the later
-    // columns often.
+    // columns often. The walk count grows with the start texts, so each one
+    // keeps about as many walks as before.
     const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google ", "/provider google ", "/provider google plan" };
     var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
     const random = prng.random();
-    const sequence_count = 2000;
+    const sequence_count = 2700;
     const max_steps = 32;
     const stage_count = @typeInfo(ProviderPickerStage).@"enum".field_names.len;
     // How often an edit followed a picker key into each column, so the walk
