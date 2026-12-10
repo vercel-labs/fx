@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
 const credentials = @import("credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const gemini_api_key = @import("gemini_api_key.zig");
 const google_oauth = @import("google_oauth.zig");
@@ -133,6 +134,9 @@ pub const CredentialFailure = struct {
     source: credentials.Source,
     reason: CredentialFailureReason,
     damaged_google_session: bool = false,
+    /// Why the gateway endpoint setting or its key file cannot be used,
+    /// which names its own fix.
+    cause: ?gateway_endpoint.LoadError = null,
 
     pub fn retryable(self: CredentialFailure) bool {
         return self.reason == .temporary_unavailable;
@@ -147,6 +151,11 @@ pub fn classifyCredentialFailure(
     source: credentials.Source,
     err: anyerror,
 ) CredentialFailure {
+    if (gateway_endpoint.asLoadError(err)) |cause| return .{
+        .source = source,
+        .reason = .invalid_storage,
+        .cause = cause,
+    };
     return .{
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
@@ -466,7 +475,7 @@ fn loadCredentialForRefresh(
     };
 }
 
-pub const CredentialPreparationError = Allocator.Error || error{
+pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
     CredentialRefreshPersistenceUncertain,
@@ -637,6 +646,7 @@ test "requested credential source follows provider authority" {
 }
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
+    if (failure.cause) |cause| return cause;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -647,6 +657,7 @@ pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError 
 }
 
 pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
+    if (gateway_endpoint.failureText(err)) |text| return text;
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
@@ -668,6 +679,7 @@ pub fn preparationFailureText(alloc: Allocator, provider: model_provider.Provide
     if (err == error.GoogleSignInRequired) return alloc.dupe(u8, credentials.google_sign_in_required_message);
     if (isGoogleSessionDamagedError(err)) return alloc.dupe(u8, credentials.google_session_damaged_message);
     const label = provider_catalog.label(provider);
+    if (gateway_endpoint.failureText(err)) |text| return std.mem.concat(alloc, u8, &.{ label, ": ", text });
     if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) return alloc.print("{s}: {s}", .{ label, preparationFailureNotice(err).? });
     const failure = classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     const normalized = preparationError(failure) orelse return alloc.print("{s} requires a new sign-in.", .{label});
@@ -8177,4 +8189,15 @@ test "performApiKeySave maps StoredKeyUnsupportedForKeychain for gateway and goo
         try std.testing.expectEqual(@as(usize, 0), fixture.load_calls);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
+}
+
+test "a gateway endpoint failure keeps its cause and says its own fix" {
+    const failure = classifyCredentialFailure(credentials.gateway_endpoint_source, error.GatewayEndpointKeyFileInsecure);
+    try std.testing.expectEqual(@as(?gateway_endpoint.LoadError, error.GatewayEndpointKeyFileInsecure), failure.cause);
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!failure.requiresSignIn());
+    const text = gateway_endpoint.failureText(error.GatewayEndpointKeyFileInsecure).?;
+    try std.testing.expectEqualStrings(text, preparationFailureNotice(preparationError(failure).?).?);
+    const snapshot: StatusSnapshot = .{ .failure = failure };
+    try std.testing.expectEqualStrings(text, snapshot.missingHelp(.cli).?);
 }

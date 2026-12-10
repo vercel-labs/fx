@@ -10,6 +10,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
@@ -642,6 +643,7 @@ pub fn Runtime(comptime App: type) type {
                 try beginSignIn(app, agent, false);
                 return;
             }
+            try writeGatewayEndpointNote(app, gateway_endpoint.inUseNote());
             try beginProviderPickerInventoryRefresh(app, agent, .provider_picker_login);
         }
 
@@ -687,6 +689,7 @@ pub fn Runtime(comptime App: type) type {
                 .active_source = app.auth.credentialSource(),
                 .available_sources = provider_inventory,
             });
+            if (logout_provider == .gateway) try writeGatewayEndpointNote(app, gateway_endpoint.logoutNote());
             if (logout_args.disconnect and logout_provider != .google) {
                 try writeAuthNotice(app, .{
                     .topic = "",
@@ -1010,7 +1013,14 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return;
             }
+            try writeGatewayEndpointNote(app, gateway_endpoint.inUseNote());
             try beginProviderPickerInventoryRefresh(app, agent, .provider_picker_command);
+        }
+
+        /// The gateway endpoint's note, as an auth notice, when there is one.
+        fn writeGatewayEndpointNote(app: *App, note: ?[]const u8) !void {
+            const text = note orelse return;
+            try writeAuthNotice(app, .{ .topic = "auth", .tone = .neutral, .body = text });
         }
 
         pub fn openSetupHub(app: *App) !void {

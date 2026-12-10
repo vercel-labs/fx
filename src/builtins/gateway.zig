@@ -15,6 +15,7 @@ const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
+const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const catalog_fetch_failure = @import("../gateway/catalog_fetch_failure.zig");
 const raw_answer_testing = @import("../gateway/raw_answer_testing.zig");
 const chat_completions_protocol = @import("../gateway/chat_completions_protocol.zig");
@@ -1480,6 +1481,9 @@ fn validateApiKey(
     alloc: Allocator,
     api_key: []const u8,
 ) api_key_validator_contract.Result {
+    // While gateway_endpoint is set, no other key goes to the Gateway. The
+    // key is saved unchecked and applies once the setting is removed.
+    if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
         return .unavailable;
@@ -1586,11 +1590,10 @@ fn fetchCliModelCatalog(
 }
 
 pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
-    const candidate = override orelse return fallback;
     // The chat URL carries the bearer token and full request payload; only a
     // loopback HTTP override is trusted for local testing.
-    if (!gateway_client.isLoopbackHttpUrl(candidate)) return fallback;
-    return candidate;
+    if (override) |candidate| if (gateway_client.isLoopbackHttpUrl(candidate)) return candidate;
+    return gateway_endpoint.chatUrl() orelse fallback;
 }
 
 pub const StreamFn = *const fn (
@@ -3197,6 +3200,13 @@ fn fetchModelCatalogResponse(
     {
         return .{ .http_status = .unauthorized };
     }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a new sign-in's team check.
+    if (access == .authenticated and gateway_endpoint.isSet() and
+        access.credentialSource() != credentials.gateway_endpoint_source)
+    {
+        return error.GatewayEndpointInUse;
+    }
 
     const team_path = try modelCatalogTeamPath(alloc, path, access);
     defer if (team_path) |owned| alloc.free(owned);
@@ -3431,10 +3441,10 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
 fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]const u8) ![]u8 {
     const base_url = switch (gateway_base_url.decide(base_url_override)) {
         .accepted => |url| url,
-        .unset => default_model_catalog_base_url,
+        .unset => gateway_endpoint.baseUrl() orelse default_model_catalog_base_url,
         .refused => |refusal| blk: {
             debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
-            break :blk default_model_catalog_base_url;
+            break :blk gateway_endpoint.baseUrl() orelse default_model_catalog_base_url;
         },
     };
 
@@ -4533,4 +4543,32 @@ test "Gateway stream and credits refuse Google subscription and Gemini API key c
         try std.testing.expect(snapshot.err_message != null);
         try std.testing.expect(std.mem.startsWith(u8, snapshot.err_message.?, "AI Gateway credits are unavailable for a "));
     }
+}
+
+test "with the gateway endpoint setting on, every Gateway address is the endpoint's and no other credential is sent" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(std.mem.endsWith(u8, default_chat_url, gateway_endpoint.chat_path));
+
+    // Chat, the catalog and the base the credits, usage and generation
+    // requests use.
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787/v4/ai/language-model", resolveChatUrl(default_chat_url, null));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9002/chat", resolveChatUrl(default_chat_url, "http://127.0.0.1:9002/chat"));
+    const catalog_url = try modelCatalogUrl(alloc, models_path, null);
+    defer alloc.free(catalog_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787" ++ models_path, catalog_url);
+    const moved_url = try modelCatalogUrl(alloc, models_path, "http://127.0.0.1:9001");
+    defer alloc.free(moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9001" ++ models_path, moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", gateway_client.gatewayBaseUrl());
+
+    // A new sign-in's checks send nothing: its key is saved for later, and
+    // its catalog request is never made.
+    try std.testing.expectEqual(api_key_validator_contract.Result.accepted, validateApiKey(null, alloc, "vck_unchecked"));
+    const login = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_1");
+    try std.testing.expectError(error.GatewayEndpointInUse, fetchModelCatalogResponse(alloc, login, models_path, null, null));
+
+    gateway_endpoint.resetForTest();
+    try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
 }

@@ -8,6 +8,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -499,7 +500,11 @@ fn appendAuthCheck(
         }
     }
     if (auth.missingHelp(.cli)) |help| {
-        try checks.append(alloc, .{ .name = .auth, .status = .fail, .detail = help, .fix = loginCommand(provider) });
+        const fix = if (provider == .gateway and gateway_endpoint.isSet())
+            profile_paths.displayText("check gateway_endpoint in ~/.fx/settings.json and its key file")
+        else
+            loginCommand(provider);
+        try checks.append(alloc, .{ .name = .auth, .status = .fail, .detail = help, .fix = fix });
         return;
     }
 

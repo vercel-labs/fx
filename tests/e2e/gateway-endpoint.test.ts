@@ -1,0 +1,348 @@
+// The gateway_endpoint setting, end to end: fx reads it and its key file from
+// a temp HOME and sends every Gateway request to a strict fake gateway on
+// loopback, with the file's key, while a saved fx login and
+// AI_GATEWAY_API_KEY are there too. The fake answers only the requests a
+// run plans and records every bearer it sees. A proxy that forwards nothing
+// stands in for the network: fx sends every request to a host that is not
+// loopback through HTTPS_PROXY, so each line it logs is a request that tried
+// to leave the machine.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Server } from "node:net";
+import { join } from "node:path";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { writeFxLogin } from "./fx-login-fakes";
+import { fakeGatewayFinalText } from "./tmux-helpers";
+import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+
+const TIMEOUT = 30_000;
+const MODEL = "openai/gpt-5.5";
+const KEY = "vck_gateway_endpoint_e2e";
+const KEY_FILE = "local-gateway.key";
+const ENV_KEY = "env-key-must-not-be-sent";
+const LOGIN_TOKEN = "fx-login-token-must-not-be-sent";
+const ANSWER = "ANSWER_FROM_LOCAL_GATEWAY";
+
+const MODELS = "GET /coding-agent/v1/models";
+const CHAT = "POST /v4/ai/language-model";
+const CREDITS = "GET /coding-agent/v1/credits";
+
+/** A fake gateway that answers only the routes a run plans. */
+class StrictGateway {
+  readonly routes: string[] = [];
+  readonly unplanned: string[] = [];
+  /** Every bearer that is not the key file's, by value. */
+  readonly otherBearers: string[] = [];
+  private planned = new Set<string>();
+  private server: ReturnType<typeof Bun.serve>;
+
+  constructor(hostname: "127.0.0.1" | "::1") {
+    this.server = Bun.serve({
+      hostname,
+      port: 0,
+      idleTimeout: 0,
+      fetch: async (req) => {
+        const route = `${req.method} ${new URL(req.url).pathname}`;
+        await req.text();
+        this.routes.push(route);
+        const authorization = req.headers.get("authorization");
+        if (authorization !== null && authorization !== `Bearer ${KEY}`) this.otherBearers.push(authorization);
+        if (!this.planned.has(route)) {
+          this.unplanned.push(route);
+          return new Response("unplanned request", { status: 418 });
+        }
+        if (route === MODELS) return Response.json({ data: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        if (route === CREDITS) return Response.json({ balance: "5.00", token_pass: null });
+        // A title request also goes to chat; it gets the same short answer.
+        return fakeGatewayFinalText(ANSWER);
+      },
+    });
+  }
+
+  get baseUrl(): string {
+    const host = this.server.hostname === "::1" ? "[::1]" : "127.0.0.1";
+    return `http://${host}:${this.server.port}`;
+  }
+
+  plan(...routes: string[]): void {
+    this.planned = new Set(routes);
+    this.routes.length = 0;
+    this.unplanned.length = 0;
+    this.otherBearers.length = 0;
+  }
+
+  stop(): void {
+    this.server.stop(true);
+  }
+}
+
+/** A proxy that forwards nothing and logs each request's first line. */
+class WatchProxy {
+  readonly tried: string[] = [];
+  private server: Server;
+
+  private constructor(server: Server) {
+    this.server = server;
+  }
+
+  static async start(): Promise<WatchProxy> {
+    const proxy = new WatchProxy(createServer());
+    proxy.server.on("connection", (socket) => {
+      let head = "";
+      socket.on("data", (chunk) => {
+        head += chunk.toString("latin1");
+        const end = head.indexOf("\r\n");
+        if (end < 0) return;
+        proxy.tried.push(head.slice(0, end).split(" ").slice(0, 2).join(" "));
+        socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      });
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => proxy.server.listen(0, "127.0.0.1", resolve));
+    return proxy;
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`;
+  }
+
+  stop(): void {
+    this.server.close();
+  }
+}
+
+type Fixture = { home: string; gateways: StrictGateway[]; proxy: WatchProxy };
+const fixtures: Fixture[] = [];
+
+afterEach(() => {
+  for (const fixture of fixtures.splice(0)) {
+    for (const gateway of fixture.gateways) gateway.stop();
+    fixture.proxy.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+});
+
+function settingsPath(home: string): string {
+  return join(home, ".fx", "settings.json");
+}
+
+/** A temp HOME with the setting, its key file, and a saved fx login it selects. */
+async function setUp(options: { hostname?: "127.0.0.1" | "::1"; keyMode?: number; baseUrl?: string } = {}) {
+  const gateway = new StrictGateway(options.hostname ?? "127.0.0.1");
+  const home = createIsolatedTestHome();
+  const fixture: Fixture = { home, gateways: [gateway], proxy: await WatchProxy.start() };
+  fixtures.push(fixture);
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  chmodSync(join(home, ".fx"), 0o700);
+  writeFxLogin(home, "https://vercel.com", LOGIN_TOKEN);
+  writeFileSync(
+    settingsPath(home),
+    JSON.stringify({
+      credential_source: "fx_login",
+      gateway_endpoint: { base_url: options.baseUrl ?? gateway.baseUrl, key_file: KEY_FILE },
+      models: { gateway: MODEL },
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  const keyPath = join(home, ".fx", KEY_FILE);
+  writeFileSync(keyPath, `${KEY}\n`, { mode: 0o600 });
+  chmodSync(keyPath, options.keyMode ?? 0o600);
+  return { fixture, gateway };
+}
+
+function fxEnv(fixture: Fixture, env: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  return {
+    HOME: fixture.home,
+    AI_GATEWAY_API_KEY: ENV_KEY,
+    VERCEL_OIDC_TOKEN: undefined,
+    VERCEL_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: undefined,
+    FX_GATEWAY_CHAT_URL: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_HERDR: "0",
+    HTTPS_PROXY: fixture.proxy.url,
+    HTTP_PROXY: fixture.proxy.url,
+    https_proxy: undefined,
+    http_proxy: undefined,
+    all_proxy: undefined,
+    ALL_PROXY: undefined,
+    NO_PROXY: undefined,
+    no_proxy: undefined,
+    ...env,
+  };
+}
+
+async function fx(fixture: Fixture, args: string[], env: Record<string, string | undefined> = {}) {
+  fixture.proxy.tried.length = 0;
+  return runFx(args, { cwd: fixture.home, timeoutMs: 20_000, env: fxEnv(fixture, env) });
+}
+
+/** Only the key file's key reached the fake, only on planned routes, and nothing tried to leave. */
+function expectOnlyTheEndpoint(fixture: Fixture) {
+  for (const gateway of fixture.gateways) {
+    expect(gateway.unplanned).toEqual([]);
+    expect(gateway.otherBearers).toEqual([]);
+  }
+  expect(fixture.proxy.tried).toEqual([]);
+}
+
+/// Runs fx on a pseudo-terminal, types `line` at the hidden-input prompt, and
+/// returns what fx wrote and its exit code.
+const PASTE_DRIVER = [
+  "import os, pty, select, sys, time",
+  "line, argv = sys.argv[1], sys.argv[2:]",
+  "pid, fd = pty.fork()",
+  "if pid == 0:",
+  "    os.execv(argv[0], argv)",
+  "out, typed, deadline = b'', False, time.time() + 20",
+  "while time.time() < deadline:",
+  "    if select.select([fd], [], [], 0.2)[0]:",
+  "        try: chunk = os.read(fd, 4096)",
+  "        except OSError: break",
+  "        if not chunk: break",
+  "        out += chunk",
+  "    if not typed and b'input hidden' in out:",
+  "        time.sleep(0.3); os.write(fd, line.encode() + b'\\r'); typed = True",
+  "_, status = os.waitpid(pid, 0)",
+  "sys.stdout.write(out.decode('utf-8', 'replace').replace('\\r', ''))",
+  "sys.exit(os.waitstatus_to_exitcode(status))",
+].join("\n");
+
+describe("gateway endpoint setting", () => {
+  test("fx status reports the endpoint as the Gateway credential and its address", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan();
+    const text = await fx(fixture, ["status"]);
+    expect(text.code, text.stderr).toBe(0);
+    expect(text.stdout).toContain(`[status] provider_endpoint=${gateway.baseUrl}\n`);
+    expect(text.stdout).toContain("[status] auth=gateway endpoint\n");
+    const json = await fx(fixture, ["status", "--json"]);
+    expect(json.code, json.stderr).toBe(0);
+    const parsed = JSON.parse(json.stdout);
+    expect(parsed.auth).toBe("gateway endpoint");
+    expect(parsed.provider_endpoint).toBe(gateway.baseUrl);
+    expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("fx models and fx ask go to the endpoint with the key file's key, over every other credential", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan(MODELS);
+    const models = await fx(fixture, ["models"]);
+    expect(models.code, models.stderr).toBe(0);
+    expect(models.stdout).toContain(MODEL);
+    expect(gateway.routes).toContain(MODELS);
+    expectOnlyTheEndpoint(fixture);
+
+    gateway.plan(MODELS, CHAT, CREDITS);
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(ask.stdout).toContain(ANSWER);
+    expect(gateway.routes).toContain(CHAT);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("FX_GATEWAY_BASE_URL moves every request, chat included, for one process", async () => {
+    const { fixture, gateway: saved } = await setUp();
+    const override = new StrictGateway("127.0.0.1");
+    fixture.gateways.push(override);
+    saved.plan();
+    override.plan(MODELS, CHAT, CREDITS);
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."], { FX_GATEWAY_BASE_URL: override.baseUrl });
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(ask.stdout).toContain(ANSWER);
+    expect(override.routes).toContain(CHAT);
+    expect(saved.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test.skipIf(!ipv6LoopbackAvailable())("an endpoint on [::1] serves models and ask", async () => {
+    const { fixture, gateway } = await setUp({ hostname: "::1" });
+    gateway.plan(MODELS, CHAT, CREDITS);
+    const models = await fx(fixture, ["models"]);
+    expect(models.code, models.stderr).toBe(0);
+    expect(models.stdout).toContain(MODEL);
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(ask.stdout).toContain(ANSWER);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("a key file other users can read is refused, and no other credential stands in", async () => {
+    const { fixture, gateway } = await setUp({ keyMode: 0o644 });
+    gateway.plan();
+    const refusal = "Other users can read the gateway endpoint key file; run chmod 600.";
+    for (const args of [["models"], ["credits"], ["ask", "--auto", "Say the answer."]]) {
+      const result = await fx(fixture, args);
+      expect(result.code, args.join(" ")).not.toBe(0);
+      expect(result.stderr).toContain(refusal);
+    }
+    const status = await fx(fixture, ["status"]);
+    expect(status.stdout).toContain("[status] auth=missing\n");
+    expect(status.stdout).toContain(`[status] auth_help=${refusal}\n`);
+    expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("a setting fx cannot use says why, and no other credential stands in", async () => {
+    const { fixture, gateway } = await setUp({ baseUrl: "http://localhost:8787" });
+    gateway.plan();
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code).not.toBe(0);
+    expect(ask.stderr).toContain("gateway_endpoint.base_url must be http://127.0.0.1:<port> or http://[::1]:<port>.");
+    expect(gateway.routes).toEqual([]);
+    expect(gateway.otherBearers).toEqual([]);
+    // With no usable address, fx may still ask the public gateway for its
+    // public model list. No credential loaded, so none goes with it.
+    for (const tried of fixture.proxy.tried) expect(tried).toBe("CONNECT ai-gateway.vercel.sh:443");
+  }, TIMEOUT);
+
+  test("fx login saves the new sign-in, sends it nowhere, and says the endpoint is in use", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan();
+    const before = readFileSync(settingsPath(fixture.home), "utf8");
+    const env = Object.fromEntries(Object.entries({ ...process.env, ...fxEnv(fixture) }).filter(([, v]) => v !== undefined)) as Record<string, string>;
+    delete env.AI_GATEWAY_API_KEY;
+    const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
+    const out = login.stdout.toString();
+    expect(login.exitCode, out).toBe(0);
+    expect(out).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.");
+    expect(JSON.parse(readFileSync(settingsPath(fixture.home), "utf8")).gateway_endpoint).toEqual(JSON.parse(before).gateway_endpoint);
+    expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("fx logout leaves the setting and its key file in place", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan();
+    const before = readFileSync(settingsPath(fixture.home), "utf8");
+    const logout = await fx(fixture, ["logout"]);
+    expect(logout.code, logout.stderr).toBe(0);
+    expect(logout.stdout).toContain("The gateway endpoint in ~/.fx/settings.json is still in use; signing out leaves it and its key file.");
+    expect(JSON.parse(readFileSync(settingsPath(fixture.home), "utf8")).gateway_endpoint).toEqual(JSON.parse(before).gateway_endpoint);
+    expect(readFileSync(join(fixture.home, ".fx", KEY_FILE), "utf8")).toBe(`${KEY}\n`);
+    expect(existsSync(join(fixture.home, ".fx", "auth.json"))).toBe(false);
+    expect(gateway.routes).toEqual([]);
+    // The saved fx login's sign-out goes to its issuer, not to the Gateway.
+    for (const tried of fixture.proxy.tried) expect(tried).toBe("CONNECT vercel.com:443");
+  }, TIMEOUT);
+
+  test("with the setting removed, fx is back to its own credentials and the public gateway", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan();
+    const settings = JSON.parse(readFileSync(settingsPath(fixture.home), "utf8"));
+    delete settings.gateway_endpoint;
+    delete settings.credential_source;
+    writeFileSync(settingsPath(fixture.home), JSON.stringify(settings) + "\n", { mode: 0o600 });
+    const status = await fx(fixture, ["status"]);
+    expect(status.code, status.stderr).toBe(0);
+    expect(status.stdout).toContain("[status] auth=AI_GATEWAY_API_KEY\n");
+    expect(status.stdout).not.toContain("provider_endpoint=");
+    const models = await fx(fixture, ["models"]);
+    expect(models.code).not.toBe(0);
+    expect(fixture.proxy.tried).toEqual(["CONNECT ai-gateway.vercel.sh:443"]);
+    expect(gateway.routes).toEqual([]);
+  }, TIMEOUT);
+});

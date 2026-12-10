@@ -13,6 +13,7 @@ const config_runtime = @import("config_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const host = @import("../hosts/host.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
 const google_session = @import("../auth/google_session.zig");
@@ -640,7 +641,12 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,
-        .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,
+        .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition|
+            try alloc.dupe(u8, definition.base_url)
+        else if (configured_selection.provider == .gateway and auth_mode == .local)
+            if (gateway_endpoint.baseUrl()) |base| try alloc.dupe(u8, base) else null
+        else
+            null,
         .auth_help = auth_help,
         .provider = configured_selection.provider,
         .selected_model = selected_model.value,
@@ -793,6 +799,9 @@ fn loadStartupStateWithKeychainRead(
     const default_provider: config_runtime.DefaultProvider = if (provider_override != null) .chosen_by_caller else .resolve;
     var detailed = try config_runtime.loadMergedSettingsDetailedFor(alloc, profile_home orelse io_mod.homeDir(), state.workspace_root, default_provider);
     defer detailed.deinit(alloc);
+    // The gateway endpoint setting is read with the other settings, so no
+    // later reader of it, such as the footer's credential label, reads disk.
+    _ = gateway_endpoint.current();
     // Read before this run's --config values join the settings: they apply
     // to the run alone. A provider that only --config defines has no such
     // model.
