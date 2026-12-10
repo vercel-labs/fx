@@ -9484,7 +9484,7 @@ test "a provider result is not handed over early when a call sent again takes ba
         var recorder = Recorder{};
         var reader = std.Io.Reader.fixed(payload);
         var cancel_flag = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStreamTraced(alloc, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{ .messages = &messages });
+        var completion = try consumeSseStreamTraced(alloc, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{ .messages = &messages }, null);
         defer deinitGatewayCompletion(alloc, &completion);
 
         // The call sent again takes back its earlier id, so the reply holds
@@ -9965,7 +9965,7 @@ test "consumeSseStream hands over no provider result after an earlier call of th
         var recorder = Recorder{};
         var reader = std.Io.Reader.fixed(payload);
         var cancel_flag = std.atomic.Value(bool).init(false);
-        var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{});
+        var completion = try consumeSseStreamTraced(std.testing.allocator, &reader, &recorder, Recorder.chunk, null, null, null, null, Recorder.providerResult, &cancel_flag, null, null, null, null, .{}, null);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
         // The reply's end refuses the reply whole, so no call of it may end
@@ -10028,7 +10028,7 @@ fn checkConsumeSseAllocationFailures(alloc: std.mem.Allocator) !void {
     var cancel_flag = std.atomic.Value(bool).init(false);
     // The provider result callback makes the stream check the reply's
     // admission at each final result, an allocation of its own.
-    var completion = try consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, Noop.toolStart, null, null, null, Noop.providerResult, &cancel_flag, null, null, null, null, .{});
+    var completion = try consumeSseStreamTraced(alloc, &reader, undefined, Noop.chunk, Noop.toolStart, null, null, null, Noop.providerResult, &cancel_flag, null, null, null, null, .{}, null);
     defer deinitGatewayCompletion(alloc, &completion);
 
     try std.testing.expectEqualStrings("hello", completion.content.?);
