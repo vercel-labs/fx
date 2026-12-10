@@ -1583,7 +1583,24 @@ test "read evidence trusts typed model coverage instead of output text" {
     try std.testing.expect(!files.items[3].model_view_covers_full_file);
 }
 
-test "file evidence parses a call's arguments in scratch, so the turn keeps only the evidence" {
+test "a search's fallback root, from its directory or its query, outlives the scratch its arguments parse in" {
+    const alloc = std.testing.allocator;
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    defer {
+        for (files.items) |file| freeTransientFileEvidence(alloc, file);
+        files.deinit(alloc);
+    }
+    const calls = [_]ToolCall{
+        .{ .id = "call_directory", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"directory\":\"src\\/lib\"}" },
+        .{ .id = "call_query", .name = "grep_files", .arguments_json = "{\"query\":\"needle\"}" },
+    };
+    for (calls) |call| try appendFileEvidenceForTool(alloc, &files, call, .success, null);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("src/lib", files.items[0].path);
+    try std.testing.expectEqualStrings("needle", files.items[1].path);
+}
+
+test "file evidence parses a call's arguments in scratch, so the evidence helper keeps only the evidence" {
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const alloc = turn.allocator();

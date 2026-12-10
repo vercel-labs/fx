@@ -1894,6 +1894,32 @@ test "a shell result's delta parses in scratch, so the turn keeps only the delta
     try std.testing.expectEqual(delta.len, turn.requested_bytes);
 }
 
+test "a shell call's finish keeps in the turn only its delta and its row" {
+    const call = ToolCall{ .id = "shell-finish", .name = "shell", .arguments_json = "{\"command\":\"yes | head\"}" };
+    const line = text_utils.repeat("y", 99) ++ "\\n";
+    const result = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":6,\"output_delta\":\"" ++ text_utils.repeat(line, 640) ++ "\"}";
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        5,
+        call,
+        true,
+        null,
+        .{ .status = .success, .model_output = result },
+        result,
+        .{ .output_bytes = result.len, .stored_output_bytes = result.len },
+        null,
+        &.{},
+    );
+    // The 64,000-byte delta and a small row; main kept the parse tree too.
+    try std.testing.expect(turn.requested_bytes < 64_000 + 4096);
+}
+
 pub const ToolOutcomeDecision = struct {
     outcome: types.ToolOutcomeKind,
     label: []const u8,
