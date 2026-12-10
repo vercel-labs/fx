@@ -720,6 +720,25 @@ test "IDs map to one file name each" {
     try testing.expect(parseFileName("compacted-T0.txt") == null);
     try testing.expect(parseFileName("compacted-t1.txt") == null);
     try testing.expect(parseFileName("result-shell-1.txt") == null);
+    try testing.expectEqualStrings("compacted-P12.txt", fileName(&buffer, .{ .kind = .part, .number = 12 }));
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseId("P12").?);
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseId("p12").?);
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseFileName("compacted-P12.txt").?);
+    try testing.expect(parseId("P0") == null);
+}
+
+test "search leaves out part records, whose text the turn's own record holds once it ends" {
+    const alloc = testing.allocator;
+    var memory: MemoryStore = .{ .alloc = alloc };
+    defer memory.deinit();
+    const store = memory.store();
+    try save(alloc, store, .{ .kind = .part, .number = 1 }, "P1 part of the turn in progress; follows P0\n[T1 shell: flamingo report]\n\n");
+    try save(alloc, store, .{ .kind = .tool, .number = 1 }, "T1 shell: ls\nResult:\nunrelated output\n");
+
+    const found = try search(alloc, store, &.{"flamingo"}, 5);
+    defer alloc.free(found);
+    try testing.expect(std.mem.find(u8, found, "P1") == null);
+    try testing.expect(std.mem.find(u8, found, "flamingo report") == null);
 }
 
 test "words match in any form and order, and rare words count more" {

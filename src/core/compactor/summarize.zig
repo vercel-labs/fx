@@ -3014,6 +3014,118 @@ test "a turn whose earlier part cannot be read saves a record that says it is pa
     );
 }
 
+test "a turn whose earlier part is missing saves a record that says it is partial, and the compaction goes on" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var model = FakeModel{ .reply = "Turn in progress\nIn between: Worked on the step." };
+    defer model.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const part = [_]Turn{.{ .user = "long task", .items = try longTurnStep(arena, 0) }};
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &part, .last_turn_open = true }, model.model(), store.store());
+    defer first.deinit();
+    // The part's file is gone, so the store cannot read it.
+    const removed = store.files.fetchOrderedRemove("compacted-P1.txt").?;
+    testing.allocator.free(removed.key);
+    testing.allocator.free(removed.value);
+    const rest = [_]Item{.{ .assistant = "Done." }};
+    const ended_part = [_]Turn{.{ .user = "long task", .items = &rest }};
+    var ended = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &ended_part }, model.model(), store.store());
+    defer ended.deinit();
+    try testing.expectEqualStrings(
+        "M1 turn: long task\nUser 1:\nlong task\n\n" ++ checkpoint.open_turn_marker ++ "Assistant, final reply:\nDone.\n\n",
+        store.find(.turn, 1).?,
+    );
+}
+
+test "a part that names a part not below its own saves a record that says it is partial" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var model = FakeModel{ .reply = "Turn in progress\nIn between: Worked on the step." };
+    defer model.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const part = [_]Turn{.{ .user = "long task", .items = try longTurnStep(arena, 0) }};
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &part, .last_turn_open = true }, model.model(), store.store());
+    defer first.deinit();
+    // A part that names itself would make the chain loop.
+    try store.store().write(arena, "compacted-P1.txt", "P1 part of the turn in progress; follows P1\nlooping text\n");
+    const rest = [_]Item{.{ .assistant = "Done." }};
+    const ended_part = [_]Turn{.{ .user = "long task", .items = &rest }};
+    var ended = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &ended_part }, model.model(), store.store());
+    defer ended.deinit();
+    try testing.expectEqualStrings(
+        "M1 turn: long task\nUser 1:\nlong task\n\n" ++ checkpoint.open_turn_marker ++ "Assistant, final reply:\nDone.\n\n",
+        store.find(.turn, 1).?,
+    );
+}
+
+test "a compaction again from the same checkpoint, as after a crash, names its part past the part the first one saved" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const part = [_]Turn{.{ .user = "long task", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "shell", .arguments = "{\"command\":\"step one\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "shell", .output = "ok" } },
+    } }};
+    var model = FakeModel{ .reply = "Turn in progress\nIn between: Did step one.\nT1: step one worked" };
+    defer model.deinit();
+    // The first compaction saves P1, and fx stops before its line is
+    // written, so no checkpoint names P1.
+    var lost = try compact(testing.allocator, .{ .model = "m", .turns = &part, .last_turn_open = true }, model.model(), store.store());
+    lost.deinit();
+    const retried = [_]Turn{.{ .user = "long task", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "shell", .arguments = "{\"command\":\"step one, again\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "shell", .output = "ok" } },
+    } }};
+    var again = try compact(testing.allocator, .{ .model = "m", .turns = &retried, .last_turn_open = true }, model.model(), store.store());
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 2), again.compacted.open.?.last_part);
+    try testing.expectEqualStrings("P1 part of the turn in progress; follows P0\n[T1 shell: step one]\n\n", store.find(.part, 1).?);
+    try testing.expectEqualStrings("P2 part of the turn in progress; follows P0\n[T1 shell: step one, again]\n\n", store.find(.part, 2).?);
+}
+
+/// A store whose part records cannot be written; every other record can.
+const PartlessStore = struct {
+    memory: MemoryStore,
+
+    fn store(self: *PartlessStore) compacted_records.Store {
+        return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
+    }
+
+    fn write(context: *anyopaque, arena: Allocator, name: []const u8, content: []const u8) compacted_records.Store.Error!void {
+        const self: *PartlessStore = @ptrCast(@alignCast(context));
+        if (std.mem.startsWith(u8, name, "compacted-P")) return error.StoreFailed;
+        return self.memory.store().write(arena, name, content);
+    }
+
+    fn list(context: *anyopaque, arena: Allocator) compacted_records.Store.Error![]const []const u8 {
+        const self: *PartlessStore = @ptrCast(@alignCast(context));
+        return self.memory.store().list(arena);
+    }
+
+    fn read(context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) compacted_records.Store.Error![]const u8 {
+        const self: *PartlessStore = @ptrCast(@alignCast(context));
+        return self.memory.store().read(arena, name, max_bytes);
+    }
+};
+
+test "a compaction whose part cannot be saved returns no checkpoint, so no line can name a part that is not saved" {
+    var partless = PartlessStore{ .memory = .{ .alloc = testing.allocator } };
+    defer partless.memory.deinit();
+    const part = [_]Turn{.{ .user = "long task", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "shell", .arguments = "{\"command\":\"step one\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "shell", .output = "ok" } },
+    } }};
+    var model = FakeModel{ .reply = "Turn in progress\nIn between: Did step one.\nT1: step one worked" };
+    defer model.deinit();
+    // The session writes the compacted line only from the checkpoint this
+    // returns (`Session.commitCompaction`), so the part is saved first.
+    try testing.expectError(error.StoreFailed, compact(testing.allocator, .{ .model = "m", .turns = &part, .last_turn_open = true }, model.model(), partless.store()));
+    try testing.expect(partless.memory.find(.part, 1) == null);
+}
+
 test "a turn an older fx compacted after a newer one saves a record that says it is partial" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
