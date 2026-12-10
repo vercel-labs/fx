@@ -5470,7 +5470,7 @@ test "CAN prefixed cleanup recovers cuts inside CSI and OSC state" {
     try osc.feed(recoveryBytes(false, true));
     try osc.feed("plain");
     try std.testing.expect(authoritativeShadowHasSteadyState(osc, true, true));
-    try std.testing.expectEqual(@as(u32, 0), osc.cellAt(1, 1).?.style.hyperlink_id);
+    try std.testing.expect(osc.cellAt(1, 1).?.style.eql(.{}));
 }
 
 test "checked cleanup closes active hyperlink and resets presentation before later text" {
@@ -5482,8 +5482,7 @@ test "checked cleanup closes active hyperlink and resets presentation before lat
     try shadow.feed("\x1b[2;1Hplain");
 
     const plain = shadow.cellAt(2, 1).?;
-    try std.testing.expectEqual(@as(u32, 0), plain.style.hyperlink_id);
-    try std.testing.expect(plain.style.fg.eql(.default));
+    try std.testing.expect(plain.style.eql(.{}));
 }
 
 test "repairAcceptedScroll resizes atomically and preserves authoritative modes" {
