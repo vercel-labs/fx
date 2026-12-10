@@ -1330,6 +1330,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 854), capture_text.len);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(capture_text);
@@ -1566,6 +1567,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
     };
     try std.testing.expectError(error.UnsupportedReplay, build_request(alloc, request, .{}));
     for ([_][]const u8{ "{", "[]", "{}", "[{\"type\":\"thinking\",\"thinking\":\"x\"}]", "[{\"type\":\"text\",\"text\":\"x\"}]", "[{\"type\":\"redacted_thinking\",\"data\":\"x\",\"extra\":1}]" }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         request.messages = &.{
             .{ .role = .user, .content = "hi" },
             .{ .role = .assistant, .content = "ok", .provider_replay = .{ .source = .{ .provider = provider, .model = "claude-local" }, .parts_json = raw } },
@@ -1585,6 +1587,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
 test "anthropic messages tool choice controls" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]configured_provider.ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}\n", .{mode});
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -1763,6 +1766,7 @@ const test_quoting_errors = [_][]const u8{
 
 test "anthropic messages consume_stream wipes the parse of an error event that quotes the key, read in small pieces" {
     for (test_quoting_errors) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
         const wire = try test_wire(std.testing.allocator, &.{ test_start, event });
         defer std.testing.allocator.free(wire);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1784,6 +1788,7 @@ test "anthropic messages reducer wipes the unmasked detail of an error that a la
     // A cancel between the error event and `finish` leaves the detail, the
     // event as sent, for `deinit` to give back.
     for (test_quoting_errors) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_start);

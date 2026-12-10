@@ -206,12 +206,15 @@ const test_long_minor_gpt = "openai/gpt-5.4000000000";
 
 test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5-batch" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .anthropic), providerCompaction(model));
     }
     for ([_][]const u8{ "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .openai), providerCompaction(model));
     }
     for ([_][]const u8{ "anthropic/claude-haiku-4.5", "anthropic/claude-opus-4.5", "anthropic/claude-sonnet-4.5", "anthropic/claude-sonnet", "anthropic/claude-", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "zai/glm-5.3", "google/gemini-4-argon", "fixture/compaction" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, null), providerCompaction(model));
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
@@ -229,6 +232,7 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
         "anthropic.claude-opus-4-6",    "us.anthropic.claude-sonnet",    "bedrock/anthropic.claude-3",  "vertex/claude-opus-4@20260115",
         "openrouter/openai/gpt-6-luna", "azure/gpt-6.1-sol",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(fromOpenAIOrAnthropic(model));
     }
     // xai/test-model and meta/test-model are test names, not models.
@@ -237,10 +241,12 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
         "zai/glm-5.3",           "local-model",       "mistral/codestral", "oxygen-1",        "o",                    "",
         "claud",                 "gpt",               "fixture/model",     "meta/test-model",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!fromOpenAIOrAnthropic(model));
     }
     // Wider than the models whose provider compacts: older versions count too.
     for ([_][]const u8{ "anthropic/claude-sonnet-4.5", "openai/gpt-5.6-sol", "claude-3-7-sonnet-20250219", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
         try std.testing.expect(fromOpenAIOrAnthropic(model));
     }
@@ -248,22 +254,27 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
 
 test "only GPT-6 and later take effort changes as messages" {
     for ([_][]const u8{ "openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(effortUpdates(model));
     }
     for ([_][]const u8{ "openai/gpt-5.5", "openai/gpt-5.6-sol", "openai/gpt-5", "openai/gpt-oss-120b", "openai/gpt-", "anthropic/claude-fable-5.2", "anthropic/claude-opus-4.8", "xai/gpt-6-luna" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!effortUpdates(model));
     }
 }
 
 test "a route's own model ids bind their reasoning from Claude 4.6 and GPT-6 on, in every form" {
     for ([_][]const u8{ "claude-opus-4-6", "claude-opus-4-6-20260115", "claude-sonnet-4.6", "anthropic/claude-opus-4.6", "anthropic/claude-opus-4.8-fast", "claude-fable-5", "claude-haiku-5-5", "gpt-6-luna", "gpt-6.1-sol", test_later_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{ "claude-sonnet-4-5-20250929", "claude-opus-4-20250514", "claude-3-7-sonnet-20250219", "claude-opus-4-1", "claude-sonnet", "claude-", "gpt-5.4-mini", "gpt-5.6-luna", "gpt-oss-120b", "gpt-", "o3", "grok-4.5", "google/gemini-3-flash", "local-model" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     // Every Gateway id gets the same answer in either form.
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-haiku-5.5", "anthropic/claude-opus-5.5-batch", "anthropic/claude-sonnet-4.5", "openai/gpt-6.1-terra-fast", "openai/gpt-5.6-sol", "openai/gpt-oss-120b", "zai/glm-5.3" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
     }
 }
@@ -284,6 +295,7 @@ test "a Claude id reads the version before its suffix, and a date after the majo
         "claude-haiku-5-5[1m]",
         "claude-opus-4-6-20260115",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{
@@ -303,6 +315,7 @@ test "a Claude id reads the version before its suffix, and a date after the majo
         "claude-opus-4294967296.6",
         "claude-opus-4.99999999999",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     // A minor of two digits is still a minor.
@@ -312,9 +325,11 @@ test "a Claude id reads the version before its suffix, and a date after the majo
 
 test "a vendor prefix counts only before its own family" {
     for ([_][]const u8{ "openai/claude-opus-4.6", "openai/claude-opus-4-6", "anthropic/gpt-6-luna", "anthropic/gpt-6.1-sol", "google/claude-opus-4.6", "xai/gpt-6-luna" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!bindsReasoningAnyForm(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-opus-4-6", "openai/gpt-6-luna", "openai/gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(bindsReasoningAnyForm(model));
     }
 }
@@ -338,6 +353,7 @@ test "every Gateway id binds its reasoning exactly when its provider compacts it
         "bedrock/anthropic.claude",      "fixture/compaction",          "openai/gpt-6-luna",               "openai/gpt-5.5",
         "xai/gpt-6-luna",
     }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(providerCompaction(model) != null, bindsReasoningAnyForm(model));
     }
 }
@@ -462,9 +478,11 @@ pub fn takesPromptCacheOptions(model: []const u8) bool {
 
 test "only GPT-5.6 and later take OpenAI prompt cache options" {
     for ([_][]const u8{ "openai/gpt-5.6-luna", "openai/gpt-5.6-sol", "openai/gpt-6-sol", "openai/gpt-6.1-sol", test_long_minor_gpt }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(takesPromptCacheOptions(model));
     }
     for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "openai/gpt-4o", "openai/gpt-oss-120b", "anthropic/claude-sonnet-5.5", "openai/gpt-", "openai/gpt-5." }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!takesPromptCacheOptions(model));
     }
 }
@@ -473,6 +491,7 @@ test "only Qwen models take their instructions as one system message" {
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.8-max"));
     try std.testing.expect(singleSystemMessage("alibaba/qwen3.7-plus"));
     for ([_][]const u8{ "anthropic/claude-sonnet-5.5", "openai/gpt-6.1-sol", "spacexai/grok-4.7", "zai/glm-5.3", "moonshotai/kimi-k3", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash", "minimax/minimax-m3" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!singleSystemMessage(model));
     }
 }
@@ -482,9 +501,11 @@ test "cache markers follow the model family" {
     try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-6.1-sol"));
     try std.testing.expectEqual(.openai, cacheMarkers("openai/gpt-5.6-luna"));
     for ([_][]const u8{ "amazon/nova-micro", "amazon/nova-lite", "amazon/nova-pro", "amazon/nova-2-lite" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(.bedrock, cacheMarkers(model));
     }
     for ([_][]const u8{ "openai/gpt-5", "openai/gpt-5.5-pro", "bedrock/anthropic.claude", "anthropic", "google/gemini-3-flash", "amazon/titan-embed-text-v2", "amazon/nova", "nova-pro" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(.none, cacheMarkers(model));
     }
 }
@@ -538,6 +559,7 @@ test "an OpenAI o-series fallback context window needs o1, o3, or o4 as a word o
 
 test "fallback context window covers every GPT major from 5" {
     for ([_][]const u8{ "openai/gpt-5.4", "openai/gpt-6-sol", "openai/gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?u32, 256_000), contextWindowSize(model));
     }
     try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/gpt-4o"));
