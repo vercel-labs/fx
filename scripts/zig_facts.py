@@ -90,6 +90,9 @@ class Facts:
     # name, or None for an unnamed test; and the byte the first test starts at.
     tests: tuple[tuple[int, int, str | None], ...] = ()
     tests_start: int | None = None
+    # Each top-level test's bytes, in the same order: the byte it starts at
+    # and the byte after its last token.
+    test_bytes: tuple[tuple[int, int], ...] = ()
     # Each container-level var: its line, and the byte its declaration
     # starts at.
     globals: tuple[tuple[int, int], ...] = ()
@@ -264,6 +267,7 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             imports=tuple((number, text(target)) for number, target in entry["imports"]),
             tests=tuple((first, last, None if name is None else text(name)) for first, last, name in entry["tests"]),
             tests_start=entry["tests_start"],
+            test_bytes=tuple(map(tuple, entry["test_bytes"])),
             globals=tuple(map(tuple, entry["globals"])),
             eql=tuple(
                 EqlCall(number, bool(in_test), tuple((value[0], *(text(part) for part in value[1:])) for value in values))

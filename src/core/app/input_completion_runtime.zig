@@ -404,7 +404,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
-            if (composer_menu.Menus(App).active(app, agent)) |menu| {
+            if (composer_menu.Menus(App).keyMenu(app, agent)) |menu| {
                 if (try routeComposerMenuMove(app, agent, menu, delta)) return true;
             }
             if (routeAuthPickerMove(app, agent, delta)) return true;
@@ -610,7 +610,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeAuthPickerMove(app: *App, agent: *AppAgent, delta: i32) bool {
             if (comptime !@hasField(App, "auth")) return false;
-            if (agent.stream.active) return false;
+            if (!composer_menu.Menus(App).signInOnTop(app, agent)) return false;
             return app.auth.movePicker(delta);
         }
 
@@ -1646,7 +1646,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             const commands = app_commands.Handlers(App);
             _ = commands.closeComposerMenus(app, composer_agent, reason, composer_menu.ComposerMenuSet.initOne(.agents));
             commands.closePanelsIfPresent(app);
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 const auth_picker = app.auth.pickerView();
                 if (auth_picker.active) {
@@ -1668,12 +1667,15 @@ pub fn CompletionRuntime(comptime App: type) type {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
                 }
             }
-            // Last, after the other queries are cleared and the sign-in
-            // picker's key line is gone: the agent list gives back the draft
-            // it set aside.
+            // After the other queries are cleared and the sign-in picker's
+            // key line is gone: the agent list gives back the draft it set
+            // aside.
             if (composer_menu.Menus(App).isOpen(app, composer_agent, .agents)) {
                 _ = commands.closeComposerMenu(app, composer_agent, .agents, reason);
             }
+            // After the agent list, whose draft comes back with the `$` list
+            // of its `$` word, as `closeFooterMenus` closes it.
+            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
         }
 
         fn composerAgentOf(app: *App) *AppAgent {
@@ -2474,8 +2476,9 @@ test "model picker effort completion labels survive capability resolution" {
 }
 
 /// Applies one edit the person can make to the composer, through the same
-/// composer state the keys use, with text from `pieces`.
-fn applyRandomComposerEditForTest(app: *ModelPickerCompletionTestApp, random: std.Random, pieces: []const []const u8) !void {
+/// composer state the keys use, with text from `pieces`. `app` holds an
+/// `alloc` and an `input_runtime`.
+pub fn applyRandomComposerEditForTest(app: anytype, random: std.Random, pieces: []const []const u8) !void {
     const alloc = app.alloc;
     const input = &app.input_runtime;
     const piece = pieces[random.uintLessThan(usize, pieces.len)];

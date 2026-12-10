@@ -42,6 +42,9 @@ const workspace = {
     if (cwd !== "/workspace" || timeoutMs !== 30_000 || outputLimitBytes !== 65_536) {
       throw new Error(`unexpected workspace exec contract: cwd=${cwd} timeout=${timeoutMs} outputLimit=${outputLimitBytes}`);
     }
+    if (command === "printf repaired-null-cwd") {
+      return { stdout: "repaired-null-cwd\n", stderr: "", exitCode: 0 };
+    }
     if (command === "printf adapter-success") {
       return { stdout: "adapter-success\n", stderr: "", exitCode: 0 };
     }
@@ -136,6 +139,15 @@ function latestUserText(body) {
   return "";
 }
 
+// The input fx stored for a call and sent back in history.
+function historyInput(body, id) {
+  const call = (body.prompt || [])
+    .flatMap((message) => Array.isArray(message.content) ? message.content : [])
+    .find((part) => part.type === "tool-call" && part.toolCallId === id);
+  if (!call) throw new Error(`missing tool call ${id} in history`);
+  return typeof call.input === "string" ? JSON.parse(call.input) : call.input;
+}
+
 function requireResult(body, id, expected) {
   const result = toolResult(body, id);
   if (!result) throw new Error(`missing tool result ${id}`);
@@ -205,6 +217,23 @@ const fetch = async (_url, init = {}) => {
     requireResult(body, "workspace-unknown", ["accepts only action and command"]);
     return textResponse("invalid boundaries checked");
   }
+  if (toolResult(body, "workspace-null-cwd")) {
+    // Intake checks a browser call with the browser shell's own decode: a
+    // null cwd it does not take is dropped and the command runs, and the
+    // native shell's command-in-action repair, which it refuses, is not
+    // applied, so that call stays as sent.
+    requireResult(body, "workspace-null-cwd", ["repaired-null-cwd", "exit_code=0"]);
+    const repaired = historyInput(body, "workspace-null-cwd");
+    if (JSON.stringify(repaired) !== JSON.stringify({ action: "run", command: "printf repaired-null-cwd" })) {
+      throw new Error(`workspace null cwd was stored as ${JSON.stringify(repaired)}`);
+    }
+    requireResult(body, "workspace-moved-command", ["action must be run"]);
+    const kept = historyInput(body, "workspace-moved-command");
+    if (JSON.stringify(kept) !== JSON.stringify({ action: "cd /w && ls", cwd: "/tmp" })) {
+      throw new Error(`workspace command in action was stored as ${JSON.stringify(kept)}`);
+    }
+    return textResponse("intake repair checked");
+  }
   const prompt = latestUserText(body);
   if (prompt.includes("workspace success")) return toolCall("workspace-success", "printf adapter-success");
   if (prompt.includes("workspace truncation")) return toolCall("workspace-truncated", "generate-truncated-output");
@@ -216,6 +245,12 @@ const fetch = async (_url, init = {}) => {
       { id: "workspace-profile", input: { action: "run", command: "must-not-run", profile: "clean" } },
       { id: "workspace-durable", input: { action: "wait", session_id: "must-not-run" } },
       { id: "workspace-unknown", input: { action: "run", command: "must-not-run", unexpected: true } },
+    ]);
+  }
+  if (prompt.includes("workspace intake repair")) {
+    return shellToolCalls([
+      { id: "workspace-null-cwd", input: { action: "run", command: "printf repaired-null-cwd", cwd: null } },
+      { id: "workspace-moved-command", input: { action: "cd /w && ls", cwd: "/tmp" } },
     ]);
   }
   if (prompt.includes("unsupported web request")) {
@@ -267,6 +302,7 @@ runtime.write("\x03");
 await waitFor(() => abortObserved, "workspace exec abort signal");
 await waitFor(() => grid().includes("abort mapping checked"), "workspace abort mapping");
 await prompt("workspace invalid boundaries", "invalid boundaries checked");
+await prompt("workspace intake repair", "intake repair checked");
 await prompt("unsupported web request", "cannot access the public web");
 await prompt("workspace recovery", "session stayed alive");
 
@@ -278,7 +314,7 @@ const exitCode = await Promise.race([
 if (exitCode !== 0) throw new Error(`fx-term exited with ${exitCode}`);
 if (!checkedToolProjection) throw new Error("workspace tool projection was not checked");
 if (!checkedBrowserCapabilityContext) throw new Error("browser capability context was not checked");
-if (execCalls.join(",") !== "printf adapter-success,generate-truncated-output,timeout-command,hold-command") {
+if (execCalls.join(",") !== "printf adapter-success,generate-truncated-output,timeout-command,hold-command,printf repaired-null-cwd") {
   throw new Error(`unexpected workspace exec calls: ${execCalls.join(",")}`);
 }
-console.log("headless workspace passed: capability refusal, success, truncation, timeout, Ctrl-C abort, and strict invalid boundaries mapped through the host adapter");
+console.log("headless workspace passed: capability refusal, success, truncation, timeout, Ctrl-C abort, and strict invalid boundaries mapped through the host adapter, and intake repairs checked by the browser shell's own decode");
