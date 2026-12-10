@@ -10253,6 +10253,112 @@ test "a list's highlighted row stays with its own agent's draft through every ki
     }
 }
 
+test "a hidden agent's draft lists take a Ctrl+V image as the same edit on screen does" {
+    const alloc = std.testing.allocator;
+    const Kind = enum { slash, copy, model };
+    // What the draft's text and lists hold after the image lands.
+    const Seen = struct {
+        text: [64]u8 = undefined,
+        text_len: usize = 0,
+        slash_index: usize,
+        copy_index: usize,
+        copy_moved: bool,
+        copy_snapshot_count: ?usize,
+        model_highlight: [64]u8 = undefined,
+        model_highlight_len: usize = 0,
+        model_window_start: usize,
+        effort_highlight: ?types.ReasoningEffort,
+
+        fn of(app: *App) @This() {
+            const lists = &app.input_runtime.picker.draft;
+            var seen: @This() = .{
+                .slash_index = lists.slash_completion_index,
+                .copy_index = lists.copy_completion_index,
+                .copy_moved = lists.copy_completion_moved,
+                .copy_snapshot_count = lists.copy_snapshot_count,
+                .model_window_start = lists.model_completion_window_start,
+                .effort_highlight = lists.effort_highlight,
+            };
+            const text = app.input_runtime.edit_state.input.items;
+            seen.text_len = text.len;
+            @memcpy(seen.text[0..text.len], text);
+            seen.model_highlight_len = lists.model_highlight.items.len;
+            @memcpy(seen.model_highlight[0..lists.model_highlight.items.len], lists.model_highlight.items);
+            return seen;
+        }
+
+        fn expectSame(want: *const @This(), got: *const @This()) !void {
+            try std.testing.expectEqualStrings(want.text[0..want.text_len], got.text[0..got.text_len]);
+            try std.testing.expectEqualStrings(want.model_highlight[0..want.model_highlight_len], got.model_highlight[0..got.model_highlight_len]);
+            try std.testing.expectEqual(want.slash_index, got.slash_index);
+            try std.testing.expectEqual(want.copy_index, got.copy_index);
+            try std.testing.expectEqual(want.copy_moved, got.copy_moved);
+            try std.testing.expectEqual(want.copy_snapshot_count, got.copy_snapshot_count);
+            try std.testing.expectEqual(want.model_window_start, got.model_window_start);
+            try std.testing.expectEqual(want.effort_highlight, got.effort_highlight);
+        }
+    };
+    const Run = struct {
+        // Main's draft holds the list's text and a moved highlight, and an
+        // image lands at its cursor while main is on screen or hidden.
+        fn paste(kind: Kind, hidden: bool) !Seen {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.main_agent.session_persistence.deinit(alloc);
+            defer app.main_agent.pending_images.deinit(alloc);
+            defer app.clearPendingImages(&app.main_agent);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            app.clipboard_read.loader = .{ .load = loadClipboardPngForTest };
+            defer app.clipboard_read.deinit(alloc);
+            const child = try addTestChildAgent(&app, "child-1");
+
+            const picker = &app.input_runtime.picker;
+            switch (kind) {
+                .slash => try sendTerminalBytes(&app, "/h\x1b[B\x1b[B"),
+                .copy => {
+                    try sendTerminalBytes(&app, "/copy ");
+                    picker.draft.copy_completion_index = 2;
+                    picker.draft.copy_completion_moved = true;
+                    picker.draft.copy_snapshot_count = 1;
+                },
+                .model => {
+                    try sendTerminalBytes(&app, "/model ");
+                    try picker.highlightModel(alloc, "openai/gpt-5-nano");
+                    picker.draft.effort_highlight = .auto;
+                    picker.draft.model_completion_window_start = 3;
+                },
+            }
+            if (hidden) {
+                try App.AgentsAppRuntime.show(&app, child);
+                try sendTerminalBytes(&app, "child");
+            }
+            try std.testing.expectEqual(clipboard_read_mod.Start.started, try app.clipboard_read.start(alloc, &app.main_agent, .notice));
+            try waitClipboardReadDoneForTest(&app.clipboard_read);
+            try App.InputAppRuntime.collectClipboardImageFacts(&app);
+            try std.testing.expect(app.clipboard_read.phase == .idle);
+            try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+            if (hidden) {
+                // The composer on screen holds the subagent's own draft.
+                try std.testing.expectEqualStrings("child", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
+                try App.AgentsAppRuntime.show(&app, null);
+                try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+            }
+            return Seen.of(&app);
+        }
+    };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("kind={s}\n", .{@tagName(kind)});
+        const on_screen = try Run.paste(kind, false);
+        const hidden = try Run.paste(kind, true);
+        try Seen.expectSame(&on_screen, &hidden);
+    }
+}
+
 test "a $ skill list shows only for the draft of the agent on screen, through every kind of switch" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
