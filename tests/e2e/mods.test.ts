@@ -2109,6 +2109,52 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt written while /mods enable runs waits for the refresh that the enable asks for, and its request lists the mod's skill", async () => {
+    // The enable's refresh forgets the draft refresh (`src/core/skills/skill_runtime.zig` requestRefresh), which
+    // read the skills before the mod was on. The test holds the mod's store lock, which the enable waits up to 2 s
+    // for (`src/core/mods/store.zig` default_lock_deadline_ms), so the draft refresh ends before the enable does.
+    const f = fixture(body => completion(body.model, "enabled reply 1"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const name = "draft-mod";
+    const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Enabled while a prompt is written" }, { [`skills/${name}-skill/SKILL.md`]: skillMd(`${name}-skill`, "A skill the enable brings") });
+    expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+    expect((await fxMod(f, ["off", name])).code).toBe(0);
+    const generations = () => [...readFileSync(tracePath, "utf8").matchAll(/refresh scan ended generation=(\d+) outcome=ok/g)].map(m => Number(m[1]));
+    const scans = () => generations().length;
+    let session: TmuxSession | null = null;
+    let lock: { release: () => void } | null = null;
+    try {
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      expect(await waitForCondition(() => scans() >= 1, TIMEOUT_MS)).toBe(true);
+      const first = f.requests.length;
+
+      lock = await holdExclusiveLocks([join(modsDir(f), ".locks", name)]);
+      await sendInOneRead(session, `/mods on ${name}`);
+      const before = scans();
+      await session.sendLiteral("written while the mod turns on");
+      await waitForPane(session, p => p.includes("written while the mod turns on"));
+      expect(await waitForCondition(() => scans() === before + 1, TIMEOUT_MS)).toBe(true);
+      const draft = generations()[before];
+      lock.release();
+      lock = null;
+      await waitForPane(session, p => p.includes(`Enabled ${name}.`));
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("enabled reply 1", TIMEOUT_MS);
+      // The prompt never waited on the draft refresh, which read the skills before the mod was on.
+      const installed = readFileSync(tracePath, "utf8").match(/event=pending_prompt_installed turn_id=\d+ .*draft_skill_refresh=(\d+)/);
+      expect(installed).not.toBeNull();
+      expect(Number(installed![1])).not.toBe(draft);
+      expect(sentSince(f, first)).toContain(`${name}-skill`);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("pending_prompt_skill_refresh_skipped");
+    } finally {
+      lock?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
@@ -3099,10 +3145,10 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
 }
 
 describe("mod connections in fx models and fx provider", () => {
-  /** These tests walk the /provider rows, which list Google when it is on, as it was when they were written. */
+  /** These tests walk the /provider rows with mods on. */
   function connectionsFixture(...args: Parameters<typeof createConfiguredProviderFixture>) {
     const f = fixture(...args);
-    Object.assign(f.settings, { experimental: { mods: true, google: true } });
+    Object.assign(f.settings, { experimental: { mods: true } });
     f.save();
     return f;
   }
@@ -3561,7 +3607,7 @@ describe("mod connections in fx models and fx provider", () => {
       await session.sendLiteral("/provider ");
       const list = await waitForPane(session, (text) => text.includes("local") && text.includes("settings"), 10_000);
       // Count the rows above the connection, so a hidden or added built-in
-      // provider, such as Google behind experimental.google, moves no key.
+      // provider moves no key.
       const rows = list.split("\n").map((line) => line.trim()).filter((line) => /^[a-z][\w-]*(\s+·.*)?$/.test(line));
       const localRow = rows.findIndex((line) => /^local\s+·\s+settings/.test(line));
       expect(localRow).toBeGreaterThan(0);
@@ -3792,7 +3838,7 @@ describe("with experimental.mods off", () => {
       const folder = makeModFolder(f, "glm", glmManifest(f.settings.providers.local.base_url, null));
       expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
       setModsExperiment(f, false);
-      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true, google: true } }));
+      writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ experimental: { mods: true } }));
       const before = f.requests.length;
       const listed = await fxMod(f, ["list"]);
       expect(listed.code).not.toBe(0);

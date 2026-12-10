@@ -3154,6 +3154,28 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a pasted question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control paste");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      await ctx.session.pasteText(answer);
+      await waitForQuestionPane(ctx.session, "question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      const grid = await ctx.session.capturePaneGrid();
+      expect(grid).not.toContain("\u0085");
+      expect(grid).not.toContain("\u009b");
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control paste handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "question freeform supports focused editor shortcut alias parity",
     async () => {
       const ctx = await openQuestionPrompt("question shortcut alias parity");

@@ -663,6 +663,46 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
     return false;
 }
 
+/// True when an RGI emoji sequence that starts before `index` runs past it,
+/// so no character starts at `index`. No such sequence is longer than
+/// `max_rgi_sequence_codepoints`, so only that many codepoints back can start
+/// one.
+pub fn isInsideEmojiSequence(text: []const u8, index: usize) bool {
+    var start = @min(index, text.len);
+    var looked: usize = 0;
+    while (start > 0 and looked < unicode_data.max_rgi_sequence_codepoints) : (looked += 1) {
+        start = boundedPreviousRuneStart(text, start);
+        if (start + matchRgiSequence(text, start) > index) return true;
+    }
+    return false;
+}
+
+const max_utf8_continuation_bytes = 3;
+
+fn boundedPreviousRuneStart(text: []const u8, end: usize) usize {
+    var start = end - 1;
+    var continuation_bytes: usize = 0;
+    while (start > 0 and continuation_bytes < max_utf8_continuation_bytes and
+        text[start] & 0xC0 == 0x80)
+    {
+        start -= 1;
+        continuation_bytes += 1;
+    }
+    return start;
+}
+
+test "a codepoint is inside an emoji sequence only when one that starts before it covers it" {
+    const family = "👨\u{200d}👩\u{200d}👧";
+    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}".len));
+    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
+    try std.testing.expect(isInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
+    try std.testing.expect(!isInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
+    try std.testing.expect(!isInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
+    try std.testing.expect(!isInsideEmojiSequence("か\u{3099}", "か".len));
+    try std.testing.expect(!isInsideEmojiSequence("abc", 0));
+    try std.testing.expect(!isInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+}
+
 fn matchRgiSequence(text: []const u8, index: usize) usize {
     var node_index: u8 = rgi_data.root;
     var cursor = index;

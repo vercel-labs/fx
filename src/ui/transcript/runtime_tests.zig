@@ -5928,17 +5928,12 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer replacement_source.deinit(alloc);
-    var replacement_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = replacement_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(0, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    // Prepared as the painter prepares every frame, so the surface holds
+    // the rows its bytes make.
+    var metrics: Metrics = .{};
+    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = runtime.layout.content_bottom };
+    var replacement_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &replacement_source, area);
     defer replacement_prepared.deinit(alloc);
-    try replacement_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1 },
-    );
     const replacement_facts = runtime.planTranscriptScroll(&replacement_prepared);
     try std.testing.expect(!replacement_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), replacement_facts.planned_rows);
@@ -5986,17 +5981,8 @@ test "incompatible recovery source stays on rebase path after partial repaint" {
         runtime.layout.cols,
     );
     defer grown_source.deinit(alloc);
-    var grown_prepared = transcript_painter.PreparedTranscriptSurfacePaint{
-        .bytes = grown_source.bytes,
-        .owns_bytes = false,
-        .selection = testSelectionInArea(1, 1, runtime.layout.content_bottom),
-        .cursor = .{ .cursor_row = 6, .cursor_col = 1, .replaceable_row = 6 },
-    };
+    var grown_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &grown_source, area);
     defer grown_prepared.deinit(alloc);
-    try grown_prepared.line_visual_rows.appendSlice(
-        alloc,
-        &.{ 1, 1, 1, 1, 1, 1 },
-    );
     const grown_facts = runtime.planTranscriptScroll(&grown_prepared);
     try std.testing.expect(grown_facts.source_compatible);
     try std.testing.expectEqual(@as(u16, 0), grown_facts.resize_reflow_rows);
@@ -10993,6 +10979,111 @@ test "light to dark theme retint preserves retention with equal-width tokens" {
         @as(usize, 1),
         std.mem.count(u8, source.bytes, "OLDER_RETINT_ENTRY"),
     );
+}
+
+/// The grid a transcript shows for a hint line and a reply that `markdown`
+/// renders to, both drawn in `drawn_in`, after a live switch to `shown_in`.
+/// With the two themes the same, it is the grid as drawn. Caller owns it.
+fn gridAfterLiveSwitch(alloc: Allocator, drawn_in: shared_theme.Theme, shown_in: shared_theme.Theme, markdown: []const u8) !vt_emulator.Grid {
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    ui_render.applyTheme(drawn_in, null);
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try processor.push(alloc, markdown, &reply);
+    try processor.flush(alloc, &reply);
+    const hint = try std.mem.concat(alloc, u8, &.{ drawn_in.hint_style, "hint words", shared_theme.closingFor(drawn_in.hint_style), " after\n" });
+    defer alloc.free(hint);
+
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(48, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+    var metrics: Metrics = .{};
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, hint, .subagent_status);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+    ui_render.applyTheme(shown_in, null);
+    try runtime.retintEntriesForTheme(alloc, drawn_in, shown_in);
+
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const fed = try std.mem.replaceOwned(u8, alloc, source.bytes, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, 48, 12);
+    errdefer grid.deinit();
+    try grid.feed(fed);
+    return grid;
+}
+
+test "a live switch from off keeps the close after each span, so the text after it keeps the default color" {
+    // From FXC-3641: `off` gave its first `39` slot the bytes of the
+    // foreground close, `ESC[39m`, so the switch's map rewrote the close
+    // after every span into the new theme's hint color.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` words\n";
+
+    var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(false), shared_theme.fx_dark, markdown);
+    defer switched.deinit();
+    var drawn = try gridAfterLiveSwitch(alloc, shared_theme.fx_dark, shared_theme.fx_dark, markdown);
+    defer drawn.deinit();
+
+    var row: u16 = 1;
+    while (row <= 12) : (row += 1) {
+        var col: u16 = 1;
+        while (col <= 48) : (col += 1) {
+            const got = switched.cellAt(row, col).?;
+            const want = drawn.cellAt(row, col).?;
+            errdefer std.debug.print("row {d} col {d} '{u}': fg {any}, want '{u}' fg {any}\n", .{ row, col, got.codepoint, got.style.fg, want.codepoint, want.style.fg });
+            try std.testing.expectEqual(want.codepoint, got.codepoint);
+            try std.testing.expect(got.style.fg.eql(want.style.fg));
+            try std.testing.expect(got.style.bg.eql(want.style.bg));
+            try std.testing.expect(std.meta.eql(got.style.flags, want.style.flags));
+        }
+    }
+}
+
+test "a live switch from off to each shipped theme draws the cells a render in that theme draws" {
+    // From FXC-3652: `off` gives each slot its own bytes, so the switch's map
+    // takes every span to its slot's new escape, for every theme fx ships,
+    // in either mode and color depth.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer ui_render.applyTheme(previous, null);
+    const markdown = "## Head one two\n\ntext `code a b` and [link c d](https://example.com/x) words\n";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var targets: std.ArrayList(shared_theme.Theme) = .empty;
+    try targets.appendSlice(arena.allocator(), &.{ shared_theme.fx_dark, shared_theme.fx_light });
+    for (shared_theme.named_themes) |named| {
+        for ([_]bool{ false, true }) |light| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try targets.append(arena.allocator(), try shared_theme.parse(arena.allocator(), named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    for (targets.items, 0..) |target, index| {
+        errdefer std.debug.print("target {d}: {s} light={}\n", .{ index, target.name, target.light });
+        var switched = try gridAfterLiveSwitch(alloc, shared_theme.off(target.light), target, markdown);
+        defer switched.deinit();
+        var drawn = try gridAfterLiveSwitch(alloc, target, target, markdown);
+        defer drawn.deinit();
+        var row: u16 = 1;
+        while (row <= 12) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= 48) : (col += 1) {
+                const got = switched.cellAt(row, col).?;
+                const want = drawn.cellAt(row, col).?;
+                errdefer std.debug.print("row {d} col {d} '{u}': {any}, want '{u}' {any}\n", .{ row, col, got.codepoint, got.style, want.codepoint, want.style });
+                try std.testing.expectEqual(want.codepoint, got.codepoint);
+                try std.testing.expect(got.style.eql(want.style));
+            }
+        }
+    }
 }
 
 fn checkThemeRetintAllocationFailures(alloc: Allocator) !void {
