@@ -1615,8 +1615,9 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// Opens the model picker for `agent`: the choice changes that
         /// agent's model, not the one on screen (`app.model_choice_target`).
+        /// Null picks the model of the agent on screen, for main's worker.
         /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
+        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
@@ -1629,6 +1630,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             // After the close, which lets go of an earlier picker's agent.
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
+            // A picker that cannot open closes as Esc closes it: it lets go
+            // of its agent, so the card comes back, and gives the draft back.
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraft(app, reason);
             try openCurrentModelPicker(app);
         }
 
