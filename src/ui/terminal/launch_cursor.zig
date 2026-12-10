@@ -21,11 +21,13 @@
 //! answer, the background reply, and its fence end none, because a paste can
 //! hold bytes that look like them, and a delivery that ended inside one ends
 //! at the byte held before it. A launch read that stops at an answer, a
-//! fence, or the end of its buffer while bytes still wait leaves the last
-//! held delivery open (`continuesInTerminal`): the rest of it is in the
-//! terminal, and the input loop reads it next. So bytes in the same write as
-//! a paste's end, after a reply-shaped sequence, stay that paste's suffix
-//! (vercel-labs/fx/28).
+//! fence, or the end of its buffer while bytes still wait holds them too, up
+//! to where the terminal has none
+//! (`shell_runtime.TerminalState.readLaunchBytesWhileReady`). Only a hold
+//! that fills leaves the last held delivery open (`continuesInTerminal`): the
+//! rest of it is in the terminal, and the input loop reads it next. So bytes
+//! in the same write as a paste's end, after a reply-shaped sequence, stay
+//! that paste's suffix (vercel-labs/fx/28).
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
@@ -167,10 +169,9 @@ pub const LaunchCursor = struct {
         if (ended and self.held_len > 0) self.delivery_ends.set(self.held_len - 1);
     }
 
-    /// The launch read that just stopped, at an answer, a fence, or the end
-    /// of its buffer, left bytes ready in the terminal: they may be the rest
-    /// of the delivery that the last held byte is in, so the input loop goes
-    /// on with it.
+    /// The launch read that just stopped left bytes ready in the terminal, as
+    /// a full hold does: they may be the rest of the delivery that the last
+    /// held byte is in, so the input loop goes on with it.
     pub fn continuesInTerminal(self: *LaunchCursor) void {
         self.continues_in_terminal = true;
     }
