@@ -2177,7 +2177,6 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
-                .review_enabled = false,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,

@@ -1384,7 +1384,11 @@ Settled while removing v1 (2026-10-17):
   a file or a symlink, with `SessionPathUnsafe` before any session is
   asked for: `fx ask` warns and runs without saving, as v1 did, and a
   resume fails with that error. A missing folder is made by the first
-  write; one others can read converts (D61). **Why:** every write would
+  write; one others can read converts (D61). A `--resume <folder>` value
+  names the session whose folder sits directly in `v2` under its own
+  name: a link in `v2` is no session folder of its own, as the store
+  refuses to open one, so it is refused as not a session folder rather
+  than read as the session it points to. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1

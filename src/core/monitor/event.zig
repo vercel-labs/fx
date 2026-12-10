@@ -12,13 +12,8 @@ const Allocator = std.mem.Allocator;
 /// sooner waits and goes in the next event.
 pub const min_gap_ms: i64 = 10_000;
 
-/// Most events one monitor holds while the agent cannot take them. Older
-/// ones are dropped and counted.
-pub const max_held: usize = 20;
-
-/// Most bytes of events one message carries. Older events that do not fit
-/// are dropped and counted.
-pub const max_digest_bytes: usize = 16 * 1024;
+/// The most events one monitor emits before ending itself.
+pub const max_events: u32 = 100;
 
 /// How often the main loop looks at its monitors.
 pub const poll_gap_ms: i64 = 1_000;
@@ -121,55 +116,16 @@ fn characterBoundary(line: []const u8, limit: usize) usize {
     return end;
 }
 
-/// One event a monitor held while the agent could not take it.
-pub const Held = struct {
-    /// Owned by whoever holds the event.
-    text: []u8,
-    at_ms: i64,
-};
-
-fn writeAgo(writer: *std.Io.Writer, seconds: i64) std.Io.Writer.Error!void {
-    if (seconds < 120) return fmt_rt.print(writer, "{d}s", .{@max(seconds, 0)});
-    return fmt_rt.print(writer, "{d}m", .{@divFloor(seconds, 60)});
-}
-
-/// The one message that carries the events a monitor held: a first line that
-/// counts the events dropped before them, then the newest events that fit
-/// `max_digest_bytes`, oldest first, each marked with its age. A single event
-/// and nothing dropped goes as it is. Caller owns the result.
-pub fn digest(alloc: Allocator, held: []const Held, dropped: u64, now_ms: i64) Allocator.Error![]u8 {
-    var first: usize = held.len;
-    var used: usize = 0;
-    while (first > 0) {
-        const next = used + held[first - 1].text.len + 32;
-        if (next > max_digest_bytes and first < held.len) break;
-        used = next;
-        first -= 1;
-    }
-    const total_dropped = dropped + first;
-    const shown = held[first..];
-    if (total_dropped == 0 and shown.len == 1) return alloc.dupe(u8, shown[0].text);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    const writer = &out.writer;
-    if (total_dropped > 0) fmt_rt.print(writer, "+{d} earlier {s} dropped\n", .{ total_dropped, if (total_dropped == 1) "event" else "events" }) catch return error.OutOfMemory;
-    for (shown, 0..) |event, index| {
-        if (index > 0 or total_dropped > 0) writer.writeByte('\n') catch return error.OutOfMemory;
-        writer.writeByte('[') catch return error.OutOfMemory;
-        writeAgo(writer, @divFloor(now_ms - event.at_ms, 1000)) catch return error.OutOfMemory;
-        fmt_rt.print(writer, " ago]\n{s}\n", .{event.text}) catch return error.OutOfMemory;
-    }
-    return out.toOwnedSlice();
-}
-
 /// A hash of an event's text, to drop an event that repeats the last one.
 pub fn textHash(text: []const u8) u64 {
     return std.hash.Wyhash.hash(0, text);
 }
 
-/// The text of the last event: how the command ended.
+/// The text of the last event: how the monitor ended.
 pub fn endedText(alloc: Allocator, how: Ended) Allocator.Error![]u8 {
     return switch (how) {
+        .until => alloc.dupe(u8, "monitor ended: until matched"),
+        .event_limit => fmt_rt.allocPrint(alloc, "monitor ended: reached {d} events", .{max_events}),
         .exit_code => |code| fmt_rt.allocPrint(alloc, "monitor ended: the command exited with code {d}", .{code}),
         .signal => |number| fmt_rt.allocPrint(alloc, "monitor ended: the command was killed by signal {d}", .{number}),
         .unknown => alloc.dupe(u8, "monitor ended: the command is no longer running"),
@@ -177,6 +133,8 @@ pub fn endedText(alloc: Allocator, how: Ended) Allocator.Error![]u8 {
 }
 
 pub const Ended = union(enum) {
+    until,
+    event_limit,
     exit_code: i64,
     signal: u32,
     unknown,
@@ -291,60 +249,37 @@ test "escape bytes in output never reach the event" {
 }
 
 test "the frame is a monitor event that names its source and its output file" {
-    const text = try frame(std.testing.allocator, "ci", "shell-3", "check failed\nline \"two\"", "/Users/example/.fx/monitors/s/shell-3.log");
+    const text = try frame(std.testing.allocator, "ci", "mon-3", "check failed\nline \"two\"", "/Users/example/.fx/monitors/s/mon-3.log");
     defer std.testing.allocator.free(text);
     try std.testing.expect(agent_frame.isFrame(text));
     try std.testing.expect(std.mem.startsWith(u8, text, agent_frame.monitor_header));
+    try std.testing.expect(std.mem.find(u8, text, "\"child_id\":\"mon-3\"") != null);
     try std.testing.expect(std.mem.find(u8, text, "\"source\":\"monitor\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"output_file\":\"/Users/example/.fx/monitors/s/shell-3.log\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"output_file\":\"/Users/example/.fx/monitors/s/mon-3.log\"") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "\"}\n"));
     // The output stays inside one JSON line.
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\n"));
 }
 
 test "a frame with no output file leaves the field out" {
-    const text = try frame(std.testing.allocator, "ci", "shell-3", "ok", null);
+    const text = try frame(std.testing.allocator, "ci", "mon-3", "ok", null);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text, "output_file") == null);
 }
 
-test "a single held event goes as it is" {
-    var text = "build ok".*;
-    const held = [_]Held{.{ .text = &text, .at_ms = 5_000 }};
-    const body = try digest(std.testing.allocator, &held, 0, 9_000);
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings("build ok", body);
-}
+test "endedText formats until, event limit, and command end reasons" {
+    const alloc = std.testing.allocator;
+    const u = try endedText(alloc, .until);
+    defer alloc.free(u);
+    try std.testing.expectEqualStrings("monitor ended: until matched", u);
 
-test "held events go together with their ages and the count dropped before them" {
-    var a = "first".*;
-    var b = "second".*;
-    const held = [_]Held{ .{ .text = &a, .at_ms = 1_000 }, .{ .text = &b, .at_ms = 61_000 } };
-    const body = try digest(std.testing.allocator, &held, 340, 121_000);
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings("+340 earlier events dropped\n\n[2m ago]\nfirst\n\n[60s ago]\nsecond\n", body);
-    const one = try digest(std.testing.allocator, held[1..], 1, 66_000);
-    defer std.testing.allocator.free(one);
-    try std.testing.expectEqualStrings("+1 earlier event dropped\n\n[5s ago]\nsecond\n", one);
-}
+    const lim = try endedText(alloc, .event_limit);
+    defer alloc.free(lim);
+    try std.testing.expectEqualStrings("monitor ended: reached 100 events", lim);
 
-test "events past the byte cap are dropped oldest first and counted" {
-    var big: [4096]u8 = undefined;
-    @memset(&big, 'x');
-    var held: [8]Held = undefined;
-    for (&held, 0..) |*slot, index| slot.* = .{ .text = &big, .at_ms = @intCast(index * 1000) };
-    const body = try digest(std.testing.allocator, &held, 0, 10_000);
-    defer std.testing.allocator.free(body);
-    try std.testing.expect(body.len <= max_digest_bytes + 256);
-    // Three of the eight events fit, so five were dropped.
-    try std.testing.expect(std.mem.startsWith(u8, body, "+5 earlier events dropped\n"));
-    // The newest event always goes, even when it alone is over the cap.
-    var huge: [max_digest_bytes + 100]u8 = undefined;
-    @memset(&huge, 'y');
-    const only = [_]Held{.{ .text = &huge, .at_ms = 0 }};
-    const kept = try digest(std.testing.allocator, &only, 0, 0);
-    defer std.testing.allocator.free(kept);
-    try std.testing.expectEqual(huge.len, kept.len);
+    const code = try endedText(alloc, .{ .exit_code = 2 });
+    defer alloc.free(code);
+    try std.testing.expectEqualStrings("monitor ended: the command exited with code 2", code);
 }
 
 test "equal text hashes equal and different text differs" {

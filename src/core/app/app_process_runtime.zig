@@ -5,6 +5,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
@@ -214,6 +215,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn runWorkerLoop(app: *App, agent: *AppAgent) void {
+            // Last, after the loop's own last event: the exit waits for this
+            // with its deadline (`Agent.waitWorkerEnded`).
+            defer markWorkerEnded(agent);
             workerLoop(app, agent) catch |err| {
                 const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);
@@ -223,6 +227,10 @@ pub fn Runtime(comptime App: type) type {
                     .body = body,
                 } }) catch return;
             };
+        }
+
+        fn markWorkerEnded(agent: anytype) void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker_ended")) agent.worker_ended.set(io_mod.getIo());
         }
 
         fn workerLoop(app: *App, agent: *AppAgent) !void {

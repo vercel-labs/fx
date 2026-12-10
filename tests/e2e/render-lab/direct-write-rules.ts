@@ -31,6 +31,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
   rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
+  rule("src/core/app/app_lifecycle.zig", "(?:exitCutFinish|writeExitLines)", /fixed_fd_write/, "crash_recovery", "async-signal-safe terminal give-back and last words when the closer cuts the exit"),
   rule("src/core/hosts/wasm_panic.zig", "panicToStderr", /debug_print/, "crash_recovery", "WASM panic message before trap"),
   rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
   rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
@@ -117,7 +118,8 @@ export const allowlist: AllowRule[] = [
   rule("src/core/session_manager/api.zig", "expectWaitEndsAtBudget", /debug_print/, "tests", "test diagnostics: a helper of the test-only api_tests struct"),
   rule("src/core/tooling/tool_presentation.zig", "checkStreamedArguments", /debug_print/, "tests", "test diagnostics: names the fuzzed arguments, called only from a fuzz test"),
   rule("src/tools/capabilities/toolbox.zig", "expectScratchStaysOutOfTurn", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameBold)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text or the reopen bytes, called only from test blocks"),
+  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameBold|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, or the first cell that differs, called only from test blocks"),
+  rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
 ];
 
