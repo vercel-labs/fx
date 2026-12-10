@@ -25,6 +25,10 @@ jobs:
     name: ${{ matrix.os == 'macos' && 'ReleaseSafe build' || 'ReleaseSafe delta' }} (${{ matrix.os }}-${{ matrix.arch }})
     runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
+    # The PGSO size estimate reads the nightly release dry run's evidence.
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -74,7 +78,7 @@ jobs:
 
       - name: Test size reporter
         if: github.event_name == 'pull_request'
-        run: python3 -m unittest scripts.tests.test_binary_size -v
+        run: python3 -m unittest scripts.tests.test_binary_size scripts.tests.test_pgso_size_estimate -v
 
       - name: Build head binary
         shell: bash
@@ -162,6 +166,22 @@ jobs:
         uses: ./.github/actions/binary-size-report
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
+
+      # An early, informational warning: it estimates each PGSO target's size
+      # from this ReleaseSafe build and the newest passed nightly, and warns
+      # when one would lack PGSO's preferred headroom
+      # (scripts/pgso_size_estimate.py). It never fails the job.
+      - name: Estimate the PGSO size
+        if: matrix.os == 'linux' && github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m scripts.pgso_size_estimate
+          --repo "$GITHUB_REPOSITORY"
+          --measured-target "$TARGET"
+          --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
 
       - name: Upload macOS binaries for the macOS runner
         if: matrix.os == 'macos'

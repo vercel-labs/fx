@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+
+from scripts import pgso_size_estimate as estimator
+from scripts.pgso import linux, macos
+from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
+from scripts.pgso_size_estimate import EstimateError, Evidence, TARGETS_BY_NAME, estimate, parse_manifest
+from scripts.tests.workflow_text import has_line
+
+REPO = "vercel-labs/fx"
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+RUN_ID = 48504235007
+RUN_SHA = "9d2a01d509b7af3d6a741724ef3d0457126a0ca7"
+NIGHT_SHA = "1" * 40
+
+# The Dec 10, 2026 nightly: each control is the ReleaseSafe size Binary Size
+# measured for that commit, byte for byte.
+NIGHT = {
+    "aarch64-macos": (8_038_080, 15_058_000),
+    "aarch64-linux": (8_065_920, 15_216_696),
+    "x86_64-linux": (10_827_680, 18_115_008),
+}
+
+
+def manifest(target: str, *, sha: str = NIGHT_SHA, met: object = True, **changes: object) -> dict[str, object]:
+    candidate, control = NIGHT[target]
+    record: dict[str, object] = {
+        "evidence": {
+            "identity": {"source_sha": sha, "target": target},
+            "artifacts": {
+                "candidate": {"size": {"size_bytes": candidate, "preferred_headroom_met": met}},
+                "control": {"size_bytes": control},
+            },
+        }
+    }
+    for path, value in changes.items():
+        node = record
+        *parents, last = path.split("__")
+        for key in parents:
+            node = node[key]
+        node[last] = value
+    return record
+
+
+def zipped(content: dict[str, object] | bytes, name: str = "manifest.json") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(name, content if isinstance(content, bytes) else json.dumps(content))
+        archive.writestr("candidate/fx", b"\0" * 64)
+    return buffer.getvalue()
+
+
+def night_evidence(**changes: Evidence) -> dict[str, Evidence]:
+    evidence = {name: Evidence(NIGHT_SHA, *sizes) for name, sizes in NIGHT.items()}
+    evidence.update(changes)
+    return evidence
+
+
+class TargetTests(unittest.TestCase):
+    def test_the_ceilings_and_headroom_are_the_pgso_pipelines(self) -> None:
+        self.assertEqual(TARGETS_BY_NAME["aarch64-macos"].ceiling_mib, macos.SIZE_CEILING_MIB)
+        self.assertEqual(TARGETS_BY_NAME["aarch64-linux"].ceiling_mib, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(TARGETS_BY_NAME["x86_64-linux"].ceiling_mib, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(PREFERRED_HEADROOM_MIB, 0.250)
+
+    def test_macos_is_estimated_from_the_linux_arm64_build(self) -> None:
+        # Pull requests build no macOS binary.
+        self.assertEqual(TARGETS_BY_NAME["aarch64-macos"].measured, "aarch64-linux")
+        self.assertEqual(TARGETS_BY_NAME["x86_64-linux"].measured, "x86_64-linux")
+
+    def test_each_evidence_prefix_is_the_name_its_pgso_workflow_uploads(self) -> None:
+        for target, workflow in (
+            ("aarch64-macos", "pgso-macos-arm64.yml"),
+            ("aarch64-linux", "pgso-linux-arm64.yml"),
+            ("x86_64-linux", "pgso-linux-x86_64.yml"),
+        ):
+            with self.subTest(target):
+                text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+                name = TARGETS_BY_NAME[target].evidence_prefix + "${{ github.sha }}-attempt-${{ github.run_attempt }}"
+                self.assertRegex(text, rf"(?m)^          name: {re.escape(name)}\n          overwrite: true\n          path: \$\{{\{{ runner\.temp \}}\}}/fx-pgso-aggregate$")
+
+
+class EstimateTests(unittest.TestCase):
+    def test_the_nights_own_release_safe_size_gives_back_its_candidate(self) -> None:
+        for name in ("aarch64-linux", "x86_64-linux"):
+            with self.subTest(name):
+                finding = estimate(TARGETS_BY_NAME[name], NIGHT[name][1], night_evidence())
+                self.assertEqual(finding.estimate_bytes, NIGHT[name][0])
+                self.assertEqual(finding.state, "ok")
+        # macOS takes the Linux arm64 build of the same commit.
+        finding = estimate(TARGETS_BY_NAME["aarch64-macos"], NIGHT["aarch64-linux"][1], night_evidence())
+        self.assertEqual(finding.estimate_bytes, NIGHT["aarch64-macos"][0])
+
+    def test_a_build_that_leaves_too_little_headroom_or_breaks_the_ceiling_is_flagged(self) -> None:
+        macos_target = TARGETS_BY_NAME["aarch64-macos"]
+        ratio = NIGHT["aarch64-macos"][0] / NIGHT["aarch64-linux"][1]
+        edge = (macos_target.ceiling_mib - PREFERRED_HEADROOM_MIB) * MIB / ratio
+        cases = {
+            "just within the headroom": (int(edge) - 2, "ok"),
+            "just past the headroom": (int(edge) + 2, "headroom"),
+            "past the ceiling": (int(macos_target.ceiling_mib * MIB / ratio) + 2, "ceiling"),
+        }
+        for name, (size, state) in cases.items():
+            with self.subTest(name):
+                finding = estimate(macos_target, size, night_evidence())
+                self.assertEqual(finding.state, state)
+                annotation = estimator.annotation(finding)
+                if state == "ok":
+                    self.assertIsNone(annotation)
+                else:
+                    self.assertTrue(annotation.startswith("::warning title=PGSO size estimate::macOS arm64 "), annotation)
+                    self.assertIn("8.750 MiB ceiling", annotation)
+                    self.assertIn("informational", annotation)
+
+    def test_a_candidate_and_control_from_different_commits_are_refused(self) -> None:
+        evidence = night_evidence(**{"aarch64-linux": Evidence("2" * 40, *NIGHT["aarch64-linux"])})
+        with self.assertRaises(EstimateError):
+            estimate(TARGETS_BY_NAME["aarch64-macos"], 15_000_000, evidence)
+
+    def test_the_summary_names_the_estimate_the_ceiling_and_the_nightly(self) -> None:
+        finding = estimate(TARGETS_BY_NAME["aarch64-linux"], 15_216_696, night_evidence())
+        line = estimator.summary_line(finding)
+        self.assertIn("Linux arm64: about 7.692 MiB after PGSO", line)
+        self.assertIn("9.000 MiB ceiling", line)
+        self.assertIn("15,216,696 bytes", line)
+        self.assertIn(f"`{NIGHT_SHA[:10]}`", line)
+
+
+class ManifestTests(unittest.TestCase):
+    def test_reads_a_qualified_manifest(self) -> None:
+        self.assertEqual(
+            parse_manifest(manifest("aarch64-macos"), TARGETS_BY_NAME["aarch64-macos"]),
+            Evidence(NIGHT_SHA, *NIGHT["aarch64-macos"]),
+        )
+
+    def test_refuses_a_manifest_it_cannot_trust(self) -> None:
+        cases = {
+            "another target": manifest("aarch64-linux"),
+            "no commit": manifest("aarch64-macos", sha="main"),
+            "a candidate that did not qualify": manifest("aarch64-macos", met=False),
+            "no headroom verdict": manifest("aarch64-macos", met=None),
+            "a zero control": manifest("aarch64-macos", evidence__artifacts__control={"size_bytes": 0}),
+            "a size as text": manifest("aarch64-macos", evidence__artifacts__control={"size_bytes": "15058000"}),
+            "a size as a boolean": manifest("aarch64-macos", evidence__artifacts__control={"size_bytes": True}),
+            "no artifacts": manifest("aarch64-macos", evidence__artifacts=None),
+            "a candidate that is a list": manifest("aarch64-macos", evidence__artifacts__candidate={"size": []}),
+            "nothing": {},
+        }
+        for name, record in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(EstimateError):
+                    parse_manifest(record, TARGETS_BY_NAME["aarch64-macos"])
+
+
+def fake_gh(answers: dict[str, object]):
+    calls: list[str] = []
+
+    def gh(args):
+        self_path = args[1]
+        calls.append(self_path)
+        if self_path not in answers:
+            raise EstimateError(f"gh api failed with status 1: no answer for {self_path}")
+        answer = answers[self_path]
+        return answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+
+    return gh, calls
+
+
+def nightly_answers(attempt: int = 1, *, evidence_attempt: int = 1, **zips: bytes) -> dict[str, object]:
+    runs = f"repos/{REPO}/actions/workflows/release-dry-run.yml/runs?branch=main&status=success&per_page=1"
+    answers: dict[str, object] = {
+        runs: {"workflow_runs": [{"id": RUN_ID, "head_sha": RUN_SHA, "run_attempt": attempt, "conclusion": "success", "head_branch": "main"}]},
+    }
+    for index, (name, target) in enumerate(TARGETS_BY_NAME.items(), start=1):
+        for number in range(1, attempt + 1):
+            artifact = f"{target.evidence_prefix}{RUN_SHA}-attempt-{number}"
+            found = number == evidence_attempt
+            answers[f"repos/{REPO}/actions/runs/{RUN_ID}/artifacts?name={artifact}"] = {
+                "artifacts": [{"id": 100 + index, "name": artifact, "expired": False}] if found else []
+            }
+        answers[f"repos/{REPO}/actions/artifacts/{100 + index}/zip"] = zips.get(name.replace("-", "_"), zipped(manifest(name)))
+    return answers
+
+
+class LookupTests(unittest.TestCase):
+    def test_estimates_from_the_newest_passed_nightly(self) -> None:
+        gh, calls = fake_gh(nightly_answers())
+        found = estimator.findings(REPO, "aarch64-linux", 16_900_000, gh)
+        self.assertEqual([finding.target.name for finding in found], ["aarch64-linux", "aarch64-macos"])
+        self.assertEqual([finding.state for finding in found], ["ok", "headroom"])
+        # One run lookup, then one artifact lookup and one download for each
+        # of the two manifests.
+        self.assertEqual(len(calls), 5)
+
+    def test_a_rerun_finds_the_evidence_its_first_attempt_uploaded(self) -> None:
+        gh, calls = fake_gh(nightly_answers(attempt=2, evidence_attempt=1))
+        found = estimator.findings(REPO, "x86_64-linux", 18_115_008, gh)
+        self.assertEqual(found[0].estimate_bytes, NIGHT["x86_64-linux"][0])
+        self.assertIn(f"-attempt-2", calls[1])
+        self.assertIn(f"-attempt-1", calls[2])
+
+    def test_missing_or_broken_evidence_is_an_estimate_error(self) -> None:
+        cases = {
+            "no passed nightly": {f"repos/{REPO}/actions/workflows/release-dry-run.yml/runs?branch=main&status=success&per_page=1": {"workflow_runs": []}},
+            "expired evidence": {
+                **nightly_answers(),
+                f"repos/{REPO}/actions/runs/{RUN_ID}/artifacts?name=pgso-linux-x86_64-{RUN_SHA}-attempt-1": {
+                    "artifacts": [{"id": 103, "expired": True}]
+                },
+            },
+            "a zip without a manifest": nightly_answers(x86_64_linux=zipped(manifest("x86_64-linux"), name="other.json")),
+            "a zip that is not a zip": nightly_answers(x86_64_linux=b"not a zip"),
+            "a manifest that is not JSON": nightly_answers(x86_64_linux=zipped(b"{")),
+            "a manifest that did not qualify": nightly_answers(x86_64_linux=zipped(manifest("x86_64-linux", met=False))),
+            "a failed gh": {},
+        }
+        for name, answers in cases.items():
+            with self.subTest(name):
+                gh, _ = fake_gh(answers)
+                with self.assertRaises(EstimateError):
+                    estimator.findings(REPO, "x86_64-linux", 18_115_008, gh)
+
+    def test_an_unknown_target_is_an_estimate_error(self) -> None:
+        gh, calls = fake_gh(nightly_answers())
+        with self.assertRaises(EstimateError):
+            estimator.findings(REPO, "aarch64-macos", 15_000_000, gh)
+        self.assertEqual(calls, [])
+
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+answers = json.loads(pathlib.Path(os.environ["FAKE_GH_ANSWERS"]).read_text())
+path = sys.argv[2]
+if sys.argv[1] != "api" or path not in answers:
+    print(f"gh: HTTP 404 for {path}", file=sys.stderr)
+    raise SystemExit(1)
+answer = answers[path]
+if isinstance(answer, dict) and "file" in answer:
+    sys.stdout.buffer.write(pathlib.Path(answer["file"]).read_bytes())
+else:
+    sys.stdout.write(json.dumps(answer))
+'''
+
+
+class CommandTests(unittest.TestCase):
+    """The command as Binary Size runs it, with gh answered by a fake."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        (self.root / "gh").write_text(FAKE_GH, encoding="utf-8")
+        (self.root / "gh").chmod(0o755)
+        self.summary = self.root / "summary.md"
+        self.binary = self.root / "head-fx"
+
+    def run_command(self, answers: dict[str, object], size: int) -> subprocess.CompletedProcess[str]:
+        stored: dict[str, object] = {}
+        for path, answer in answers.items():
+            if isinstance(answer, bytes):
+                file = self.root / f"answer-{len(stored)}.zip"
+                file.write_bytes(answer)
+                answer = {"file": str(file)}
+            stored[path] = answer
+        (self.root / "answers.json").write_text(json.dumps(stored), encoding="utf-8")
+        with self.binary.open("wb") as binary:
+            binary.truncate(size)
+        return subprocess.run(
+            [sys.executable, "-m", "scripts.pgso_size_estimate", "--repo", REPO,
+             "--measured-target", "aarch64-linux", "--release-safe-binary", str(self.binary)],
+            cwd=REPO_ROOT,
+            env={**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                 "FAKE_GH_ANSWERS": str(self.root / "answers.json"), "GITHUB_STEP_SUMMARY": str(self.summary)},
+            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        )
+
+    def test_a_build_near_the_macos_ceiling_warns_and_still_passes(self) -> None:
+        result = self.run_command(nightly_answers(), 16_900_000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("macOS arm64 would be about 8.514 MiB after PGSO", warnings[0])
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("## PGSO size estimate", summary)
+        self.assertIn("- Linux arm64: about 8.543 MiB", summary)
+        self.assertIn("- macOS arm64: about 8.514 MiB", summary)
+
+    def test_a_build_well_within_warns_nothing(self) -> None:
+        result = self.run_command(nightly_answers(), 15_216_696)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("within the preferred headroom", self.summary.read_text(encoding="utf-8"))
+
+    def test_unreadable_evidence_skips_with_a_notice_and_passes(self) -> None:
+        result = self.run_command({}, 15_216_696)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::notice title=PGSO size estimate::skipped: gh api repos/vercel-labs/fx/actions/workflows/release-dry-run.yml/runs failed with status 1", result.stdout)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("Skipped:", self.summary.read_text(encoding="utf-8"))
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = (WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8")
+        step = re.search(r"(?ms)^      - name: Estimate the PGSO size\n(.*?)(?=^      - name: |\Z)", self.workflow)
+        self.assertIsNotNone(step)
+        self.step = step.group(1)
+
+    def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
+        self.assertTrue(has_line(self.step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
+        self.assertTrue(has_line(self.step, "continue-on-error: true"))
+        self.assertTrue(has_line(self.step, "GH_TOKEN: ${{ github.token }}"))
+        self.assertIn('--release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"', self.step)
+        self.assertIn('--measured-target "$TARGET"', self.step)
+        self.assertIn("actions: read", self.workflow.split("  macos:\n")[0])
+
+    def test_the_estimate_comes_after_the_measurement_and_leaves_it_unchanged(self) -> None:
+        self.assertLess(self.workflow.index("- name: Report Linux binary size"), self.workflow.index("- name: Estimate the PGSO size"))
+        action = (REPO_ROOT / ".github" / "actions" / "binary-size-report" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("--warning-bytes 52429", action)
+        self.assertEqual(estimator.__name__ in action, False)
+
+    def test_binary_size_runs_this_test(self) -> None:
+        self.assertIn("scripts.tests.test_pgso_size_estimate", self.workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()
