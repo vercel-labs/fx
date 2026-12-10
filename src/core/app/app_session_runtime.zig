@@ -38,6 +38,11 @@ const session_runtime = @import("../session/session.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
 const continuation = @import("../continuation/continuation.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
+
+/// What `/fork` says when a damaged line in the session's log hides the
+/// prompts its menu would offer (D39).
+const fork_unreadable_notice = "/fork can't read this session's prompts because a line of its log is damaged. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.";
 const js_host_session_store = @import("../session/js_host_session_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const result_store = @import("../session/result_store.zig");
@@ -2672,7 +2677,17 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .neutral,
                 .body = "/fork is available once the current turn finishes",
             }, true);
-            const points = try v2.forkPoints(app.alloc);
+            const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // A damaged line hides prompts the menu would offer; the
+                // session itself stays open, and the person hears why.
+                error.InvalidSessionFormat => return app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = fork_unreadable_notice,
+                }, true),
+                else => |other| return other,
+            };
             if (points.len == 0) {
                 session_adapter.Session.freeForkPoints(app.alloc, points);
                 return app.writeDomainNotice(.{
@@ -2973,6 +2988,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         staged_attachments.clearRetainingCapacity();
                     }
+                    if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
                     if (comptime @hasField(App, "shell")) {
                         app.shell.render_requests.request(.footer);
                     }
@@ -10008,6 +10024,42 @@ test "/fork waits for the turn and a prompt, then opens on the newest prompt (D5
     try std.testing.expectEqualStrings("third", menu.points[menu.selected].prompt);
 }
 
+test "/fork on a session with a damaged line says why it can't list the prompts, and fx goes on (D39)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    for ([_][]const u8{ "DAMAGE_ME first", "second" }) |prompt| {
+        try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast(prompt) },
+            .assistant = @constCast("answer"),
+        } }, types.ConversationLanguage.default());
+    }
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ paths.home, ".fx", "sessions", "v2", app.agent().session_persistence.v2.?.id(), "log.jsonl" });
+    defer alloc.free(log_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    const at = std.mem.find(u8, bytes, "DAMAGE_ME") orelse return error.TestUnexpectedResult;
+    bytes[at] ^= 0x01;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = bytes });
+
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+    try std.testing.expectEqualStrings("⚠ session: " ++ fork_unreadable_notice, app.notices.last().?);
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
+}
+
 test "the startup session keeps its store, and the store's notice the app, after App.init copies the app" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -14133,7 +14185,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!flag.load(.seq_cst));
     // The user's Ctrl+C stops it.
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(flag.load(.seq_cst));
     worker.finishProcessing();
 }
@@ -15687,14 +15739,14 @@ test "a live session switch drops the finishes it holds, so a later report is no
     // Turn A's finish was committed and acknowledged at drain while its
     // presentation stayed in the pacer; turn B's finish is still queued.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     var taken = worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
     worker.acknowledgeFinishCommitted();
     try app.pacer.enqueue(app.alloc, "still showing");
     try std.testing.expect(app.pacer.deferFinish(@import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try std.testing.expectEqual(@as(u32, 1), worker.unacknowledged_finishes);
 
     // The switch cancels and clears the pacer's presentation without touching the
@@ -15709,7 +15761,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.worker_processing = true;
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try worker.postMail(alloc, .{
         .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),

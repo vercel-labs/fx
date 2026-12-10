@@ -1657,6 +1657,130 @@ describe("configured provider ACP --provider with no model flag", () => {
   }, 60000);
 });
 
+// A session's pair comes from its own sources: the flags, the environment,
+// its saved pair, and the settings of its workspace. A refusal names only
+// what failed, and a refused request changes nothing, least of all a
+// running prompt (R2.4, R3.8).
+describe("configured provider ACP session pairs from their own sources", () => {
+  const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
+    fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
+  const sessionIds = (fixture: ReturnType<typeof createConfiguredProviderFixture>) => {
+    try { return savedSessionIds(fixture.home); } catch { return []; }
+  };
+  const lastPrefs = (fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string) => {
+    const prefs = endedLogLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+  };
+  async function newSessionTurn(fixture: ReturnType<typeof createConfiguredProviderFixture>, client: AcpClient, cwd: string) {
+    const before = new Set(sessionIds(fixture));
+    const created = await client.request("session/new", { cwd, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+    const sent = fixture.requests.length;
+    const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+    if (prompted.error) throw new Error(JSON.stringify(prompted));
+    const fresh = sessionIds(fixture).find((id) => !before.has(id))!;
+    return { shown, requests: chats(fixture, sent), saved: lastPrefs(fixture, fresh) };
+  }
+  // A fixture whose reply to a last message of "hold this" streams one part
+  // and waits for `release` to finish.
+  function holdingFixture() {
+    let release = () => {};
+    const fixture = createConfiguredProviderFixture((body) => {
+      const lastUser = body.messages.filter((message: any) => message.role === "user").at(-1);
+      if (!JSON.stringify(lastUser?.content ?? "").includes("hold this")) return configuredCompletion(body.model);
+      return new Response(new ReadableStream({ start(controller) {
+        const send = (value: unknown) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
+        send({ id: "held", model: body.model, choices: [{ index: 0, delta: { content: "held part" }, finish_reason: null }] });
+        release = () => {
+          send({ id: "held", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          controller.close();
+        };
+      } }), { headers: { "content-type": "text/event-stream" } });
+    });
+    return { fixture, release: () => release() };
+  }
+
+  test("a valid --provider starts with a stale settings provider or an unknown FX_PROVIDER, also for a session in another workspace", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    // The default names a connection that is gone.
+    fixture.settings.provider = "gone";
+    fixture.save();
+    try {
+      for (const env of [fixture.env, { ...fixture.env, FX_PROVIDER: "missing" }]) {
+        const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env });
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          expect(initialized.error ?? null).toBeNull();
+          for (const cwd of [fixture.workspace, otherWorkspace]) {
+            const turn = await newSessionTurn(fixture, client, cwd);
+            expect(turn).toEqual({ shown: "remote-model", requests: ["remote-model Bearer own-provider-token"], saved: { provider: "remote", model: "remote-model" } });
+          }
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
+        } finally { await client.close(); }
+      }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  test("a new session with no --provider runs and saves its own workspace's model", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { local: "other-local-model" } } } });
+    fixture.save();
+    try {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        expect(await newSessionTurn(fixture, client, otherWorkspace)).toEqual({ shown: "other-local-model", requests: ["other-local-model null"], saved: { provider: "local", model: "other-local-model" } });
+        expect(await newSessionTurn(fixture, client, fixture.workspace)).toEqual({ shown: "local-model", requests: ["local-model null"], saved: { provider: "local", model: "local-model" } });
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  for (const method of ["session/new", "session/load"] as const) {
+    test(`a ${method} refused for a workspace with no model leaves the running prompt to finish`, async () => {
+      const { fixture, release } = holdingFixture();
+      const otherWorkspace = join(fixture.home, "other-workspace");
+      mkdirSync(otherWorkspace);
+      // Only the launch workspace names a model for remote.
+      delete (fixture.settings.models as Record<string, string>).remote;
+      Object.assign(fixture.settings, { workspaces: { [fixture.workspace]: { models: { remote: "remote-model" } } } });
+      fixture.save();
+      const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const active = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+        if (active.error) throw new Error(JSON.stringify(active));
+        const activeId = active.result.sessionId;
+        client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { sessionId: activeId, prompt: [{ type: "text", text: "hold this" }] } });
+        await waitForCondition("held stream", () => client.rawLines.some((line) => line.includes("held part")), 5000);
+        // A new session there, or the active one loaded there.
+        const params = method === "session/new" ? { cwd: otherWorkspace, mcpServers: [] } : { sessionId: activeId, cwd: otherWorkspace, mcpServers: [] };
+        const refused = await client.request(method, params, 901) as any;
+        expect(refused.error?.code).toBe(-32600);
+        expect(refused.error?.message).toContain("no model is selected for this connection");
+        expect(client.rawLines.some((line) => JSON.parse(line).id === 900)).toBe(false);
+        release();
+        await waitForCondition("held prompt result", () => client.rawLines.some((line) => JSON.parse(line).id === 900), 5000);
+        const result = client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 900);
+        expect(result.result?.stopReason).toBe("end_turn");
+        // The session is still the active one.
+        const after = await client.request("session/prompt", { sessionId: activeId, prompt: [{ type: "text", text: "after refusal" }] }) as any;
+        expect(after.error ?? null).toBeNull();
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); fixture.close(); }
+    }, 60000);
+  }
+});
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
@@ -5925,6 +6049,142 @@ describe("acp: model-independent", () => {
           "Short follow-up.",
           "Continue after compact.",
         ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load of a compacted session with a damaged line before the compaction replays what it can, says so, and keeps the session",
+    async () => {
+      const reply = (text: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      const root = createIsolatedRoot("fx-acp-damaged-compacted-load-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_DAMAGED_LOAD_FILE_LINE\n".repeat(3_500));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("damaged_read_ok", "read_file", { path: "notes.txt" }),
+        reply("Read notes.txt."),
+        reply("Second reply."),
+        reply("Condensed notes from reading notes.txt."),
+        reply("ACP_AFTER_COMPACT_REPLY"),
+        reply("ACP_AFTER_DAMAGED_LOAD"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "DAMAGE_ME read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "/compact", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+
+        // The first prompt's line no longer matches its checksum. The resume
+        // reads only from the turn the compaction kept, after it.
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        const raw = readFileSync(logPath, "utf8");
+        expect(raw).toContain("DAMAGE_ME");
+        // The same length, so every offset the session saved still holds.
+        writeFileSync(logPath, raw.replace("DAMAGE_ME", "DAMAGE_MF"));
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 20);
+        const other = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 21) as any;
+        expect(other.error).toBeUndefined();
+        client.send({ jsonrpc: "2.0", id: 22, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const replayedUserTexts: string[] = [];
+        let loaded: any;
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 22) {
+            loaded = message;
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        // The session is already active when the replay meets the damage, so
+        // the load answers, replays the turns after the damage, and says a
+        // line is damaged.
+        expect(loaded.error).toBeUndefined();
+        expect(loaded.result._meta?.fx?.historyDamaged).toBe(true);
+        expect(replayedUserTexts).toEqual(["Short follow-up.", "Continue after compact."]);
+
+        // The loaded session stays active and takes the next prompt.
+        const next = await runPrompt(client, "After the damaged load.", TIMEOUT);
+        expect(next.promptResult.error).toBeUndefined();
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
+        expect(next.messages.some((m: any) => m.params?.sessionId === sessionId && JSON.stringify(m.params?.update ?? {}).includes("ACP_AFTER_DAMAGED_LOAD"))).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load of the active session with a damaged line replays each turn once and says a line is damaged",
+    async () => {
+      const reply = (text: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      const root = createIsolatedRoot("fx-acp-damaged-active-reload-");
+      const gateway = startFakeGateway([
+        reply("First reply."),
+        reply("Second reply."),
+        reply("ACP_AFTER_DAMAGED_RELOAD"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "TURN_ONE_UNIQUE", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "DAMAGE_ME turn two", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        // The second prompt's line no longer matches its checksum, while
+        // the session is still active and holds both turns in memory. The
+        // same length keeps every offset the session saved.
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        const raw = readFileSync(logPath, "utf8");
+        expect(raw).toContain("DAMAGE_ME");
+        writeFileSync(logPath, raw.replace("DAMAGE_ME", "DAMAGE_MF"));
+
+        client.send({ jsonrpc: "2.0", id: 30, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const replayedUserTexts: string[] = [];
+        let loaded: any;
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 30) {
+            loaded = message;
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        // The replay stops at the damaged line, and the turns the session
+        // holds after it follow: each turn once.
+        expect(loaded.error).toBeUndefined();
+        expect(loaded.result._meta?.fx?.historyDamaged).toBe(true);
+        expect(replayedUserTexts).toEqual(["TURN_ONE_UNIQUE", "DAMAGE_ME turn two"]);
+
+        const next = await runPrompt(client, "After the damaged reload.", TIMEOUT);
+        expect(next.promptResult.error).toBeUndefined();
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
