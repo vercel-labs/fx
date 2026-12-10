@@ -358,8 +358,7 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     if (index >= text.len) return .{ .byte_len = 0, .cell_width = 0 };
 
     const first_byte = text[index];
-    const may_start_keycap = (first_byte == '#' or first_byte == '*' or
-        (first_byte >= '0' and first_byte <= '9')) and
+    const may_start_keycap = isKeycapBase(first_byte) and
         hasRgiKeycapSuffix(text, index + 1);
     if (first_byte < 0x80 and !may_start_keycap) {
         const cell_width: usize = if (first_byte == 0 or first_byte < 32 or first_byte == 0x7f) 0 else 1;
@@ -383,6 +382,51 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     return .{ .byte_len = first.len, .cell_width = runeWidth(first.codepoint) };
+}
+
+fn isKeycapBase(byte: u8) bool {
+    return byte == '#' or byte == '*' or (byte >= '0' and byte <= '9');
+}
+
+/// The most bytes `displayUnitAt` reads for one unit: the longest RGI emoji
+/// sequence, at four bytes a codepoint.
+pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
+
+/// The end of the units of `text` that no text after it can change. A text
+/// handed over in pieces is measured in pieces: when the next piece starts
+/// with a keycap's zero-width rest, the keycap's base in this one is a
+/// different unit alone. No unit takes in an ASCII byte other than a keycap's
+/// base, so the units up to the last such byte are final, and so is each
+/// unit after it that starts `max_unit_bytes` or more before the end. The
+/// bytes from the returned index on are fewer than `max_unit_bytes`.
+pub fn finalUnitsEnd(text: []const u8) usize {
+    var start = text.len;
+    while (start > 0 and (text[start - 1] >= 0x80 or isKeycapBase(text[start - 1]))) start -= 1;
+    while (text.len - start >= max_unit_bytes) start += displayUnitAt(text, start).byte_len;
+    return start;
+}
+
+test "a text's units are final up to its last unit that more text could still change" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "1\u{fe0f}\u{20e3}", "\u{2764}\u{fe0f}", "\u{1f1ef}\u{1f1f5}", "\u{1f469}\u{200d}\u{1f4bb}", "日" }) |unit| {
+        for (1..unit.len + 1) |cut| {
+            const text = try std.mem.concat(alloc, u8, &.{ "ab ", unit[0..cut] });
+            defer alloc.free(text);
+            try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd(text));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd("ab 12"));
+    try std.testing.expectEqual(@as(usize, 4), finalUnitsEnd("ab x"));
+    try std.testing.expectEqual(@as(usize, 8), finalUnitsEnd("ab x\x1b[2m"));
+    try std.testing.expectEqual(@as(usize, 0), finalUnitsEnd(""));
+    // A run of wide characters with no ASCII byte holds fewer than
+    // `max_unit_bytes`, and hands on only whole characters.
+    var run: std.ArrayList(u8) = .empty;
+    defer run.deinit(alloc);
+    for (0..40) |_| try run.appendSlice(alloc, "日");
+    const end = finalUnitsEnd(run.items);
+    try std.testing.expect(run.items.len - end < max_unit_bytes);
+    try std.testing.expectEqual(@as(usize, 0), end % "日".len);
 }
 
 fn hasRgiKeycapSuffix(text: []const u8, suffix_start: usize) bool {
@@ -663,11 +707,15 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
     return false;
 }
 
-/// True when an RGI emoji sequence that starts before `index` runs past it,
-/// so no character starts at `index`. No such sequence is longer than
+/// False when no RGI emoji sequence that starts before `index` can run past
+/// it. True when one that starts at any of the codepoints before `index`
+/// does, even if that codepoint is itself inside an earlier character, as in
+/// a run of overlapping flags such as 🇪🇪🇪🇪 or a chain of overlapping ZWJ
+/// sequences. So only `false` is an answer: then no emoji sequence keeps a
+/// character from starting at `index`. No sequence is longer than
 /// `max_rgi_sequence_codepoints`, so only that many codepoints back can start
 /// one.
-pub fn isInsideEmojiSequence(text: []const u8, index: usize) bool {
+pub fn mayBeInsideEmojiSequence(text: []const u8, index: usize) bool {
     var start = @min(index, text.len);
     var looked: usize = 0;
     while (start > 0 and looked < unicode_data.max_rgi_sequence_codepoints) : (looked += 1) {
@@ -691,16 +739,24 @@ fn boundedPreviousRuneStart(text: []const u8, end: usize) usize {
     return start;
 }
 
-test "a codepoint is inside an emoji sequence only when one that starts before it covers it" {
+test "a codepoint may be inside an emoji sequence only when one that starts before it can cover it" {
     const family = "👨\u{200d}👩\u{200d}👧";
-    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}".len));
-    try std.testing.expect(isInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
-    try std.testing.expect(isInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
-    try std.testing.expect(!isInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
-    try std.testing.expect(!isInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
-    try std.testing.expect(!isInsideEmojiSequence("か\u{3099}", "か".len));
-    try std.testing.expect(!isInsideEmojiSequence("abc", 0));
-    try std.testing.expect(!isInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("か\u{3099}", "か".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("abc", 0));
+    try std.testing.expect(!mayBeInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+
+    // A character starts at each of these, but a sequence from a codepoint
+    // inside the character before could cover it, so the answer is maybe.
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇪🇪🇪", "🇪🇪".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇸🇸🇪", "🇪🇸".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇬🇧🇧🇷", "🇬🇧".len));
+    const chain = "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨\u{200d}\u{2695}\u{fe0f}";
+    try std.testing.expect(mayBeInsideEmojiSequence(chain, "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨".len));
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {

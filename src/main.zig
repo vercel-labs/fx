@@ -11221,7 +11221,6 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
 
 fn flushFrameForTest(app: *App) !void {
     app.shell.render_requests.request(.footer);
-    app.shell.render_requests.consecutive_input_pending_aborts = @import("ui/render_request.zig").max_consecutive_input_pending_aborts;
     try app.flushRequestedFrame();
 }
 
@@ -11230,8 +11229,15 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const gpa = std.heap.c_allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
+    // An idle stdin of the test's own, as `CoordinatorTestApp` has: the
+    // frame's input check reads it as fx does, whatever the test process's
+    // own stdin holds (FXC-3654).
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
     const rows = 14;
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = sink, .layout = .{
         .cols = 80,
         .rows = rows,
         .content_bottom = rows - 4,
@@ -16960,6 +16966,61 @@ test "a worker's model picker closes a $ skill list, whose query the picker repl
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("use $", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+}
+
+test "a picker that takes the composer from the agent list over a $ draft leaves no $ list, whose draft the agent list gave back" {
+    const alloc = std.testing.allocator;
+    const Opener = enum { subagent_model_picker, main_model_picker, google_api_key_prompt };
+    for (std.enums.values(Opener)) |opener| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const payer = try addTestChildAgent(&app, "payer-id");
+        payer.name = try alloc.dupe(u8, "payer");
+        const skills = [_]skill_runtime.Skill{.{
+            .name = "demo",
+            .description = "demo",
+            .path = "/tmp/demo/SKILL.md",
+            .source = .workspace_shared,
+        }};
+        app.skills.items = @constCast(&skills);
+        defer app.skills.items = &.{};
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        // Ctrl+X reached fx in the same read as the card's choice, so the
+        // agent list holds the `$` draft when the worker asks for the picker.
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        const handlers = app_callbacks.Bindings(App).workerEventHandlers(if (opener == .main_model_picker) &app.main_agent else &payer.agent);
+
+        switch (opener) {
+            .subagent_model_picker, .main_model_picker => try handlers.open_model_picker(handlers.ctx),
+            .google_api_key_prompt => try handlers.open_google_api_key_picker(handlers.ctx),
+        }
+
+        errdefer std.debug.print("opener={t} composer=\"{s}\"\n", .{ opener, app.input_runtime.edit_state.input.items });
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expectEqual(false, app.skills.menu.active);
+        switch (opener) {
+            .subagent_model_picker, .main_model_picker => {
+                try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings("use $de", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+            },
+            .google_api_key_prompt => {
+                try std.testing.expect(app.auth.picker_active);
+                // Ctrl+C closes the prompt and its key line, and no `$` list
+                // shows over the composer it leaves.
+                try sendTerminalBytes(&app, "\x03");
+                try std.testing.expect(!app.auth.picker_active);
+                try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+            },
+        }
+    }
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {

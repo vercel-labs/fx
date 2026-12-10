@@ -186,8 +186,11 @@ pub const Status = struct {
     share_key: ?share_key.Key = null,
     /// fx is making the server's first connect attempt since it loaded the server's config: `state` is
     /// `connecting`, no attempt ended before, and fx has not found the server ready, waiting to retry, or failed
-    /// (`FirstConnect`). The activity row counts only these (`status_words.connecting`).
+    /// (`FirstConnect`). The status line counts only these (`status_words.connecting`).
     first_connect: bool = false,
+    /// An attempt since fx loaded the server's config failed and none made it ready, and fx waits to try again or
+    /// tries again now (`noteKeepsFailing`). The status line names it (`status_words.attention`).
+    keeps_failing: bool = false,
 };
 
 /// Where a server is in its first connect attempt since fx loaded its config.
@@ -210,6 +213,23 @@ fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
         .ready, .backoff, .failed => first.* = .over,
     }
     return phase == .connecting and first.* == .under_way;
+}
+
+/// What a server's attempts since fx loaded its config did.
+const Attempts = struct { failed: bool = false, ready: bool = false };
+
+/// Notes the server's engine phase at a publish, and says whether the server keeps failing: an attempt failed,
+/// none made it ready, and fx waits to try again or tries again now, so the status line stays steady from one
+/// attempt to the next. A server that was ready and went down reconnects without the note, and an engine that
+/// gave up says `failed`. A publish sees every phase, as for `noteFirstConnect`.
+fn noteKeepsFailing(attempts: *Attempts, phase: engine.Phase) bool {
+    switch (phase) {
+        .ready => attempts.ready = true,
+        .backoff => attempts.failed = true,
+        .idle, .connecting, .failed => {},
+    }
+    const trying = phase == .backoff or phase == .connecting;
+    return trying and attempts.failed and !attempts.ready;
 }
 
 pub const Tool = struct { name: []const u8, raw: []const u8 };
@@ -909,6 +929,9 @@ pub const Runtime = struct {
         /// makes a first connect attempt again. Nothing else starts it again: a sign-in, a sign-out, a refused new
         /// login, and a login another fx dropped keep it (`replaceFlags`).
         first_connect: FirstConnect = .not_started,
+        /// What the attempts since fx loaded the server's config did. A reload keeps it as `first_connect` is
+        /// kept.
+        attempts: Attempts = .{},
     };
 
     /// Puts `flags` in place of server `i`'s, keeping the record of its first connect attempt. A sign-in ends after
@@ -2960,6 +2983,7 @@ pub const Runtime = struct {
             const st = r.statusOf(i) orelse continue;
             o.state = State.ofPhase(st.phase);
             o.first_connect = noteFirstConnect(&r.flags[i].first_connect, st.phase);
+            o.keeps_failing = noteKeepsFailing(&r.flags[i].attempts, st.phase);
             o.version = if (st.version) |v| try a.dupe(u8, v) else null;
             o.tools = st.tools;
             o.tools_known = st.tools_known;
@@ -2977,6 +3001,7 @@ pub const Runtime = struct {
                 if (try r.unreadText(a, i)) |why| {
                     o.state = .failed;
                     o.first_connect = false;
+                    o.keeps_failing = false;
                     o.needs_login = false;
                     o.last_error = why;
                 }
@@ -3836,6 +3861,24 @@ test "a sign-in that ends after its server's connect settled keeps the first att
     try ownerStepsUntil(&r, 0, .connecting);
     try testing.expect(!r.snapshot[0].first_connect);
     try ownerStepsUntil(&r, 0, .ready);
+}
+
+test "a server keeps failing from its first failed attempt until an attempt makes it ready" {
+    var attempts = (Runtime.Flags{}).attempts;
+    try std.testing.expect(!noteKeepsFailing(&attempts, .connecting));
+    try std.testing.expect(noteKeepsFailing(&attempts, .backoff));
+    // The next attempt keeps the note, so it does not blink from one attempt to the next.
+    try std.testing.expect(noteKeepsFailing(&attempts, .connecting));
+    try std.testing.expect(noteKeepsFailing(&attempts, .backoff));
+    // A ready server, and one that went down after it was ready, only reconnect.
+    try std.testing.expect(!noteKeepsFailing(&attempts, .ready));
+    try std.testing.expect(!noteKeepsFailing(&attempts, .backoff));
+    try std.testing.expect(!noteKeepsFailing(&attempts, .connecting));
+    // An engine that gave up says failed, a word of its own; an idle server waits for no attempt.
+    var gave_up = (Runtime.Flags{}).attempts;
+    try std.testing.expect(noteKeepsFailing(&gave_up, .backoff));
+    try std.testing.expect(!noteKeepsFailing(&gave_up, .failed));
+    try std.testing.expect(!noteKeepsFailing(&gave_up, .idle));
 }
 
 test "a saved login taken back counts as the one from before a refusal only for a moment after it" {

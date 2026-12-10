@@ -1535,6 +1535,103 @@ test "a stored result and its retained preview draw a character wider than one c
     }
 }
 
+test "a page boundary inside a stored result's character changes none of its rows" {
+    // From #5291's deep review: the rows got a stored result one 64 KiB page
+    // at a time, so a keycap whose base ended one page and whose zero-width
+    // rest started the next was two characters to them. At one column they
+    // kept both, the terminal drew one wide keycap, the painter counted a
+    // row the terminal never drew, and fx ended with AnsiBandOverflow.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "results");
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+    defer alloc.free(result_dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .writable,
+    );
+    defer capability.deinit();
+
+    const Result = struct {
+        /// Lines of x, `before` bytes of them, then `character` and a tail.
+        /// The caller owns the bytes.
+        fn text(a: Allocator, before: usize, character: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(a);
+            for (0..before) |index| try out.append(a, if ((index + 1) % 64 == 0) '\n' else 'x');
+            try out.appendSlice(a, character);
+            try out.appendSlice(a, " tail\n");
+            return out.toOwnedSlice(a);
+        }
+
+        /// The last rows the stored result `bytes` draws `cols` wide. The
+        /// caller owns them.
+        fn lastRows(
+            a: Allocator,
+            result_capability: *session_child_store.SessionChildCapability,
+            bytes: []const u8,
+            cols: u16,
+        ) ![]u8 {
+            const handle = try result_store.storeLargeResultManaged(a, result_capability, "page-boundary", "read_file", bytes);
+            defer a.free(handle);
+            // Cleanup only: `tmp.cleanup()` removes the folder anyway.
+            defer result_store.deleteManaged(result_capability, handle) catch {};
+            var projection = Projection{ .styles = .{} };
+            defer projection.deinit(a);
+            try projection.segments.append(a, .{ .stored_result = .{
+                .kind = .tool_result,
+                .handle = handle,
+                .preview = null,
+                .line_prefix = detail_indent,
+            } });
+            const measurement = try measureProjection(a, &projection, result_capability, cols);
+            const visible_rows: u16 = 24;
+            return renderProjectionViewportSource(a, &projection, result_capability, cols, visible_rows, measurement.total_rows -| visible_rows);
+        }
+    };
+    const characters = [_][]const u8{
+        "1\u{fe0f}\u{20e3}",
+        "#\u{fe0f}\u{20e3}",
+        "\u{2764}\u{fe0f}",
+        "\u{1f1ef}\u{1f1f5}",
+        "\u{1f469}\u{200d}\u{1f4bb}",
+        "e\u{301}",
+        "日",
+    };
+    for (characters) |character| for (1..character.len) |cut| {
+        // The first page ends `cut` bytes into the character. One line of x
+        // earlier, the whole character is on the first page, after the same
+        // rows.
+        const split = try Result.text(alloc, result_store.full_read_chunk_bytes - cut, character);
+        defer alloc.free(split);
+        const whole = try Result.text(alloc, result_store.full_read_chunk_bytes - cut - 64, character);
+        defer alloc.free(whole);
+        for ([_]u16{ 1, 2, 3, 80 }) |cols| {
+            errdefer std.debug.print("{any} cut after {d} bytes, {d} columns\n", .{ character, cut, cols });
+            const expected = try Result.lastRows(alloc, &capability, whole, cols);
+            defer alloc.free(expected);
+            const rows_source = try Result.lastRows(alloc, &capability, split, cols);
+            defer alloc.free(rows_source);
+            try std.testing.expectEqualStrings(expected, rows_source);
+            // Each row draws on as many rows as the painter counts for it.
+            var rows = std.mem.splitScalar(u8, rows_source, '\n');
+            while (rows.next()) |row| {
+                const measured = transcript_blocks.visualRowsForLine(row, cols);
+                var grid = try vt_emulator.Grid.init(alloc, cols, measured + 1);
+                defer grid.deinit();
+                grid.over_limit = .drop;
+                var stats: vt_emulator.FeedStats = .{};
+                try grid.feedWithStats(row, &stats);
+                errdefer std.debug.print("row {any}: {d} measured, {d} drawn\n", .{ row, measured, stats.max_row_touched });
+                try std.testing.expectEqual(measured, @max(stats.max_row_touched, 1));
+            }
+        }
+    };
+}
+
 test "stored result projection preserves line breaks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4774,11 +4871,14 @@ const PagedLiteralCommandRecord = struct {
     row_width: u16 = 0,
     last_space_byte: ?usize = null,
     zero_width_run_bytes: usize = 0,
+    /// The command decoder hands the text on one codepoint at a time.
+    carry: UnitCarry = .{},
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
         self.pending_row.deinit(alloc);
         self.row.deinit(alloc);
+        self.carry.deinit(alloc);
         self.* = undefined;
     }
 
@@ -4796,6 +4896,10 @@ const PagedLiteralCommandRecord = struct {
     }
 
     fn appendStreaming(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
+        try self.appendUnits(alloc, try self.carry.take(alloc, text));
+    }
+
+    fn appendUnits(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
         var offset: usize = 0;
         while (offset < text.len) {
             const byte = text[offset];
@@ -4850,6 +4954,7 @@ const PagedLiteralCommandRecord = struct {
             if (!try self.walker.append(rendered)) return error.WindowFilled;
             return;
         }
+        try self.appendUnits(alloc, try self.carry.finish(alloc, ""));
         // The rows it still holds end the record, even when nothing is held:
         // after a final line break, or a tab that took no column there, the
         // shared wrap still draws that last row.
@@ -4904,6 +5009,7 @@ const PagedLiteralCommandRecord = struct {
 
     fn reset(self: *PagedLiteralCommandRecord) void {
         self.exact.clearRetainingCapacity();
+        self.carry.reset();
         self.streaming = false;
         self.pending_row.clearRetainingCapacity();
         self.pending_separator_spaces = 0;
@@ -5099,6 +5205,61 @@ test "paged command records match shared wrapping geometry" {
             try std.testing.expectEqualStrings(expected, actual);
         }
     };
+}
+
+test "a paged command record measures a character that comes in pieces as one character" {
+    // The command decoder hands a record its text one codepoint at a time,
+    // so past the exact limit a keycap's base came alone and its zero-width
+    // rest after it: the record counted one column for it where the shared
+    // wrap counts two, and broke its rows elsewhere.
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    while (text.items.len <= command_record_exact_bytes) try text.appendSlice(
+        alloc,
+        "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 ",
+    );
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const DecodedText = struct {
+        projector: *PagedLiteralCommandRecord,
+        alloc: Allocator,
+
+        pub fn appendText(self: *@This(), bytes: []const u8) !void {
+            try self.projector.append(self.alloc, bytes);
+        }
+
+        pub fn finishLine(_: *@This()) !void {}
+
+        pub fn replaceLine(_: *@This()) !void {}
+    };
+    for ([_]u16{ 1, 2, 3, 5, 7, 10, 16, 40, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(
+            alloc,
+            plain,
+            text.items,
+            cols,
+        );
+        defer alloc.free(expected);
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        var decoder: command_output_content.Decoder = .{};
+        var sink = DecodedText{ .projector = &projector, .alloc = alloc };
+        try decoder.append(text.items, &sink);
+        try decoder.finish(&sink);
+        try projector.finish(alloc);
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
 }
 
 const TaggedCommandByte = struct {
@@ -5591,6 +5752,52 @@ fn contentEnvelopeStart(body: []const u8) ?usize {
     return start;
 }
 
+/// Hands a text that comes in pieces on to a reader that measures its
+/// characters, without the units at the end of each piece that the next piece
+/// could still change (`display_width.finalUnitsEnd`). It holds those back and
+/// puts them before the next piece, so no character is split between two
+/// calls. The stored result pages and the command record's codepoints come
+/// through one.
+const UnitCarry = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    /// How many of `bytes` the last call handed on.
+    handed: usize = 0,
+
+    fn deinit(self: *UnitCarry, alloc: Allocator) void {
+        self.bytes.deinit(alloc);
+        self.* = undefined;
+    }
+
+    /// The held bytes and `piece` up to the units a later piece could still
+    /// change, which it holds. The slice is valid until the next call.
+    fn take(self: *UnitCarry, alloc: Allocator, piece: []const u8) ![]const u8 {
+        try self.keep(alloc, piece);
+        self.handed = display_width.finalUnitsEnd(self.bytes.items);
+        return self.bytes.items[0..self.handed];
+    }
+
+    /// The held bytes and all of `piece`, since the text ends with it. The
+    /// slice is valid until the next call.
+    fn finish(self: *UnitCarry, alloc: Allocator, piece: []const u8) ![]const u8 {
+        try self.keep(alloc, piece);
+        self.handed = self.bytes.items.len;
+        return self.bytes.items;
+    }
+
+    fn reset(self: *UnitCarry) void {
+        self.bytes.clearRetainingCapacity();
+        self.handed = 0;
+    }
+
+    fn keep(self: *UnitCarry, alloc: Allocator, piece: []const u8) !void {
+        const held = self.bytes.items.len - self.handed;
+        @memmove(self.bytes.items[0..held], self.bytes.items[self.handed..]);
+        self.bytes.items.len = held;
+        self.handed = 0;
+        try self.bytes.appendSlice(alloc, piece);
+    }
+};
+
 /// Writes terminal-safe tool detail while retaining LF as the line boundary.
 /// Other controls still go through the shared terminal-safe encoder.
 const TerminalSafeIndentedWriter = struct {
@@ -5668,18 +5875,20 @@ fn appendStoredResultContent(
     defer alloc.free(styled_prefix);
     source.terminal_safe.prefix = styled_prefix;
     source.terminal_safe.line_suffix = styles.reset_style;
+    var carry: UnitCarry = .{};
+    defer carry.deinit(alloc);
     while (source.hasMore()) {
         const page = try source.readNextPage(alloc);
         defer alloc.free(page);
         var encoded: std.Io.Writer.Allocating = .init(alloc);
         defer encoded.deinit();
         try source.appendPage(&encoded.writer, page);
-        if (!try walker.appendWithSoftWrapPrefix(encoded.written(), styled_prefix)) return false;
+        if (!try walker.appendWithSoftWrapPrefix(try carry.take(alloc, encoded.written()), styled_prefix)) return false;
     }
     var tail: std.Io.Writer.Allocating = .init(alloc);
     defer tail.deinit();
     try source.appendTail(&tail);
-    return walker.appendWithSoftWrapPrefix(tail.written(), styled_prefix);
+    return walker.appendWithSoftWrapPrefix(try carry.finish(alloc, tail.written()), styled_prefix);
 }
 
 fn styledSecondaryLinePrefix(
