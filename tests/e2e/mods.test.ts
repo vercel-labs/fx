@@ -2418,7 +2418,8 @@ describe("mods change a running fx", () => {
     // /provider google plan signs in to Google, and with one saved it chooses that plan. Either would change the
     // credential under the prompt, so each waits (`src/core/app/app_auth_runtime.zig` beginGoogleSignInForProviderPicker,
     // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (R4.8).
-    const f = fixture();
+    // The launch's keep turn gets KEPT_REPLY, so the helper can keep the relinked mods first.
+    const f = fixture(answerKeepTurn(body => completion(body.model, "local reply")));
     Object.assign(f.settings, { experimental: { mods: true, google: true } });
     f.save();
     const tracePath = join(f.home, "fx-trace.log");
@@ -2439,6 +2440,7 @@ describe("mods change a running fx", () => {
         },
       });
       const session = held.session;
+      const chatsBefore = f.requests.filter(request => request.path === "/v1/chat/completions").length;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
       expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
 
@@ -2453,7 +2455,7 @@ describe("mods change a running fx", () => {
       await session.sendText("/provider google plan");
       const refused = await waitForPane(session, p => p.includes(choiceWaits) || signInOpened(p));
       expect(refused).toContain(choiceWaits);
-      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(chatsBefore);
 
       held.locks.release();
       const sent = () => f.requests.some(request => request.path === "/v1/chat/completions" && JSON.stringify(request.body).includes("configured prompt waits"));
