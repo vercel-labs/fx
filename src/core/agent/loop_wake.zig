@@ -6,9 +6,10 @@
 //! queues once more: an event queued before the arm is found by that read.
 //! The worker's event queue calls `notify` after each event it adds, and the
 //! first call after an arm takes the arm and writes one wake byte. A loop
-//! that runs at its active rate never arms, so a running turn writes no wake
-//! byte (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn,
-//! NoWakeWhileActive).
+//! that runs at its active rate never arms, so a running turn writes at most
+//! the one byte of an arm left from its last long sleep, which a key or the
+//! timeout ended (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn,
+//! OneWakePerArm).
 
 const std = @import("std");
 

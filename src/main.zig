@@ -1920,8 +1920,9 @@ const App = struct {
     /// workers' wake, then reads their queues once more, so an event queued
     /// before the arm is drawn at once and one queued after it wakes the poll
     /// (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn). A shorter poll
-    /// arms nothing: its next pass reads the queues anyway
-    /// (NoWakeWhileActive).
+    /// arms nothing: its next pass reads the queues anyway. An arm left from
+    /// a sleep that a key or the timeout ended gives the next event one byte,
+    /// and no more (OneWakePerArm).
     fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
         if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
@@ -5869,6 +5870,20 @@ test "a running turn polls at the active rate and arms no wake, so its events wr
     app.main_agent.worker.worker_processing = true;
     app.main_agent.stream.active = true;
     try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+}
+
+test "a child agent's event queued before the loop arms its sleep is drawn at once" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    const child = try addTestChildAgent(&app, "child");
+    defer child.agent.worker.deinit(alloc);
+    try child.agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
     try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
 }
 
