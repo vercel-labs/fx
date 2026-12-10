@@ -1781,6 +1781,186 @@ describe("configured provider ACP session pairs from their own sources", () => {
   }
 });
 
+// The session pair rule, row by row (`src/acp/session_pair.zig` owns it for
+// ACP). Each row runs `fx ask` in the session's workspace, the reference,
+// and `fx acp` started in the launch workspace, and names what each runs and
+// saves, or the refusal. Settings: provider local, models local-model and
+// remote-model; the other workspace names w-local-model and w-remote-model.
+describe("ACP session pair rule, row by row against fx ask", () => {
+  type Fixture = ReturnType<typeof createConfiguredProviderFixture>;
+  type Outcome = { sent: string; saved: string } | { refused: string };
+  type Row = {
+    row: string;
+    where: "launch" | "other";
+    saved?: "no-model" | "model";
+    flags?: string[];
+    env?: Record<string, string>;
+    otherProvider?: boolean;
+    // The settings after the base ones: `no-remote` names no remote model anywhere; `launch-remote-only` names one only for the launch workspace.
+    settings?: "no-remote" | "launch-remote-only";
+    cli: Outcome;
+    acp: Outcome;
+  };
+  const rows: Row[] = [
+    { row: "N1", where: "launch", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
+    { row: "N2", where: "other", cli: { sent: "w-local-model@local", saved: "local/w-local-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "N3", where: "launch", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/remote-model" } },
+    { row: "N4", where: "other", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" } },
+    { row: "N5", where: "other", flags: ["--model", "flag-model"], cli: { sent: "flag-model@local", saved: "local/flag-model" }, acp: { sent: "flag-model@local", saved: "local/flag-model" } },
+    { row: "N6", where: "other", env: { FX_PROVIDER: "remote" }, cli: { sent: "w-remote-model@remote", saved: "local/w-local-model" }, acp: { sent: "w-remote-model@remote", saved: "local/w-local-model" } },
+    { row: "N7", where: "other", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@local", saved: "local/w-local-model" }, acp: { sent: "env-model@local", saved: "local/w-local-model" } },
+    { row: "N8", where: "other", flags: ["--provider", "remote"], env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "env-model@remote", saved: "remote/w-remote-model" } },
+    // Row B, open: ACP keeps the provider initialize picked.
+    { row: "N9", where: "other", otherProvider: true, cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "L1", where: "other", saved: "model", cli: { sent: "saved-model@remote", saved: "remote/saved-model" }, acp: { sent: "saved-model@remote", saved: "remote/saved-model" } },
+    { row: "L2", where: "other", saved: "no-model", cli: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" }, acp: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" } },
+    // Row A, documented: ACP runs the flag pair on a load and saves nothing.
+    { row: "L3", where: "other", saved: "model", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/saved-model" } },
+    { row: "L4", where: "other", saved: "model", flags: ["--model", "flag-model"], cli: { sent: "flag-model@remote", saved: "remote/flag-model" }, acp: { sent: "flag-model@remote", saved: "remote/saved-model" } },
+    { row: "L5", where: "other", saved: "model", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/saved-model" }, acp: { sent: "env-model@remote", saved: "remote/saved-model" } },
+    { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "w-local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "w-local-model@local", saved: "remote/(no model selected)" } },
+    // Refusals name only what failed, before anything changes.
+    { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection" }, acp: { refused: "no model is selected for this connection" } },
+    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection" }, acp: { refused: "no model is selected for this connection" } },
+    { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing" }, acp: { refused: "unknown provider missing" } },
+  ];
+  // A refusal's first clause, without the command's own prefix.
+  const refusal = (text: string) => text.trim().replace(/^fx ask: /, "").split(";")[0]!;
+  const ids = (f: Fixture) => { try { return savedSessionIds(f.home); } catch { return []; } };
+  const prefs = (f: Fixture, id: string) => {
+    const value = (endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+    return `${value.provider?.name ?? value.provider}/${value.model}`;
+  };
+  const sent = (f: Fixture, since: number) => f.requests.slice(since).filter((r) => r.path === "/v1/chat/completions")
+    .map((r) => `${r.body?.model}@${r.authorization ? "remote" : "local"}`).join(",");
+  function configure(f: Fixture, other: string, otherProvider: boolean, settings?: Row["settings"]) {
+    f.settings.provider = "local";
+    f.settings.models = { local: "local-model", remote: "remote-model" } as any;
+    (f.settings as any).workspaces = { [other]: { models: { local: "w-local-model", remote: "w-remote-model" }, ...(otherProvider ? { provider: "remote" } : {}) } };
+    if (settings) {
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = settings === "launch-remote-only" ? { [f.workspace]: { models: { remote: "remote-model" } } } : {};
+    }
+    f.save();
+  }
+  // A session saved in `cwd`: remote with no model, or remote/saved-model.
+  async function savedSession(f: Fixture, cwd: string, kind: "no-model" | "model", other: string, otherProvider: boolean) {
+    const before = new Set(ids(f));
+    if (kind === "no-model") {
+      f.settings.provider = "remote";
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = {};
+      f.save();
+      expect((await runFx(["ask", "--auto", "saved"], { cwd, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 })).code).toBe(0);
+    } else {
+      expect((await runFx(["ask", "--auto", "--provider", "remote", "--model", "saved-model", "saved"], { cwd, env: f.env, timeoutMs: 20_000 })).code).toBe(0);
+    }
+    configure(f, other, otherProvider);
+    return ids(f).find((id) => !before.has(id))!;
+  }
+  async function cliOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const before = new Set(ids(f));
+    const since = f.requests.length;
+    const run = await runFx(["ask", "--auto", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
+    if (run.code !== 0) return { refused: refusal(run.stderr) };
+    return { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+  }
+  async function acpOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const client = await AcpClient.create({ cwd: f.workspace, args: ["acp", ...(row.flags ?? [])], env: { ...f.env, ...row.env } });
+    try {
+      const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      if (initialized.error) return { refused: refusal(initialized.error.message) };
+      const before = new Set(ids(f));
+      const opened = await client.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd, mcpServers: [] }) as any;
+      if (opened.error) return { refused: refusal(opened.error.message) };
+      const sessionId = savedId ?? opened.result.sessionId;
+      const since = f.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+      if (prompted.error) return { refused: prompted.error.message };
+      const outcome = { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+      client.endStdin();
+      await client.waitForExit();
+      return outcome;
+    } finally { await client.close(); }
+  }
+
+  test("each row runs and saves the pair the rule names, for fx ask and fx acp", async () => {
+    const results: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    const expected: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    for (const row of rows) {
+      const f = createConfiguredProviderFixture();
+      try {
+        const other = join(f.home, "other");
+        mkdirSync(other);
+        configure(f, other, row.otherProvider ?? false, row.settings);
+        const cwd = row.where === "launch" ? f.workspace : other;
+        const cliSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const cli = await cliOutcome(f, row, cwd, cliSaved);
+        // A fresh saved session for ACP: the CLI resume above saved its flags.
+        const acpSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const acp = await acpOutcome(f, row, cwd, acpSaved);
+        results[row.row] = { cli, acp };
+        expected[row.row] = { cli: row.cli, acp: row.acp };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
+
+  // Rows N10 to N14: the model a new AI Gateway session starts on when
+  // nothing chose one. A team with Token Pass starts on the Token Pass
+  // default, in the workspace fx acp started in and in any other that names
+  // no AI Gateway model of its own (row C); a workspace's own model wins.
+  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default the CLI starts on", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    // fx's own AI Gateway default, for a team without Token Pass.
+    const builtinDefault = "google/gemini-4-neon";
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const hasPass of [true, false]) for (const launchModel of [null, "zai/glm-5.3"]) for (const otherModel of [null, "moonshotai/kimi-k3"]) {
+      const root = createIsolatedRoot("fx-acp-pair-token-pass-");
+      const gateway = startDynamicFakeGateway(() => finalText("PAIR_ROW_OK"), {
+        models: tokenPassCatalog(hasPass),
+        usage: tokenPassCreditsReply(hasPass),
+        titleResponses: Array.from({ length: 8 }, () => finalText("Pair Row Title")),
+      } as any);
+      try {
+        const workspaces: Record<string, unknown> = {};
+        if (launchModel) workspaces[root.workspace] = { models: { gateway: launchModel } };
+        if (otherModel) workspaces[root.external] = { models: { gateway: otherModel } };
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, workspaces }));
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}`;
+        for (const [where, cwd, own] of [["launch", root.workspace, launchModel], ["other", root.external, otherModel]] as const) {
+          const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+          const cliSince = gateway.requests.length;
+          const ask = await runFx(["ask", "--no-save", "row"], { cwd, env, timeoutMs: 20_000 });
+          expect(ask.code).toBe(0);
+          const cliSent = gateway.requests.slice(cliSince).map((request) => request.headers.get("ai-language-model-id"));
+          const acp = await AcpClient.create({ cwd: root.workspace, env });
+          try {
+            await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+            const created = await acp.request("session/new", { cwd, mcpServers: [] }) as any;
+            if (created.error) throw new Error(JSON.stringify(created));
+            const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+            const since = gateway.requests.length;
+            const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+            if (prompted.error) throw new Error(JSON.stringify(prompted));
+            const acpSent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+            results[`${key} ${where}`] = { cli: cliSent, acpShown: shown, acp: acpSent };
+            expected[`${key} ${where}`] = { cli: [model], acpShown: model, acp: [model] };
+            acp.endStdin();
+            await acp.waitForExit();
+          } finally { await acp.close(); }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
+});
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
