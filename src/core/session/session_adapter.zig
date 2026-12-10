@@ -8283,7 +8283,7 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
-                        builder.noteCancelAskedNothing();
+                        try noteCancelQuestion(src, pa, &builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, subagent_started_type)) {
@@ -9366,6 +9366,36 @@ fn decodeCancelledCommand(a: Allocator, data: []const u8) Allocator.Error!?[]con
 const cancel_question_type = "cancel_question";
 const cancel_asked_nothing_data = "{\"asks\":false}";
 
+const CancelQuestionData = struct { asks: bool };
+
+/// What a `cancel_question` item's data says the line asked, or null when
+/// the data isn't one. Fields a newer fx adds are ignored.
+fn decodeCancelQuestion(a: Allocator, data: []const u8) Allocator.Error!?types.CancelQuestion {
+    const value = json_decode.text_only.parseFromSliceLeaky(CancelQuestionData, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (value.asks) .ask else .none;
+}
+
+/// Gives the turn what a `cancel_question` item says its line asked. One
+/// that can't be read is logged and left out, and the turn asks, as it did
+/// before the item existed.
+fn noteCancelQuestion(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+    const data = src.pieceData(a, piece) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=sessions_v2_cancel_question_unreadable session={s} err={s} dropped=cancel_question", .{ src.id, @errorName(err) });
+            return;
+        },
+    };
+    const question = (try decodeCancelQuestion(a, data)) orelse {
+        debug_trace.logf("session", "event=sessions_v2_cancel_question_invalid session={s} dropped=cancel_question", .{src.id});
+        return;
+    };
+    if (question == .none) builder.noteCancelAskedNothing();
+}
+
 fn cancelAskedNothing(event: Event) bool {
     return switch (event) {
         .interrupted => |value| value.cancel_question == .none,
@@ -9974,6 +10004,12 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\\u001b[2J\",\"outcome\":\"failed\"}",
             // A cancelled command (D100), with a newer fx's extra field.
             "{\"call_id\":\"call-cmd\",\"future\":1}",
+            // A cancel's question as fx writes it, one a newer fx could
+            // write, and ones fx leaves out.
+            "{\"asks\":false}",
+            "{\"asks\":true,\"future\":1}",
+            "{\"asks\":\"no\"}",
+            "{\"asks\":null}",
             // An edit's review rows, and ones to refuse.
             "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}]}",
             "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}",
@@ -10094,6 +10130,8 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(types.validBridgeCallRecord(record));
         _ = try encodeBridgeCall(a, record);
     }
+    // A cancel's question reads only from JSON.
+    if (try decodeCancelQuestion(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
     // A cancelled command (D100) names one call, within the identity limit.
     if (try decodeCancelledCommand(a, data)) |call_id| {
         try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
@@ -19400,6 +19438,43 @@ test "a cancel's line keeps on resume and in a fork whether it asked, in an item
     defer forked.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), forked.history.len);
     try testing.expectEqual(types.CancelQuestion.none, forked.history[0].interrupted.cancel_question);
+}
+
+test "a resume asks nothing only for a cancel_question item that says so, and drops one it can't read" {
+    const cases = [_]struct { data: []const u8, question: types.CancelQuestion }{
+        .{ .data = "{\"asks\":false}", .question = .none },
+        .{ .data = "{\"asks\":false,\"future\":1}", .question = .none },
+        .{ .data = "{\"asks\":true}", .question = .ask },
+        .{ .data = "{\"wrong\":1}", .question = .ask },
+        .{ .data = "{\"asks\":\"no\"}", .question = .ask },
+        .{ .data = "\"corrupt\"", .question = .ask },
+    };
+    for (cases) |case| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        _ = try s.handle.append(&.{
+            .turn_started,
+            .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = "go" } }) } },
+            .{ .item = .{ .type = cancel_question_type, .data = try a.dupe(u8, case.data) } },
+            .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .cancelled } }) } },
+        });
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer r.close();
+        var restored = try r.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), restored.history.len);
+        try testing.expectEqual(case.question, restored.history[0].interrupted.cancel_question);
+    }
 }
 
 test "a cancelled wait saves only names a row may show (D102)" {

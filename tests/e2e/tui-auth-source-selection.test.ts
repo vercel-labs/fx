@@ -5436,6 +5436,41 @@ async function pickModelFromCard(card: string): Promise<void> {
 }
 
 tmuxTest(
+  "Esc on a subagent's card for a refused request ends its turn with a line that asks nothing, also after a resume",
+  async () => {
+    const { workspace, tracePath } = await startRefusedCards({}, []);
+    await session!.sendKeys("Escape");
+    await session!.waitForText("refuser was cancelled", TIMEOUT);
+
+    // The subagent's screen, opened from the agent list: Down opens it on
+    // main's row, the next Down selects the subagent, and Enter switches.
+    const openRefuser = async (shown: string): Promise<string> => {
+      await session!.sendKeys("C-u");
+      await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForPane((pane) => pane.includes("esc back") && /[├└] refuser /.test(pane), TIMEOUT);
+      await session!.sendKeys("Down");
+      await session!.waitForText("enter switch", TIMEOUT);
+      await session!.sendKeys("Enter");
+      return await session!.waitForPane((text) => text.includes(shown) && !text.includes("esc back"), TIMEOUT);
+    };
+    // Live, the card's cancel draws no line on the subagent's screen.
+    expect(await openRefuser("bad request from test")).not.toContain("What can fx do differently?");
+
+    const rootId = rootSessionIds(home!)[0]!;
+    await session!.sendText("/quit");
+    await session!.waitForSessionEnd(TIMEOUT);
+    session = await startFx(home!, stderrPath!, gateway!, undefined, tracePath, {}, workspace, rootId);
+    await session.waitForComposer(TIMEOUT);
+    // The resumed screen ends the turn with the saved line, which asks nothing.
+    const resumed = await openRefuser("▪ Cancelled");
+    expect(resumed.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("▪ Cancelled"))).toEqual(["▪ Cancelled"]);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(
