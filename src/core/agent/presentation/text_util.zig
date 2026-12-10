@@ -1,5 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
+
+/// Backslashes read to count a run before an escaped byte, in test builds,
+/// so a test can check that a run is read once and not once per pair.
+pub var backslash_reads_for_test: usize = 0;
 
 pub fn leftTrim(line: []const u8) []const u8 {
     var i: usize = 0;
@@ -48,15 +53,49 @@ pub fn isEscapedPunctuationAt(text: []const u8, index: usize) bool {
     var slash_count: usize = 0;
     var cursor = index;
     while (cursor > 0 and text[cursor - 1] == '\\') : (cursor -= 1) {
+        if (builtin.is_test) backslash_reads_for_test += 1;
         slash_count += 1;
     }
     return slash_count % 2 == 1;
 }
 
+/// `isEscapedPunctuationAt` for a scan whose indexes only move forward. It
+/// keeps the run of backslashes it counted last, so a later index in the same
+/// run, as each pair of a long run is, reads none of it again, and a run is
+/// read about once in all. The answers are those of `isEscapedPunctuationAt`.
+pub const EscapeReader = struct {
+    /// The run of backslashes `text[run_start..run_end]` counted last.
+    run_start: usize = 0,
+    run_end: usize = 0,
+
+    pub fn escapedAt(self: *EscapeReader, text: []const u8, index: usize) bool {
+        if (index == 0 or index >= text.len or !isEscapablePunctuation(text[index])) return false;
+        const last = index - 1;
+        if (text[last] != '\\') return false;
+        if (last < self.run_start or last >= self.run_end) {
+            var start = last;
+            while (start > 0 and text[start - 1] == '\\') {
+                // The run counted last ends right here, so it goes on back
+                // to that run's start.
+                if (start == self.run_end and self.run_start < self.run_end) {
+                    start = self.run_start;
+                    break;
+                }
+                if (builtin.is_test) backslash_reads_for_test += 1;
+                start -= 1;
+            }
+            self.run_start = start;
+            self.run_end = index;
+        }
+        return (index - self.run_start) % 2 == 1;
+    }
+};
+
 pub fn appendEscapedPunctuation(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var escapes: EscapeReader = .{};
     var i: usize = 0;
     while (i < text.len) {
-        if (text[i] == '\\' and i + 1 < text.len and isEscapedPunctuationAt(text, i + 1)) {
+        if (text[i] == '\\' and i + 1 < text.len and escapes.escapedAt(text, i + 1)) {
             try out.append(alloc, text[i + 1]);
             i += 2;
             continue;
@@ -85,4 +124,18 @@ pub fn nthLine(buf: []const u8, n: usize) ?[]const u8 {
         start = end + 1;
     }
     return null;
+}
+
+test "appendEscapedPunctuation reads a long run of backslashes once" {
+    const alloc = std.testing.allocator;
+    const run = try alloc.alloc(u8, 16 * 1024);
+    defer alloc.free(run);
+    @memset(run, '\\');
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    backslash_reads_for_test = 0;
+    try appendEscapedPunctuation(alloc, &out, run);
+    // Each `\\` pair is one escaped backslash.
+    try std.testing.expectEqual(run.len / 2, out.items.len);
+    try std.testing.expect(backslash_reads_for_test <= 2 * run.len);
 }
