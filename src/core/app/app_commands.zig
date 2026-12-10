@@ -494,9 +494,7 @@ pub fn Handlers(comptime App: type) type {
                 std.heap.c_allocator.free(notices);
             }
             for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            app.refreshMcpCompletion();
-            app.refreshMcpHostMenu();
-            app.refreshMcpHostStatus();
+            app.refreshMcpHostViews();
         }
 
         pub fn collectModFacts(app: *App) !void {
@@ -3860,9 +3858,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
             return out;
         }
 
-        pub fn refreshMcpCompletion(_: *@This()) void {}
-        pub fn refreshMcpHostMenu(_: *@This()) void {}
-        pub fn refreshMcpHostStatus(_: *@This()) void {}
+        pub fn refreshMcpHostViews(_: *@This()) void {}
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notices_written += 1;
