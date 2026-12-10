@@ -12,6 +12,7 @@ const themes = @import("../themes/themes.zig");
 const ui_render = @import("../../ui/render.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
+const startup_credential_read = @import("../auth/startup_credential_read.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -29,6 +30,7 @@ const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
@@ -180,9 +182,10 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     }
 
     const Scope = struct {
-        old_sigint_action: std.posix.Sigaction = undefined,
-        old_sigterm_action: std.posix.Sigaction = undefined,
-        /// Null when SIGHUP started ignored and the install left it so.
+        /// Each null when its signal started ignored and the install left it
+        /// so (`signal_disposition.zig`).
+        old_sigint_action: ?std.posix.Sigaction = null,
+        old_sigterm_action: ?std.posix.Sigaction = null,
         old_sighup_action: ?std.posix.Sigaction = null,
         installed: bool = false,
 
@@ -210,17 +213,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
-            std.posix.sigaction(std.posix.SIG.INT, &cancel_action, &scope.old_sigint_action);
-            std.posix.sigaction(std.posix.SIG.TERM, &close_action, &scope.old_sigterm_action);
-            // A parent that starts fx with SIGHUP ignored, as `nohup` does,
-            // expects fx not to take it.
-            var hup: std.posix.Sigaction = undefined;
-            std.posix.sigaction(std.posix.SIG.HUP, null, &hup);
-            if (hup.handler.handler != std.posix.SIG.IGN) {
-                var old_hup: std.posix.Sigaction = undefined;
-                std.posix.sigaction(std.posix.SIG.HUP, &close_action, &old_hup);
-                scope.old_sighup_action = old_hup;
-            }
+            scope.old_sigint_action = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &cancel_action);
+            scope.old_sigterm_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TERM, &close_action);
+            scope.old_sighup_action = signal_disposition.installUnlessIgnored(std.posix.SIG.HUP, &close_action);
             coordinator_active = true;
             scope.installed = true;
             return scope;
@@ -237,8 +232,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
             std.debug.assert(coordinator_active);
-            std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint_action, null);
-            std.posix.sigaction(std.posix.SIG.TERM, &self.old_sigterm_action, null);
+            if (self.old_sigint_action) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
+            if (self.old_sigterm_action) |old| std.posix.sigaction(std.posix.SIG.TERM, &old, null);
             if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
@@ -893,6 +888,9 @@ const AskContext = struct {
     /// line of its own then. Atomic: tool progress, command output, and the
     /// MCP bridge write stderr from other tasks while the answer streams.
     answer_line_open: std.atomic.Value(bool) = .init(false),
+    /// fx's own text on stderr left its line open. Atomic for the same
+    /// writers as `answer_line_open`.
+    stderr_line_open: std.atomic.Value(bool) = .init(false),
     has_model_output: bool = false,
     /// A command's output on stderr left its line open. Guarded by
     /// `command_output_mutex`, which also holds each write that changes it:
@@ -1455,6 +1453,7 @@ const AskContext = struct {
             try self.deps.write_stderr(self.deps.stderr_ctx, "\n");
         }
         try self.deps.write_stderr(self.deps.stderr_ctx, text);
+        if (text.len > 0) self.stderr_line_open.store(text[text.len - 1] != '\n', .release);
     }
 
     /// The store's notice that converting a v1 session is slow (D61).
@@ -2093,6 +2092,9 @@ const AskExitScope = struct {
     presenter: ?*?ask_presentation.Runtime = null,
     ctx: ?*AskContext = null,
     routed_credential: ?*?credentials.Credential = null,
+    /// The launch credential read that runs beside the setup, until the
+    /// step that needs the credential takes it.
+    startup_read: ?*startup_credential_read.Read = null,
     token_pass_run: ?*?token_pass_check.Check = null,
     restored_image_catalog: ?[]types.ImageAttachment = null,
     current_images: ?[]types.ImageAttachment = null,
@@ -2104,6 +2106,8 @@ const AskExitScope = struct {
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
 
     noinline fn release(self: *const AskExitScope) void {
+        // First: it reads with the run's startup transport.
+        if (self.startup_read) |read| read.deinit();
         if (self.toolbox_arena_state) |arena| arena.deinit();
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
@@ -2133,6 +2137,16 @@ const AskExitScope = struct {
         if (self.owned_prompt) |p| self.alloc.free(p);
     }
 };
+
+/// Moves out the launch credential read that runs beside the setup when it is
+/// the read `provider` with `preferred` needs. A read for another provider,
+/// such as a resumed session's, stays for `AskExitScope.release` to end.
+fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, preferred: ?credentials.Source) ?*startup_credential_read.Read {
+    const read = scope.startup_read orelse return null;
+    if (!read.request.answers(provider, preferred, .refresh_if_needed)) return null;
+    scope.startup_read = null;
+    return read;
+}
 
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
@@ -2176,6 +2190,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         );
     scope.startup = &startup;
     scope.shutdown_command_auth = true;
+    // A credential the Keychain holds is read beside the setup below, when
+    // it may be there; the step that needs it waits for it.
+    if (startup.deferred_credential) |request| {
+        if (credentials.savedGatewayCredentialMayExist(cfg.secret_store, request.preferred)) {
+            scope.startup_read = try startup_credential_read.Read.start(alloc, startup_transport.provider(), cfg.secret_store, request, null);
+        }
+    }
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
@@ -2228,7 +2249,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
 
     if (cfg.auth_mode == .local and
-        options.resume_target == null and startup.credential == null)
+        options.resume_target == null and startup.credential == null and scope.startup_read == null)
     {
         if (startup.credential_load_failure) |failure| {
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
@@ -2429,6 +2450,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
             routed_credential = if (startup_read) |*read|
                 try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
+            else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read|
+                try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, read.finish())
             else
                 try auth_runtime.prepareCredential(
                     alloc,
@@ -4221,9 +4244,9 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawAssistantBytes(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
-                try ctx.writeStderr(text);
+                try writeSeparateStderr(ctx, text);
             },
-            .quiet => try ctx.writeStderr(text),
+            .quiet => try writeSeparateStderr(ctx, text),
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
@@ -4234,16 +4257,27 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
-        // The answer after a cut reply starts its own paragraph, as after a
-        // tool start (`pushToolLifecycle`).
+        // The answer after a reply that ended starts its own paragraph, as
+        // after a tool start (`pushToolLifecycle`).
         .answer_break => if (ctx.raw_has_output) {
             ctx.raw_boundary_pending = true;
         },
         .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
+            .raw => try ctx.writeStderr(text),
+            .quiet, .json, .stream_events => try writeSeparateStderr(ctx, text),
         },
     }
+}
+
+/// In `--json`, `--quiet` and `--stream-events` the answer does not share
+/// stderr's lines, so the line breaks the runtime sends before its text to
+/// end open answer text end no line here. A leading run of them is dropped,
+/// and only one is written when it ends fx's own open line on stderr.
+fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
+    const rest = std.mem.trimStart(u8, text, "\n");
+    if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+    if (rest.len > 0) try ctx.writeStderr(rest);
 }
 
 fn discard_restarted_json_preview(ctx: *AskContext) void {
@@ -4985,16 +5019,18 @@ fn readAskMcpAnswers(
         // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
         if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
-        try ctx.writeStderr(entry.question);
+        try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
             var number_buffer: [32]u8 = undefined;
             const prefix = try std.mem.print(&number_buffer, "  {d}. ", .{index + 1});
             try ctx.writeStderr(prefix);
-            try ctx.writeStderr(option.label);
+            // One line each, so a label cannot start a line that looks
+            // like another option.
+            try writeServerText(ctx, alloc, option.label, .one_line);
             if (option.description) |description| {
                 try ctx.writeStderr(" — ");
-                try ctx.writeStderr(description);
+                try writeServerText(ctx, alloc, description, .one_line);
             }
             try ctx.writeStderr("\n");
         }
@@ -5018,6 +5054,18 @@ fn readAskMcpAnswers(
         answered.* += 1;
     }
     return true;
+}
+
+/// Writes an MCP server's question text as the terminal shows it (R4.6),
+/// whatever the server's own checks left in it: `.one_line` shows a line
+/// break as its escape too.
+fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: enum { lines, one_line }) !void {
+    const text = switch (shape) {
+        .lines => try alloc.print("{f}", .{text_utils.terminalSafeText(raw)}),
+        .one_line => try alloc.print("{f}", .{text_utils.terminalSafeTextLine(raw)}),
+    };
+    defer alloc.free(text);
+    try ctx.writeStderr(text);
 }
 
 fn mapTerminalAnswer(
@@ -5778,7 +5826,9 @@ fn loadStartupStateDefault(
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !startup_state.StartupState {
-    return startup_state.loadStartupStateForRunWithOverrides(
+    // A credential the Keychain holds is read beside the setup
+    // (`runPromptInternal`).
+    return startup_state.loadStartupStateLeavingKeychainRead(
         alloc,
         transport,
         secret_store,
@@ -8021,6 +8071,8 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
 
 test "headless ask SIGINT sets process-lifetime cancellation storage" {
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
 
     var scope = try headless_interrupt.Scope.install(true);
     defer scope.deinit();
@@ -8028,6 +8080,35 @@ test "headless ask SIGINT sets process-lifetime cancellation storage" {
     _ = std.c.raise(std.posix.SIG.INT);
 
     try std.testing.expect(headless_interrupt.cancel_requested.load(.seq_cst));
+}
+
+test "headless ask leaves each signal that starts ignored, and its restore keeps it ignored" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const ignored: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+    var saved: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &saved) |sig, *old| std.posix.sigaction(sig, &ignored, old);
+    defer for (signals, &saved) |sig, *old| std.posix.sigaction(sig, old, null);
+    // The install starts the closer, so a later test starts from none.
+    defer closer.resetForTest();
+
+    var scope = try headless_interrupt.Scope.install(true);
+    var during: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &during) |sig, *now| std.posix.sigaction(sig, null, now);
+    scope.restoreAndRedeliver();
+    var after: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &after) |sig, *now| std.posix.sigaction(sig, null, now);
+
+    // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
+    for (during, after) |now, later| {
+        try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
+        try std.testing.expect(later.handler.handler == std.posix.SIG.IGN);
+    }
+    try std.testing.expect(!headless_interrupt.cancel_requested.load(.seq_cst));
 }
 
 test "headless ask interrupt installation exposes a typed busy result" {
@@ -8042,6 +8123,19 @@ test "headless ask interrupt installation exposes a typed busy result" {
 var test_previous_sigint_count = std.atomic.Value(usize).init(0);
 fn testPreviousSigintHandler(_: std.posix.SIG) callconv(.c) void {
     _ = test_previous_sigint_count.fetchAdd(1, .seq_cst);
+}
+
+/// Starts SIGINT handled, so the install takes it whatever the test process
+/// inherited, and returns the action it had, for the test to put back.
+fn handleSigintForTest() std.posix.Sigaction {
+    const handled: std.posix.Sigaction = .{
+        .handler = .{ .handler = testPreviousSigintHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var original_action: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.INT, &handled, &original_action);
+    return original_action;
 }
 
 fn testProcessQueuedPromptRaisesSigintAndSucceeds(
@@ -8195,6 +8289,8 @@ fn sendRequestedSigints(state: *CrossThreadSigintState) void {
 
 test "headless ask rejects concurrent and nested interrupt scopes without overwrite" {
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
 
     var first = try headless_interrupt.Scope.install(true);
     defer first.deinit();
@@ -11447,6 +11543,78 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
     }
 }
 
+test "fx ask --json, --quiet and --stream-events write no line break of the runtime's before a notice" {
+    const alloc = std.testing.allocator;
+    const notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
+    for ([_]OutputMode{ .json, .quiet, .stream_events }) |mode| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(mode)});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        // The runtime ends the stream's open line, then shows two notices.
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+        try deps.push_text(deps.ctx, .{ .operational = notice });
+        try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .operational = "\n" });
+
+        try std.testing.expectEqualStrings(notice ++ "The reply reached the limit.\n", stderr_capture.bytes.items);
+    }
+}
+
+test "fx ask --json, --quiet and --stream-events start stderr text with no blank line of the runtime's" {
+    const alloc = std.testing.allocator;
+    const restarted = "\n\n↻ Restarted the answer\n\n";
+    for ([_]OutputMode{ .json, .quiet, .stream_events }) |mode| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(mode)});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        // The blank line before a cut reply's notice ends no stderr line.
+        try deps.push_text(deps.ctx, .{ .saved_reply = "\n\n" });
+        try deps.push_text(deps.ctx, .{ .saved_reply = "The reply reached the limit." });
+        try deps.push_text(deps.ctx, .{ .saved_reply = "\n" });
+        // A restart after fx's own open line ends that line once.
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 2)" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+        // A restart after an ended line starts with its own text.
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)\n" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+
+        try std.testing.expectEqualStrings(
+            "The reply reached the limit.\n" ++
+                "[notice] Unreadable reply · retrying (try 2)\n" ++
+                "↻ Restarted the answer\n\n" ++
+                "[notice] Unreadable reply · retrying (try 3)\n" ++
+                "↻ Restarted the answer\n\n",
+            stderr_capture.bytes.items,
+        );
+    }
+}
+
 test "fx ask --json keeps a notice as it is after unended answer text" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
@@ -11553,7 +11721,7 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
         } },
         .terminal_outcome = .completed,
     });
-    try json_deps.push_event(json_deps.ctx, .{ .finish_prompt = finished });
+    try json_deps.push_event(json_deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     try std.testing.expectEqualStrings(source_output, json_ctx.assistant_output.items);
     try std.testing.expectEqualStrings("final answer", json_ctx.final_output.items);
@@ -11735,7 +11903,7 @@ test "CLI final output admits only completed assistant finish prompts" {
 
     for (cases) |source| {
         const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
-        try deps.push_event(deps.ctx, .{ .finish_prompt = owned });
+        try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
         try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
         try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
     }
@@ -11769,7 +11937,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
         } },
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = finished });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -11785,7 +11953,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
         .presentation_text = "Earlier candidate.\n\n" ++ draft,
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = displayed });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, displayed) });
     try std.testing.expectEqualStrings(draft, ctx.final_source.items);
     try std.testing.expect(std.mem.startsWith(u8, ctx.final_output.items, "Earlier candidate."));
 }
@@ -12308,6 +12476,42 @@ test "an MCP question that ends before its last answer returns null and frees th
     const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
     try std.testing.expect(answers == null);
     try std.testing.expectEqual(@as(usize, 1), stdin.next);
+}
+
+test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
+    // From #5283's deep review: the prompt wrote them raw, safe only because
+    // the elicitation code cleans each field first.
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"1"} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const options = [_]types.QuestionOption{
+        .{ .label = "safe\n  2. fake", .description = "red \x1b[31mtext\u{009b}2J" },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Pick\x1b]52;c;ZXZpbA==\x07 one\nof these", .options = &options },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)).?;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+    const written = stderr_capture.bytes.items;
+    // No escape sequence and no C1 control reaches the terminal.
+    try std.testing.expect(std.mem.findScalar(u8, written, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, written, "\u{009b}") == null);
+    try std.testing.expect(std.mem.find(u8, written, "Pick\\x1b]52;c;ZXZpbA==\\x07 one\nof these\n") != null);
+    // A label is one line, so it starts no line that looks like an option.
+    try std.testing.expect(std.mem.find(u8, written, "\n  2. fake") == null);
+    try std.testing.expect(std.mem.find(u8, written, "  1. safe\\x0a  2. fake — red \\x1b[31mtext\\u{009b}2J\n") != null);
 }
 
 test "an MCP question whose input ends before its first answer returns null and frees its answer list" {
@@ -13427,6 +13631,76 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
 
 fn testProcessQueuedPromptAnswers(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try testPushAssistantText(deps, "assistant text");
+}
+
+/// Tests only: the held Keychain `releaseHeldKeychainInSetup` lets go of,
+/// and whether that setup step ran while the held read still ran.
+var setup_keychain: ?*@import("../auth/oauth_session.zig").FakeOAuthKeychain = null;
+var setup_ran_beside_read: bool = false;
+
+/// Stands for the setup `fx ask` does before it needs the credential. It
+/// lets the held read end, so a run that waits for the read before its setup
+/// finds that read held out to its limit.
+fn releaseHeldKeychainInSetup(_: *AskContext) !void {
+    const keychain = setup_keychain.?;
+    try keychain.awaitLoadStarted();
+    setup_ran_beside_read = !keychain.timed_out.load(.acquire);
+    keychain.release();
+}
+
+test "fx ask goes on with its setup while a slow Keychain read of the fx login runs, and its turn gets that login" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    setup_keychain = &keychain;
+    defer setup_keychain = null;
+    setup_ran_beside_read = false;
+    // A run that fails before its setup leaves no read held.
+    defer keychain.release();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    deps.process_queued_prompt = testProcessQueuedPromptAnswers;
+    deps.initialize_session_stores = releaseHeldKeychainInSetup;
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    if (exit_code != 0) std.debug.print("fx ask stderr: {s}\n", .{stderr_capture.bytes.items});
+    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    if (!setup_ran_beside_read) {
+        std.debug.print("fx ask waited {d} ms for the held Keychain read before its setup\n", .{oauth_session.FakeOAuthKeychain.hold_limit_ms});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+}
+
+test "fx ask with no saved credential says so without a Keychain read" {
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const alloc = std.testing.allocator;
+    var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
+    const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
+    try std.testing.expect(exit_code != 0);
+    try std.testing.expectEqual(@as(usize, 0), keychain.load_calls);
 }
 
 test "fx ask reads the fx login from the store once, and every later read still reaches it" {

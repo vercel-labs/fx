@@ -75,9 +75,18 @@ const Stat = struct {
     kind: Kind,
     /// Permission bits only (`0o777` mask).
     mode: std.posix.mode_t,
-    /// Last modification, milliseconds since the epoch.
+    /// Last modification, milliseconds since the epoch, held at the ends of
+    /// `i64` (`timestampMs`).
     mtime_ms: i64,
 };
+
+/// `t` in whole milliseconds, as `std.Io.Timestamp.toMilliseconds` gives it,
+/// but held at the ends of `i64` where that would not fit: a file system can
+/// report a time whose milliseconds do not fit an `i64` (R3.1).
+fn timestampMs(t: std.Io.Timestamp) i64 {
+    const ms = @divTrunc(t.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
 
 pub const Entry = struct {
     /// Borrowed; valid until the next call to `Listing.next`.
@@ -260,7 +269,7 @@ pub const Storage = struct {
                 else => .other,
             },
             .mode = st.permissions.toMode() & 0o777,
-            .mtime_ms = st.mtime.toMilliseconds(),
+            .mtime_ms = timestampMs(st.mtime),
         };
     }
 
@@ -427,7 +436,7 @@ pub const Storage = struct {
                 else => .other,
             },
             .mode = st.permissions.toMode() & 0o777,
-            .mtime_ms = st.mtime.toMilliseconds(),
+            .mtime_ms = timestampMs(st.mtime),
         };
     }
 
@@ -578,6 +587,41 @@ const testing_corpus = @import("testing_corpus.zig");
 
 fn testRoot(tmp: *testing.TmpDir) Dir {
     return .{ .handle = tmp.dir };
+}
+
+test "a file time whose milliseconds do not fit an i64 reads as the end of i64, for a path and an open file" {
+    // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
+    var shm = Io.Dir.openDirAbsolute(testing.io, "/dev/shm", .{}) catch return error.SkipZigTest;
+    defer shm.close(testing.io);
+    var random_bytes: [8]u8 = undefined;
+    testing.io.random(&random_bytes);
+    const hex = std.fmt.bytesToHex(random_bytes, .lower);
+    var name_buf: [48]u8 = undefined;
+    const name = try std.mem.print(&name_buf, "fx-storage-mtime-{s}", .{&hex});
+    shm.createDir(testing.io, name, .default_dir) catch return error.SkipZigTest;
+    // A defer cannot return the error; a folder left here holds only two empty files.
+    defer shm.deleteTree(testing.io, name) catch {};
+    const s: Storage = .{ .io = testing.io };
+    const root: Dir = .{ .handle = try shm.openDir(testing.io, name, .{}) };
+    defer s.closeDir(root);
+    const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    const cases = [_]struct { name: []const u8, ns: i96, ms: i64 }{
+        .{ .name = "future", .ns = far_ns, .ms = std.math.maxInt(i64) },
+        .{ .name = "past", .ns = -far_ns, .ms = std.math.minInt(i64) },
+    };
+    for (cases) |case| {
+        s.closeFile(try s.createFile(root, case.name));
+        const at: Io.Timestamp = .{ .nanoseconds = case.ns };
+        try root.handle.setTimestamps(testing.io, case.name, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+        if ((try root.handle.statFile(testing.io, case.name, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
+        try testing.expectEqual(case.ms, (try s.stat(root, case.name)).mtime_ms);
+        const file = try s.openFile(root, case.name, .read_only);
+        defer s.closeFile(file);
+        try testing.expectEqual(case.ms, (try s.statFile(file)).mtime_ms);
+    }
+    // A time that fits keeps the milliseconds `toMilliseconds` gives.
+    try testing.expectEqual(@as(i64, -1), timestampMs(.{ .nanoseconds = -1_999_999 }));
+    try testing.expectEqual(@as(i64, 1_800_000_000_000), timestampMs(.{ .nanoseconds = 1_800_000_000_000_999_999 }));
 }
 
 test "an I/O failure keeps its OS cause, and only unknown ones become Io (D29)" {

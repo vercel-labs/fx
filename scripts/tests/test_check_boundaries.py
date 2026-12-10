@@ -4,6 +4,7 @@ bytes, resolves it to the file Zig reads, and prints every finding safely."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
@@ -71,8 +72,16 @@ NAMED_FILES = (
     ),
     # The files whose raw thread starts the thread-start rule lists.
     *dict.fromkeys(path for path, _function in check_boundaries.THREAD_STARTS_BEFORE),
+    # The files whose test fixtures a rule allows by their declaration.
+    *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules for path, _name in getattr(rule, "allowed_decls", ())),
     # A file of src/acp, the folder the session-store rule scans.
     "src/acp/server.zig",
+    # The transcript's write door and the files the transcript-write rule allows.
+    "src/ui/transcript/store.zig",
+    "src/ui/transcript/command_output_runtime.zig",
+    "src/ui/transcript/runtime_tests.zig",
+    "src/ui/transcript/runtime.zig",
+    "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
 )
@@ -685,7 +694,7 @@ class NoReachTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
-    """A module that decides never acts above its tests."""
+    """A module that decides never acts outside its tests."""
 
     def test_an_acting_line_prints_its_file_name_safely_on_one_line(self) -> None:
         acting = 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'
@@ -791,6 +800,58 @@ class ScanTests(unittest.TestCase):
                     result = repo.check(name)
                     self.assertEqual(0, result.returncode, result.stderr)
 
+    def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
+        # FXC-3706: these rules read only the bytes before a file's first
+        # top-level test, so code after it, outside every test, went
+        # unchecked.
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/core/regex/regex.zig")]
+        for name, path in files:
+            for text, line, shown in (
+                ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
+                ('test "t" {}\nvar bad: u32 = 0;\n', 2, "var bad: u32 = 0;"),
+                ('const std = @import("std");\ntest "a" {}\nconst io = std.Io;\ntest "b" {}\n', 3, "const io = std.Io;"),
+                ('test "a" {\n    var x: u8 = 0;\n    _ = &x;\n}\nvar bad: u32 = 0; test "b" {}\n', 5, 'var bad: u32 = 0; test "b" {}'),
+            ):
+                with self.subTest(name, path=path, text=text):
+                    self.assertTrue(zig_accepts(text.encode()), text)
+                    repo = Repo(self)
+                    repo.write({path: text})
+                    result = repo.check(name)
+                    self.assertEqual(1, result.returncode, result.stderr)
+                    self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
+                    self.assertIn(b"outside its tests:", result.stderr)
+            # A later test's own code and state are still the test's.
+            text = 'const std = @import("std");\ntest "a" {}\ntest "b" {\n    const S = struct {\n        var n: u8 = 0;\n    };\n    _ = S;\n    _ = std.Io;\n}\n'
+            with self.subTest(name, path=path, text=text):
+                self.assertTrue(zig_accepts(text.encode()), text)
+                repo = Repo(self)
+                repo.write({path: text})
+                result = repo.check(name)
+                self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_listing_files_start_no_process_after_their_first_test(self) -> None:
+        # FXC-3706: the rule read only the code above each file's first test.
+        # The helpers that set up a git repository for the tests are allowed
+        # by name, each in its own file.
+        helper = 'test "t" {}\nfn runGitForTest() void {\n    _ = std.process.run;\n}\n'
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/filesystem/grep_files.zig": 'test "t" {}\nfn listByHand() void {\n    _ = std.process.run;\n}\n',
+                "src/core/workspace/file_index.zig": helper,
+                "src/core/workspace/grep_search.zig": helper,
+                "src/tools/filesystem/glob_files.zig": helper,
+                "src/core/workspace/tool_files.zig": helper,
+            }
+        )
+        result = repo.check("indexer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"\nsrc/tools/filesystem/grep_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        # tool_files.zig's helper of that name is not one the rule allows.
+        self.assertIn(b"\nsrc/core/workspace/tool_files.zig:3:     _ = std.process.run;\n", result.stderr)
+        for allowed in ("src/core/workspace/file_index.zig", "src/core/workspace/grep_search.zig", "src/tools/filesystem/glob_files.zig"):
+            self.assertNotIn(allowed.encode(), result.stderr)
+
     def test_the_indexer_never_starts_a_process(self) -> None:
         repo = Repo(self)
         repo.write({"src/core/indexer/walk.zig": 'test "x" {\n    // fork(\n}\n', "src/tools/filesystem/glob_files.zig": "const c = std.process.Child;\n"})
@@ -799,6 +860,145 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b"src/core/indexer/walk.zig:2:     // fork(", result.stderr)
         self.assertIn(b"src/tools/filesystem/glob_files.zig:1: const c = std.process.Child;", result.stderr)
 
+
+    def test_only_the_transcript_store_and_the_detail_door_change_a_notebook_s_lists(self) -> None:
+        # The incremental transcript's spike missed a detail write that went
+        # around toolDetailPtr: a change that passes no door is one that
+        # nothing can know of.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/transcript/runtime.zig": (
+                    "const T = struct {\n"
+                    "    fn toolDetailPtr(self: *T, id: u32) ?*D {\n"
+                    "        return &self.notebook.tool_details.items[id];\n"
+                    "    }\n"
+                    "    fn nameMcpTool(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.mcp_tool = null;\n"
+                    "    }\n"
+                    "    fn attachCommandOutputEntryForLifecycle(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items) |*detail| detail.x = 1;\n"
+                    "    }\n"
+                    "    fn attachAroundTheDoor(self: *T) void {\n"
+                    "        for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;\n"
+                    "    }\n"
+                    "    fn readsThenWrites(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.x = 2;\n"
+                    "    }\n"
+                    "};\n"
+                    'test "t" {\n'
+                    "    try runtime.notebook.entries.append(alloc, entry);\n"
+                    "    _ = runtime.toolDetailPtr(1);\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn drop(shell: *S, index: usize) void {\n"
+                    "    var removed = shell.notebook.entries.orderedRemove(index);\n"
+                    "    _ = &removed;\n"
+                    "}\n"
+                    "fn set(shell: *S) !void {\n"
+                    '    shell.notebook.entries.items[0].raw_bytes.bytes = "";\n'
+                    "    const block = &shell.notebook.command_output_blocks.items[0];\n"
+                    "    _ = block;\n"
+                    "    try shell.notebook.command_output_blocks\n"
+                    "        .append(alloc, b);\n"
+                    "}\n"
+                    "fn read(shell: *S) usize {\n"
+                    "    for (shell.notebook.entries.items) |entry| _ = entry;\n"
+                    "    if (shell.notebook.tool_details.items[0].x == 1) return 0;\n"
+                    "    return shell.notebook.tool_details.items.len;\n"
+                    "}\n"
+                    "// shell.notebook.entries.append(alloc, e) in a note\n"
+                    'const note = "&shell.notebook.entries";\n'
+                ),
+                "src/ui/transcript/store.zig": "fn add(self: *S) !void {\n    try self.notebook.entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith(b"src/")]
+        self.assertEqual(
+            [
+                b"src/ui/transcript/painter.zig:2:     var removed = shell.notebook.entries.orderedRemove(index);",
+                b'src/ui/transcript/painter.zig:6:     shell.notebook.entries.items[0].raw_bytes.bytes = "";',
+                b"src/ui/transcript/painter.zig:7:     const block = &shell.notebook.command_output_blocks.items[0];",
+                b"src/ui/transcript/painter.zig:9:     try shell.notebook.command_output_blocks",
+                b"src/ui/transcript/runtime.zig:13:         for (self.notebook.tool_details.items, 0..) |*detail, i| detail.x = i;",
+                b"src/ui/transcript/runtime.zig:16:         const detail = self.toolDetailPtr(id) orelse return;",
+            ],
+            found,
+        )
+
+    def test_a_write_through_a_local_name_for_a_notebook_list_fails_the_transcript_write_rule(self) -> None:
+        # The ship gate of #5047: two writes went through a local name for
+        # the entries, a pointer into them and a method that hides one, and
+        # the rule saw neither.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/ui/ask_presentation.zig": (
+                    "fn markTurnEnd(self: *R) void {\n"
+                    "    const entries = self.shell.notebook.entries.items;\n"
+                    "    entries[entries.len - 1].hideInline();\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/painter.zig": (
+                    "fn mark(self: *T) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    const last = &entries[entries.len - 1];\n"
+                    "    last.operational = true;\n"
+                    "}\n"
+                    "fn forms(self: *T) void {\n"
+                    "    var details = self.notebook.tool_details.items;\n"
+                    "    details[0].x = 1;\n"
+                    "    for (details) |*detail| detail.x = 2;\n"
+                    "    @memset(details, undefined);\n"
+                    "    const list = &self.notebook.command_output_blocks;\n"
+                    "    list.clearRetainingCapacity();\n"
+                    "    self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);\n"
+                    "    self.notebook.entries.items[1].hideInline();\n"
+                    "    self.notebook.entries.items.len = 0;\n"
+                    "}\n"
+                    "fn reads(self: *T, into: *O) !usize {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    for (entries) |entry| _ = entry.id();\n"
+                    "    try into.entries.appendSlice(alloc, entries);\n"
+                    "    if (entries[0].id() == 1) return entries.len;\n"
+                    "    return self.notebook.entries.items.len;\n"
+                    "}\n"
+                ),
+                "src/ui/transcript/store.zig": (
+                    "fn hide(self: *S) void {\n"
+                    "    const entries = self.notebook.entries.items;\n"
+                    "    entries[0].hideInline();\n"
+                    "}\n"
+                ),
+                "benchmarks/approval_review.zig": "fn fill(r: *R) !void {\n    try r.notebook.entries.append(alloc, e);\n}\n",
+                "benchmarks/other.zig": "fn fill(r: *R) !void {\n    const entries = &r.notebook.entries;\n    try entries.append(alloc, e);\n}\n",
+            }
+        )
+        result = repo.check("transcript-write")
+        self.assertEqual(1, result.returncode, result.stderr)
+        found = [line for line in result.stderr.splitlines() if line.startswith((b"src/", b"benchmarks/"))]
+        self.assertEqual(
+            [
+                b"src/ui/ask_presentation.zig:3:     entries[entries.len - 1].hideInline();",
+                b"src/ui/transcript/painter.zig:3:     const last = &entries[entries.len - 1];",
+                b"src/ui/transcript/painter.zig:8:     details[0].x = 1;",
+                b"src/ui/transcript/painter.zig:9:     for (details) |*detail| detail.x = 2;",
+                b"src/ui/transcript/painter.zig:10:     @memset(details, undefined);",
+                b"src/ui/transcript/painter.zig:11:     const list = &self.notebook.command_output_blocks;",
+                b"src/ui/transcript/painter.zig:12:     list.clearRetainingCapacity();",
+                b"src/ui/transcript/painter.zig:13:     self.notebook.entries.items[0].assistant_turn.segments.text.appendSlice(alloc, t);",
+                b"src/ui/transcript/painter.zig:14:     self.notebook.entries.items[1].hideInline();",
+                b"src/ui/transcript/painter.zig:15:     self.notebook.entries.items.len = 0;",
+                b"benchmarks/other.zig:2:     const entries = &r.notebook.entries;",
+                b"benchmarks/other.zig:3:     try entries.append(alloc, e);",
+            ],
+            found,
+        )
 
     def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
         # The deep review of #4531: hosts changed agent_turn_settings with no
@@ -883,6 +1083,10 @@ class ScanTests(unittest.TestCase):
                     f"    _ = @field(w, {LONG_IF_CHAIN});\n"
                     f"    _ = @field(w, {LONG_CAT_CHAIN});\n"
                     "}\n"
+                    # A test and production code on one line: only the code
+                    # in the test is the test's.
+                    'test "same line" {} fn sameLine(w: anytype) void { _ = @field(w, "agent_turn_settings"); }\n'
+                    'fn before() void {} test "after" { _ = @field(w, "agent_turn_settings"); }\n'
                 ),
             }
         )
@@ -897,9 +1101,9 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62):
+        for line in (55, 56, 57, 61, 62, 64):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
-        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"worker_runtime.zig"):
+        for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
@@ -1090,6 +1294,7 @@ class SessionStoreTests(unittest.TestCase):
         # them behind the sink: no site of src/acp may reach a store now.
         for check in check_boundaries.RULES["session-store"]:
             self.assertEqual((), getattr(check, "allowed_in", ()))
+            self.assertEqual((), getattr(check, "allowed_decls", ()))
 
     def test_a_store_import_or_a_reach_into_the_session_log_in_src_acp_is_found(self) -> None:
         repo = Repo(self)
@@ -1262,6 +1467,33 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(b"worker.zig:16:", result.stderr)
         self.assertNotIn(listed_path.encode(), result.stderr)
 
+    def test_a_start_after_the_first_test_is_found_unless_a_test_holds_it(self) -> None:
+        # FXC-3695: the rule read only the code above a file's first test, so
+        # a start in a function after it, outside every test, was never seen.
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/worker.zig": (
+                    'const std = @import("std");\n'
+                    'test "first" {}\n'
+                    "fn later() !void {\n"
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                    'test "second" {\n'
+                    "    const thread = try std.Thread.spawn(.{}, run, .{});\n"
+                    "    thread.detach();\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("thread-start")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/worker.zig:4:     const thread = try std.Thread.spawn(.{}, run, .{});", result.stderr)
+        self.assertIn(b"src/core/worker.zig:5:     thread.detach();", result.stderr)
+        self.assertNotIn(b"worker.zig:8:", result.stderr)
+        self.assertNotIn(b"worker.zig:9:", result.stderr)
+
 
 class WorkerWaitTests(unittest.TestCase):
     def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:
@@ -1305,6 +1537,87 @@ class WorkerWaitTests(unittest.TestCase):
         self.assertIn(b"src/core/subagent/owner.zig:3:", result.stderr)
         for line in (b"worker_runtime.zig:3:", b"worker_runtime.zig:6:", b"worker_runtime.zig:9:", b"worker_runtime.zig:15:", b"owner.zig:4:", b"owner.zig:5:"):
             self.assertNotIn(line, result.stderr)
+
+
+class CallRulesBelowTheFirstTestTests(unittest.TestCase):
+    """#5335's review: request-door, session-log-writer, and worker-wait read
+    only the calls above each file's first test, so production code after it
+    was never checked."""
+
+    def test_a_request_after_the_first_test_is_found_but_not_in_a_fixture_the_rule_lists(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/gateway/client.zig": (
+                    "fn open(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    'test "first" {\n'
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                    "const RequestOpenProbe = struct {\n"
+                    "    fn open(self: *@This(), client: *Client) !void {\n"
+                    "        _ = try client.request(.GET, uri, .{});\n"
+                    "    }\n"
+                    "};\n"
+                    "fn later(client: *Client) !void {\n"
+                    "    _ = try client.request(.GET, uri, .{});\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("request-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/gateway/client.zig:13:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        # The listed fixture's method shares a name with the file's own open,
+        # which the rule still checks.
+        self.assertIn(b"src/gateway/client.zig:2:     _ = try client.request(.GET, uri, .{});", result.stderr)
+        self.assertNotIn(b"client.zig:5:", result.stderr)
+        self.assertNotIn(b"client.zig:9:", result.stderr)
+
+    def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/session/importer.zig": (
+                    'test "first" {}\n'
+                    "fn importLater(handle: *sm.Session, events: []const Event) !u64 {\n"
+                    "    return handle.append(events);\n"
+                    "}\n"
+                ),
+            }
+        )
+        result = repo.check("session-log-writer")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/session/importer.zig:3:     return handle.append(events);", result.stderr)
+
+    def test_a_worker_wait_after_the_first_test_is_found_but_not_in_a_helper_the_rule_lists(self) -> None:
+        wait = "    worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/core/subagent/owner.zig": 'test "first" {}\nfn waitLater(worker: *W) void {\n' + wait + "}\n",
+                "src/core/subagent/tool_host.zig": 'test "first" {}\nfn waitForBlockedOnUser(worker: *W) void {\n' + wait + "}\n",
+            }
+        )
+        result = repo.check("worker-wait")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b"src/core/subagent/owner.zig:3:     worker.worker_cond.waitTimeout(io, &worker.worker_mutex, deadline) catch {};", result.stderr)
+        self.assertNotIn(b"tool_host.zig", result.stderr)
+
+    def test_a_rule_that_reads_only_calls_reads_no_code_view(self) -> None:
+        # #5335's review: the thread-start check read the code view of every
+        # file of src/ and never used it, about 2 s and 175 MB on fx's tree.
+        repo = Repo(self)
+        repo.write({"src/core/worker.zig": 'const std = @import("std");\nfn f() void {}\n'})
+        git(repo.path, "add", "-A")
+        rule = check_boundaries.RULES["thread-start"][0]
+        tree = check_boundaries.Tree(repo.path)
+        self.assertEqual([], check_boundaries.door_scan(tree, rule))
+        self.assertIsNone(tree.facts["src/core/worker.zig"].code)
+        with_pattern = check_boundaries.Tree(repo.path)
+        check_boundaries.door_scan(with_pattern, dataclasses.replace(rule, patterns=(r"never_here",)))
+        self.assertIsNotNone(with_pattern.facts["src/core/worker.zig"].code)
 
 
 class StartDoorTests(unittest.TestCase):

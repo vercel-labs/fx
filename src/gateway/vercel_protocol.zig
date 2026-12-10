@@ -753,6 +753,7 @@ test "non-object provider-owned arguments retain their Gateway representation" {
 
 test "non-object function arguments cannot enter a Gateway request" {
     for ([_][]const u8{ "[]", "42", "null", "true", "\"text\"" }) |arguments| {
+        errdefer std.debug.print("failed case: arguments {s}\n", .{arguments});
         const calls = [_]ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = arguments }};
         const messages = [_]ChatMessage{
             .{ .role = .user, .content = "read" },

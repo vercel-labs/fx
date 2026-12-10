@@ -121,11 +121,11 @@ pub fn Runtime(comptime App: type) type {
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                 } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                         .topic = "",
                         .tone = .@"error",
                         .body = body,
@@ -217,7 +217,7 @@ pub fn Runtime(comptime App: type) type {
             workerLoop(app, agent) catch |err| {
                 const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);
-                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                     .topic = "",
                     .tone = .@"error",
                     .body = body,
@@ -237,11 +237,11 @@ pub fn Runtime(comptime App: type) type {
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = yielded_notice });
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
                     } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
                             .topic = "",
                             .tone = .@"error",
                             .body = body,

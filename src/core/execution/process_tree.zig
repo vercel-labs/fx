@@ -98,6 +98,8 @@ const ProcessSnapshot = struct {
     parent_pid: std.posix.pid_t,
     parent_unique_id: ?u64 = null,
     started_at_us: ?u64 = null,
+    /// The process has exited and waits for its parent, or, on Linux, its
+    /// parent is reaping it now (`linuxStateHasExited`).
     zombie: bool = false,
     cpu_time: u64 = 0,
 };
@@ -3425,6 +3427,19 @@ fn linuxStatCpuTimeNs(parsed: ParsedLinuxStat, ticks_per_sec: u64) u64 {
     );
 }
 
+/// Whether a Linux process in `state`, the state letter of its
+/// `/proc/<pid>/stat`, has exited: `Z`, a zombie its parent has not reaped,
+/// or `X`, one its parent is reaping now (`x` on kernels 2.6.33 to 3.13).
+/// For a moment the kernel shows `X` after `Z`, so a check that took only
+/// `Z` saw the process alive again. `ps -o stat=` starts with the same
+/// letter, and on macOS with `Z` for a zombie.
+pub fn linuxStateHasExited(state: u8) bool {
+    return switch (state) {
+        'Z', 'X', 'x' => true,
+        else => false,
+    };
+}
+
 fn parseLinuxStat(stat: []const u8) error{ProcessIdentityUnavailable}!ParsedLinuxStat {
     const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse
         return error.ProcessIdentityUnavailable;
@@ -3437,7 +3452,7 @@ fn parseLinuxStat(stat: []const u8) error{ProcessIdentityUnavailable}!ParsedLinu
     var cutime_ticks: u64 = 0;
     var cstime_ticks: u64 = 0;
     while (fields.next()) |field| : (field_number += 1) {
-        if (field_number == 3) zombie = field.len == 1 and field[0] == 'Z';
+        if (field_number == 3) zombie = field.len == 1 and linuxStateHasExited(field[0]);
         if (field_number == 4) {
             parent_pid = std.fmt.parseInt(std.posix.pid_t, field, 10) catch
                 return error.ProcessIdentityUnavailable;
@@ -3983,8 +3998,9 @@ fn linuxProcessIsStopped(alloc: Allocator, pid: std.posix.pid_t) !bool {
         const stat = buffer[0..read_len];
         const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse return error.ProcessIdentityUnavailable;
         if (close_paren + 2 >= stat.len) return error.ProcessIdentityUnavailable;
-        // T: stopped by a signal; t: stopped by a tracer; Z and X: exited.
-        if (std.mem.findScalar(u8, "TtZX", stat[close_paren + 2]) == null) return false;
+        // T: stopped by a signal; t: stopped by a tracer; or exited.
+        const state = stat[close_paren + 2];
+        if (state != 'T' and state != 't' and !linuxStateHasExited(state)) return false;
     }
     return true;
 }
@@ -4609,6 +4625,29 @@ test "parseLinuxStat handles process names with closing parens and spaces" {
     try std.testing.expectEqual(@as(u64, 555), zombie_parsed.start_ticks);
 }
 
+test "parseLinuxStat counts a process its parent is reaping as exited, and a stopped one as alive" {
+    // From #5297's deep review: the kernel shows X for a moment after Z while
+    // the parent reaps the zombie, and the stat read only Z as exited, so a
+    // check right after a Z saw the process alive again.
+    for ([_]struct { state: u8, exited: bool }{
+        .{ .state = 'Z', .exited = true },
+        .{ .state = 'X', .exited = true },
+        .{ .state = 'x', .exited = true },
+        // Stopped by a signal or a tracer, it can go on, so it is alive.
+        .{ .state = 'T', .exited = false },
+        .{ .state = 't', .exited = false },
+        .{ .state = 'R', .exited = false },
+        .{ .state = 'S', .exited = false },
+        .{ .state = 'D', .exited = false },
+        .{ .state = 'I', .exited = false },
+    }) |case| {
+        errdefer std.debug.print("state {c}\n", .{case.state});
+        var stat_buf: [96]u8 = undefined;
+        const stat = try std.mem.print(&stat_buf, "9 (worker) {c} 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555", .{case.state});
+        try std.testing.expectEqual(case.exited, (try parseLinuxStat(stat)).zombie);
+    }
+}
+
 test "parseLinuxStat rejects short lines and missing close paren" {
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat(""));
     try std.testing.expectError(error.ProcessIdentityUnavailable, parseLinuxStat("42 (proc S 7 42"));
@@ -4648,7 +4687,7 @@ fn fuzzLinuxProcParsers(_: void, smith: *std.testing.Smith) !void {
         var fields = std.mem.tokenizeScalar(u8, input[close_paren + 1 ..], ' ');
         const f3 = fields.next() orelse return error.TestExpectedEqual;
         const f4 = fields.next() orelse return error.TestExpectedEqual;
-        try std.testing.expectEqual(f3.len == 1 and f3[0] == 'Z', parsed.zombie);
+        try std.testing.expectEqual(f3.len == 1 and std.mem.findScalar(u8, "ZXx", f3[0]) != null, parsed.zombie);
         try std.testing.expectEqual(try std.fmt.parseInt(std.posix.pid_t, f4, 10), parsed.parent_pid);
     } else |err| {
         try std.testing.expectEqual(error.ProcessIdentityUnavailable, err);
