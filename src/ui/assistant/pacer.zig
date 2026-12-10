@@ -1344,6 +1344,8 @@ pub const AssistantPacer = struct {
             var prefix_buf: [reset.len + RestoreLog.max_bytes]u8 = undefined;
             @memcpy(prefix_buf[0..reset.len], reset);
             const opens_len = self.restore_log.writeRestore(prefix_buf[reset.len..]);
+            const replayed = prefix_buf[reset.len..][0..opens_len];
+            debug_trace.logf("pacer", "restore_log_replayed sgrs={d} bytes={d} collapsed={}", .{ std.mem.countScalar(u8, replayed, 0x1b), opens_len, self.restore_log.collapsed });
             try cb.emit_fn(cb.emit_ctx, prefix_buf[0 .. reset.len + opens_len]);
         }
 
