@@ -122,10 +122,11 @@ jobs:
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
 
-  # Checks and model checks that need no fx binary. They run beside the unit
-  # tests, and Build & Test requires them.
+  # Checks, script tests, and model checks that need no fx binary, in four jobs
+  # that run side by side. They run beside the unit tests, and Build & Test
+  # requires each of them.
   checks:
-    name: Checks and models
+    name: Checks and script tests
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -233,6 +234,60 @@ jobs:
       - name: Test the unused import check
         run: python3 -m unittest scripts.tests.test_check_unused_imports
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Check CLI shape
+        run: python3 -m scripts.check_cli_shape
+
+      - name: Check that every unit test is in exactly one shard
+        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
+
+      - name: Check that Zig tests sleep no more than before
+        run: python3 -m scripts.check_test_sleeps
+
+      - name: Check that every required check runs in the merge queue
+        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
+
+      - name: Test CI and release scripts
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_green_main scripts.tests.test_pgso_concurrency scripts.tests.test_release_dry_run scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_e2e_shard_weights scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file
+
+      - name: Test the verified download script
+        run: python3 -m unittest scripts.tests.test_download_verified
+
+      # Every PGSO driver test but test_build_step, which builds fx's IR in
+      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
+      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
+      - name: Test the PGSO driver
+        run: |
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          python3 -m unittest "${modules[@]}"
+
+      - name: Test benchmark scripts
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test
+
+      - name: Test the zig skill's scripts and examples
+        run: python3 -m unittest discover -s .fx/skills/zig/scripts
+
+      - name: Check fx for deprecated Zig declarations
+        run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
+
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  checks-recovery-model:
+    name: TLA+ request recovery model
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Model-check request recovery
         run: |
           set -euo pipefail
@@ -240,6 +295,62 @@ jobs:
           curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
           TLA2TOOLS_JAR="$jar" tests/tla/recovery/check.sh
+
+  checks-recovery-driver:
+    name: TLA+ request recovery driver
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks-recovery-driver
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the recovery module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/recovery/driver.ts --self-check
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  checks-models:
+    name: TLA+ other models and drivers
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks-models
 
       - name: Model-check the empty-reply nudge
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/agent_runtime/check.sh
@@ -275,50 +386,11 @@ jobs:
         with:
           bun-version: "1.4.2"
 
-      - name: Walk the recovery module along its model
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/recovery/driver.ts --self-check
-
       - name: Walk the connection open hand-off along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_open/driver.ts --self-check
 
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
-
-      - name: Check CLI shape
-        run: python3 -m scripts.check_cli_shape
-
-      - name: Check that every unit test is in exactly one shard
-        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
-
-      - name: Check that Zig tests sleep no more than before
-        run: python3 -m scripts.check_test_sleeps
-
-      - name: Check that every required check runs in the merge queue
-        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
-
-      - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_release_dry_run scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_e2e_shard_weights scripts.tests.test_check_test_sleeps scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_check_boundaries scripts.tests.test_child_process scripts.tests.test_process_state scripts.tests.test_shell_paths scripts.tests.test_e2e_apt_install scripts.tests.test_themes scripts.tests.test_version_file
-
-      - name: Test the verified download script
-        run: python3 -m unittest scripts.tests.test_download_verified
-
-      # Every PGSO driver test but test_build_step, which builds fx's IR in
-      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
-      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
-      - name: Test the PGSO driver
-        run: |
-          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
-          python3 -m unittest "${modules[@]}"
-
-      - name: Test benchmark scripts
-        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test
-
-      - name: Test the zig skill's scripts and examples
-        run: python3 -m unittest discover -s .fx/skills/zig/scripts
-
-      - name: Check fx for deprecated Zig declarations
-        run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
-
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -397,7 +469,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
+    needs: [zig_mode, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host, tla-transcript-window, tla-subagent, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -406,7 +478,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 16 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 19 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)

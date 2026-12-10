@@ -1,0 +1,112 @@
+name: Binary size report
+description: >-
+  Measure and smoke-test a head binary, compare it to its base binary, and keep
+  the evidence. Runs on a runner of the target's own platform, which supplies
+  `file` and `size` and runs the binary. The job puts head-fx, and base-fx when
+  there is a base, in $RUNNER_TEMP/fx-binary-size-evidence, and sets TARGET,
+  SECTION_FORMAT, EXPECTED_FILE, EVIDENCE_NAME, BASE_SHA, and HEAD_SHA.
+
+inputs:
+  has-base:
+    description: Whether base-fx is there to measure
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Measure head binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+        file "$evidence_dir/head-fx" > "$evidence_dir/head-file.txt"
+        cat "$evidence_dir/head-file.txt"
+        grep -Eq "$EXPECTED_FILE" "$evidence_dir/head-file.txt"
+        if [ "$SECTION_FORMAT" = "macho" ]; then
+          size -m "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
+        else
+          size -A -d "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
+        fi
+        cat "$evidence_dir/head-sections.txt"
+
+    # These are release-style builds, and the Linux arm64 and macOS binaries
+    # run nowhere else on a pull request or a push to main.
+    - name: Smoke test native binary
+      shell: bash
+      env:
+        AI_GATEWAY_API_KEY: ""
+        VERCEL_OIDC_TOKEN: ""
+      run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
+
+    - name: Measure base binary
+      id: base
+      if: inputs.has-base == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+        file "$evidence_dir/base-fx" > "$evidence_dir/base-file.txt"
+        cat "$evidence_dir/base-file.txt"
+        grep -Eq "$EXPECTED_FILE" "$evidence_dir/base-file.txt"
+        if [ "$SECTION_FORMAT" = "macho" ]; then
+          size -m "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
+        else
+          size -A -d "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
+        fi
+        cat "$evidence_dir/base-sections.txt"
+
+    - name: Compare binary sizes
+      if: steps.base.outcome == 'success'
+      id: size
+      shell: bash
+      run: |
+        set -euo pipefail
+        evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+        python3 -m scripts.binary_size \
+          --base-binary "$evidence_dir/base-fx" \
+          --head-binary "$evidence_dir/head-fx" \
+          --base-sections "$evidence_dir/base-sections.txt" \
+          --head-sections "$evidence_dir/head-sections.txt" \
+          --base-sha "$BASE_SHA" \
+          --head-sha "$HEAD_SHA" \
+          --target "$TARGET" \
+          --warning-bytes 52429 \
+          --output-json "$evidence_dir/report.json" \
+          --output-markdown "$evidence_dir/report.md" \
+          --github-output "$GITHUB_OUTPUT"
+        cat "$evidence_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Annotate notable growth
+      if: steps.size.outputs.warning == 'true'
+      shell: bash
+      env:
+        DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
+      run: |
+        printf '%s\n' \
+          "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section report."
+
+    - name: Upload size evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: binary-size-evidence-${{ env.EVIDENCE_NAME }}
+        path: |
+          ${{ runner.temp }}/fx-binary-size-evidence/report.json
+          ${{ runner.temp }}/fx-binary-size-evidence/report.md
+          ${{ runner.temp }}/fx-binary-size-evidence/base-file.txt
+          ${{ runner.temp }}/fx-binary-size-evidence/head-file.txt
+          ${{ runner.temp }}/fx-binary-size-evidence/base-sections.txt
+          ${{ runner.temp }}/fx-binary-size-evidence/head-sections.txt
+        if-no-files-found: warn
+        retention-days: 30
+
+    - name: Upload binaries for investigation
+      if: steps.size.outputs.warning == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: binary-size-binaries-${{ env.EVIDENCE_NAME }}
+        path: |
+          ${{ runner.temp }}/fx-binary-size-evidence/base-fx
+          ${{ runner.temp }}/fx-binary-size-evidence/head-fx
+        compression-level: 0
+        retention-days: 7
