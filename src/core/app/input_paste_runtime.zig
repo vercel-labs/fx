@@ -203,18 +203,21 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// The capture target for a paste that starts now: whichever prompt or
         /// the auth code entry owns input, otherwise the composer.
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            const owner: paste_framing.Owner = if (agent.question_prompt.isActive())
+            // The open agent list covers the prompts of the agent it shows
+            // (`composer_menu.Surface.agents`), so they take no paste.
+            const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
-            else if (agent.approval_prompt.isAmending())
+            else if (prompt_shows and agent.approval_prompt.isAmending())
                 .approval_amendment
-            else if (agent.approval_prompt.isActive())
+            else if (prompt_shows and agent.approval_prompt.isActive())
                 .decision_prompt
             else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
             else if (authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
-            else if (waitCardActive(agent))
+            else if (prompt_shows and waitCardActive(agent))
                 .decision_prompt
             else if (authPickerEntryActive(app))
                 .auth_picker

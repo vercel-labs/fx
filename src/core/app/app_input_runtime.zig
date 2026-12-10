@@ -1697,8 +1697,10 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Whether the composer's pickers show, for Ctrl+J, Ctrl+K, and
+        /// Ctrl+L. A wait card lets Ctrl+L through (`routeComposerShortcutAction`).
         fn composerPickerSurfaceVisible(app: *App, agent: *AppAgent) bool {
-            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return false;
+            if (decisionPromptShows(app, agent)) return false;
             if (comptime @hasField(App, "terminal")) {
                 if (app.terminal.fullTranscriptScreenActive()) return false;
             }
@@ -2072,7 +2074,7 @@ pub fn Runtime(comptime App: type) type {
                 ctrl_r_byte => {
                     if (waitCardHoldsKeys(app, agent)) {
                         debug_trace.logf("input", "wait card dropped key byte=0x{x} reason=card_holds_keys", .{byte});
-                    } else if ((comptime runtime_profile.allows(App, .profile_usage)) and usageMenuActive(app)) {
+                    } else if ((comptime runtime_profile.allows(App, .profile_usage)) and composer_menus.keyMenu(app, agent) == .usage) {
                         try reloadUsageMenu(app, app.input_runtime.usage_menu.period);
                     }
                 },
@@ -2849,9 +2851,14 @@ pub fn Runtime(comptime App: type) type {
         /// it (`surface_frame`), so it takes the keys before the picker does.
         /// The open agent list covers them all, as in `routeActiveModalInput`.
         pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+            return decisionPromptShows(app, agent) or waitCardHoldsKeys(app, agent);
+        }
+
+        /// Whether a question or an approval shows on `agent`'s screen: the
+        /// open agent list covers them.
+        fn decisionPromptShows(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
-            if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
-            return waitCardHoldsKeys(app, agent);
+            return agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent);
         }
 
         fn forkMenuAsking(agent: *AppAgent) bool {
@@ -2890,12 +2897,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The menu whose search a newline would break, named as its trace
-        /// names it. The agent list takes Shift+Enter itself
-        /// (`routeAgentsMenuInput`).
+        /// names it. It holds the composer whether it is on top or under the
+        /// sign-in picker, so the picker stays too.
         fn activeNewlineGuardMenuName(app: *App, agent: *AppAgent) ?[]const u8 {
             const menu = composer_menus.active(app, agent) orelse return null;
             return switch (menu) {
-                .agents => null,
+                .agents => "agents",
                 .settings => if (settingsModelListOpen(app)) "model" else "settings",
                 .model => "model",
                 .help => "help",
@@ -5870,7 +5877,7 @@ const RoutingMenuAnswers = struct {
 /// agent list and `/mcp` take no ↓, ←, or Enter, and `/skills` has no row
 /// for ↓ to move to.
 const routing_menu_answers = std.enums.EnumArray(ComposerMenu, RoutingMenuAnswers).init(.{
-    .agents = .{ .typed_byte_is_search = false, .newline_refused_for = null, .ctrl_p_blocked_by = "agents_menu_active", .tab = .passed, .shift_tab = .passed, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = false, .ctrl_c = .passed, .ctrl_d_closes = false },
+    .agents = .{ .typed_byte_is_search = false, .newline_refused_for = "agents", .ctrl_p_blocked_by = "agents_menu_active", .tab = .passed, .shift_tab = .passed, .down_moves = false, .left_taken = false, .enter_taken = false, .escape_closes = false, .ctrl_c = .passed, .ctrl_d_closes = false },
     .settings = .{ .typed_byte_is_search = true, .newline_refused_for = "settings", .ctrl_p_blocked_by = "settings_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = true, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .model = .{ .typed_byte_is_search = true, .newline_refused_for = "model", .ctrl_p_blocked_by = null, .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
     .help = .{ .typed_byte_is_search = true, .newline_refused_for = "help", .ctrl_p_blocked_by = "help_menu_active", .tab = .changed, .shift_tab = .changed, .down_moves = true, .left_taken = false, .enter_taken = true, .escape_closes = true, .ctrl_c = .closed, .ctrl_d_closes = true },
@@ -5990,7 +5997,7 @@ test "the keys read each surface of the footer's menu block as composer_menu nam
 
 test "the sign-in picker the footer draws over a surface takes every key, and the surface stays under it" {
     const alloc = std.testing.allocator;
-    const Key = enum { enter, escape, tab, shift_tab, down, ctrl_c, ctrl_d, typed };
+    const Key = enum { enter, escape, tab, shift_tab, down, ctrl_c, ctrl_d, typed, shift_enter, ctrl_r };
     for (std.enums.values(composer_menu.Surface)) |surface| {
         if (surface == .sign_in) continue;
         for (std.enums.values(Key)) |key| {
@@ -6047,6 +6054,22 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
                     try feedRoutingBytes(&app, "q");
                     try std.testing.expect(!app.auth.pickerView().active);
                     if (surface == .fork) continue;
+                },
+                // A newline would break the search of a menu under the
+                // picker, so it does nothing there; elsewhere it is an edit,
+                // as over the picker alone.
+                .shift_enter => {
+                    try feedRoutingBytes(&app, "\x1b[13;2u");
+                    try std.testing.expectEqual(menu_holds_composer, app.auth.pickerView().active);
+                    try std.testing.expectEqualStrings(if (menu_holds_composer) "" else "\n", app.input_runtime.edit_state.input.items);
+                    if (surface == .fork) continue;
+                },
+                // Ctrl+R reloads only a `/usage` on top: the picker takes no
+                // Ctrl+R, as alone.
+                .ctrl_r => {
+                    try feedRoutingBytes(&app, "\x12");
+                    try std.testing.expectEqual(@as(usize, 0), app.usage_reload_count);
+                    try std.testing.expect(app.auth.pickerView().active);
                 },
             }
             // An edit closes the fork menu too, as it does over the
