@@ -810,9 +810,13 @@ pub const RestartedPrompt = struct {
     author: MessageAuthor,
 };
 
+/// Something a worker hands the screen. A payload over 56 bytes is boxed, so
+/// a queued event stays small whatever its kind. In an event passed to
+/// `pushEvent`, the boxes and slices are borrowed; in a queued event they are
+/// owned, and `freeWorkerEvent` frees them.
 pub const WorkerEvent = union(enum) {
-    begin_prompt: types.UserTurn,
-    begin_prompt_with_skill_bindings: BeginPromptWithSkillBindings,
+    begin_prompt: *const types.UserTurn,
+    begin_prompt_with_skill_bindings: *const BeginPromptWithSkillBindings,
     begin_presented_prompt: u64,
     /// A turn that resumes a request a previous fx process left unfinished.
     /// Its prompt is fx's note to the model, so no user card is written.
@@ -830,31 +834,31 @@ pub const WorkerEvent = union(enum) {
     question_requested,
     open_model_picker,
     open_google_api_key_picker,
-    semantic_notice: types.SemanticNotice,
+    semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
     /// drops a refused one.
-    launch_effort_settled: model_capabilities.SettledLaunchEffort,
+    launch_effort_settled: *const model_capabilities.SettledLaunchEffort,
     /// One settled model call, which Ctrl+O shows where it happened. Its
     /// strings are owned like the rest of the event.
-    model_call: types.ModelCallRecord,
-    route_recovery_status: types.RouteRecoveryStatus,
+    model_call: *const types.ModelCallRecord,
+    route_recovery_status: *const types.RouteRecoveryStatus,
     clear_route_recovery_status,
     /// The gateway provider that served a request in this turn (display-only,
     /// last value wins). Owned by the event; the consumer frees it.
     provider_resolved: []u8,
     api_status_text: []u8,
-    credential_refreshed: credentials.Credential,
+    credential_refreshed: *const credentials.Credential,
     command_output: CommandOutputChunk,
     command_output_complete: ?types.ToolLifecycleId,
-    tool_lifecycle: types.ToolLifecycleEvent,
+    tool_lifecycle: *const types.ToolLifecycleEvent,
     turn_token_update: types.TurnTokenProgress,
     turn_phase_update: types.TurnPhaseUpdate,
-    diff_block: diff_mod.DiffEntryPayload,
-    context_compaction: ContextCompaction,
-    finish_prompt: types.FinishedPrompt,
+    diff_block: *const diff_mod.DiffEntryPayload,
+    context_compaction: *const ContextCompaction,
+    finish_prompt: *const types.FinishedPrompt,
     session_grant: types.PermissionGrant,
-    error_text: types.SemanticNotice,
+    error_text: *const types.SemanticNotice,
     /// A turn that can never recover hands the prompt back to the composer.
     /// Owned by the event; the consumer frees it.
     restore_failed_prompt: []u8,
@@ -1083,6 +1087,9 @@ pub const WorkerRuntime = struct {
     /// The active turn whose text steering admission owns the cancel flag.
     /// Guarded by `worker_mutex`; explicit cancellation clears this ownership.
     steering_cancel_turn_id: ?u64 = null,
+    /// The turn the TUI's cancel decided asks nothing (`types.CancelQuestion`),
+    /// so its saved end says so. Guarded by `worker_mutex`.
+    cancel_asks_nothing_turn_id: ?u64 = null,
     /// Set while steering waits for the active turn behind a running tool.
     /// A shell call that sees it stops waiting for its command and returns
     /// the command running, under the same `session_id`, so the turn reaches
@@ -1425,9 +1432,15 @@ pub const WorkerRuntime = struct {
         if (self.handed_off_turn_id == self.active_turn_id) self.handed_off_turn_id = 0;
     }
 
-    pub fn requestInteractiveCancel(self: *WorkerRuntime) void {
+    /// The person cancels the running turn. `question` is what its
+    /// "Cancelled" line asks, which the turn's saved end keeps so a resume
+    /// shows the same line (`cancelQuestion`); every place the person can
+    /// cancel decides it, from the status line it shows
+    /// (`worker_status.State.cancelQuestion`).
+    pub fn requestInteractiveCancel(self: *WorkerRuntime, question: types.CancelQuestion) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        self.cancel_asks_nothing_turn_id = if (question == .none) self.active_turn_id else null;
 
         const steering_pending = for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() == self.active_turn_id or
@@ -1490,7 +1503,12 @@ pub const WorkerRuntime = struct {
             debug_trace.eventf("interrupt", "cancel_missed", .{ .turn_id = turn_id }, "running={d} reach={s}", .{ self.active_turn_id, @tagName(reach) });
             return false;
         }
-        debug_trace.eventf("interrupt", "cancel_requested", .{ .turn_id = turn_id }, "processing=true queued={d} reach={s} kept={s}", .{ self.queuedWorkCountLocked(), @tagName(reach), @tagName(keep) });
+        // A steer waiting for the turn starts once it ends (`takeNextPromptLocked`).
+        const steering_pending = for (self.queued_prompts.items) |prompt| {
+            if (prompt.delivery.activeTurnId() == turn_id or prompt.delivery.isContinuation()) break true;
+        } else false;
+        debug_trace.logf("worker", "cancel requested processing=true queued={d} steering_pending={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false" });
+        debug_trace.eventf("interrupt", "cancel_requested", .{ .turn_id = turn_id }, "processing=true queued={d} steering_pending={s} reach={s} kept={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false", @tagName(reach), @tagName(keep) });
         self.markExplicitCancellationLocked();
         if (keep == .kept_in_log) {
             self.cancel_intent.store(true, .seq_cst);
@@ -1502,6 +1520,19 @@ pub const WorkerRuntime = struct {
         if (reach == .every_wait and self.cancelPendingQuestionBatchLocked()) {
             debug_trace.logf("worker", "pending question cancelled reason=turn_cancel", .{});
         }
+        return true;
+    }
+
+    /// The person's cancel of turn `turn_id` on the screen
+    /// (`cancelRunningTurn` with `.turn`), and what that turn's "Cancelled"
+    /// line asks, which its saved end keeps so a resume shows the same line
+    /// (`cancelQuestion`), set in the same locked step and only for the turn
+    /// it cancelled. Returns whether the turn ran.
+    pub fn cancelTurnOnScreen(self: *WorkerRuntime, turn_id: u64, keep: CancelKeep, question: types.CancelQuestion) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.cancelRunningTurnLocked(turn_id, keep, .turn)) return false;
+        self.cancel_asks_nothing_turn_id = if (question == .none) turn_id else null;
         return true;
     }
 
@@ -1642,6 +1673,15 @@ pub const WorkerRuntime = struct {
             self.steering_cancel_turn_id != self.active_turn_id;
     }
 
+    /// What the person's cancel of turn `turn_id` decided its "Cancelled"
+    /// line asks (`requestInteractiveCancel`); `ask` when no cancel of it
+    /// said otherwise.
+    pub fn cancelQuestion(self: *WorkerRuntime, turn_id: u64) types.CancelQuestion {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return if (turn_id != 0 and self.cancel_asks_nothing_turn_id == turn_id) .none else .ask;
+    }
+
     /// Whether the running turn `turn_id` ends because it was explicitly
     /// cancelled, as by Escape, rather than because steering ended it to
     /// hand off to an image or `$skill`.
@@ -1722,9 +1762,7 @@ pub const WorkerRuntime = struct {
 
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        self.worker_events.append(alloc, .{ .tool_lifecycle = .{
-            .turn_finished = event,
-        } }) catch {
+        self.appendTurnFinishedLocked(alloc, event) catch {
             self.latchFinalizationFailureLocked(.{
                 .turn_id = event.turn_id,
                 .outcome = event.outcome,
@@ -1732,6 +1770,12 @@ pub const WorkerRuntime = struct {
             return error.TurnFinalizationDeliveryFailed;
         };
         self.worker_cond.broadcast(io_mod.getIo());
+    }
+
+    fn appendTurnFinishedLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, event: types.TurnFinished) !void {
+        const lifecycle = try box(alloc, types.ToolLifecycleEvent{ .turn_finished = event });
+        errdefer alloc.destroy(lifecycle);
+        try self.worker_events.append(alloc, .{ .tool_lifecycle = lifecycle });
     }
 
     pub fn latchFinalizationFailure(self: *WorkerRuntime, failure: FinalizationFailure) void {
@@ -3574,15 +3618,17 @@ pub const WorkerRuntime = struct {
                 errdefer freeSkillBindings(alloc, skill_bindings);
                 const skill_display_spans = try dupeSkillDisplaySpans(alloc, queued.skill_display_spans);
                 errdefer freeSkillDisplaySpans(alloc, skill_display_spans);
-                try self.worker_events.append(alloc, .{
-                    .begin_prompt_with_skill_bindings = .{
-                        .prompt = begin_prompt,
-                        .skill_bindings = skill_bindings,
-                        .skill_display_spans = skill_display_spans,
-                    },
+                const begin = try box(alloc, BeginPromptWithSkillBindings{
+                    .prompt = begin_prompt,
+                    .skill_bindings = skill_bindings,
+                    .skill_display_spans = skill_display_spans,
                 });
+                errdefer alloc.destroy(begin);
+                try self.worker_events.append(alloc, .{ .begin_prompt_with_skill_bindings = begin });
             } else {
-                try self.worker_events.append(alloc, .{ .begin_prompt = begin_prompt });
+                const begin = try box(alloc, begin_prompt);
+                errdefer alloc.destroy(begin);
+                try self.worker_events.append(alloc, .{ .begin_prompt = begin });
             }
         }
 
@@ -3697,7 +3743,7 @@ pub const WorkerRuntime = struct {
         event: WorkerEvent,
     ) !ActiveToolTransition {
         return switch (event) {
-            .tool_lifecycle => |lifecycle| switch (lifecycle) {
+            .tool_lifecycle => |lifecycle| switch (lifecycle.*) {
                 .authoritative_started => |started| blk: {
                     if (started.id.turn_id != self.active_turn_id or
                         self.active_tool_calls.contains(started.id.call_id))
@@ -4318,15 +4364,14 @@ pub const WorkerRuntime = struct {
     ) !void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        try self.awaitHistoryPublicationLocked(alloc, .{
-            .context_compaction = .{
-                .turn_id = self.active_turn_id,
-                .summary = summary,
-                .active_prefix = active_prefix,
-                .retained_from = retained_from,
-                .max_history_turns = max_history_turns,
-            },
-        });
+        const compaction: ContextCompaction = .{
+            .turn_id = self.active_turn_id,
+            .summary = summary,
+            .active_prefix = active_prefix,
+            .retained_from = retained_from,
+            .max_history_turns = max_history_turns,
+        };
+        try self.awaitHistoryPublicationLocked(alloc, .{ .context_compaction = &compaction });
     }
 
     /// Waits while the main thread saves a finished compaction. A cancel
@@ -4611,7 +4656,7 @@ pub const WorkerRuntime = struct {
         }
         for (self.worker_events.pending()) |*event| {
             if (event.* != .finish_prompt) continue;
-            const finished = &event.finish_prompt;
+            const finished = event.finish_prompt;
             const finished_images = historyTurnImages(finished.turn);
             if (!sameImageSnapshots(finished_images, images)) continue;
             if (finished.snapshot_file_ownership) |ownership| {
@@ -5118,6 +5163,13 @@ fn recoveryContinuationAdmission(
     return queued_count == 0 and !processing;
 }
 
+test "a queued worker event takes at most 64 bytes, whatever its kind" {
+    // A turn can queue tens of thousands of text and output events, and each
+    // takes the size of the largest kind, so large payloads stay boxed.
+    const max_queued_event_bytes = 64;
+    try std.testing.expect(@sizeOf(WorkerEvent) <= max_queued_event_bytes);
+}
+
 test "permission request ids continue from a relaunched process's count and never move back" {
     var runtime: WorkerRuntime = .{};
     try std.testing.expectEqual(@as(u64, 1), runtime.nextPermissionRequestId());
@@ -5579,7 +5631,7 @@ test "session transfer preserves active and finished prompt snapshots" {
         if (phase == .finished) {
             const ownership = (try runtime.handoffActivePromptSnapshots(alloc)) orelse
                 return error.TestExpectedSnapshotOwnership;
-            try runtime.pushEvent(alloc, .{ .finish_prompt = .{
+            try runtime.pushEvent(alloc, .{ .finish_prompt = &.{
                 .turn = .{ .assistant = .{
                     .user = .{ .text = @constCast("prompt"), .images = @constCast(&images) },
                     .assistant = @constCast("done"),
@@ -5742,7 +5794,7 @@ test "compaction activity survives worker finish without allocating a permission
     try std.testing.expect(runtime.beginDirectProcessing(17));
     const first = runtime.beginCompactionActivity(.automatic, 17);
     runtime.runCompactionActivity(first, .publication);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.compactionActivitySnapshot().operation.?.phase == .stopping);
     runtime.settleCompactionActivity(first, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
     runtime.finishProcessing();
@@ -6415,7 +6467,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
         try std.testing.expectEqual(@as(usize, 1), events.items.len);
         try std.testing.expect(!probe.returned.load(.acquire));
         try std.testing.expect(!probe.continued.load(.acquire));
-        runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+        runtime.resolveContextCompaction(alloc, events.items[0].context_compaction.*, &probe, Probe.commit);
         thread.join();
         joined = true;
         if (outcome == .fail) {
@@ -6478,8 +6530,8 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
         if (!shutdown) {
             // A cancel leaves the finished summary to be saved.
-            runtime.requestInteractiveCancel();
-            runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+            runtime.requestInteractiveCancel(.ask);
+            runtime.resolveContextCompaction(alloc, events.items[0].context_compaction.*, &probe, Probe.commit);
             thread.join();
             joined = true;
             try std.testing.expect(probe.failure == null);
@@ -6494,7 +6546,7 @@ test "context compaction waiter exits on shutdown and rejects stale delivery, an
         thread.join();
         joined = true;
         try std.testing.expectEqual(error.Aborted, probe.failure.?);
-        runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+        runtime.resolveContextCompaction(alloc, events.items[0].context_compaction.*, &probe, Probe.commit);
         try std.testing.expectEqual(@as(usize, 0), probe.commits);
     }
 }
@@ -6559,7 +6611,7 @@ test "a cancel that stops a turn before its first request clears its wait, and a
         try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
         switch (cancel) {
             // Esc.
-            .interactive => runtime.requestInteractiveCancel(),
+            .interactive => runtime.requestInteractiveCancel(.ask),
             // A session change, a closed subagent, or shutdown.
             .request => runtime.requestCancel(),
             .approval => runtime.cancelApprovalTurn(),
@@ -6590,7 +6642,7 @@ test "model-list holds that cross leave no wait behind, and none takes over a ca
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     // A cancel ends the hold taken before it, and a hold asked for after it shows nothing.
     const before = runtime.holdTurnWait(.loading_models);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     const after = runtime.holdTurnWait(.loading_models);
     try std.testing.expectEqual(@as(?wait.TurnWait.Hold, null), after);
@@ -6839,21 +6891,115 @@ pub fn traceKind(event: WorkerEvent) []const u8 {
     };
 }
 
+/// A new box that holds `value`, for an owned event. The caller owns the
+/// box; on error it still owns `value`.
+pub fn box(alloc: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!*const @TypeOf(value) {
+    const boxed = try alloc.create(@TypeOf(value));
+    boxed.* = value;
+    return boxed;
+}
+
+/// Takes `owned`: boxes it, or frees it with `free_payload` when the box
+/// cannot be made.
+fn boxOrFree(
+    alloc: std.mem.Allocator,
+    owned: anytype,
+    comptime free_payload: fn (std.mem.Allocator, @TypeOf(owned)) void,
+) std.mem.Allocator.Error!*const @TypeOf(owned) {
+    return box(alloc, owned) catch |err| {
+        free_payload(alloc, owned);
+        return err;
+    };
+}
+
+fn freeBox(alloc: std.mem.Allocator, boxed: anytype, comptime free_payload: fn (std.mem.Allocator, @TypeOf(boxed.*)) void) void {
+    free_payload(alloc, boxed.*);
+    alloc.destroy(boxed);
+}
+
+fn freeNothing(comptime T: type) fn (std.mem.Allocator, T) void {
+    return struct {
+        fn free(_: std.mem.Allocator, _: T) void {}
+    }.free;
+}
+
+fn freeCredential(alloc: std.mem.Allocator, credential: credentials.Credential) void {
+    var owned = credential;
+    owned.deinit(alloc);
+}
+
+fn dupeBeginPromptWithSkillBindings(alloc: std.mem.Allocator, begin: BeginPromptWithSkillBindings) !BeginPromptWithSkillBindings {
+    const prompt = try types.dupeUserTurn(alloc, begin.prompt);
+    errdefer types.freeUserTurn(alloc, prompt);
+    const skill_bindings = try dupeSkillBindings(alloc, begin.skill_bindings);
+    errdefer freeSkillBindings(alloc, skill_bindings);
+    const skill_display_spans = try dupeSkillDisplaySpans(alloc, begin.skill_display_spans);
+    return .{
+        .prompt = prompt,
+        .skill_bindings = skill_bindings,
+        .skill_display_spans = skill_display_spans,
+    };
+}
+
+fn freeBeginPromptWithSkillBindings(alloc: std.mem.Allocator, begin: BeginPromptWithSkillBindings) void {
+    types.freeUserTurn(alloc, begin.prompt);
+    freeSkillBindings(alloc, begin.skill_bindings);
+    freeSkillDisplaySpans(alloc, begin.skill_display_spans);
+}
+
+fn freeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) void {
+    types.freeHistoryTurn(alloc, .{ .compacted_summary = value.summary });
+    if (value.active_prefix) |prefix| types.freeHistoryTurn(alloc, .{ .assistant = prefix });
+}
+
+fn dupeDiffEntryPayload(alloc: std.mem.Allocator, payload: diff_mod.DiffEntryPayload) !diff_mod.DiffEntryPayload {
+    const preview = try alloc.dupe(u8, payload.preview);
+    errdefer alloc.free(preview);
+    const full = if (payload.full) |source| full_value: {
+        const content = try alloc.dupe(u8, source.content);
+        errdefer alloc.free(content);
+        const call_id = try alloc.dupe(u8, source.lifecycle_id.call_id);
+        break :full_value diff_mod.FullDiff{
+            .content = content,
+            .lifecycle_id = .{
+                .turn_id = source.lifecycle_id.turn_id,
+                .call_id = call_id,
+            },
+        };
+    } else null;
+    errdefer if (full) |owned| owned.deinit(alloc);
+    return .{
+        .preview = preview,
+        .additions = payload.additions,
+        .deletions = payload.deletions,
+        .full = full,
+    };
+}
+
+fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !ContextCompaction {
+    const summary = try types.dupeHistoryTurn(alloc, .{ .compacted_summary = value.summary });
+    errdefer types.freeHistoryTurn(alloc, summary);
+    const prefix = if (value.active_prefix) |prefix|
+        (try types.dupeHistoryTurn(alloc, .{ .assistant = prefix })).assistant
+    else
+        null;
+    return .{
+        .turn_id = value.turn_id,
+        .summary = summary.compacted_summary,
+        .active_prefix = prefix,
+        .retained_from = value.retained_from,
+        .max_history_turns = value.max_history_turns,
+    };
+}
+
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
     return switch (event) {
-        .begin_prompt => |prompt| .{ .begin_prompt = try types.dupeUserTurn(alloc, prompt) },
-        .begin_prompt_with_skill_bindings => |begin| blk: {
-            const prompt = try types.dupeUserTurn(alloc, begin.prompt);
-            errdefer types.freeUserTurn(alloc, prompt);
-            const skill_bindings = try dupeSkillBindings(alloc, begin.skill_bindings);
-            errdefer freeSkillBindings(alloc, skill_bindings);
-            const skill_display_spans = try dupeSkillDisplaySpans(alloc, begin.skill_display_spans);
-            break :blk .{ .begin_prompt_with_skill_bindings = .{
-                .prompt = prompt,
-                .skill_bindings = skill_bindings,
-                .skill_display_spans = skill_display_spans,
-            } };
-        },
+        .begin_prompt => |prompt| .{ .begin_prompt = try boxOrFree(alloc, try types.dupeUserTurn(alloc, prompt.*), types.freeUserTurn) },
+        .begin_prompt_with_skill_bindings => |begin| .{ .begin_prompt_with_skill_bindings = try boxOrFree(
+            alloc,
+            try dupeBeginPromptWithSkillBindings(alloc, begin.*),
+            freeBeginPromptWithSkillBindings,
+        ) },
         .begin_presented_prompt => |turn_id| .{ .begin_presented_prompt = turn_id },
         .begin_resumed_prompt => |started| .{ .begin_resumed_prompt = started },
         .begin_continued_prompt => |started| .{ .begin_continued_prompt = started },
@@ -6866,15 +7012,15 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
-        .semantic_notice => |notice| .{ .semantic_notice = try types.dupeSemanticNotice(alloc, notice) },
-        .launch_effort_settled => |settled| .{ .launch_effort_settled = settled },
-        .model_call => |record| .{ .model_call = try types.dupeModelCallRecord(alloc, record) },
-        .route_recovery_status => |status| .{ .route_recovery_status = status },
+        .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
+        .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
+        .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
+        .route_recovery_status => |status| .{ .route_recovery_status = try boxOrFree(alloc, status.*, freeNothing(types.RouteRecoveryStatus)) },
         .clear_route_recovery_status => .clear_route_recovery_status,
         .provider_resolved => |slug| .{ .provider_resolved = try alloc.dupe(u8, slug) },
         .api_status_text => |text| .{ .api_status_text = try alloc.dupe(u8, text) },
         .credential_refreshed => |credential| .{
-            .credential_refreshed = try credential.clone(alloc),
+            .credential_refreshed = try boxOrFree(alloc, try credential.clone(alloc), freeCredential),
         },
         .command_output => |chunk| .{ .command_output = .{
             .lifecycle_id = if (chunk.lifecycle_id) |id| .{
@@ -6889,49 +7035,13 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null },
         .tool_lifecycle => |lifecycle| .{
-            .tool_lifecycle = try dupeToolLifecycleEvent(alloc, lifecycle),
+            .tool_lifecycle = try boxOrFree(alloc, try dupeToolLifecycleEvent(alloc, lifecycle.*), freeToolLifecycleEvent),
         },
         .turn_token_update => |update| .{ .turn_token_update = update },
         .turn_phase_update => |update| .{ .turn_phase_update = update },
-        .diff_block => |payload| blk: {
-            const preview = try alloc.dupe(u8, payload.preview);
-            errdefer alloc.free(preview);
-            const full = if (payload.full) |source| full_value: {
-                const content = try alloc.dupe(u8, source.content);
-                errdefer alloc.free(content);
-                const call_id = try alloc.dupe(u8, source.lifecycle_id.call_id);
-                break :full_value diff_mod.FullDiff{
-                    .content = content,
-                    .lifecycle_id = .{
-                        .turn_id = source.lifecycle_id.turn_id,
-                        .call_id = call_id,
-                    },
-                };
-            } else null;
-            errdefer if (full) |owned| owned.deinit(alloc);
-            break :blk .{ .diff_block = .{
-                .preview = preview,
-                .additions = payload.additions,
-                .deletions = payload.deletions,
-                .full = full,
-            } };
-        },
-        .context_compaction => |value| blk: {
-            const summary = try types.dupeHistoryTurn(alloc, .{ .compacted_summary = value.summary });
-            errdefer types.freeHistoryTurn(alloc, summary);
-            const prefix = if (value.active_prefix) |prefix|
-                (try types.dupeHistoryTurn(alloc, .{ .assistant = prefix })).assistant
-            else
-                null;
-            break :blk .{ .context_compaction = .{
-                .turn_id = value.turn_id,
-                .summary = summary.compacted_summary,
-                .active_prefix = prefix,
-                .retained_from = value.retained_from,
-                .max_history_turns = value.max_history_turns,
-            } };
-        },
-        .finish_prompt => |finished| .{ .finish_prompt = try types.dupeFinishedPrompt(alloc, finished) },
+        .diff_block => |payload| .{ .diff_block = try boxOrFree(alloc, try dupeDiffEntryPayload(alloc, payload.*), diff_mod.freeDiffEntryPayload) },
+        .context_compaction => |value| .{ .context_compaction = try boxOrFree(alloc, try dupeContextCompaction(alloc, value.*), freeContextCompaction) },
+        .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
         .session_grant => |grant| blk: {
             const tool_name = try alloc.dupe(u8, grant.tool_name);
             errdefer alloc.free(tool_name);
@@ -6942,19 +7052,15 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
                 .shell_epoch = grant.shell_epoch,
             } };
         },
-        .error_text => |notice| .{ .error_text = try types.dupeSemanticNotice(alloc, notice) },
+        .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
     };
 }
 
 pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
     switch (event) {
-        .begin_prompt => |prompt| types.freeUserTurn(alloc, prompt),
-        .begin_prompt_with_skill_bindings => |begin| {
-            types.freeUserTurn(alloc, begin.prompt);
-            freeSkillBindings(alloc, begin.skill_bindings);
-            freeSkillDisplaySpans(alloc, begin.skill_display_spans);
-        },
+        .begin_prompt => |prompt| freeBox(alloc, prompt, types.freeUserTurn),
+        .begin_prompt_with_skill_bindings => |begin| freeBox(alloc, begin, freeBeginPromptWithSkillBindings),
         .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => {},
         .append_user_feedback, .append_agent_message => |text| alloc.free(text),
         .assistant_presentation => |presentation| {
@@ -6963,17 +7069,14 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         },
         .notification => {},
         .open_model_picker, .open_google_api_key_picker => {},
-        .semantic_notice => |notice| types.freeSemanticNotice(alloc, notice),
-        .launch_effort_settled => {},
-        .model_call => |record| types.freeModelCallRecordStrings(alloc, record),
-        .route_recovery_status => {},
+        .semantic_notice => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
+        .launch_effort_settled => |settled| alloc.destroy(settled),
+        .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),
+        .route_recovery_status => |status| alloc.destroy(status),
         .clear_route_recovery_status => {},
         .provider_resolved => |slug| alloc.free(slug),
         .api_status_text => |text| alloc.free(text),
-        .credential_refreshed => |credential| {
-            var owned = credential;
-            owned.deinit(alloc);
-        },
+        .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
             if (chunk.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
             alloc.free(chunk.text);
@@ -6981,18 +7084,15 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .command_output_complete => |lifecycle_id| {
             if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
         },
-        .tool_lifecycle => |lifecycle| freeToolLifecycleEvent(alloc, lifecycle),
-        .diff_block => |payload| diff_mod.freeDiffEntryPayload(alloc, payload),
-        .context_compaction => |value| {
-            types.freeHistoryTurn(alloc, .{ .compacted_summary = value.summary });
-            if (value.active_prefix) |prefix| types.freeHistoryTurn(alloc, .{ .assistant = prefix });
-        },
-        .finish_prompt => |finished| types.freeFinishedPrompt(alloc, finished),
+        .tool_lifecycle => |lifecycle| freeBox(alloc, lifecycle, freeToolLifecycleEvent),
+        .diff_block => |payload| freeBox(alloc, payload, diff_mod.freeDiffEntryPayload),
+        .context_compaction => |value| freeBox(alloc, value, freeContextCompaction),
+        .finish_prompt => |finished| freeBox(alloc, finished, types.freeFinishedPrompt),
         .session_grant => |grant| {
             alloc.free(grant.tool_name);
             alloc.free(grant.target_path);
         },
-        .error_text => |notice| types.freeSemanticNotice(alloc, notice),
+        .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .restore_failed_prompt => |text| alloc.free(text),
         else => {},
     }
@@ -7386,7 +7486,7 @@ test "a prompt the restart refuses changes nothing in the worker, not even its r
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_shell" },
         .reconciles_provisional_call_id = null,
         .tool_name = "shell",
@@ -7677,7 +7777,7 @@ test "a steer or a hand-off that interrupts the model is not a turn cancel; the 
         try std.testing.expectEqual(@as(u64, 41), runtime.handed_off_turn_id);
         try std.testing.expect(!runtime.isTurnCancelRequested());
         switch (cancel) {
-            .interactive => runtime.requestInteractiveCancel(),
+            .interactive => runtime.requestInteractiveCancel(.ask),
             .request => runtime.requestCancel(),
             .approval => runtime.cancelApprovalTurn(),
         }
@@ -7780,7 +7880,7 @@ test "explicit interrupt overrides immediate steering cancellation" {
     runtime.active_turn_id = 41;
 
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer", "model"));
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.cancellationStopsTurn());
     var batch = runtime.takeEventBatch();
     defer freeEventList(alloc, &batch.events);
@@ -7802,7 +7902,7 @@ test "interactive prompt after explicit cancellation starts a new visible turn" 
         var runtime = WorkerRuntime{};
         defer runtime.deinit(alloc);
         try std.testing.expect(runtime.beginDirectProcessing(41));
-        runtime.requestInteractiveCancel();
+        runtime.requestInteractiveCancel(.ask);
 
         var prompt = try makePrompt(alloc, "ok", "model");
         prompt.turn_id = 42;
@@ -7859,17 +7959,17 @@ test "sequential tool lifecycle does not inspect compatible allocator context id
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(first_view, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(first_view, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_first" },
         .reconciles_provisional_call_id = null,
         .tool_name = "shell",
         .activity_kind = .command,
     } } });
-    try runtime.pushEvent(first_view, .{ .tool_lifecycle = .{ .terminal = .{
+    try runtime.pushEvent(first_view, .{ .tool_lifecycle = &.{ .terminal = .{
         .id = .{ .turn_id = 41, .call_id = "call_first" },
         .outcome = .{ .kind = .completed, .summary = "completed" },
     } } });
-    try runtime.pushEvent(second_view, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(second_view, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_second" },
         .reconciles_provisional_call_id = null,
         .tool_name = "shell",
@@ -7886,13 +7986,13 @@ test "tool lifecycle decides whether interactive steering interrupts immediately
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
         .activity_kind = .command,
     } } });
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_parallel" },
         .reconciles_provisional_call_id = null,
         .tool_name = "read_file",
@@ -7901,14 +8001,14 @@ test "tool lifecycle decides whether interactive steering interrupts immediately
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "wait for tool", "model"));
     try std.testing.expect(!runtime.isCancelRequested());
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .terminal = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .outcome = .{ .kind = .completed, .summary = "completed" },
     } } });
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "still wait", "model"));
     try std.testing.expect(!runtime.isCancelRequested());
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .terminal = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
         .id = .{ .turn_id = 41, .call_id = "call_parallel" },
         .outcome = .{ .kind = .completed, .summary = "completed" },
     } } });
@@ -7923,7 +8023,7 @@ test "steering behind a running tool asks the tool to yield instead of cancellin
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_shell" },
         .reconciles_provisional_call_id = null,
         .tool_name = "shell",
@@ -7942,7 +8042,7 @@ test "steering behind a running tool asks the tool to yield instead of cancellin
     try std.testing.expect(!runtime.isCancelRequested());
 
     // The yield stands until the turn takes its steering.
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .terminal = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
         .id = .{ .turn_id = 41, .call_id = "call_shell" },
         .outcome = .{ .kind = .completed, .summary = "completed" },
     } } });
@@ -7966,7 +8066,7 @@ test "a parent's steering into a subagent asks its running tool to yield and a c
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_shell" },
         .reconciles_provisional_call_id = null,
         .tool_name = "shell",
@@ -8134,7 +8234,7 @@ test "rich interactive input remains steering and hands off at the tool boundary
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8165,7 +8265,7 @@ test "queued steer waiting at a tool boundary pops back for editing" {
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8228,7 +8328,7 @@ test "steer retraction skips handoff prompts and takes the newest text steer" {
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8260,7 +8360,7 @@ test "steer retraction takes back only the user's own steer" {
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8305,7 +8405,7 @@ test "failed steer retraction preserves the queue" {
     defer runtime.deinit(backing);
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
-    try runtime.pushEvent(backing, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(backing, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8403,7 +8503,7 @@ test "tool-blocked steering snapshot owns visible messages in admission order" {
     runtime.worker_processing = true;
     runtime.active_turn_id = 41;
 
-    try runtime.pushEvent(alloc, .{ .tool_lifecycle = .{ .authoritative_started = .{
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
         .id = .{ .turn_id = 41, .call_id = "call_running" },
         .reconciles_provisional_call_id = null,
         .tool_name = "terminal",
@@ -8548,7 +8648,7 @@ test "promoted steering keeps rich trailing guidance for its own turn" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
     const boundary = try runtime.takeSteeringBoundary(alloc, promoted.turn_id, .model);
     try std.testing.expect(boundary == .none);
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
 
     runtime.finishProcessing();
     const trailing = (try runtime.tryTakeNextPrompt(alloc)).?;
@@ -8647,7 +8747,7 @@ test "steered prompt stays visible through finishProcessing, next-turn claim, an
     }
 
     // An ordinary user prompt queued behind an explicit cancel stays visible too.
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
     try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
     {
@@ -8755,24 +8855,24 @@ test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-b
     );
     try std.testing.expectEqualStrings(
         "user-turn",
-        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = &.{
             .text = @constCast("user-turn"),
             .author = .user,
         } }).?,
     );
-    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = .{
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt = &.{
         .text = @constCast("child-turn"),
         .author = .child,
     } }) == null);
     try std.testing.expectEqualStrings(
         "skill-user-turn",
-        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+        WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = &.{
             .prompt = .{ .text = @constCast("skill-user-turn"), .author = .user },
             .skill_bindings = &.{},
             .skill_display_spans = &.{},
         } }).?,
     );
-    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = .{
+    try std.testing.expect(WorkerRuntime.pendingFeedbackText(.{ .begin_prompt_with_skill_bindings = &.{
         .prompt = .{ .text = @constCast("skill-child-turn"), .author = .child },
         .skill_bindings = &.{},
         .skill_display_spans = &.{},
@@ -9237,12 +9337,12 @@ test "a turn ended for an image or $skill is a hand-off, and an explicit cancel 
 
     // Esc on the turn the image starts leaves the hand-off before it.
     runtime.active_turn_id = 10;
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.handedOff(9));
 
     // Esc while the turn is still ending makes it a cancel.
     runtime.active_turn_id = 9;
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(!runtime.handedOff(9));
 }
 
@@ -9691,7 +9791,7 @@ test "dedicated turn finalizer queues before optional finish payload" {
         .turn_id = 99,
         .outcome = .completed,
     });
-    try runtime.pushEvent(alloc, .{ .finish_prompt = .{
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{
         .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("prompt") },
             .assistant = @constCast("answer"),
@@ -10290,7 +10390,7 @@ test "explicit cancellation keeps targeted steering runnable" {
     runtime.active_turn_id = 17;
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer now", "model"));
 
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expect(runtime.isCancelRequested());
 
     runtime.finishProcessing();
@@ -10904,36 +11004,36 @@ test "clear queued prompts preserves events and discard frees event payloads" {
     try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 
     freeQueuedPrompt(alloc, try makePrompt(alloc, "free", "model"));
-    freeWorkerEvent(alloc, .{ .begin_prompt = try types.dupeUserTurn(alloc, .{ .text = @constCast("user"), .images = &.{} }) });
+    freeWorkerEvent(alloc, .{ .begin_prompt = try boxOrFree(alloc, try types.dupeUserTurn(alloc, .{ .text = @constCast("user"), .images = &.{} }), types.freeUserTurn) });
     freeWorkerEvent(alloc, .{ .assistant_presentation = .{
         .text = try alloc.dupe(u8, "append"),
     } });
     const table = try assistant_presentation.parseTablePayload(alloc, "| H |\n|---|\n| v |\n");
     freeWorkerEvent(alloc, .{ .assistant_presentation = .{ .table = table } });
-    freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .semantic_notice = .{
+    freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .semantic_notice = &.{
         .topic = "system",
         .tone = .information,
         .body = "notice",
     } }));
-    freeWorkerEvent(alloc, .{ .route_recovery_status = .{ .kind = .waiting, .attempt = 1 } });
+    freeWorkerEvent(alloc, .{ .route_recovery_status = try box(alloc, types.RouteRecoveryStatus{ .kind = .waiting, .attempt = 1 }) });
     freeWorkerEvent(alloc, .clear_route_recovery_status);
     freeWorkerEvent(alloc, .{ .command_output = .{ .stream = .stdout, .text = try alloc.dupe(u8, "out") } });
     freeWorkerEvent(alloc, .{ .command_output_complete = null });
     freeWorkerEvent(alloc, .{ .command_output_complete = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") } });
-    freeWorkerEvent(alloc, .{ .tool_lifecycle = .{
+    freeWorkerEvent(alloc, .{ .tool_lifecycle = try box(alloc, types.ToolLifecycleEvent{
         .provisional = .{
             .id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") },
             .tool_name = try alloc.dupe(u8, "read_file"),
             .activity_kind = .read,
         },
-    } });
-    freeWorkerEvent(alloc, .{ .tool_lifecycle = .{
+    }) });
+    freeWorkerEvent(alloc, .{ .tool_lifecycle = try box(alloc, types.ToolLifecycleEvent{
         .progress = .{
             .id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") },
             .text = try alloc.dupe(u8, "reading"),
         },
-    } });
-    freeWorkerEvent(alloc, .{ .tool_lifecycle = .{
+    }) });
+    freeWorkerEvent(alloc, .{ .tool_lifecycle = try box(alloc, types.ToolLifecycleEvent{
         .terminal = .{
             .id = .{ .turn_id = 1, .call_id = try alloc.dupe(u8, "1") },
             .outcome = .{
@@ -10941,19 +11041,19 @@ test "clear queued prompts preserves events and discard frees event payloads" {
                 .summary = try alloc.dupe(u8, "read"),
             },
         },
-    } });
+    }) });
     freeWorkerEvent(alloc, .{ .turn_token_update = .{ .input_tokens = 10, .output_tokens = 5 } });
-    freeWorkerEvent(alloc, .{ .diff_block = .{ .preview = try alloc.dupe(u8, "preview") } });
-    freeWorkerEvent(alloc, .{ .tool_lifecycle = .{
+    freeWorkerEvent(alloc, .{ .diff_block = try box(alloc, diff_mod.DiffEntryPayload{ .preview = try alloc.dupe(u8, "preview") }) });
+    freeWorkerEvent(alloc, .{ .tool_lifecycle = try box(alloc, types.ToolLifecycleEvent{
         .turn_finished = .{ .turn_id = 1, .outcome = .completed },
-    } });
-    freeWorkerEvent(alloc, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
+    }) });
+    freeWorkerEvent(alloc, .{ .finish_prompt = try box(alloc, types.FinishedPrompt{ .turn = .{ .compacted_summary = .{
         .summary = try alloc.dupe(u8, "summary"),
         .removed_turn_count = 1,
         .compaction_count = 1,
-    } } } });
+    } } }) });
     freeWorkerEvent(alloc, .{ .session_grant = try makeGrant(alloc, "read_file", "/tmp/a", 0) });
-    freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .error_text = .{
+    freeWorkerEvent(alloc, try dupeWorkerEvent(alloc, .{ .error_text = &.{
         .topic = "system",
         .tone = .@"error",
         .body = "err",
@@ -11179,7 +11279,7 @@ test "pushEvent copies finish prompt assistant turns into queue allocator" {
     const prompt_ptr = turn.assistant.user.text.ptr;
     const answer_ptr = turn.assistant.assistant.ptr;
 
-    try runtime.pushEvent(queue_alloc, .{ .finish_prompt = .{
+    try runtime.pushEvent(queue_alloc, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = .{
             .thinking_duration_ms = 1,
@@ -11208,9 +11308,9 @@ test "pushOwnedEvent transfers diff block payloads without copying" {
     defer runtime.deinit(alloc);
 
     const preview = try alloc.dupe(u8, "preview");
-    try runtime.pushOwnedEvent(alloc, .{ .diff_block = .{
+    try runtime.pushOwnedEvent(alloc, .{ .diff_block = try box(alloc, diff_mod.DiffEntryPayload{
         .preview = preview,
-    } });
+    }) });
 
     var events = runtime.takeEvents();
     defer freeEventList(alloc, &events);
@@ -11222,7 +11322,7 @@ test "pushOwnedEvent transfers diff block payloads without copying" {
 
 test "dupeWorkerEvent clones canonical diff payload and full detail" {
     const alloc = std.testing.allocator;
-    const source: WorkerEvent = .{ .diff_block = .{
+    const source: WorkerEvent = .{ .diff_block = &.{
         .preview = @constCast("preview"),
         .additions = 2,
         .deletions = 1,
@@ -11248,16 +11348,16 @@ test "dupeWorkerEvent clones canonical diff payload and full detail" {
 
 test "dupeWorkerEvent owns a complete refreshed credential publication" {
     const alloc = std.testing.allocator;
-    const source: WorkerEvent = .{ .credential_refreshed = .{
+    const source: WorkerEvent = .{ .credential_refreshed = &.{
         .token = @constCast("fresh-token"),
         .source = .fx_login,
         .team_id = @constCast("team_123"),
         .refresh_after_ms = 100,
     } };
-    var owned = try dupeWorkerEvent(alloc, source);
+    const owned = try dupeWorkerEvent(alloc, source);
     defer freeWorkerEvent(alloc, owned);
 
-    const credential = &owned.credential_refreshed;
+    const credential = owned.credential_refreshed;
     try std.testing.expectEqualStrings("fresh-token", credential.token);
     try std.testing.expect(credential.token.ptr != source.credential_refreshed.token.ptr);
     try std.testing.expectEqualStrings("team_123", credential.team_id.?);
@@ -11273,7 +11373,7 @@ test "pushEvent clones every semantic notice field into the queue allocator" {
     var body = [_]u8{ 'w', 'a', 'r', 'n', 'i', 'n', 'g' };
     const topic_ptr = topic[0..].ptr;
     const body_ptr = body[0..].ptr;
-    try runtime.pushEvent(alloc, .{ .semantic_notice = .{
+    try runtime.pushEvent(alloc, .{ .semantic_notice = &.{
         .topic = &topic,
         .tone = .warning,
         .body = &body,
@@ -11296,7 +11396,7 @@ test "pushEvent clones every semantic notice field into the queue allocator" {
 }
 
 fn checkSemanticWorkerEventDuplicationAllocationFailure(alloc: std.mem.Allocator) !void {
-    const ordinary = try dupeWorkerEvent(alloc, .{ .semantic_notice = .{
+    const ordinary = try dupeWorkerEvent(alloc, .{ .semantic_notice = &.{
         .topic = "context",
         .tone = .warning,
         .body = "source limit reached",
@@ -11304,7 +11404,7 @@ fn checkSemanticWorkerEventDuplicationAllocationFailure(alloc: std.mem.Allocator
     } });
     defer freeWorkerEvent(alloc, ordinary);
 
-    const error_event = try dupeWorkerEvent(alloc, .{ .error_text = .{
+    const error_event = try dupeWorkerEvent(alloc, .{ .error_text = &.{
         .topic = "github",
         .tone = .@"error",
         .body = "publish failed",
@@ -11412,7 +11512,7 @@ fn checkSemanticNoticeEnqueueAllocationFailure(alloc: std.mem.Allocator) !void {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    try runtime.pushEvent(alloc, .{ .semantic_notice = .{
+    try runtime.pushEvent(alloc, .{ .semantic_notice = &.{
         .topic = "permissions",
         .tone = .success,
         .body = "approval",
@@ -12522,7 +12622,7 @@ test "a held turn that is cancelled ends cancelled even after the release" {
     defer runtime.deinit(std.testing.allocator);
     askRestartForTest(&runtime, &phase);
     runtime.releaseYield();
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try std.testing.expectEqual(WorkerRuntime.RestartHoldEnd.cancelled, runtime.holdForRestart());
 }
 
@@ -12906,7 +13006,7 @@ fn pushTestFinish(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
         .user = .{ .text = @constCast("prompt") },
         .assistant = @constCast("answer"),
     } };
-    try runtime.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
 }
 
 /// A worker whose turn 9 closed to mail and finished, with a report that
@@ -13894,7 +13994,7 @@ test "discarded events release the finishes among them, so a later report is not
     // A live session switch drops the events the loop had not applied.
     try pushTestFinish(alloc, &runtime);
     try pushTestFinish(alloc, &runtime);
-    try runtime.pushEvent(alloc, .{ .error_text = .{ .topic = "t", .tone = .@"error", .body = @constCast("b") } });
+    try runtime.pushEvent(alloc, .{ .error_text = &.{ .topic = "t", .tone = .@"error", .body = @constCast("b") } });
     try std.testing.expectEqual(@as(u32, 2), runtime.unacknowledged_finishes);
     runtime.discardEvents(alloc);
     try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);

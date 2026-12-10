@@ -708,6 +708,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// sends so far and whose wording holds `cancel_on_need_user_text`.
     cancel_on_need_user_attempt: ?usize = null,
     cancel_on_need_user_text: ?[]const u8 = null,
+    /// What the host's cancel decided the turn's "Cancelled" line asks
+    /// (`AgentRuntimeDeps.cancel_question`); null leaves the hook unset.
+    cancel_question: ?types.CancelQuestion = null,
     /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
@@ -1008,6 +1011,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
@@ -1397,6 +1401,11 @@ pub const FakeAgentRuntimeDeps = struct {
         self.finalized_disposition = disposition;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
+    }
+
+    fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return self.cancel_question.?;
     }
 
     fn turnEndsByExplicitCancel(raw: *anyopaque, _: u64) bool {
@@ -2121,7 +2130,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
-                const owned = try types.dupeModelCallRecord(self.alloc, call);
+                const owned = try types.dupeModelCallRecord(self.alloc, call.*);
                 errdefer types.freeModelCallRecordStrings(self.alloc, owned);
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
@@ -2218,7 +2227,7 @@ pub const FakeAgentRuntimeDeps = struct {
         event: types.ToolLifecycleEvent,
     ) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = event });
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = &event });
         switch (event) {
             .provisional, .authoritative_started => try self.record("status:started", .{}),
             .terminal => |terminal| {

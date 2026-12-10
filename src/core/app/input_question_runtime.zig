@@ -70,7 +70,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             interrupt.traceInterruptRequested(app, agent, "input_question");
             if (!route_recovery) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
-                _ = interrupt.cancelShownTurn(agent, .kept_in_log);
+                _ = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
             if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, true);

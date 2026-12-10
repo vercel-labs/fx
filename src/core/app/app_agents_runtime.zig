@@ -24,6 +24,7 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
+const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
@@ -1853,10 +1854,12 @@ pub fn Runtime(comptime App: type) type {
         /// Cancels the waiting subagent's turn with the steps its own screen
         /// takes and none of the app-level ones: `cancelActiveOperation` also
         /// clears the screen's tool rows and its provider preparation, which
-        /// belong to the view's agent (`R2.4`).
+        /// belong to the view's agent (`R2.4`). The subagent's status shows
+        /// here, so its turn's saved end keeps the line its own screen's
+        /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteUserStop(app, agent);
-            _ = agent.worker.cancelRunningTurn(agent.worker.activeTurnId(), .kept_in_log, .turn);
+            _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
 
@@ -2820,6 +2823,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.edit_run = null;
             putDraftBack(app);
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
             app.shell.render_requests.request(.footer);
         }
 
@@ -3566,6 +3570,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app.agent_on_screen = target;
             app.screen_owner = if (target) |child| &child.agent else null;
+            // A `$` list is open for the draft that left, so it follows the
+            // one that came (`tui-host-switch.test.ts` S1c).
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Whether a turn of `child`'s is going, its paced output included. A
