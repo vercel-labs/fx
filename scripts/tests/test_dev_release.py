@@ -28,6 +28,9 @@ OLD_SHA = "2222222222222222222222222222222222222222"
 DEV_GATE_JOBS = {
     "zig_mode",
     "checks",
+    "checks-recovery-model",
+    "checks-recovery-driver",
+    "checks-models",
     "drivers",
     "build",
     "sdk-wasm",
