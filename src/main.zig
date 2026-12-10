@@ -17113,6 +17113,99 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
     }
 }
 
+test "restored prompts that join a $ draft leave the $ list on the text at the cursor" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    const Case = struct {
+        name: []const u8,
+        agent_list_open: bool,
+        esc_hid_list: bool = false,
+        restored: []const u8,
+        // Where the `$` word of the list shown after the restore starts, or
+        // null when no list shows.
+        list_start: ?usize,
+    };
+    const cases = [_]Case{
+        .{ .name = "$ list on the draft", .agent_list_open = false, .restored = "restored prompt", .list_start = null },
+        .{ .name = "agent list over the draft", .agent_list_open = true, .restored = "restored prompt", .list_start = null },
+        .{ .name = "restored $ word at the cursor", .agent_list_open = true, .restored = "run $de", .list_start = "use $de\n\nrun ".len },
+        .{ .name = "Esc hid the draft's list", .agent_list_open = true, .esc_hid_list = true, .restored = "restored prompt", .list_start = null },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try test_session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        const sid = blk: {
+            var model = "test-model".*;
+            const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+                .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+                .language = types.ConversationLanguage.default(),
+                .permission_state = .{},
+            });
+            defer writer.close();
+            try writer.commitTurn(.{ .assistant = .{
+                .user = .{ .text = @constCast("turn one") },
+                .assistant = @constCast("done"),
+            } }, types.ConversationLanguage.default());
+            _ = try writer.recordInputAccepted(case.restored);
+            break :blk try alloc.dupe(u8, writer.id());
+        };
+        defer alloc.free(sid);
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const persistence = &app.main_agent.session_persistence;
+        defer {
+            persistence.pending_input_restore.deinit();
+            if (persistence.v2) |v2| v2.close();
+        }
+        persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+        try persistence.pending_input_restore.queue(persistence.v2.?.id(), persistence.v2.?.pendingInputsReader());
+        _ = try addTestChildAgent(&app, "child-1");
+        const skills = [_]skill_runtime.Skill{.{
+            .name = "demo",
+            .description = "demo",
+            .path = "/tmp/demo/SKILL.md",
+            .source = .workspace_shared,
+        }};
+        app.skills.items = @constCast(&skills);
+        defer app.skills.items = &.{};
+
+        try sendTerminalBytes(&app, "use $de");
+        try std.testing.expect(app.skills.menu.active);
+        if (case.esc_hid_list) try sendTerminalBytes(&app, "\x1b[27u");
+        if (case.agent_list_open) {
+            try sendTerminalBytes(&app, "\x18");
+            try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        }
+
+        try persistence.pending_input_restore.startQueued();
+        @import("core/app/restore_test_controls.zig").awaitRunning(&persistence.pending_input_restore);
+        try App.SessionAppRuntime.pollPendingInputRestore(&app, app.screenAgent());
+
+        errdefer std.debug.print("case={s} composer=\"{s}\" cursor={d}\n", .{ case.name, app.input_runtime.edit_state.input.items, app.input_runtime.edit_state.cursor });
+        const text = app.input_runtime.edit_state.input.items;
+        const expected_text = try std.mem.concat(alloc, u8, &.{ "use $de\n\n", case.restored });
+        defer alloc.free(expected_text);
+        try std.testing.expectEqualStrings(expected_text, text);
+        try std.testing.expectEqual(text.len, app.input_runtime.edit_state.cursor);
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        const menu = &app.skills.menu;
+        const shown_start: ?usize = if (menu.active and app.skills.menuVisible(text)) (if (menu.target) |target| target.start else null) else null;
+        try std.testing.expectEqual(case.list_start, shown_start);
+        try std.testing.expectEqual(case.list_start != null, menu.active);
+    }
+}
+
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
