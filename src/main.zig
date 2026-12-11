@@ -18432,6 +18432,33 @@ test "Ctrl+C or Ctrl+D on a key field closes it with its line at once, so keys r
     }
 }
 
+test "Esc on a key field under a running turn closes the field, as its hint says, and stops no turn" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+        // Main's turn runs, as one a subagent's report opened does.
+        app.main_agent.stream.active = true;
+        app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expect(!app.auth.apiKeyEntryActive());
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.main_agent.stream.active);
+        try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
+    }
+}
+
 test "Ctrl+X over a wait card that covers a key field closes the field with its line before the agent list sets the draft aside" {
     const alloc = std.testing.allocator;
     for (std.enums.values(OpenKeyField)) |field| {

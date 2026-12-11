@@ -120,6 +120,7 @@ const FooterSurfaceProjection = struct {
     input_window: visual_layout.VisibleWindow,
     input_extra: u16,
     input_visible: bool,
+    key_field_shows: bool,
     composer_top_chrome_rows: u16,
     picker_rows: u16,
     top_gap_rows: u16,
@@ -171,6 +172,7 @@ const FooterSurfaceProjection = struct {
             .place_mid_line_active = place_mid_line_active,
             .input_extra = self.input_extra,
             .input_visible = self.input_visible,
+            .key_field_shows = self.key_field_shows,
             .composer_top_chrome_rows = self.composer_top_chrome_rows,
             .picker_rows = self.picker_rows,
             .footer_gap_active = self.footer_gap_active,
@@ -374,15 +376,20 @@ pub fn clampSteeringBannerRows(
     return @min(requested, terminal_rows -| non_banner_rows);
 }
 
-/// The surfaces open in the footer's menu block, as `ctx` projects them.
-fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
-    var open = composer_menu.SurfaceSet.empty;
-    open.setPresent(.sign_in, (composer_menu.SignInPicker{
+/// The sign-in picker as `ctx` projects it.
+fn signInPickerOf(ctx: RenderContext) composer_menu.SignInPicker {
+    return .{
         .open = ctx.auth_picker.active,
         .key_in_composer = ctx.auth_picker.stage == .api_key and ctx.auth_picker.api_key_inline,
         .turn_running = ctx.stream.active,
         .turn_waits_for_sign_in = ctx.auth_picker_during_turn,
-    }).shows());
+    };
+}
+
+/// The surfaces open in the footer's menu block, as `ctx` projects them.
+fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
+    var open = composer_menu.SurfaceSet.empty;
+    open.setPresent(.sign_in, signInPickerOf(ctx).place() == .menu_block);
     open.setPresent(.agents, ctx.agents_menu.active());
     open.setPresent(.settings, ctx.settings_menu.active);
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
@@ -448,8 +455,13 @@ fn buildFooterSurfaceProjection(
     const show_skills_query = top_surface == .skills;
     const show_model_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
         ctx.model_query_active;
-    const show_provider_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and !ctx.stream.active and
-        ctx.provider_query_active and !show_model_query;
+    // The key field takes the keys whenever the composer shows it, under a
+    // running turn too (`composer_menu.SignInPicker.place`), so the column
+    // draws it and the hint row names its keys (`paint_plan.signInOnScreen`).
+    // The rest of the `/provider` flow moves no row while a turn runs.
+    const show_key_field = input_visible and top_surface == null and signInPickerOf(ctx).place() == .composer;
+    const show_provider_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
+        (show_key_field or !ctx.stream.active) and ctx.provider_query_active and !show_model_query;
     const show_file_query = !viewer_active and !show_inline_catalog and !show_skills_query and !modal_active and ctx.file_query_active and !show_model_query and !show_provider_query;
     const prepared_slash_prefix = if (!show_auth_picker and
         !show_inline_catalog and
@@ -749,6 +761,7 @@ fn buildFooterSurfaceProjection(
         .input_window = geometry.window,
         .input_extra = geometry.input_extra,
         .input_visible = input_visible,
+        .key_field_shows = show_key_field,
         .composer_top_chrome_rows = composer_top_chrome_rows,
         .picker_rows = picker_rows,
         .top_gap_rows = if (viewer_active) footer_layout.transcript_viewer_gap_rows else if (modal_active) 1 else 0,
@@ -949,6 +962,7 @@ pub const SurfaceFooterMeasurement = struct {
     input_window: visual_layout.VisibleWindow = .{ .first_row = 0, .row_count = 1 },
     input_extra: u16 = 0,
     input_visible: bool = true,
+    key_field_shows: bool = false,
     composer_top_chrome_rows: u16 = 1,
     picker_rows: u16 = 0,
     top_gap_rows: u16 = 0,
@@ -1085,6 +1099,7 @@ pub const SurfaceFooterMeasurement = struct {
             .place_mid_line_active = place_mid_line_active,
             .input_extra = input_extra,
             .input_visible = self.input_visible,
+            .key_field_shows = self.key_field_shows,
             .composer_top_chrome_rows = self.composer_top_chrome_rows,
             .picker_rows = picker_rows,
             .footer_gap_active = self.footer_gap_active,
@@ -1242,6 +1257,7 @@ pub noinline fn measureSurfaceFooter(
     measurement.slash_menu_layout = projection.slash_menu_layout;
     measurement.prepared_slash_menu = projection.takePreparedSlashMenu();
     measurement.input_visible = projection.input_visible;
+    measurement.key_field_shows = projection.key_field_shows;
     measurement.show_picker = projection.show_picker;
     measurement.picker_items = projection.picker_items;
     measurement.picker_annotations = projection.picker_annotations;
@@ -2207,6 +2223,193 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         errdefer std.debug.print("hint row: {s}\n", .{row.items});
         try std.testing.expect(std.mem.find(u8, row.items, case.shows) != null);
         if (case.hides) |hidden| try std.testing.expect(std.mem.find(u8, row.items, hidden) == null);
+    }
+}
+
+/// How a test prepares the footer frame: in one step, or as the app does
+/// each frame, measured first and painted on the solved layout.
+const SurfaceTestFramePath = enum { reservation, measured };
+
+/// Writes every row of the footer that `approval` and `ctx` draw on `path`,
+/// as a terminal shows them, one line each, to `screen`, and its hint row to
+/// `hint`.
+fn surfaceTestFooterScreen(
+    alloc: Allocator,
+    path: SurfaceTestFramePath,
+    approval: ?ApprovalProjection,
+    ctx: RenderContext,
+    screen: *std.ArrayList(u8),
+    hint: *std.ArrayList(u8),
+) !void {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const cols: u16 = 100;
+    var shell = surfaceTestShell(24, cols);
+    defer shell.deinit(alloc);
+    var force_redraw = false;
+    var frame = switch (path) {
+        .reservation => reservation: {
+            var metrics = Metrics{};
+            break :reservation try prepareSurfaceFooterFrameWithReservation(
+                alloc,
+                &shell,
+                &metrics,
+                &force_redraw,
+                approval,
+                ctx,
+                .{},
+                FrameInvalidationSet.empty(),
+            );
+        },
+        .measured => measured: {
+            var measurement = try measureSurfaceFooter(alloc, &shell, approval, ctx);
+            defer measurement.deinit(alloc);
+            const solved = render_engine.frame_layout.solve(.{
+                .terminal = shell.layout,
+                .owned_top = shell.owned_top_row,
+                .footer = measurement.frameLayoutMeasurement(),
+                .transcript = .{ .natural_visual_rows = 0 },
+            });
+            const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
+            const plan = solved.toPaintPlan(.{
+                .footer_rows = footer_rows,
+                .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
+                .activity = .none,
+                .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
+            });
+            break :measured try prepareMeasuredSurfaceFooterFrameForPlan(
+                alloc,
+                &shell,
+                &force_redraw,
+                approval,
+                ctx,
+                &measurement,
+                plan,
+                FrameInvalidationSet.empty(),
+            );
+        },
+    };
+    defer frame.deinit(alloc);
+    for (frame.composed.rows.items) |row| {
+        var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+        defer grid.deinit();
+        try grid.feed(row.text.items);
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(alloc);
+        try grid.rowTextTrimmed(1, &line);
+        try screen.appendSlice(alloc, line.items);
+        try screen.append(alloc, '\n');
+        if (row.row == frame.paint.footer.hint) try hint.appendSlice(alloc, line.items);
+    }
+}
+
+test "the key field shows in the composer column with its hint under a running turn too, and neither shows under a prompt" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const provider_picker_catalog = @import("../../core/auth/provider_picker_catalog.zig");
+    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const wait_card = @import("../../core/agent/wait_card.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var no_approval = ApprovalPrompt{};
+    defer no_approval.deinit(alloc);
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run echo over the field" }));
+
+    // A hidden subagent's worker opened the Gemini key prompt, so the
+    // composer holds its line and the column holds the masked field with
+    // three bytes typed.
+    const key_field: auth_runtime.PickerView = .{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .api_key,
+        .api_key_inline = true,
+        .api_key_mask_count = 3,
+    };
+    var field_buf: [provider_picker_catalog.max_key_field_bytes]u8 = undefined;
+    const field_label = provider_picker_catalog.writeKeyField(&field_buf, 3);
+    const field_items = [_][]const u8{field_label};
+    const provider_items = [_][]const u8{ "vercel", "google" };
+    const no_annotations = [_][]const u8{ "", "" };
+    const field_row = "\u{2022}\u{2022}\u{2022}";
+    const key_hint = "enter saves";
+    const model_line = "gpt-5.1";
+
+    var card: wait_card.WaitCardPrompt = .{};
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
+    const reason = "Out of credits";
+    @memcpy(status.text.bytes[0..reason.len], reason);
+    status.text.len = reason.len;
+    _ = card.sync(1, status, "payer");
+
+    var question = question_prompt.QuestionPrompt{};
+    defer question.deinit(alloc);
+    const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
+    try question.syncFrom(alloc, &entries);
+
+    const Column = enum { key_field, provider_list };
+    const Cover = enum { none, turn, wait_card, question, approval };
+    const cases = [_]struct {
+        column: Column,
+        cover: Cover,
+        shows: []const []const u8,
+        hides: []const []const u8,
+    }{
+        // The key field takes every key while it shows, whatever the turn
+        // does, so the column draws it and the hint row names its keys.
+        .{ .column = .key_field, .cover = .none, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
+        .{ .column = .key_field, .cover = .turn, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
+        // A prompt over the field takes its keys, so neither shows.
+        .{ .column = .key_field, .cover = .wait_card, .shows = &.{model_line}, .hides = &.{ field_row, key_hint } },
+        .{ .column = .key_field, .cover = .question, .shows = &.{"enter answer"}, .hides = &.{ field_row, key_hint } },
+        .{ .column = .key_field, .cover = .approval, .shows = &.{"esc"}, .hides = &.{ field_row, key_hint } },
+        // The `/provider` list moves no row while a turn runs, so it hides.
+        .{ .column = .provider_list, .cover = .none, .shows = &.{"google"}, .hides = &.{} },
+        .{ .column = .provider_list, .cover = .turn, .shows = &.{model_line}, .hides = &.{"google"} },
+    };
+    for (cases) |case| {
+        var ctx = surfaceTestContext(&input);
+        ctx.provider_query_active = true;
+        switch (case.column) {
+            .key_field => {
+                try input.textReplacementState().replace(alloc, "/provider google api-key ");
+                ctx.auth_picker = key_field;
+                ctx.provider_picker_stage = .api_key;
+                ctx.provider_picker_completions = &field_items;
+                ctx.provider_picker_annotations = no_annotations[0..1];
+            },
+            .provider_list => {
+                try input.textReplacementState().replace(alloc, "/provider ");
+                ctx.provider_picker_stage = .provider;
+                ctx.provider_picker_completions = &provider_items;
+                ctx.provider_picker_annotations = &no_annotations;
+            },
+        }
+        switch (case.cover) {
+            .none, .approval => {},
+            .turn => ctx.stream.active = true,
+            .wait_card => ctx.wait_card = &card,
+            .question => ctx.question = question.projection(),
+        }
+        const shown_approval = if (case.cover == .approval) approval.projection() else no_approval.projection();
+        for (std.enums.values(SurfaceTestFramePath)) |path| {
+            var screen: std.ArrayList(u8) = .empty;
+            defer screen.deinit(alloc);
+            var hint: std.ArrayList(u8) = .empty;
+            defer hint.deinit(alloc);
+            try surfaceTestFooterScreen(alloc, path, shown_approval, ctx, &screen, &hint);
+            for (case.shows) |text| {
+                // The hint row names the field's keys exactly when the
+                // column draws the field.
+                const where = if (std.mem.eql(u8, text, key_hint)) hint.items else screen.items;
+                try std.testing.expect(std.mem.find(u8, where, text) != null);
+            }
+            for (case.hides) |text| try std.testing.expect(std.mem.find(u8, screen.items, text) == null);
+        }
     }
 }
 

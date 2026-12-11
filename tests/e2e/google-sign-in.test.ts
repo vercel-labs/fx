@@ -1215,6 +1215,139 @@ for (const { close, draft, image: withImage } of [
   );
 }
 
+// The key field takes every key while the composer shows it, so it shows
+// under main's running turn too, with the hint that names its keys.
+tmuxTest(
+  "TUI: a subagent's Gemini API key prompt shows its masked field under main's running turn, and Esc closes it without stopping the turn",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-held-turn-key-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    const tapePath = join(home, "held-turn-key.fxtape");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({ email: "tui-held-turn-key@example.com", sub: "sub-tui-held-turn-key-1" });
+    cleanups.push(() => google.stop());
+    const typedKey = "AIza-held-turn-key-0001";
+
+    // Main starts the subagent, then main's next request waits for the test,
+    // so main's turn runs while the subagent hits the plan's allowance.
+    let releaseMain!: () => void;
+    const mainWaits = new Promise<void>((resolve) => (releaseMain = resolve));
+    cleanups.push(() => releaseMain());
+    let mainHeld!: () => void;
+    const mainIsHeld = new Promise<void>((resolve) => (mainHeld = resolve));
+    let childRequests = 0;
+    const geminiServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        if (request.method !== "POST") return Response.json({ models: [] });
+        const body = await request.json();
+        const instruction = typeof body.system_instruction === "string" ? body.system_instruction : "";
+        if (instruction.includes("Generate a short title")) return textReply(body.model, "int_held_title", "Held");
+        const sent = JSON.stringify(body);
+        if (sent.includes("HELD_TURN_TASK")) {
+          if (sent.includes("call_held_turn")) {
+            mainHeld();
+            await mainWaits;
+            return textReply(body.model, "int_held_main_done", "HELD_TURN_MAIN_DONE");
+          }
+          return functionCallReply({
+            model: body.model,
+            id: "int_held_main",
+            callId: "call_held_turn",
+            name: "subagent",
+            args: { request: { action: "message", agent: "payer", message: "HELD_TURN_CHILD" } },
+          });
+        }
+        childRequests += 1;
+        await mainIsHeld;
+        return Response.json(monthlyAllowanceBody, { status: 429, headers: { "retry-after": "30" } });
+      },
+    });
+    cleanups.push(() => geminiServer.stop(true));
+
+    const login = spawnFxLoginGoogle({ HOME: home, ...google.env });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "test-gateway-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        // Esc on the field saves no key; a save would go to the profile file.
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${geminiServer.port}`,
+        FX_AUTO_UPGRADE: "0",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "auth,input,prompt",
+        // Output only: the tape holds what fx draws, never the typed key.
+        FX_RECORD: tapePath,
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 34,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("HELD_TURN_TASK start payer");
+    await mainIsHeld;
+
+    const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
+    await session.sendKeys(card.match(/(\d)\) Use a Gemini API key/)?.[1] ?? "1");
+    // The column draws the field under the line, and the hint row names its
+    // keys, while main's turn still runs.
+    const keyPane = await session.waitForPane(
+      (value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"),
+      TIMEOUT,
+    );
+    expect(keyPane).toContain("Paste or type a key");
+
+    await session.sendLiteralText(typedKey);
+    const typedPane = await session.waitForPane(
+      (value) => value.includes("\u2022".repeat(typedKey.length)) && value.includes("enter save"),
+      TIMEOUT,
+    );
+    expect(typedPane).not.toContain(typedKey);
+    // The typed bytes went to the field, so the line above it is unchanged.
+    expect(typedPane).toMatch(/^┃ \/provider google api-key\s*$/m);
+
+    // One Esc closes the field, as its hint says, and leaves main's turn.
+    await session.sendKeys("Escape");
+    const closed = await session.waitForPane(
+      (value) => !value.includes("enter save") && !value.includes("/provider google api-key"),
+      TIMEOUT,
+    );
+    expect(closed).not.toContain("\u2022".repeat(typedKey.length));
+    releaseMain();
+    await session.waitForText("HELD_TURN_MAIN_DONE", TIMEOUT);
+    expect(existsSync(join(home, ".fx", "gemini-api-key"))).toBe(false);
+    expect(childRequests).toBe(1);
+
+    const pane = await session.capturePane();
+    await session.sendText("/quit");
+    await session.waitForSessionEnd(TIMEOUT);
+    const tape = readFileSync(tapePath);
+    expect(pane).not.toContain(typedKey);
+    expect(readFileSync(tracePath, "utf8")).not.toContain(typedKey);
+    expect(tape.includes(Buffer.from(typedKey))).toBe(false);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "TUI plan 403 links the Google AI Ultra upgrade page, not the link Google's reply names",
   async () => {
