@@ -1145,27 +1145,16 @@ const AskContext = struct {
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshot(self.alloc, attachment);
     }
 
-    /// Captures each attachment. When one is refused as too large, sets
-    /// `refused` to its index before returning the error.
     fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
         defer self.alloc.free(snapshot_dir);
-        var captured: usize = 0;
-        errdefer for (attachments[0..captured]) |*attachment| image_attachments.discardImageSnapshot(self.alloc, attachment);
-        for (attachments, 0..) |*attachment, index| {
-            image_attachments.captureImageSnapshotWithBudget(
-                self.alloc,
-                attachment,
-                snapshot_dir,
-                .{ .cancel_flag = self.cancelFlag() },
-            ) catch |err| {
-                if (err == error.ImageTooLarge) if (refused) |slot| {
-                    slot.* = index;
-                };
-                return err;
-            };
-            captured += 1;
-        }
+        try image_attachments.captureImageSnapshots(
+            self.alloc,
+            attachments,
+            snapshot_dir,
+            .{ .cancel_flag = self.cancelFlag() },
+            refused,
+        );
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshots(self.alloc, attachments);
     }
 
@@ -2064,7 +2053,7 @@ fn reportAskImageRefusal(
     if (!options.json_output) {
         var message: std.Io.Writer.Allocating = .init(alloc);
         defer message.deinit();
-        try message.writer.print("fx ask: failed to attach image \"{s}\": {s}\n", .{ image_path, reason });
+        try message.writer.print("fx ask: failed to attach image \"{f}\": {s}\n", .{ text_utils.terminalSafe(image_path), reason });
         try deps.write_stderr(deps.stderr_ctx, message.written());
     }
     if (options.json_output or options.stream_events) {
@@ -7796,6 +7785,30 @@ test "preflightAskImages resolves image paths from the workspace" {
     try std.testing.expect(try preflightAskImages(alloc, workspace_root, &options, deps));
     try std.testing.expectEqual(@as(usize, 1), options.images.items.len);
     try std.testing.expectEqualStrings(expected_path, options.images.items[0].path);
+}
+
+test "preflightAskImages draws a refused image path terminal-safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_root);
+
+    var options = AskOptions{ .prompt = try alloc.dupe(u8, "describe") };
+    defer options.deinit(alloc);
+    try options.image_paths.append(alloc, try alloc.dupe(u8, "evil\x1b]0;owned\x07.png"));
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+
+    try std.testing.expect(!try preflightAskImages(alloc, workspace_root, &options, deps));
+    try std.testing.expectEqualStrings(
+        "fx ask: failed to attach image \"evil\\x1b]0;owned\\x07.png\": image file not found\n",
+        stderr_capture.bytes.items,
+    );
 }
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
