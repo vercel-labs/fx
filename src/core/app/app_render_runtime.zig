@@ -4731,8 +4731,8 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
 }
 
 /// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
+/// edge has `fill`, the rail's column keeps the terminal's background, and
+/// the last column stays an empty plain cell.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
@@ -4740,7 +4740,8 @@ fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Colo
     while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
+    const gap = screen.cellAt(row, screen.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
