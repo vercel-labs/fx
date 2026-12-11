@@ -1478,7 +1478,9 @@ pub const AssistantPacer = struct {
 
     /// Committed text with no step after it, whose first words the shown tail
     /// already showed, shows those words at once, as a chunk's text does
-    /// (`appendChunk`), so a line never types itself twice.
+    /// (`appendChunk`), so a line never types itself twice. It counts the
+    /// words and does not compare them: the worker commits the line the tail
+    /// showed, closed, so its first words are the tail's.
     fn showShownWordsAtOnce(self: *AssistantPacer, cb: TickCallbacks) !void {
         if (self.tail_slots.items.len > 0 or self.tail_words_shown == 0) return;
         const emittable = self.pending.items[0..self.emittablePrefixLen()];
