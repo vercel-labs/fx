@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts
+from scripts import check_boundaries, zig_facts, zig_text
 from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -2560,7 +2560,7 @@ class CappedJoinTests(unittest.TestCase):
     def test_every_field_name_a_rule_looks_for_is_shorter_than_a_dropped_join(self) -> None:
         # zig_facts drops a joined name longer than max_name_bytes, which is
         # safe only while no rule looks for a name that long.
-        source = (ROOT / "scripts" / "zig_facts.zig").read_text()
+        source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
         limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
         names = [
             name
