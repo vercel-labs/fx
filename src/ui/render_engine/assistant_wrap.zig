@@ -2313,13 +2313,26 @@ test "a command output prefix counts no escape or control byte as a column" {
     // column, and a run of them or of control bytes as a row of zero-width
     // characters, which the wrap draws in no cell, so it cut the text early.
     const alloc = std.testing.allocator;
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(alloc);
-    for (0..60) |_| try text.appendSlice(alloc, "\x1b[1;38;5;196mx\x1b[0m");
-    for (0..300) |_| try text.append(alloc, 0x07);
-    try text.appendSlice(alloc, "tail text here");
-    for ([_]u16{ 1, 3, 4, 10, 40 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
-        try expectPrefixOfFullWrap(alloc, text.items, cols, row_limit);
+    const styled = @import("../../core/shared/text_utils.zig").repeat("\x1b[1;38;5;196mx\x1b[0m", 60);
+    // From #5531's gate: a run of control bytes that holds more rows of
+    // zero-width characters than the lookahead's margin, near the start of
+    // the text too, where the rows before it leave that margin whole.
+    const controls: [1100]u8 = @splat(0x07);
+    for ([_][]const u8{ styled ++ controls ++ "tail text here", "ab" ++ controls ++ " tail text here" }) |text| {
+        for ([_]u16{ 1, 3, 4, 10, 40 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+            try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
+        };
+    }
+}
+
+// From #5531's gate: at one text column the lookahead counted a `?` two
+// columns wide, so each line of one wide character cost it two rows, and over
+// many lines it cut the text before the rows the prefix shows.
+test "a command output prefix counts a ? one column wide on every line" {
+    const alloc = std.testing.allocator;
+    const text = @import("../../core/shared/text_utils.zig").repeat("\u{65e5}\n", 16);
+    for ([_]u16{ 1, 3 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+        try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
     };
 }
 
