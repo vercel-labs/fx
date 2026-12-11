@@ -5356,7 +5356,8 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
         // Every reply ends with an answer break. A client reads each reply
         // as its own message, which `.assistant_started` begins, so the break
-        // adds nothing here.
+        // adds nothing here. After a tool with no row in the middle of a
+        // reply, the text after it brings its own paragraph break.
         .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).

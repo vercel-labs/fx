@@ -1442,7 +1442,8 @@ pub fn Bindings(comptime App: type) type {
                 }),
                 // Every reply ends with an answer break. The TUI ends a reply's
                 // open line with the `.assistant_rendered` "\n" that comes with
-                // it, and shows each reply as a block of its own.
+                // it, and shows each reply as a block of its own. After a tool
+                // with no row, the text after it brings its own paragraph break.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.

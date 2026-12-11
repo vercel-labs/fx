@@ -16869,7 +16869,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_provider_completion) {
-            const raw_final = completion.content.?;
+            // The streamed text, as on the other paths: it holds the paragraph
+            // break after a tool with no row that the provider's content lacks,
+            // and it matches the reply that keeps the provider's replay.
+            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 
