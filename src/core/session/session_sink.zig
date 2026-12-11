@@ -547,8 +547,8 @@ pub const SessionSink = union(enum) {
 
     /// The person cancelled the open turn: the store marks it cancelling
     /// before fx says it is cancelled (D108). For the session log, the host
-    /// set the flag that `watchCancel` gave it, and this wakes the cancel
-    /// marker, which marks every watched session whose flag is set. A
+    /// asked for the turn's mark in the record `watchTurns` gave it, and this
+    /// wakes the cancel marker, which marks that turn's log turn. A
     /// journal sends its mark, `turn_cancelling`, now, before the cancel
     /// flag is set, so the turn's end comes after it
     /// (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`). The caller
@@ -560,12 +560,21 @@ pub const SessionSink = union(enum) {
         }
     }
 
-    /// Gives the store the host's flag that says the person cancelled the
-    /// open turn (`turnCancelling`). `flag` outlives the session.
-    pub fn watchCancel(self: SessionSink, flag: *const std.atomic.Value(bool)) void {
+    /// Gives the store the host's record of its turns' cancels
+    /// (`turnCancelling`, `Session.watchTurns`). `marks` outlives the session.
+    pub fn watchTurns(self: SessionSink, marks: *session_adapter.TurnMarks) void {
         switch (self) {
             .none, .snapshot_store, .journal => {},
-            .v2 => |log| log.watchCancel(flag),
+            .v2 => |log| log.watchTurns(marks),
+        }
+    }
+
+    /// The writes that come from now on are host turn `turn`'s
+    /// (`Session.turnBegins`).
+    pub fn turnBegins(self: SessionSink, turn: u64) void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| log.turnBegins(turn),
         }
     }
 

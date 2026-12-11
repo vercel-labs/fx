@@ -48,6 +48,8 @@ pub const validSessionId = sm.validId;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const cancel_marker = @import("cancel_marker.zig");
+const turn_marks = @import("turn_marks.zig");
+pub const TurnMarks = turn_marks.TurnMarks;
 const io_mod = @import("../shared/io.zig");
 const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
@@ -2276,9 +2278,9 @@ pub fn closeOpenTurns() usize {
 /// close (`write_test_controls.cancelMarkDeferred`) gets them written then.
 var closing_marks: std.atomic.Value(bool) = .init(false);
 
-/// Wakes the cancel marker after a host set an open turn's cancel flag
-/// (`Session.watchCancel`). Async-signal-safe, so `fx ask`'s SIGINT handler
-/// calls it, and it never waits on the disk, so the input threads do (D108).
+/// Wakes the cancel marker after a host asked for a turn's mark some other
+/// way than `TurnMarks.request`, which wakes it itself. Async-signal-safe,
+/// and it never waits on the disk, so the input threads may call it (D108).
 pub fn wakeCancelMarker() void {
     cancel_marker.wake();
 }
@@ -2353,24 +2355,26 @@ pub const Session = struct {
     turn_open: bool = false,
     /// The open turn already carries a `turn_closing` mark (`markClosing`).
     turn_closing_marked: bool = false,
-    /// The host's flag that says the person cancelled the open turn, set
-    /// once by `watchCancel`; the host clears it before it opens the next
-    /// turn. Atomic, because the cancel marker reads it before it takes this
+    /// The host's record of the turns whose cancel this log keeps, and of
+    /// the turns that can never resume (`watchTurns`). Atomic, because the
+    /// cancel marker reads it before it takes this session's lock.
+    turn_marks: std.atomic.Value(?*TurnMarks) = .init(null),
+    /// The host turn whose writes come now (`turnBegins`), 0 for a host that
+    /// names no turns. Atomic, because the host sets it before it takes this
     /// session's lock.
-    cancel_intent: std.atomic.Value(?*const std.atomic.Value(bool)) = .init(null),
-    /// The host's value that this session sets to the open turn's host turn
-    /// once that turn's cancel mark is synced, so the host may say
-    /// "Cancelled" for that turn (`watchCancelSynced`). Atomic, as
-    /// `cancel_intent` is.
-    cancel_synced: std.atomic.Value(?*atomic_value.Value(u64)) = .init(null),
-    /// The host turn the host watches for now (`watchCancelSynced`); the
-    /// next turn this session opens is that host turn's. Atomic, because the
-    /// host sets it before it takes this session's lock.
-    watched_host_turn: atomic_value.Value(u64) = .init(0),
-    /// The host turn whose first write opened the open turn, which a cancel
-    /// mark in it names to the host. Guarded by `mutex`.
-    open_host_turn: u64 = 0,
-    /// This session holds the cancel marker (`watchCancel`) until it ends.
+    writer_turn: atomic_value.Value(u64) = .init(0),
+    /// The host turn the write under way is for: set by each write that can
+    /// open or continue a turn, before it writes. Guarded by `mutex`.
+    writing_for: u64 = 0,
+    /// The host turn that owns the open log turn: the one whose write opened
+    /// it, set only once that write landed, or the one whose write landed
+    /// first in a log turn an earlier launch left open. 0 while no host turn
+    /// of this launch has written into it. Another host turn's write closes
+    /// it and never continues it (`leaveOthersTurnLocked`,
+    /// `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn).
+    /// Guarded by `mutex`.
+    open_owner: u64 = 0,
+    /// This session holds the cancel marker (`watchTurns`) until it ends.
     watches_cancel: bool = false,
     /// The open turn carries its `turn_cancelling` mark, or the mark's
     /// write failed and was traced; either way nothing writes it again
@@ -2948,8 +2952,22 @@ pub const Session = struct {
         try batch.append(self.alloc, .turn_started);
         if (self.markedContinuation()) |continuation| try batch.append(self.alloc, try continuedItem(arena.allocator(), continuation.extends(), continuation.crashes));
         try self.appendHeldStarts(self.alloc, &batch, opener);
+        const marked = self.openingMark();
+        if (marked) try batch.append(self.alloc, .turn_cancelling);
         _ = try self.write(batch.items);
-        self.startedTurn(opener);
+        self.startedTurn(opener, marked);
+    }
+
+    /// Whether the write that opens a log turn for `writing_for` carries
+    /// that host turn's cancel mark: the host asked for it before the turn
+    /// wrote anything, so the mark goes with the turn's first line and no
+    /// other turn's log turn takes it (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// SyncedMarkNamesItsTurn). Read once per opening batch, which then
+    /// says so to `startedTurn`.
+    fn openingMark(self: *const Session) bool {
+        if (self.writing_for == 0) return false;
+        if (write_test_controls.cancelMarkDeferred() and !closing_marks.load(.seq_cst)) return false;
+        return self.markAskedFor(self.writing_for);
     }
 
     /// Opens the turn as its work starts. A subagent child streams nothing,
@@ -2959,6 +2977,7 @@ pub const Session = struct {
     pub fn beginTurn(self: *Session) !void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        try self.beginWriteLocked(0);
         try self.openTurnLocked(self.capture_turn);
     }
 
@@ -2968,22 +2987,28 @@ pub const Session = struct {
     /// A turn with a whole execution, which only the log saves, has it
     /// prepared too (`types.savedHistoryTurn`).
     pub fn prepareTurn(self: *Session, turn: *types.HistoryTurn) !void {
-        try self.prepareTurnExecution(turn);
+        return self.prepareTurnOf(0, turn);
+    }
+
+    /// `prepareTurn` for host turn `host_turn`'s commit, which may come after
+    /// its next turn began (`commitTurnOf`).
+    pub fn prepareTurnOf(self: *Session, host_turn: u64, turn: *types.HistoryTurn) !void {
+        try self.prepareTurnExecution(turn, host_turn);
         var saved_turn = types.savedHistoryTurn(turn.*);
         switch (turn.*) {
             .assistant => |*entry| if (entry.saved_execution) |*whole| {
-                try self.prepareTurnExecution(&saved_turn);
+                try self.prepareTurnExecution(&saved_turn, host_turn);
                 whole.* = saved_turn.assistant.execution;
             },
             .interrupted => |*entry| if (entry.saved_execution) |*whole| {
-                try self.prepareTurnExecution(&saved_turn);
+                try self.prepareTurnExecution(&saved_turn, host_turn);
                 whole.* = saved_turn.interrupted.execution;
             },
             .compacted_summary => {},
         }
     }
 
-    fn prepareTurnExecution(self: *Session, turn: *types.HistoryTurn) !void {
+    fn prepareTurnExecution(self: *Session, turn: *types.HistoryTurn, host_turn: u64) !void {
         try self.reuseStreamedFiles(turn);
         {
             self.mutex.lockUncancelable(io_mod.getIo());
@@ -2995,7 +3020,10 @@ pub const Session = struct {
             };
             // The turn prepared may be an earlier one than the current capture
             // turn's, so it opens with no captures.
-            if (stores) try self.openTurnLocked(0);
+            if (stores) {
+                try self.beginWriteLocked(host_turn);
+                try self.openTurnLocked(0);
+            }
         }
         try session_log.externalizeConversationTurnResults(self.alloc, turn, try self.childCapability());
     }
@@ -3032,11 +3060,23 @@ pub const Session = struct {
     /// token's written starts, with nothing streamed, is superseded rather
     /// than continued (`othersOpenTurn`, D98).
     pub fn commitTurn(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage) !void {
+        return self.commitTurnOf(0, turn, language, null);
+    }
+
+    /// Commits host turn `host_turn`'s finished turn, as `commitTurn` does,
+    /// with the workspace captures of `capture` as `commitTurnWithCaptures`
+    /// takes them when it is not null. A host whose commit can land after its
+    /// next turn began names the turn it commits, so the commit never closes
+    /// that next turn's log turn as its own, and the turn it commits is the
+    /// one reported final (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// ShownCancelKept). 0 is the turn whose writes come now (`turnBegins`).
+    pub fn commitTurnOf(self: *Session, host_turn: u64, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: ?CaptureTurn) !void {
         if (builtin.is_test) if (test_before_turn_end_lock) |hook| hook();
         const result = commit: {
             self.mutex.lockUncancelable(io_mod.getIo());
             defer self.mutex.unlock(io_mod.getIo());
-            break :commit self.commitTurnLocked(turn, language, 0);
+            if (capture) |token| break :commit self.commitTurnWithCapturesLocked(turn, language, token, host_turn);
+            break :commit self.commitTurnLocked(turn, language, 0, host_turn);
         };
         return holdIfRefused(result);
     }
@@ -3056,17 +3096,18 @@ pub const Session = struct {
         const result = commit: {
             self.mutex.lockUncancelable(io_mod.getIo());
             defer self.mutex.unlock(io_mod.getIo());
-            break :commit self.commitTurnWithCapturesLocked(turn, language, capture);
+            break :commit self.commitTurnWithCapturesLocked(turn, language, capture, 0);
         };
         return holdIfRefused(result);
     }
 
-    /// `commitTurnWithCaptures`, with `mutex` held.
-    fn commitTurnWithCapturesLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn) !void {
+    /// `commitTurnWithCaptures`, with `mutex` held, for host turn
+    /// `host_turn` (`commitTurnOf`).
+    fn commitTurnWithCapturesLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: CaptureTurn, host_turn: u64) !void {
         const token = @backingInt(capture);
         const held = token != 0 and (token == self.capture_turn or token == self.ended_turn);
         if (!held) debug_trace.logf("session", "event=sessions_v2_workspace_captures_dropped session={s} reason=turn_closed held=0", .{self.id()});
-        try self.commitTurnLocked(turn, language, if (held) token else 0);
+        try self.commitTurnLocked(turn, language, if (held) token else 0, host_turn);
         if (held) {
             self.clearCapturesOf(token);
             if (token == self.capture_turn) self.capture_turn = 0 else self.ended_turn = 0;
@@ -3074,8 +3115,8 @@ pub const Session = struct {
     }
 
     /// `owner` is the capture token whose captures the turn takes, current
-    /// or ended, or 0.
-    fn commitTurnLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, owner: u64) !void {
+    /// or ended, or 0; `host_turn` is the host turn committed (`commitTurnOf`).
+    fn commitTurnLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, owner: u64, host_turn: u64) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
@@ -3089,7 +3130,7 @@ pub const Session = struct {
         const end = all.events[all.events.len - 1];
         self.commit_completes = end == .turn_completed;
         defer self.commit_completes = false;
-        self.adoptOpenTurnLocked();
+        try self.beginWriteLocked(host_turn);
         if (self.othersOpenTurn(owner)) try self.supersedeOpenTurn("other_turn");
         var skip = try self.continuedSkip(all.events);
         const piece_count = all.events.len - 1;
@@ -3144,6 +3185,8 @@ pub const Session = struct {
 
         const written = try withoutSkipped(a, all.events, all.encoded, skip);
         try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, openingAuthor(turn), owner);
+        // Its end is synced: no launch resumes the turn.
+        self.noteFinal(if (self.open_owner != 0) self.open_owner else self.writing_for);
         // An `extends` continuation numbers its turn as its chain's first turn
         // (RULES R1.8). The copy format numbers it as its own log turn.
         const number = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
@@ -3151,6 +3194,7 @@ pub const Session = struct {
         self.turn_numbers.appendAssumeCapacity(number);
         self.turn_open = false;
         unregisterOpenTurn(self);
+        self.open_owner = 0;
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
@@ -3242,6 +3286,7 @@ pub const Session = struct {
     /// image stays inline and the prompt goes on.
     fn savePromptImageLocked(self: *Session, bytes: []const u8, digest: []const u8) ![]const u8 {
         // A blob needs the turn on disk (D44).
+        try self.beginWriteLocked(0);
         try self.openTurnLocked(self.capture_turn);
         const hash = try BlobHost.put(self.host, bytes);
         // The digest names the blob: bytes that do not match it are not
@@ -3318,7 +3363,7 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        self.adoptOpenTurnLocked();
+        try self.beginWriteLocked(0);
         const whole = saved_execution orelse execution;
         const view: TurnView = .{ .cut = saved_execution != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
         // A result's blob needs the turn on disk first (D44). Both views
@@ -3642,14 +3687,14 @@ pub const Session = struct {
         return true;
     }
 
-    /// Gives the session the host's flag that says the person cancelled the
-    /// open turn, and starts the cancel marker, which writes the turn's
-    /// `turn_cancelling` mark once the flag is set and the host calls
-    /// `wakeCancelMarker` (D108). The host sets the flag only for a cancel
-    /// the person or a parent asked for, never for a close or a shutdown, and
-    /// clears it before it opens the next turn. `flag` outlives the session.
-    pub fn watchCancel(self: *Session, flag: *const std.atomic.Value(bool)) void {
-        self.cancel_intent.store(flag, .release);
+    /// Gives the session the host's record of its turns' cancels, and starts
+    /// the cancel marker, which writes a log turn's `turn_cancelling` mark
+    /// once the host asked for its owner's mark (`TurnMarks.request`, D108).
+    /// The host asks only for a cancel the person or a parent asked for,
+    /// never for a close or a shutdown. The session reports each of its turns
+    /// that can never resume there. `marks` outlives the session.
+    pub fn watchTurns(self: *Session, marks: *TurnMarks) void {
+        self.turn_marks.store(marks, .release);
         // The sessions that watch a cancel own the marker: the end of the
         // last one stops it (`destroyInner`, `RULES.md` R3.9).
         if (!self.watches_cancel) {
@@ -3661,26 +3706,22 @@ pub const Session = struct {
         }
     }
 
-    /// `watchCancel` for host turn `host_turn`, which the next turn this
-    /// session opens belongs to, and the session sets `synced` to the host
-    /// turn whose log turn got a synced cancel mark, for a host that shows
-    /// "Cancelling" until then (`tests/tla/recovery/Resume.tla`
-    /// ShownCancelKept). A mark names only its own turn, so a later turn's
-    /// mark never settles an earlier turn's cancel. `synced` outlives the
-    /// session.
-    pub fn watchCancelSynced(self: *Session, flag: *const std.atomic.Value(bool), synced: *atomic_value.Value(u64), host_turn: u64) void {
-        self.watched_host_turn.store(host_turn, .seq_cst);
-        self.cancel_synced.store(synced, .release);
-        self.watchCancel(flag);
+    /// The writes that come from now on, but a commit that names its own
+    /// turn (`commitTurnOf`), are host turn `turn`'s: the first that lands
+    /// opens its log turn, which it owns, and closes one another host turn
+    /// owns (`tests/tla/turn_cancel/TurnCancel.tla` StopOnlyItsTurn,
+    /// MarkOnlyCancelled). 0 names no turn, as for a host that never says.
+    pub fn turnBegins(self: *Session, turn: u64) void {
+        self.writer_turn.store(turn, .seq_cst);
     }
 
     const MarkResult = enum { none, written, busy };
 
-    /// For the cancel marker: writes the open turn's cancel mark when its
-    /// host flag is set and no mark is there yet. Never waits for a lock.
+    /// For the cancel marker: writes the open turn's cancel mark when the
+    /// host asked for its owner's and no mark is there yet. Never waits for
+    /// a lock.
     fn markCancelled(self: *Session) MarkResult {
-        const flag = self.cancel_intent.load(.acquire) orelse return .none;
-        if (!flag.load(.seq_cst)) return .none;
+        if (self.turn_marks.load(.acquire) == null) return .none;
         // A test can leave every mark to the close.
         if (write_test_controls.cancelMarkDeferred() and !closing_marks.load(.seq_cst)) return .none;
         const io = io_mod.getIo();
@@ -3693,18 +3734,31 @@ pub const Session = struct {
         return .written;
     }
 
-    /// The open turn is one the person cancelled and has no mark yet. The
-    /// flag is read under this session's lock, after which no turn of the
-    /// host's next prompt can open, so a flag set for an ended turn never
-    /// marks the next one.
+    /// The open turn is one the person cancelled and has no mark yet: the
+    /// host asked for the mark of the host turn that owns it, and of no
+    /// other, so a cancel of a later turn never marks an earlier one's log
+    /// turn (`tests/tla/turn_cancel/TurnCancel.tla` MarkOnlyCancelled).
     /// A turn the close marked closed takes no cancel mark: a cancel that
     /// came after the close's mark loses to it, and the next launch
     /// continues the turn (`tests/tla/recovery/HeadlessClose.tla`
     /// LateCancelLoses, CloseResumes).
     fn cancelNeedsMarkLocked(self: *const Session) bool {
         if (!self.turn_open or self.turn_stale or self.turn_cancel_marked or self.turn_closing_marked) return false;
-        const flag = self.cancel_intent.load(.acquire) orelse return false;
-        return flag.load(.seq_cst);
+        return self.markAskedFor(self.open_owner);
+    }
+
+    /// Whether the host asked for host turn `turn`'s cancel mark.
+    fn markAskedFor(self: *const Session, turn: u64) bool {
+        const marks = self.turn_marks.load(.acquire) orelse return false;
+        return marks.requested(turn);
+    }
+
+    /// Host turn `turn` can never resume: its end, its mark, or the close
+    /// of its log turn is synced (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// ShownCancelKept).
+    fn noteFinal(self: *const Session, turn: u64) void {
+        const marks = self.turn_marks.load(.acquire) orelse return;
+        marks.noteFinal(turn);
     }
 
     /// The open turn is one the person cancelled, marked or not.
@@ -3737,8 +3791,8 @@ pub const Session = struct {
             debug_trace.logf("session", "event=sessions_v2_cancel_mark_failed session={s} err={s}", .{ self.id(), @errorName(err) });
             return;
         };
-        debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d}", .{ self.id(), self.last_turn });
-        if (self.cancel_synced.load(.acquire)) |synced| synced.store(self.open_host_turn, .seq_cst);
+        debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d}", .{ self.id(), self.last_turn, self.open_owner });
+        self.noteFinal(self.open_owner);
         write_test_controls.noteCancelMarkSynced();
     }
 
@@ -4475,11 +4529,15 @@ pub const Session = struct {
         const displays = try a.alloc(?[]u8, events.len);
         for (events, displays) |event, *display| display.* = try encodeToolDisplayOutput(a, event);
         var batch: std.ArrayList(sm.Event) = .empty;
-        if (!self.turn_open) {
+        const opens = !self.turn_open;
+        var marked = false;
+        if (opens) {
             try batch.append(a, .turn_started);
             if (self.markedContinuation()) |continuation| try batch.append(a, try continuedItem(a, continuation.extends(), continuation.crashes));
             // Held start captures go with the line that starts the turn (D98).
             try self.appendHeldStarts(a, &batch, opener);
+            marked = self.openingMark();
+            if (marked) try batch.append(a, .turn_cancelling);
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
                 if (bytes.len > max_inline_piece_bytes) break true;
                 if (review) |data| if (data.len > max_inline_piece_bytes) break true;
@@ -4487,7 +4545,7 @@ pub const Session = struct {
             } else false;
             if (needs_blob) {
                 _ = try self.writeHeld(admitted, batch.items);
-                self.startedTurn(opener);
+                self.startedTurn(opener, marked);
                 batch.clearRetainingCapacity();
             }
         }
@@ -4530,18 +4588,43 @@ pub const Session = struct {
         try batch.appendSlice(a, tail);
         if (batch.items.len == 0) return;
         _ = try self.writeHeld(admitted, batch.items);
-        if (!self.turn_open) self.startedTurn(opener);
+        if (!self.turn_open) {
+            self.startedTurn(opener, marked);
+        } else if (!opens) {
+            self.wroteIntoOpenTurn();
+        }
+    }
+
+    /// A write of `writing_for` landed in a log turn that was open before
+    /// it. One whose opening write named no host turn is the writer's from
+    /// now on, so its cancel marks it (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// StopReachesItsTurn).
+    fn wroteIntoOpenTurn(self: *Session) void {
+        if (self.open_owner != 0 or self.writing_for == 0) return;
+        debug_trace.logf("session", "event=sessions_v2_open_turn_owned session={s} host_turn={d}", .{ self.id(), self.writing_for });
+        self.open_owner = self.writing_for;
+        if (self.cancelNeedsMarkLocked()) cancel_marker.wake();
     }
 
     /// A turn started on disk for `opener`; it holds that capture token's
-    /// starts (`appendHeldStarts`).
-    fn startedTurn(self: *Session, opener: u64) void {
+    /// starts (`appendHeldStarts`). The host turn the write was for owns it
+    /// from now on, and `cancel_marked` says its opening batch carried that
+    /// host turn's cancel mark (`openingMark`).
+    fn startedTurn(self: *Session, opener: u64, cancel_marked: bool) void {
         self.last_turn +|= 1;
         self.turn_open = true;
         self.turn_closing_marked = false;
-        self.turn_cancel_marked = false;
-        self.open_host_turn = self.watched_host_turn.load(.seq_cst);
+        self.turn_cancel_marked = cancel_marked;
+        self.open_owner = self.writing_for;
         registerOpenTurn(self);
+        if (cancel_marked) {
+            debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d} with=turn_start", .{ self.id(), self.last_turn, self.open_owner });
+            self.noteFinal(self.open_owner);
+        } else if (self.turn_marks.load(.acquire)) |marks| {
+            // A turn whose last log turn another's write closed can resume
+            // again from this one, until its end or its mark is synced.
+            marks.clearFinal(self.open_owner);
+        }
         // A cancel that came while the turn's first write ran found no open
         // turn to mark, and the marker went back to its wait: wake it now.
         if (self.cancelNeedsMarkLocked()) cancel_marker.wake();
@@ -4697,6 +4780,7 @@ pub const Session = struct {
         try self.writePieces(a, events, encoded, &.{end}, author, 0);
         self.turn_open = false;
         unregisterOpenTurn(self);
+        self.open_owner = 0;
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
@@ -4739,20 +4823,34 @@ pub const Session = struct {
         return 0;
     }
 
-    /// The open log turn belongs to the host turn that writes it now. One
-    /// that a commit failed before its batch landed, or a crashed turn's
-    /// continuation whose write failed, stays open, so its own mark can still
-    /// keep it or a restart can resume it; a later host turn whose writes
-    /// match it continues it, and from then on the turn's cancel mark names
-    /// that later turn (`watchCancelSynced`, `tests/tla/subagent/TurnStop.tla`
-    /// SyncedMarkNamesItsTurn, MatchingTurnContinues). A host that names no
-    /// turns (0) leaves the name as it is.
-    fn adoptOpenTurnLocked(self: *Session) void {
-        if (!self.turn_open) return;
-        const watched = self.watched_host_turn.load(.seq_cst);
-        if (watched == 0 or watched == self.open_host_turn) return;
-        debug_trace.logf("session", "event=sessions_v2_open_turn_adopted session={s} from_host_turn={d} host_turn={d}", .{ self.id(), self.open_host_turn, watched });
-        self.open_host_turn = watched;
+    /// Starts a write for host turn `host_turn`, or for the turn whose writes
+    /// come now (`turnBegins`) when it is 0: names it as the write's owner,
+    /// and closes the open log turn first when another host turn owns it, so
+    /// one log turn never holds two turns' content
+    /// (`leaveOthersTurnLocked`). Caller holds `mutex`.
+    fn beginWriteLocked(self: *Session, host_turn: u64) !void {
+        self.writing_for = if (host_turn != 0) host_turn else self.writer_turn.load(.seq_cst);
+        try self.leaveOthersTurnLocked();
+    }
+
+    /// Closes the open log turn as superseded when another host turn owns it
+    /// than the one this write is for. A turn whose commit failed before its
+    /// batch landed leaves its log turn open, and so may a turn the next one
+    /// began before its late commit: the next turn's write never continues
+    /// it, so a mark of either turn never ends the other's content (F5 in
+    /// `tests/tla/turn_cancel/design/DESIGN.md`), and no launch resumes the
+    /// closed turn. A write that fails leaves the log turn and its owner as
+    /// they were (`tests/tla/turn_cancel/TurnCancel.tla` MarkOnlyCancelled,
+    /// SyncedMarkNamesItsTurn). A log turn no host turn of this launch owns
+    /// yet, and a write that names no host turn, keep today's rule: the
+    /// write's content decides (`streamedPrefix`).
+    fn leaveOthersTurnLocked(self: *Session) !void {
+        if (!self.turn_open or self.open_owner == 0 or self.writing_for == 0) return;
+        if (self.open_owner == self.writing_for) return;
+        const closed = self.open_owner;
+        debug_trace.logf("session", "event=sessions_v2_open_turn_closed session={s} host_turn={d} by_host_turn={d}", .{ self.id(), closed, self.writing_for });
+        try self.supersedeOpenTurn("other_turn");
+        if (turn_marks.closed_by_another_turn_is_final) self.noteFinal(closed);
     }
 
     /// Drops the open turn, if one is open, as a superseded turn: readers drop
@@ -4806,6 +4904,7 @@ pub const Session = struct {
         self.supersedes += 1;
         self.turn_open = false;
         unregisterOpenTurn(self);
+        self.open_owner = 0;
         self.turn_stale = false;
         self.open_extends = false;
         self.open_continued = false;
@@ -12884,14 +12983,14 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    var cancelled = std.atomic.Value(bool).init(false);
-    s.watchCancel(&cancelled);
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
     // No cancel yet: a scan writes nothing.
     try testing.expectEqual(@as(usize, 0), markCancelledTurns());
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
-    cancelled.store(true, .seq_cst);
-    wakeCancelMarker();
+    marks.request(1);
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     // `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel: the close
@@ -12903,7 +13002,7 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     try testing.expect(s.turn_open);
 }
 
-test "a cancel that came before its turn registered gets its mark when the turn opens (D108)" {
+test "a cancel that came before its turn's first write goes into that write, and the turn is final with it (D108)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -12911,21 +13010,18 @@ test "a cancel that came before its turn registered gets its mark when the turn 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    var cancelled = std.atomic.Value(bool).init(false);
-    s.watchCancel(&cancelled);
-    // The cancel came while the turn's first write ran: its wake found no
-    // open turn, and nothing wakes the marker again.
-    cancelled.store(true, .seq_cst);
-    const scans_before = cancel_marker.scansDoneForTest();
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    s.turnBegins(1);
+    // The cancel came before the turn wrote anything: no wake of the marker
+    // is needed, since the turn's first write carries the mark.
+    marks.request(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    // Only the turn's registration wakes the marker. The end of its scan
-    // with no mark missing is the sign this waits for.
-    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
-    while (cancel_marker.scansDoneForTest() == scans_before or cancel_marker.missingForTest() != 0) {
-        if (io_mod.awakeMilliTimestamp() >= deadline) return error.TestUnexpectedResult;
-        // A failed yield only makes this look again sooner.
-        std.Thread.yield() catch {};
-    }
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(1));
+    // Nothing writes it again.
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 0), closeOpenTurns());
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
 }
 
@@ -12937,8 +13033,8 @@ test "the end of the session that watches a cancel stops the cancel marker it st
     defer cancel_marker.resetForTest();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    var cancelled = std.atomic.Value(bool).init(false);
-    s.watchCancel(&cancelled);
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
     try testing.expect(cancel_marker.runningForTest());
     // libfx's `destroyCore` ends its engine's sessions this way.
     s.close();
@@ -12952,10 +13048,12 @@ test "a close writes a cancelled turn's mark itself when the marker has not (D10
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    // Set before any marker runs: only the close's own scan sees it.
-    var cancelled = std.atomic.Value(bool).init(true);
-    s.cancel_intent.store(&cancelled, .release);
+    // Asked for with no marker running: only the close's own scan sees it.
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    marks.request(1);
     try testing.expectEqual(@as(usize, 0), closeOpenTurns());
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), closing_type));
@@ -12975,28 +13073,39 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = "{\"kind\":\"persistent\"}" } }});
     const child = try Session.openChild(alloc, &t.store, parent.id(), child_id, "/w", testSeed(&model));
     defer child.close();
-    var cancelled = std.atomic.Value(bool).init(false);
-    var synced = atomic_value.Value(u64).init(0);
-    // The host watches before its turn's first write, which opens the
+    var marks: TurnMarks = .{};
+    // The host names its turn before the turn's first write, which opens the
     // child's turn for host turn 7.
-    child.watchCancelSynced(&cancelled, &synced, 7);
+    child.watchTurns(&marks);
+    child.turnBegins(7);
     try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
-    // The host's next turn is watched, but the open turn is still turn 7's.
-    child.watchCancelSynced(&cancelled, &synced, 8);
+    // The host's next turn is named, but the open turn is still turn 7's.
+    child.turnBegins(8);
     // A parent's stop of the child's work, or the person's Esc on its screen.
-    cancelled.store(true, .seq_cst);
-    wakeCancelMarker();
+    marks.request(7);
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, child_id, .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, parent.id(), .turn_cancelling));
     // `tests/tla/recovery/Resume.tla` ShownCancelKept: the host may say
-    // "Cancelled" now, for the turn that was open when the mark was written,
+    // "Cancelled" now, for the turn whose log turn the mark was written in,
     // and for no other.
-    try testing.expectEqual(@as(u64, 7), synced.load(.seq_cst));
+    try testing.expect(marks.isFinal(7));
+    try testing.expect(!marks.isFinal(8));
 }
 
-test "a turn that continues the log turn a failed commit left open has its synced mark name it, not the turn before (D108)" {
-    // `tests/tla/subagent/TurnStop.tla` SyncedMarkNamesItsTurn.
+/// Host turn `turn` writes `prompt`, and its commit fails before the batch
+/// lands, so its log turn stays open. `failing` must back `s`.
+fn failCommitOf(s: *Session, failing: *std.testing.FailingAllocator, turn: u64, prompt: types.UserTurn) !void {
+    s.turnBegins(turn);
+    try s.appendProgress(prompt, .{}, .{});
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = prompt, .assistant = @constCast("done") } }, types.ConversationLanguage.default()));
+    failing.fail_index = std.math.maxInt(usize);
+}
+
+test "a turn that writes after a failed commit left a log turn open closes it as superseded, and its synced mark names only itself (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
+    // (`current-stale-label.cfg`, #5089's review).
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -13005,30 +13114,147 @@ test "a turn that continues the log turn a failed commit left open has its synce
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    const language = types.ConversationLanguage.default();
     const retry: types.UserTurn = .{ .text = @constCast("retry") };
-    var cancelled = std.atomic.Value(bool).init(false);
-    var synced = atomic_value.Value(u64).init(0);
-    // Host turn 1 writes its prompt, and its commit fails before the batch
-    // lands, so its log turn stays open.
-    s.watchCancelSynced(&cancelled, &synced, 1);
+    var marks: TurnMarks = .{};
+    s.watchTurns(&marks);
+    try failCommitOf(s, &failing, 1, retry);
+    // Host turn 2 sends the same prompt: it never continues turn 1's log
+    // turn, which no launch resumes now.
+    s.turnBegins(2);
     try s.appendProgress(retry, .{}, .{});
-    failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language));
-    failing.fail_index = std.math.maxInt(usize);
-    // Host turn 2 sends the same prompt, and the person cancels it.
-    s.watchCancelSynced(&cancelled, &synced, 2);
-    try s.appendProgress(retry, .{}, .{});
-    cancelled.store(true, .seq_cst);
-    wakeCancelMarker();
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
+    try testing.expect(marks.isFinal(1));
+    // The person cancels turn 2: the mark names turn 2 alone.
+    marks.request(2);
     try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
-    try testing.expectEqual(@as(u64, 2), synced.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(2));
 }
 
-test "a later host turn whose writes match the open log turn continues it, and nothing is superseded (D108)" {
-    // `tests/tla/subagent/TurnStop.tla` MatchingTurnContinues: a crashed
-    // turn's continuation, whose write failed, is continued by the person's
-    // next prompt, so the log turn belongs to that prompt's host turn.
+test "a turn that writes after a marked log turn closes it and never continues it, and resumes after a crash (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` UncancelledResumes
+    // (`current-continue-marked.cfg`, #5232's review).
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    const retry: types.UserTurn = .{ .text = @constCast("retry") };
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    // Turn 1 writes, is cancelled and marked, and its commit fails.
+    s.turnBegins(1);
+    try s.appendProgress(retry, .{}, .{});
+    marks.request(1);
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expect(marks.isFinal(1));
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, types.ConversationLanguage.default()));
+    failing.fail_index = std.math.maxInt(usize);
+    // Turn 2, which nobody cancels, sends the same prompt, and fx dies.
+    s.turnBegins(2);
+    try s.appendProgress(retry, .{}, .{});
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    crashSession(s);
+    // Turn 2 is one to continue.
+    try testing.expect(hasInterruptedTurn(&t.store, testing.allocator, "/w"));
+}
+
+test "a mark asked for a turn before its first write goes into that write, and the open log turn of the turn before stays unmarked (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
+    // (`current-mark-before-own-write.cfg`, #5232's review).
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    try failCommitOf(s, &failing, 1, .{ .text = @constCast("first") });
+    // Turn 2 begins stopped, before its first write.
+    s.turnBegins(2);
+    marks.request(2);
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(!marks.isFinal(1) and !marks.isFinal(2));
+    // Turn 2's first write closes turn 1's log turn and opens its own with
+    // its mark.
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
+    try testing.expect(marks.isFinal(2));
+}
+
+test "a write that fails never gives a log turn to its turn, so that turn's cancel marks no other turn's content (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
+    // (`current-adopt-before-write.cfg`, #5232's review): the log turn took
+    // the later turn's name before its write landed.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    try failCommitOf(s, &failing, 1, .{ .text = @constCast("first") });
+    // Turn 2's first write, of another prompt, fails: its close of turn 1's
+    // log turn is a batch of its own, and its own pieces never land.
+    s.turnBegins(2);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, s.appendProgress(.{ .text = @constCast("second") }, .{}, .{}));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(s.open_owner != 2);
+    // Turn 2 is cancelled: no log turn takes its mark, and it is not final.
+    marks.request(2);
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(!marks.isFinal(2));
+    // Its next write that lands opens its own log turn, with its mark.
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try testing.expectEqual(@as(u64, 2), s.open_owner);
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(2));
+}
+
+test "a late commit of a turn that names it closes the next turn's log turn, never takes it as its own, and is final alone (D108)" {
+    // The loop commits turn 1 after turn 2 began and wrote
+    // (`WorkerRuntime.commit_gate_limit_ms`): `tests/tla/turn_cancel/TurnCancel.tla`
+    // ShownCancelKept.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    const first: types.UserTurn = .{ .text = @constCast("first") };
+    s.turnBegins(1);
+    try s.appendProgress(first, .{}, .{});
+    s.turnBegins(2);
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
+    try testing.expect(marks.isFinal(1));
+    try testing.expectEqual(turn_marks.closed_by_another_turn_is_final, marks.isFinal(2));
+    // Turn 2's next write opens its own log turn again, which a launch may
+    // resume, so turn 2 is not final any more.
+    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try testing.expect(s.turn_open and s.open_owner == 2);
+    try testing.expect(!marks.isFinal(2));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+}
+
+test "a write that names no host turn keeps the content rule: a matching write continues the open log turn (D108)" {
+    // A host that names no turns, and an import, write as before.
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -13039,14 +13265,7 @@ test "a later host turn whose writes match the open log turn continues it, and n
     defer s.close();
     const language = types.ConversationLanguage.default();
     const retry: types.UserTurn = .{ .text = @constCast("retry") };
-    var cancelled = std.atomic.Value(bool).init(false);
-    var synced = atomic_value.Value(u64).init(0);
-    s.watchCancelSynced(&cancelled, &synced, 1);
-    try s.appendProgress(retry, .{}, .{});
-    failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language));
-    failing.fail_index = std.math.maxInt(usize);
-    s.watchCancelSynced(&cancelled, &synced, 2);
+    try failCommitOf(s, &failing, 0, retry);
     try s.appendProgress(retry, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
@@ -13063,13 +13282,17 @@ test "one close marks the cancelled turns of every session, and only those, in i
     defer second.close();
     const running = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer running.close();
-    for ([_]*Session{ first, second, running }) |s| try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    // Set before any marker runs, so the close's own scan writes both.
-    var cancelled = std.atomic.Value(bool).init(true);
-    first.cancel_intent.store(&cancelled, .release);
-    second.cancel_intent.store(&cancelled, .release);
-    var not_cancelled = std.atomic.Value(bool).init(false);
-    running.cancel_intent.store(&not_cancelled, .release);
+    for ([_]*Session{ first, second, running }) |s| {
+        s.turnBegins(1);
+        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    }
+    // Asked for with no marker running, so the close's own scan writes both.
+    var cancelled: TurnMarks = .{};
+    cancelled.request(1);
+    first.turn_marks.store(&cancelled, .release);
+    second.turn_marks.store(&cancelled, .release);
+    var not_cancelled: TurnMarks = .{};
+    running.turn_marks.store(&not_cancelled, .release);
     // `tests/tla/recovery/HeadlessClose.tla` CloseKeepsCancel for each
     // cancelled turn; the turn the person did not cancel gets its close mark.
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
@@ -13088,13 +13311,14 @@ test "a cancel after the close marked the turn closed gets no mark, so the next 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    var cancelled = std.atomic.Value(bool).init(false);
-    s.cancel_intent.store(&cancelled, .release);
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
     // `tests/tla/recovery/HeadlessClose.tla` LateCancelLoses: the cancel
     // comes after the close's mark, and the marker's scan leaves the turn.
-    cancelled.store(true, .seq_cst);
+    marks.request(1);
     try testing.expectEqual(@as(usize, 0), markCancelledTurns());
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), closing_type));
@@ -13108,9 +13332,11 @@ test "a session closed with a cancelled open turn marks it and ends it as a canc
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    var cancelled = std.atomic.Value(bool).init(true);
-    s.cancel_intent.store(&cancelled, .release);
+    var marks: TurnMarks = .{};
+    marks.request(1);
+    s.turn_marks.store(&marks, .release);
     s.close();
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, id, .turn_cancelling));
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, closing_type));
@@ -13127,9 +13353,11 @@ fn killAfterTurnStart(t: *TestHome, cancelled: bool) ![]u8 {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const id = try testing.allocator.dupe(u8, s.id());
     errdefer testing.allocator.free(id);
+    s.turnBegins(1);
     try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
-    var flag = std.atomic.Value(bool).init(cancelled);
-    s.cancel_intent.store(&flag, .release);
+    var marks: TurnMarks = .{};
+    if (cancelled) marks.request(1);
+    s.turn_marks.store(&marks, .release);
     try testing.expectEqual(@as(usize, 0), markCancelledTurns());
     crashSession(s);
     return id;
