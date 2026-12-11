@@ -2736,6 +2736,51 @@ elif cmd == "inspect":
         self.assertIn("file_index", written)
         self.assertIn("FALLBACK", written)
 
+    def test_initial_cold_mark_keeps_resume_full_transcript_path_and_small_callees(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        resume_fns = [
+            "ui.transcript.full_transcript_worker.Task.run",
+            "ui.full_transcript_screen.appendStoredResultContent",
+            "ui.full_transcript_screen.CommandByteReader.next",
+            "core.session.command_replay_store.Reader.nextByte",
+            "ui.render_engine.assistant_wrap.wrapAssistantTextWithBaseGutter",
+            "core.shared.text_utils.IncrementalTerminalSafeEncoder.append",
+            "core.tooling.command_output_content.CanonicalOutput.append",
+        ]
+        prep_info = {
+            "all_defined": [*resume_fns, "hot_fn", "small_resume_helper", "large_cold_helper", "cold_other"],
+            "callees": {
+                "hot_fn": [],
+                "ui.full_transcript_screen.appendStoredResultContent": [
+                    "ui.full_transcript_screen.CommandByteReader.next",
+                    "small_resume_helper",
+                    "large_cold_helper",
+                ],
+                "cold_other": [],
+            },
+            "insns": {
+                **{fn: 250 for fn in resume_fns},
+                "hot_fn": 40,
+                "small_resume_helper": 60,
+                "large_cold_helper": 300,
+                "cold_other": 80,
+            },
+        }
+        k_roots, cold_mark = mod.initial_cold_mark(
+            {"hot_fn"},
+            set(),
+            set(resume_fns) | {"small_resume_helper", "large_cold_helper", "cold_other"},
+            set(),
+            prep_info,
+        )
+        for fn in resume_fns:
+            self.assertIn(fn, k_roots)
+            self.assertNotIn(fn, cold_mark)
+        self.assertNotIn("small_resume_helper", cold_mark)
+        self.assertIn("large_cold_helper", cold_mark)
+        self.assertIn("cold_other", cold_mark)
+
 
 if __name__ == "__main__":
     unittest.main()

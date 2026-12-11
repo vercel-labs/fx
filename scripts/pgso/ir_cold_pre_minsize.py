@@ -65,6 +65,15 @@ from scripts.zig_imports import display, show_error
 MAX_SMALL_CALLEE_INSNS = 150
 ATTR_INDEX_FUNCTION = 0xFFFFFFFF
 
+RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
+    "ui.transcript.full_transcript_worker.",
+    "ui.full_transcript_screen.",
+    "core.session.command_replay_store.",
+    "ui.render_engine.assistant_wrap.",
+    "core.shared.text_utils.IncrementalTerminalSafeEncoder.",
+    "core.tooling.command_output_content.CanonicalOutput.",
+)
+
 _HASH_MISMATCH_RE = re.compile(r"hash mismatch\)\s+(.+?)(?:\s+Hash\s*=|$)")
 _RETURN_PATH_RE = re.compile(
     r"Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
@@ -297,7 +306,10 @@ def initial_cold_mark(
     all_defined = set(prep_info["all_defined"])
     prep_callees = prep_info["callees"]
     prep_insns = prep_info["insns"]
-    k_roots = base_hot | base_opt | protected
+    resume_full_transcript = {
+        fn for fn in all_defined if fn.startswith(RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES)
+    }
+    k_roots = base_hot | base_opt | protected | resume_full_transcript
     keep_cone = compute_keep_cone(k_roots, prep_callees, prep_insns)
     startup_cold_callees = {
         callee
