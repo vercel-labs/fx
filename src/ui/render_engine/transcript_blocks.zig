@@ -728,6 +728,15 @@ fn omittedUnitRowEnd(text: []const u8, unit_end: usize) struct { next: usize, ha
             next = end;
             continue;
         }
+        if (text[next] == '\t') {
+            // The `?` fills its one column, where a tab moves no column, so
+            // the marks after tabs are the character's too, as
+            // `display_width.marksRunEnd` takes them (FXC-3789, FXC-3989).
+            const marks_end = display_width.marksRunEnd(text, next);
+            if (marks_end == next) break;
+            next = marks_end;
+            continue;
+        }
         // A mark is never ASCII; an ASCII byte with no width is a control.
         if (text[next] < 0x80) break;
         const mark = display_width.displayUnitAt(text, next);
@@ -5745,6 +5754,31 @@ test "a tool status line keeps a link close or a style end on the row it ends" {
         const line = scanToolStatusLine(case.text, 0, case.width);
         try std.testing.expectEqualStrings(case.first, case.text[0..line.end]);
         try std.testing.expectEqualStrings(case.rest, case.text[line.next..]);
+    }
+}
+
+// From #5540's deep review (FXC-3989): the row that leaves out a character
+// too wide for it took the marks right after the character, but stopped at
+// a tab, so the next row started with the tab and an orphan mark. The `?`
+// fills its one column, where a tab moves no column, so the mark after the
+// tab is the character's too, as `display_width.marksRunEnd` takes it
+// (FXC-3789).
+test "a tool status row that leaves out a wide character takes the marks after its tabs" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, next: []const u8, rows: []const u8 };
+    for ([_]Case{
+        .{ .text = "\u{65e5}\t\u{301}Z", .next = "Z", .rows = "?\nZ" },
+        .{ .text = "\u{65e5}\t\t\u{301}\t\u{302}Z", .next = "Z", .rows = "?\nZ" },
+        // A tab that no mark follows ends the marks, and stays.
+        .{ .text = "\u{65e5}\u{301}\tZ", .next = "\tZ", .rows = "?\n\tZ" },
+    }) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const line = scanToolStatusLine(case.text, 0, 1);
+        try std.testing.expect(line.omitted_rune);
+        try std.testing.expectEqualStrings(case.next, case.text[line.next..]);
+        const wrapped = try wrapFullToolStatus(alloc, case.text, 1, "  ");
+        defer alloc.free(wrapped);
+        try std.testing.expectEqualStrings(case.rows, wrapped);
     }
 }
 
