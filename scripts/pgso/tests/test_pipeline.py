@@ -2737,11 +2737,23 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
         self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
 
+        populated_checks_log = self.root / "populated-checks.txt"
         fake_bin = self.root / "fake-instrumented-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import os, pathlib, sys\n"
+            "import json, os, pathlib, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '-populated-' in pat:\n"
+            "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
+            "    assert (fx_home / 'sessions' / 'benchmark-session-00' / 'session.json').is_file(), fx_home\n"
+            "    settings = json.loads((fx_home / 'settings.json').read_text(encoding='utf-8'))\n"
+            "    assert settings.get('model'), settings\n"
+            "    assert settings.get('workspaces'), settings\n"
+            "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
+            "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
+            "    assert (pathlib.Path.cwd() / '.fx.json').is_file(), pathlib.Path.cwd()\n"
+            f"    with pathlib.Path({str(populated_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
             "if '%m-%p-%c.profraw' in pat:\n"
             "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
             "    out.write_bytes(b'raw')\n",
@@ -2762,6 +2774,14 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "        if '%m-%p-%c.profraw' in pat:\n"
             "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
             "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "s = home / '.fx' / 'sessions' / 'benchmark-session-00'\n"
+            "s.mkdir(parents=True, exist_ok=True)\n"
+            "(s / 'session.json').write_text('{}', encoding='utf-8')\n",
             encoding="utf-8",
         )
 
@@ -2791,6 +2811,10 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "        '    Hash: 0x4\\n'\n"
             "        '    Counters: 1\\n'\n"
             "        '    Block counts: [1]\\n'\n"
+            "        '  fx;session_store.CandidateIterator.nextId:\\n'\n"
+            "        '    Hash: 0x5\\n'\n"
+            "        '    Counters: 1\\n'\n"
+            "        '    Block counts: [1]\\n'\n"
             "        '  fx;cold.never_ran:\\n'\n"
             "        '    Hash: 0x3\\n'\n"
             "        '    Counters: 1\\n'\n"
@@ -2810,19 +2834,83 @@ print('{{"pass": "merge-similar-cold"}}')""",
         )
         self.assertEqual(self.paths.logs / "cold-rodata-exclude.txt", out_path)
         self.assertEqual(
-            "bench.executed\ncli.completion_zsh\nrecord_tape.configureWithOptions\ntui.first_frame\n",
+            "bench.executed\ncli.completion_zsh\nrecord_tape.configureWithOptions\nsession_store.CandidateIterator.nextId\ntui.first_frame\n",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(5, len(merged_inputs))
-        for tag in ("completion-zsh-", "mcp-help-", "config-help-", "tui-first-frame-", "tui-debug-record-"):
-            self.assertTrue(any(tag in item for item in merged_inputs), merged_inputs)
+        self.assertEqual(12, len(merged_inputs), merged_inputs)
+        for tag in (
+            "completion-zsh-",
+            "mcp-help-",
+            "config-help-",
+            "sessions-populated-json-",
+            "sessions-populated-text-",
+            "status-populated-json-",
+            "status-populated-text-",
+            "config-populated-json-",
+            "mcp-list-populated-json-",
+            "mcp-list-populated-text-",
+            "tui-first-frame-",
+            "tui-debug-record-",
+        ):
+            self.assertTrue(any(tag in item for item in merged_inputs), (tag, merged_inputs))
+        populated_ran = populated_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            [
+                "sessions --json",
+                "sessions",
+                "status --json",
+                "status",
+                "config --json",
+                "mcp list --json",
+                "mcp list",
+            ],
+            populated_ran,
+        )
         tui_invocations = tui_invocations_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(2, len(tui_invocations), tui_invocations)
         self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
         self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
         summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(5, summary["raw_profiles"])
+        self.assertEqual(12, summary["raw_profiles"])
+
+    def test_cold_rodata_exclude_fails_closed_when_populated_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-silent-populated-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "if sys.argv[1:] == ['sessions', '--json']:\n"
+            "    sys.exit(0)\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-populated"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "sessions-populated-json.*raw profile"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
 
     def test_cold_rodata_exclude_fails_closed_when_debug_record_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
@@ -2843,6 +2931,12 @@ print('{{"pass": "merge-similar-cold"}}')""",
         fake_bin.chmod(0o755)
         fake_repo = self.root / "fake-repo-silent-debug-record"
         (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
         (fake_repo / "benchmarks" / "first_frame.py").write_text(
             "import os, pathlib, sys\n"
             "if 'FX_DEBUG_RECORD=1' in sys.argv:\n"
@@ -2887,6 +2981,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
         fake_repo = self.root / "fake-repo-silent"
         (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
         (fake_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text("pass\n", encoding="utf-8")
 
         with self.assertRaisesRegex(PgsoError, "mcp-help.*raw profile"):
             collect_cold_rodata_exclude_functions(
@@ -2916,6 +3011,12 @@ print('{{"pass": "merge-similar-cold"}}')""",
         fake_bin.chmod(0o755)
         fake_repo = self.root / "fake-repo-redundant"
         (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
         (fake_repo / "benchmarks" / "first_frame.py").write_text(
             "import os, pathlib, sys\n"
             "for i, a in enumerate(sys.argv):\n"
@@ -2982,6 +3083,17 @@ print('{{"pass": "merge-similar-cold"}}')""",
                 repo_root=empty_repo,
             )
 
+        (empty_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (empty_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
+        with self.assertRaisesRegex(PgsoError, "session_list_fixture\\.py"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=empty_repo,
+            )
+
     def cold_rodata_locks(self, target: pathlib.Path):
         """The ways `target` cannot be checked, each as a name and a context:
         what Python 3.14 shows in a folder that cannot be searched, mocked on
@@ -3028,6 +3140,11 @@ print('{{"pass": "merge-similar-cold"}}')""",
         script = repo / "benchmarks" / "first_frame.py"
         script.parent.mkdir(parents=True)
         script.write_text("", encoding="utf-8")
+        fixture_repo = self.root / "fixture-repo"
+        (fixture_repo / "benchmarks").mkdir(parents=True)
+        (fixture_repo / "benchmarks" / "first_frame.py").write_text("", encoding="utf-8")
+        fixture_script = fixture_repo / "benchmarks" / "session_list_fixture.py"
+        fixture_script.write_text("", encoding="utf-8")
         good = self.root / "good-no-merge.txt"
         good.write_text("bench.executed\n", encoding="utf-8")
         fake_bin = self.root / "fake-fx"
@@ -3061,6 +3178,21 @@ print('{{"pass": "merge-similar-cold"}}')""",
                     self.assertEqual(f"could not read {what}: {display(str(target))}: Permission denied", message)
                     self.assertNotIn("\n", message)
                     self.assertNotIn("\x1b", message)
+        with self.subTest(what="cold-rodata session fixture script", case="3.14 view"):
+            from scripts.pgso.tests.test_unreadable_paths import unsearchable_on_3_14
+
+            with unsearchable_on_3_14(fixture_script), self.assertRaises(PgsoError) as raised:
+                pipeline.collect_cold_rodata_exclude_functions(
+                    self.toolchain,
+                    self.paths,
+                    no_merge_functions=good,
+                    instrumented_binary=fake_bin,
+                    repo_root=fixture_repo,
+                )
+            self.assertEqual(
+                f"could not read cold-rodata session fixture script: {display(str(fixture_script))}: Permission denied",
+                str(raised.exception),
+            )
         with self.subTest(what="a list that is really missing keeps its message"):
             gone = self.root / "gone.txt"
             with self.assertRaises(PgsoError) as raised:
