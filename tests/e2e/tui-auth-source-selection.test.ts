@@ -5553,6 +5553,99 @@ tmuxTest(
   60_000,
 );
 
+// A subagent's wait card covers the team picker and takes its keys, so the
+// hint row under the card names none of the picker's keys. Esc answers the
+// card, and the picker comes back with its hint.
+tmuxTest(
+  "a wait card over the team picker hides the picker's hint until the card goes",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-card-over-team-picker-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let releaseRefusal!: () => void;
+    const refusalHeld = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+    // Main hands a task to a subagent, whose request is refused once the
+    // test lets it. Main's next prompt is refused for its token.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("CARD_HINT_SIGN_IN_TRIGGER")) {
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      if (!body.includes("CARD_HINT_MAIN_TASK")) {
+        await refusalHeld;
+        return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "CARD_HINT_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "CARD_HINT_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("CARD_HINT_MAIN_TASK");
+    await session.waitForText("CARD_HINT_MAIN_DONE", TIMEOUT);
+
+    const pickerHint = "type to search     ↑↓ navigate     enter use     esc back";
+    await session.sendText("CARD_HINT_SIGN_IN_TRIGGER");
+    await arrived;
+    releaseRefresh();
+    await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes(pickerHint), TIMEOUT);
+
+    releaseRefusal();
+    const card = await session.waitForPane((pane) => pane.includes(cardOf("helper")) && pane.includes("Change model"), TIMEOUT);
+    expect(card).not.toContain("Vercel team · Search:");
+    expect(card).not.toContain("type to search");
+    expect(card).not.toContain("enter use");
+
+    await session.sendKeys("Escape");
+    const back = await session.waitForPane(
+      (pane) => !pane.includes(cardOf("helper")) && pane.includes("Vercel team · Search:"),
+      TIMEOUT,
+    );
+    expect(back).toContain(pickerHint);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {
@@ -7031,6 +7124,72 @@ tmuxTest(
     } finally {
       fixture.stop();
     }
+  },
+  60_000,
+);
+
+/** The last row of the composer, without the padding after its text. */
+function lastComposerRow(pane: string): string | undefined {
+  return pane.split("\n").filter((line) => line.startsWith("┃")).at(-1)?.trimEnd();
+}
+
+// Ctrl+U took the key line while the key saved, which closes the key column,
+// so a `/provider` or `/login` command typed after it is the person's and the
+// save's end keeps it (R3.8).
+for (const typed of ["/provider vercel", "/login vercel"] as const) {
+  tmuxTest(
+    `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-key-line-edit-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const fixture = await startStaleKeySave(home, "gateway");
+      try {
+        await session!.sendLiteralText(typed);
+        await session!.waitForPane((pane) => lastComposerRow(pane) === `┃ ${typed}`, TIMEOUT);
+
+        fixture.saveCheck.release();
+        // The tick that writes the save's notice is the one that ends the
+        // key column, so the composer below is what that end left.
+        const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+        expect(lastComposerRow(saved)).toBe(`┃ ${typed}`);
+        expect(saved).not.toContain("saving the key");
+        expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(STALE_SAVE_KEY);
+        const output = await session!.captureFullScrollback();
+        expect(output).not.toContain(STALE_SAVE_KEY);
+        expect(readFileSync(stderrPath!, "utf8")).toBe("");
+      } finally {
+        fixture.stop();
+      }
+    },
+    60_000,
+  );
+}
+
+// Ctrl+C and text typed after it reach fx in one read: the key field closes
+// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+tmuxTest(
+  "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-key-ctrl-c-text-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, { FX_DISABLE_KEYCHAIN: "1" });
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("sk-half");
+    await session.sendHexBytes(["03", "58", "59", "5a"]);
+    const after = await session.waitForPane(
+      (pane) => !pane.includes("Paste or type a key") && (lastComposerRow(pane) ?? "").includes("XYZ"),
+      TIMEOUT,
+    );
+    expect(lastComposerRow(after)).toBe("┃ XYZ");
+    expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+    expect(await session.captureFullScrollback()).not.toContain("sk-half");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
 );

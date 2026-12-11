@@ -5487,14 +5487,23 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 /// `user_hooks.mode`, which the tool steps set, stays as it was. Null when no hook is active, so a turn
 /// without hooks does no work here.
 fn modelRequestHooks(
+    arena: Allocator,
     user_hooks: *const runtime_user_hooks.TurnHooks,
     permission_mode: types.PermissionMode,
     deps: *const AgentRuntimeDeps,
 ) ?runtime_user_hooks.TurnHooks {
     if (!user_hooks.active()) return null;
     var copy = user_hooks.*;
-    copy.mode = permissionModeForAction(permission_mode, snapshotRootPermissionMode(deps), null);
+    copy.mode = hookPermissionMode(arena, deps, permission_mode);
     return copy;
+}
+
+/// The permission mode an agent's hooks report: the mode its actions run
+/// under now, a subagent's own live mode before the root's, as
+/// `permissionModeForAction` chooses it for a tool call.
+fn hookPermissionMode(arena: Allocator, deps: *const AgentRuntimeDeps, captured: types.PermissionMode) types.PermissionMode {
+    const child_live = if (deps.live_tool_authority) |provider| provider.livePermissionMode(arena) else null;
+    return permissionModeForAction(captured, snapshotRootPermissionMode(deps), child_live);
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
@@ -8799,7 +8808,7 @@ fn processQueuedPromptInner(
     // Fx's own turns (subagent, mail, recovery) are not asked. No cancel flag: a cancelled run starts no
     // hook, so a block would pass unchecked, and a session start lost to a cancel would never run again.
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null);
-    turn_hooks.mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
+    turn_hooks.mode = hookPermissionMode(arena, deps, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
@@ -12062,7 +12071,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
-            var model_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
+            var model_hooks = modelRequestHooks(arena, &user_hooks, job.permission_mode, deps);
             const streamed = streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
@@ -12322,7 +12331,7 @@ fn processQueuedPromptLoop(
                     model_request.attempt_evidence = &replay_evidence;
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
-                    var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
+                    var replay_hooks = modelRequestHooks(arena, &user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
                     noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
@@ -14274,7 +14283,7 @@ fn processQueuedPromptLoop(
         const hook_permissions = try arena.alloc(runtime_user_hooks.PermissionHint, prepared_tool_calls.len);
         @memset(hook_permissions, .none);
         // The step's hook mode; the PermissionRequest callback reads it when a prompt comes up.
-        const hook_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
+        const hook_mode = hookPermissionMode(arena, deps, job.permission_mode);
         user_hooks.mode = hook_mode;
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {

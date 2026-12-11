@@ -2731,6 +2731,10 @@ pub fn Runtime(comptime App: type) type {
             if (!app.auth.pickerView().active) return false;
             cancelPromptRetryAfterAuth(app, agent);
             app.auth.closePicker(app.alloc);
+            // Now, not at the next tick: Ctrl+X over a prompt that covers the
+            // key field opens the agent list next, which would set the line
+            // aside as the draft.
+            _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
             return true;
         }
 
@@ -3191,21 +3195,17 @@ pub fn Runtime(comptime App: type) type {
         /// agent's model is settled with its target instead
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
         /// from submitting. A worker's Gemini API key prompt holds it while
-        /// its line does; an edit that removes the line closes the prompt
-        /// (`provider_picker_runtime.closeGoogleApiKeyPrompt`). Runs after
-        /// every key and paste, so a draft any menu gave back on the way,
-        /// here or before, shows its `$` list too.
+        /// its key column is open, and the column gives it back as it closes
+        /// (`provider_picker_runtime.settleKeyColumn`). Runs after every key
+        /// and paste, so a draft any menu gave back on the way, here or
+        /// before, shows its `$` list too.
         pub fn settleModelPickerDraft(app: *App) void {
             defer syncSkillListToGivenBackDraft(app);
             settleQueryMenuDraft(app);
+            provider_picker_runtime.Runtime(App).settleKeyColumn(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
             switch (picker) {
-                .google_api_key => {
-                    if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return;
-                    traceBorrowedComposerDrop(app, picker);
-                    _ = provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app);
-                    return;
-                },
+                .google_api_key => return,
                 .agent_choice, .ctrl_p => {
                     if (comptime @hasField(App, "model_choice_target")) {
                         if (picker == .agent_choice and app.model_choice_target != null) return;
