@@ -1366,6 +1366,53 @@ pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []con
     return out.items;
 }
 
+/// `text`, each line of it a row, with the secrets that `maskSecretsCutShort`
+/// masks and the pieces of `values` that `maskSecretPieces` finds both
+/// masked, each run of masked bytes as one `[redacted]`. Both are found in
+/// `text` itself, so a piece's mask never takes away the start a secret's
+/// rule reads, as a value `mysql` would take away the client that makes a
+/// line's `-p` a password. Each secret value it masks is put in `collect`
+/// when one is given. Comparisons are charged to `budget`, as in
+/// `maskSecretPieces`, and `error.SecretPieceBudgetSpent` masks nothing.
+/// Returns `text` itself when nothing is masked; otherwise the result is
+/// allocated in `arena`.
+pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: []const []const u8, budget: *usize, collect: ?*SecretValues) ![]const u8 {
+    var marks: ?[]bool = null;
+    if (values.len > 0) {
+        var line_start: usize = 0;
+        while (line_start <= text.len) {
+            const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+            var segments: RowSegments = .{ .row = text[line_start..line_end] };
+            while (segments.next()) |segment| {
+                try markSegmentPieces(arena, text, line_start + segment.start, line_start + segment.end, values, &marks, budget);
+            }
+            line_start = line_end + 1;
+        }
+    }
+    var spans: SecretSpans = .{ .text = text };
+    while (spans.next()) |span| {
+        if (collect) |collected| try collected.putSpan(arena, text, span);
+        const found = marks orelse blk: {
+            const fresh = try arena.alloc(bool, text.len);
+            @memset(fresh, false);
+            marks = fresh;
+            break :blk fresh;
+        };
+        @memset(found[span.prefix_end..][0..span.value_len], true);
+    }
+    const masked = marks orelse return maskCutShortMarkers(arena, text);
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < text.len) {
+        const is_masked = masked[index];
+        var end = index + 1;
+        while (end < text.len and masked[end] == is_masked) end += 1;
+        try out.appendSlice(arena, if (is_masked) redaction_marker else text[index..end]);
+        index = end;
+    }
+    return maskCutShortMarkers(arena, out.items);
+}
+
 /// Whether `byte` ends a segment for `maskSecretPieces`. A byte that is not
 /// ASCII belongs to a glyph such as a border or CJK text, which no secret
 /// holds, and `|` is the ASCII table border.
