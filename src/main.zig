@@ -675,10 +675,10 @@ const App = struct {
 
     /// Flushes pending monitor record changes while the session still holds its
     /// writer lock, keeping the record and logs when monitors were active.
-    pub fn flushMonitorRecordForSession(self: *Self, agent: *const agents.Agent, session_id: []const u8) void {
+    pub fn flushMonitorRecordForSession(self: *Self, agent: *agents.Agent, session_id: []const u8) void {
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled and agent == &self.main_agent) {
-                MonitorAppRuntime.flushForClose(self, session_id);
+            if (self.runsMonitors(agent)) {
+                MonitorAppRuntime.flushForClose(self, agent, session_id);
             }
         }
     }
@@ -2924,11 +2924,15 @@ const App = struct {
         );
     }
 
-    /// Whether `agent` runs monitors: only the main conversation does. The
-    /// main loop polls, saves, and stops only its monitors, so another
-    /// instance or a subagent never gets the tool.
+    /// Whether `agent` runs monitors: every open top-level TUI instance does,
+    /// while subagents and a closed first instance never get the tool.
     pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
-        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+        return !host_target.is_wasm and app_monitor_runtime.agentRunsMonitors(
+            self.monitor_enabled,
+            agent.role,
+            agent == &self.main_agent,
+            AgentsAppRuntime.firstOpen(self),
+        );
     }
 
     fn snapshotModelToolProjectionForRules(
