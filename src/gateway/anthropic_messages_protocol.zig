@@ -77,8 +77,10 @@ pub const Error = error{
     ReadFailed,
 };
 
-/// This API requires an output limit, so a request without one gets this.
-const default_max_tokens = 4096;
+/// This API requires an output limit, so a request without one gets this:
+/// accepted by every thinking-capable Anthropic model while leaving room for
+/// always-on thinking.
+const default_max_tokens: u32 = 16_384;
 const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
 const max_history_arguments_bytes = 1024 * 1024;
@@ -477,6 +479,7 @@ pub const Limits = struct {
 /// the next accept, finish, or deinit.
 const Deltas = struct {
     content: ?[]const u8 = null,
+    reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
     tool_started: ?struct { id: []const u8, name: []const u8 } = null,
     tool_input: ?[]const u8 = null,
@@ -699,11 +702,11 @@ const Reducer = struct {
         const part = &self.thinking.items[self.thinking.items.len - 1];
         if (redacted) {
             _ = try self.append_reasoning(&part.text, try string(block.get("data") orelse return error.InvalidEvent));
-            return .{};
+            return .{ .reasoning_started = true };
         }
         if (non_null(block, "signature")) |value| _ = try self.append_reasoning(&part.signature, try string(value));
         const text = if (non_null(block, "thinking")) |value| try string(value) else "";
-        return .{ .reasoning = try self.append_reasoning(&part.text, text) };
+        return .{ .reasoning_started = true, .reasoning = try self.append_reasoning(&part.text, text) };
     }
 
     fn start_tool(self: *Reducer, block: std.json.ObjectMap) Error!Deltas {
@@ -1059,6 +1062,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
     }
+    if (deltas.reasoning_started) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.reasoning_started);
+    }
     if (deltas.reasoning) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .reasoning_delta = text });
@@ -1289,6 +1296,8 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
     fn sink(self: *Recorder) stream_provider.EventSink {
@@ -1297,6 +1306,9 @@ const Recorder = struct {
 
     fn emit_event(context: *anyopaque, event: stream_provider.Event) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
+        self.kinds.print(self.alloc, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         self.record(event) catch {
             self.failed = true;
         };
@@ -1308,7 +1320,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress, .provider_tool_result => {},
+            .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
 
@@ -1317,6 +1329,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 };
 
@@ -1330,6 +1343,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 854), capture_text.len);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(capture_text);
@@ -1417,7 +1431,7 @@ test "anthropic messages builds the exact body for a full conversation" {
     const root = parsed.value.object;
     try expect_keys(root, &.{ "model", "max_tokens", "stream", "system", "messages", "tools", "tool_choice" });
     try std.testing.expectEqualStrings("claude-local", root.get("model").?.string);
-    try std.testing.expectEqual(@as(i64, 4096), root.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 16_384), root.get("max_tokens").?.integer);
     try std.testing.expect(root.get("stream").?.bool);
     try std.testing.expectEqualStrings("first\n\nsecond", root.get("system").?.string);
 
@@ -1496,7 +1510,7 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const body = try build_request(alloc, request, .{});
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}
     , body);
     request.messages = &.{ .{ .role = .assistant, .content = "first" }, .{ .role = .user, .content = "then" } };
     try std.testing.expectError(error.InvalidProviderPrompt, build_request(alloc, request, .{}));
@@ -1509,8 +1523,27 @@ test "anthropic messages merges consecutive roles and starts with a user turn" {
     const measured = try build_request(alloc, request, .{});
     defer alloc.free(measured);
     try std.testing.expectEqualStrings(
-        \\{"model":"claude-local","max_tokens":4096,"stream":true,"messages":[]}
+        \\{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[]}
     , measured);
+}
+
+test "anthropic messages defaults max_tokens to 16384 when unset and keeps explicit limits" {
+    const alloc = std.testing.allocator;
+    var request = test_request();
+    const defaulted = try build_request(alloc, request, .{});
+    defer alloc.free(defaulted);
+    var parsed_default = try std.json.parseFromSlice(std.json.Value, alloc, defaulted, .{});
+    defer parsed_default.deinit();
+    try std.testing.expectEqual(@as(i64, 16_384), parsed_default.value.object.get("max_tokens").?.integer);
+
+    for ([_]u32{ 4096, 64_000 }) |limit| {
+        request.max_output_tokens = limit;
+        const explicit = try build_request(alloc, request, .{});
+        defer alloc.free(explicit);
+        var parsed_explicit = try std.json.parseFromSlice(std.json.Value, alloc, explicit, .{});
+        defer parsed_explicit.deinit();
+        try std.testing.expectEqual(@as(i64, limit), parsed_explicit.value.object.get("max_tokens").?.integer);
+    }
 }
 
 test "anthropic messages writes the settings' fields last and a level's fields win" {
@@ -1566,6 +1599,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
     };
     try std.testing.expectError(error.UnsupportedReplay, build_request(alloc, request, .{}));
     for ([_][]const u8{ "{", "[]", "{}", "[{\"type\":\"thinking\",\"thinking\":\"x\"}]", "[{\"type\":\"text\",\"text\":\"x\"}]", "[{\"type\":\"redacted_thinking\",\"data\":\"x\",\"extra\":1}]" }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         request.messages = &.{
             .{ .role = .user, .content = "hi" },
             .{ .role = .assistant, .content = "ok", .provider_replay = .{ .source = .{ .provider = provider, .model = "claude-local" }, .parts_json = raw } },
@@ -1585,6 +1619,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
 test "anthropic messages tool choice controls" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]configured_provider.ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -1651,6 +1686,75 @@ test "anthropic messages thinking blocks round-trip through provider state" {
     defer alloc.free(other);
     try std.testing.expect(std.mem.find(u8, other, "thinking") == null);
     try std.testing.expect(request.messages[1].provider_replay.?.parts_json.ptr == replay.parts_json.ptr);
+}
+
+test "anthropic messages reasoning start: each thinking or redacted thinking block says so before any of its text" {
+    const alloc = std.testing.allocator;
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    const wire = sse_wire(&.{
+        test_start,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+        ,
+        test_stop_0,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}
+        ,
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"Plan."}}
+        ,
+        \\{"type":"content_block_stop","index":1}
+        ,
+        \\{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+        ,
+        \\{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hello"}}
+        ,
+        \\{"type":"content_block_stop","index":2}
+        ,
+        test_end_turn,
+        test_message_stop,
+    });
+    var result = try test_consume(alloc, wire, test_request(), recorder.sink());
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings("reasoning_started;reasoning_started;reasoning_delta;content_delta;", recorder.kinds.items);
+    try std.testing.expectEqualStrings("Plan.", recorder.reasoning.items);
+}
+
+test "anthropic messages reasoning start: a cancel before a thinking or redacted thinking block's start ends the stream with no start" {
+    const alloc = std.testing.allocator;
+    // The start checks the cancel flag before it reaches the sink, as every event does.
+    {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectEqualStrings("", recorder.kinds.items);
+    }
+    const Canceller = struct {
+        recorder: *Recorder,
+        flag: *std.atomic.Value(bool),
+        fn emit_event(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Recorder.emit_event(self.recorder, event);
+            if (event == .content_delta) self.flag.store(true, .seq_cst);
+        }
+    };
+    const starts = [_][]const u8{
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}
+        ,
+    };
+    for (starts) |start| {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var flag = std.atomic.Value(bool).init(false);
+        var canceller: Canceller = .{ .recorder = &recorder, .flag = &flag };
+        const wire = try test_wire(alloc, &.{ test_start, test_text_start, test_text_delta, test_stop_0, start });
+        defer alloc.free(wire);
+        var source = std.Io.Reader.fixed(wire);
+        try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &canceller, .emit_fn = Canceller.emit_event }, &flag, null));
+        try std.testing.expectEqualStrings("content_delta;", recorder.kinds.items);
+    }
 }
 
 test "anthropic messages structured output is a forced tool whose input is the reply" {
@@ -1763,6 +1867,7 @@ const test_quoting_errors = [_][]const u8{
 
 test "anthropic messages consume_stream wipes the parse of an error event that quotes the key, read in small pieces" {
     for (test_quoting_errors) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
         const wire = try test_wire(std.testing.allocator, &.{ test_start, event });
         defer std.testing.allocator.free(wire);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1784,6 +1889,7 @@ test "anthropic messages reducer wipes the unmasked detail of an error that a la
     // A cancel between the error event and `finish` leaves the detail, the
     // event as sent, for `deinit` to give back.
     for (test_quoting_errors) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_start);

@@ -84,7 +84,13 @@ type ScenarioContext = {
   fixture: Fixture;
   manifest: RenderLabManifest;
   binarySha256: string;
+  /// Where the shell writes the exit status of the fx it launched last,
+  /// until a wait sees it (`waitForFxExit`).
+  fxExitPath: string | null;
 };
+
+/// How long `waitForFxExit` waits for fx to end after `/quit`.
+const FX_EXIT_TIMEOUT_MS = 20_000;
 
 type FxLaunchOptions = {
   stderrPath?: string;
@@ -294,7 +300,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await capture(context, session, "shell-started");
     await runShellCommand(context, session, "pwd", fixture.work, "shell-pwd");
@@ -443,7 +449,7 @@ async function runActiveToolPlacement(
       width: 100,
       height: 52,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "active-tool", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -686,7 +692,7 @@ async function runUserCardResizeReplayScrollback(
       width: 120,
       height: 40,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await launchFx(context, session, "user-card", {
       stderrPath: join(artifactDir, "stderr.log"),
@@ -830,7 +836,7 @@ async function runTuiObservabilityGauntlet(
       width: 120,
       height: 36,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
@@ -1089,7 +1095,7 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
       width: 88,
       height: 20,
     });
-    const context = { fixture, manifest, binarySha256 };
+    const context: ScenarioContext = { fixture, manifest, binarySha256, fxExitPath: null };
 
     await runShellCommand(
       context,
@@ -1627,8 +1633,10 @@ async function launchFx(
   ].filter((entry): entry is string => entry !== null).join(" ");
   const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
   const stderrRedirect = options.stderrPath ? ` 2>${shellQuote(options.stderrPath)}` : "";
+  const exitPath = join(context.manifest.artifactDir, `fx-exit-${label}.txt`);
+  context.fxExitPath = exitPath;
   await session.sendText(
-    `${environmentPrefix}FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}${stderrRedirect}`,
+    `${environmentPrefix}FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}${stderrRedirect}; echo "$?" > ${shellQuote(exitPath)}`,
   );
   await capture(context, session, `${label}-fx-launch-requested`);
   await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
@@ -1964,8 +1972,27 @@ async function quitFx(context: ScenarioContext, session: RenderLabTmux, label: s
   await session.sendKeys("Enter");
   await session.sendKeys("Enter");
   await capture(context, session, `${label}-fx-quit-requested`);
+  await waitForFxExit(context);
   await session.waitForPane((pane) => pane.includes(PROMPT_TEXT), 15_000);
   await capture(context, session, `${label}-post-quit-shell-prompt`);
+}
+
+/// Waits until the shell has written the exit status of the fx it launched
+/// last, which it does only once fx has exited. The shell's prompt is no
+/// sign of that: the line that launched fx already shows it.
+async function waitForFxExit(context: ScenarioContext): Promise<void> {
+  const exitPath = context.fxExitPath;
+  if (exitPath === null) return;
+  const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
+  while (!existsSync(exitPath) || readFileSync(exitPath, "utf8").trim() === "") {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so the next command could reach fx`,
+      );
+    }
+    await sleep(100);
+  }
+  context.fxExitPath = null;
 }
 
 async function resize(

@@ -19,7 +19,8 @@
 //   FX_TLA_BIN=<binary>   drives another build (the fail-before run points it at a
 //                         scratch copy of b205b3bfd4)
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runTeardown } from "../../../evals/eval-helpers";
@@ -237,28 +238,15 @@ class View {
   }
 
   /** The events of `names` written since `newMark`, in order, under `label`,
-   * the rule they check. The signal is fx's own write to its trace file: each
-   * change event re-reads the lines, so nothing here waits on a clock
-   * (`RULES.md` R7.3). */
+   * the rule they check. It polls fx's trace file for them rather than watch
+   * the folder, because Bun can report a file's creation and no event for a
+   * write right after it. */
   async watch(names: string[], label = names.join(", "), ms = 30_000): Promise<Obs[]> {
     const found = () => this.sinceMark().flatMap((line) =>
       names.filter((name) => line.includes(name)).map((event) => ({ event, line })),
     );
-    const controller = AbortSignal.timeout(ms);
-    const events = watch(this.home, { signal: controller });
-    try {
-      const already = found();
-      if (already.length > 0) return already;
-      for await (const event of events) {
-        if (String(event.filename ?? "") !== TRACE_FILE_NAME) continue;
-        const seen = found();
-        if (seen.length > 0) return seen;
-      }
-    } catch (err) {
-      if (!controller.aborted) throw err;
-    } finally {
-      events.close();
-    }
+    let seen: Obs[] = [];
+    if (await waitForCondition(() => (seen = found()).length > 0, ms)) return seen;
     await this.dump(`${label}: none of ${names.join(", ")} appeared in the trace`);
     throw new Error(`${label}: none of ${names.join(", ")} appeared in the trace`);
   }

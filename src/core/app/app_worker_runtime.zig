@@ -1563,8 +1563,11 @@ pub fn Runtime(comptime App: type) type {
                         // A subagent's message draws as its card.
                         const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
-                        if (agent.stream.active and agent.stream.phase != .thinking) {
-                            agent.stream.phase = .thinking;
+                        // The model has not read the message yet, so the
+                        // row says Working until it thinks or writes
+                        // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
                             app.shell.render_requests.request(.footer);
                         }
                     },
@@ -1906,7 +1909,12 @@ pub fn Runtime(comptime App: type) type {
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
             app.input_runtime.composer_history.resetNavigation(app.alloc);
+            syncSkillList(app);
             app.shell.render_requests.request(.footer);
+        }
+
+        fn syncSkillList(app: *App) void {
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Puts a hidden agent's failed prompt into the draft it keeps off
@@ -2106,7 +2114,7 @@ pub fn Runtime(comptime App: type) type {
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update follows the
             // provider's admission of a request, which ends the turn's wait to
-            // start, so the row says Thinking at once.
+            // start, so the row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
@@ -5144,7 +5152,7 @@ test "core.app_worker_runtime feedback boundary drains paced text before writing
     try std.testing.expect(!bridge.pacer_pending_when_user_prompt_written);
     try std.testing.expect(bridge.assistant_present_when_user_prompt_written);
     try std.testing.expect(!bridge.pacer.hasPending());
-    try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
+    try std.testing.expectEqual(types.TurnPhase.working, app.agent().stream.phase);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expectEqualStrings(
@@ -6880,7 +6888,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
     // of the next work does, before the loop looks at turn 41's notice.
     try std.testing.expect(agent.worker.beginDirectProcessing(42));
-    agent.worker.noteDurableCancel();
+    _ = agent.worker.stopTurn(42, .kept_in_log);
     noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);

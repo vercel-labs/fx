@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { readPermissionsPanel } from "./info-panel";
 import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
-import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { runTrace } from "./trace-report";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -152,8 +152,7 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <permission_review> instruction of a review request, wherever the
-// provider puts it.
+// The <review_data> text of a review request, wherever the provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -162,9 +161,9 @@ function reviewInstruction(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  expect(instruction).toBeDefined();
-  return instruction!;
+  const data = texts.find((text) => text.includes("<review_data"));
+  expect(data).toBeDefined();
+  return data!;
 }
 
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
@@ -190,15 +189,6 @@ function startGateway(
   const gateway = startFakeGateway(responses, { ...options, classifierResponses });
   gateways.push(gateway);
   return gateway;
-}
-
-// Runs /trace in a TUI session whose clipboard always fails, so the trace is
-// saved under TMPDIR, and returns that trace.
-async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
-  const before = new Set(traceReportNames(tmp));
-  await session.sendText("/trace");
-  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
-  return waitForNewTraceReport(tmp, before);
 }
 
 // A failing clipboard for /trace, first on PATH.
@@ -923,14 +913,18 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
-      // No later request shares a review's prefix, so the default GPT-5.6
-      // reviewer is asked to write nothing to its prompt cache.
+      // The default GPT-5.6 reviewer uses explicit cache mode with a
+      // breakpoint on the static policy prefix only.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(
-        JSON.parse(gateway.classifierRequests[0]!.body).providerOptions,
-      ).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
+      const parsedReview = JSON.parse(gateway.classifierRequests[0]!.body);
+      expect(parsedReview.providerOptions).toEqual({
+        openai: { promptCacheOptions: { mode: "explicit" } },
+      });
+      expect(parsedReview.prompt[0].providerOptions).toEqual({
+        openai: { promptCacheBreakpoint: { mode: "explicit" } },
+      });
       expect(existsSync(marker)).toBe(true);
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
@@ -2079,7 +2073,10 @@ describe("lean auto mode reliability", () => {
         .join("");
       const prefix = "review_context_kind: contextual\ntrusted_root_context:\n";
       expect(rootContext.startsWith(prefix)).toBe(true);
-      const trustedRootContext = rootContext.slice(prefix.length);
+      const reviewDataMarker = '\n<review_data encoding="xml-escaped-text">';
+      const reviewDataIndex = rootContext.indexOf(reviewDataMarker);
+      expect(reviewDataIndex).toBeGreaterThan(prefix.length);
+      const trustedRootContext = rootContext.slice(prefix.length, reviewDataIndex);
       expect(Buffer.byteLength(trustedRootContext)).toBeLessThanOrEqual(1024);
       expect(trustedRootContext).toContain("current-required-marker");
       expect(trustedRootContext).toContain("first-required-marker");
@@ -3272,7 +3269,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(heldMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(2);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 2,
         reused: 1,
@@ -3367,7 +3364,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 1,
         reused: 0,
@@ -3533,7 +3530,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([

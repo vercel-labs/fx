@@ -54,13 +54,15 @@ class EqlCall:
 @dataclass(frozen=True)
 class Call:
     """One call: the line of its first token, the innermost function it is
-    in ("" outside one), and its callee and each argument as their tokens
-    joined, without spaces or comments, each cut to its first 256 bytes."""
+    in ("" outside one), its callee and each argument as their tokens
+    joined, without spaces or comments, each cut to its first 256 bytes,
+    and the byte its first token starts at."""
 
     line: int
     function: str
     callee: str
     args: tuple[str, ...]
+    start: int
 
 
 @dataclass(frozen=True)
@@ -282,8 +284,8 @@ def read(root: Path, paths: Iterable[str], code: bool = False, calls: bool = Fal
             fields=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["fields"]),
             switches=tuple((number, bool(in_test), tuple(text(name) for name in names)) for number, in_test, names in entry["switches"]),
             calls=tuple(
-                Call(number, text(function), text(callee), tuple(text(arg) for arg in args))
-                for number, function, callee, args in entry["calls"]
+                Call(number, text(function), text(callee), tuple(text(arg) for arg in args), start)
+                for number, function, callee, args, start in entry["calls"]
             )
             if "calls" in entry
             else None,

@@ -377,6 +377,7 @@ pub fn Bindings(comptime App: type) type {
                 .check_tool_availability = agentCheckToolAvailability,
                 .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
+                .instruction_read_allowed = if (comptime @hasDecl(App, "instructionReadAllowed")) agentInstructionReadAllowed else null,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
                     agentResolveToolActionDisplayTarget
@@ -615,7 +616,6 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
-                .paced_steps = true,
             };
         }
 
@@ -1078,6 +1078,12 @@ pub fn Bindings(comptime App: type) type {
             return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
         }
 
+        fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.instructionReadAllowed(agent, arena, path, permission_mode, local_grants, live_authority);
+        }
+
         fn agentSnapshotRootPermissionMode(ctx: *anyopaque) PermissionMode {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1433,7 +1439,10 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                // The notice before it shows as a block of its own.
+                // Every reply ends with an answer break. The TUI ends a reply's
+                // open line with the `.assistant_rendered` "\n" that comes with
+                // it, and shows each reply as a block of its own. After a tool
+                // with no row, the text after it brings its own paragraph break.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.
@@ -1794,10 +1803,15 @@ pub fn Bindings(comptime App: type) type {
             if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
                 assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
                 app.shell.clearAssistantTail(app.alloc);
+                app.pacer.tailCleared();
                 return;
             }
+            const shape: assistant_pacer.TailShape = .{
+                .words = assistant_presentation.wordCount(events),
+                .bytes = assistant_presentation.textBytes(events),
+            };
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, queued_ns);
+            try app.pacer.setTailAt(app.alloc, id, queued_ns, shape);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
@@ -1830,28 +1844,18 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker.
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // picker already picks main's model for main's own worker. A
+                // worker's key prompt gives way, as its close below gives back
+                // its draft.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
                 // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model".
-                if (comptime @hasField(App, "model_choice_target")) {
-                    if (agent.role == .subagent) {
-                        return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
-                    }
-                }
-                // The picker borrows the composer as its query box; the
-                // person's draft goes back when the pick or the close is done.
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-                try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
+                // first, as it does for a card's "Change model". Main's own
+                // worker picks the model on screen.
+                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
             }
         }
 
@@ -1863,19 +1867,28 @@ pub fn Bindings(comptime App: type) type {
                 provider_picker_runtime.supported(App))
             {
                 const reason = "worker_google_api_key_prompt";
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // A picker opened for an agent's model holds the composer,
-                    // and main's own Ctrl+P picker already serves main's worker.
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // A picker opened for an agent's model holds the composer,
+                // and main's own Ctrl+P picker already serves main's worker.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back as its menus close.
+                // flow or an earlier key prompt gives its draft back as its
+                // menus close, and the prompt sets that draft aside.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
+        }
+
+        /// Whether a picker that set the person's draft aside keeps the
+        /// composer from a picker or key prompt `agent`'s worker asks for.
+        fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            return switch (picker) {
+                .agent_choice => true,
+                .ctrl_p => agent.role != .subagent,
+                .google_api_key => false,
+            };
         }
 
         fn workerBridgeSemanticNotice(ctx: *anyopaque, notice: types.SemanticNotice) !void {
@@ -2160,7 +2173,9 @@ const FakePacer = struct {
         self.tail_id = null;
     }
 
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128) !void {
+    pub fn tailCleared(_: *FakePacer) void {}
+
+    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: assistant_pacer.TailShape) !void {
         _ = alloc;
         self.tail_id = id;
     }
@@ -2740,6 +2755,28 @@ test "worker credential publication adopts secret rotation on the app owner" {
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
 }
 
+test "a long TUI reply queues about one text event per model chunk, not one per word" {
+    const assistant_stream = @import("../agent/runtime/assistant_stream.zig");
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const agent = (&app).agent();
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, agent);
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = Bindings(FakeApp).semanticPresentationSink(agent),
+        .turn_id = 1,
+    };
+    defer stream_ctx.deinit();
+    const chunk_count = 200;
+    for (0..chunk_count) |_| {
+        assistant_stream.onStreamContentChunk(&stream_ctx, "alpha beta gamma delta epsilon zeta eta theta iota kappa\n");
+    }
+    // A chunk queues its committed text and its tail; the screen splits words.
+    const max_events_per_chunk = 2;
+    const events = app.agent().worker.events.items.len;
+    try std.testing.expect(events <= max_events_per_chunk * chunk_count + 2);
+}
+
 test "agent deps forward app callbacks through core types" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3006,13 +3043,12 @@ test "app semantic presentation sink retains payload ownership only after succes
     retained.deinit(std.heap.c_allocator);
 }
 
-test "app semantic presentation sink enables paced word steps on TUI tail sink" {
+test "app semantic presentation sink gives the TUI a tail sink" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
     const sink = Bindings(FakeApp).semanticPresentationSink((&app).agent());
     try std.testing.expect(sink.assistant_tail != null);
-    try std.testing.expect(sink.paced_steps);
 }
 
 test "interactive stream adapter queues byte-identical rendered spans" {

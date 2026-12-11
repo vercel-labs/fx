@@ -41,33 +41,113 @@ function quotedTextEnd(line: string, start: number): number {
   return index;
 }
 
-// The braces of a line's code, in order. Braces in a string, a character
-// literal, a multiline string line, or a comment are text, not blocks.
-function codeBraces(line: string): string[] {
-  const braces: string[] = [];
+// A line's code: a string or a character literal becomes spaces of its
+// length, and a comment or a multiline string line is cut off. A brace, a
+// parenthesis or a semicolon in text is not code.
+function codeText(line: string): string {
+  if (!/["'/\\]/.test(line)) return line;
+  let code = "";
+  let kept = 0;
   let index = 0;
   while (index < line.length) {
     const character = line[index]!;
     const next = line[index + 1];
-    if ((character === "/" && next === "/") || (character === "\\" && next === "\\")) break;
+    if ((character === "/" && next === "/") || (character === "\\" && next === "\\")) {
+      return code + line.slice(kept, index);
+    }
     if (character === '"' || character === "'") {
-      index = quotedTextEnd(line, index);
+      const end = quotedTextEnd(line, index);
+      code += line.slice(kept, index) + " ".repeat(end - index);
+      kept = index = end;
       continue;
     }
-    if (character === "{" || character === "}") braces.push(character);
     index += 1;
   }
-  return braces;
+  return code + line.slice(kept);
 }
 
-function braceDelta(line: string): number {
+const openBrace = "{".charCodeAt(0);
+const closeBrace = "}".charCodeAt(0);
+
+function braceDelta(code: string): number {
   let delta = 0;
-  for (const brace of codeBraces(line)) delta += brace === "{" ? 1 : -1;
+  for (let index = 0; index < code.length; index += 1) {
+    const character = code.charCodeAt(index);
+    if (character === openBrace) delta += 1;
+    else if (character === closeBrace) delta -= 1;
+  }
   return delta;
 }
 
-function hasCodeOpenBrace(line: string): boolean {
-  return codeBraces(line).includes("{");
+// A function declaration with any of Zig's prefixes: `pub`, then `export`,
+// `extern` and its library name, `inline` or `noinline`.
+const functionStart = /^\s*(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+
+const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
+
+/**
+ * Whether `before`, the code before a brace, makes it a brace that opens a
+ * type, such as `error{`, `struct {`, `union(enum) {` or
+ * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`: a type's
+ * keyword, then its parentheses at any depth.
+ */
+function opensType(before: string): boolean {
+  let end = before.trimEnd().length;
+  if (before[end - 1] === ")") {
+    let depth = 0;
+    let index = end - 1;
+    for (; index >= 0; index -= 1) {
+      if (before[index] === ")") depth += 1;
+      else if (before[index] === "(" && --depth === 0) break;
+    }
+    if (index < 0) return false;
+    end = before.slice(0, index).trimEnd().length;
+  }
+  return typeKeywordAtEnd.test(before.slice(0, end));
+}
+
+/** The part of a function signature read so far, from its name on. */
+type Signature = {
+  name: string;
+  /** How deep the parentheses are, of the parameters and of `callconv(...)`. */
+  parens: number;
+  paramsClosed: boolean;
+  /** How deep the braces of a type in the return type are, such as `error{...}`. */
+  typeBraces: number;
+  /** The code after the parameters, to tell a type's brace from the body's. */
+  afterParams: string;
+};
+
+/**
+ * Reads `code` from `from` as more of `signature`. Returns the index of the
+ * brace that opens the body, "prototype" when a `;` ends a declaration that
+ * has no body, such as an `extern` one, or null when the line does neither.
+ * A brace in a parameter type or in the return type is not the body's.
+ */
+function readSignature(signature: Signature, code: string, from: number): number | "prototype" | null {
+  for (let index = from; index < code.length; index += 1) {
+    const character = code[index]!;
+    if (signature.paramsClosed) signature.afterParams += character;
+    if (character === "(") {
+      signature.parens += 1;
+    } else if (character === ")") {
+      signature.parens -= 1;
+      if (signature.parens === 0) signature.paramsClosed = true;
+    } else if (signature.parens > 0) {
+      continue;
+    } else if (character === "{") {
+      if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return index;
+      signature.typeBraces += 1;
+    } else if (character === "}") {
+      signature.typeBraces = Math.max(0, signature.typeBraces - 1);
+    } else if (character === ";" && signature.typeBraces === 0) {
+      return "prototype";
+    }
+  }
+  // A line break parts two words as a space does, such as `packed` at the end
+  // of a line and `struct` at the start of the next.
+  if (signature.paramsClosed) signature.afterParams += " ";
+  return null;
 }
 
 function assignment(line: string): { target: string; expression: string } | null {
@@ -201,30 +281,42 @@ function scanFile(root: string, path: string): Site[] {
   const sites: Site[] = [];
   let depth = 0;
   let testDepth: number | null = null;
-  let pendingFunction: string | null = null;
+  let signature: Signature | null = null;
   const topLevel: StdioProvenance = { acquirers: new Set(), handles: new Set() };
   let activeFunction: { name: string; depth: number; provenance: StdioProvenance } | null = null;
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
+    const code = codeText(line);
     if (testDepth === null && /^\s*test(?:\s+"(?:[^"\\]|\\.)*"|\s*)\s*\{/.test(line)) {
       testDepth = depth;
     }
     if (testDepth !== null) {
-      depth += braceDelta(line);
+      depth += braceDelta(code);
       if (depth <= testDepth) testDepth = null;
       continue;
     }
 
-    const functionMatch = /^\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
-    if (functionMatch) pendingFunction = functionMatch[1]!;
-    if (pendingFunction && hasCodeOpenBrace(line)) {
-      activeFunction = {
-        name: pendingFunction,
-        depth,
-        provenance: { acquirers: new Set(), handles: new Set() },
-      };
-      pendingFunction = null;
+    // A function starts at the brace that opens its body, which can be lines
+    // after its name. A method of a struct in a parameter's type or in the
+    // return type is part of the signature being read, not a function of its own.
+    const inSignatureType = signature !== null && (signature.parens > 0 || signature.typeBraces > 0);
+    const functionMatch = inSignatureType ? null : functionStart.exec(code);
+    if (functionMatch) {
+      signature = { name: functionMatch[1]!, parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" };
+    }
+    if (signature) {
+      const body = readSignature(signature, code, functionMatch ? functionMatch[0].length : 0);
+      if (body === "prototype") {
+        signature = null;
+      } else if (body !== null) {
+        activeFunction = {
+          name: signature.name,
+          depth: depth + braceDelta(code.slice(0, body)),
+          provenance: { acquirers: new Set(), handles: new Set() },
+        };
+        signature = null;
+      }
     }
     const functionName = activeFunction?.name ?? "<top-level>";
     const provenance = activeFunction?.provenance ?? topLevel;
@@ -253,7 +345,7 @@ function scanFile(root: string, path: string): Site[] {
       });
     }
 
-    depth += braceDelta(line);
+    depth += braceDelta(code);
     if (activeFunction && depth <= activeFunction.depth) activeFunction = null;
   }
   return sites;

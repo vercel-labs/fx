@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -1235,7 +1235,8 @@ describe("fx ask with hooks in a subagent", () => {
       for (const body of bodies.filter((body) => !isChildRequest(body))) {
         expect(body).not.toContain(CHILD_START_MARK);
       }
-      expect(askJson(result.stdout).output).toContain("PARENT_DONE_1");
+      // The report's turn starts a new answer after the first turn's, which ended at the closed Stop gate.
+      expect(askJson(result.stdout).output).toContain("PARENT_SENT_1\n\nPARENT_DONE_1");
 
       // The hook's input names the subagent once, as a string, and its surface.
       const input = readFileSync(startStdin, "utf8");
@@ -1430,4 +1431,97 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).toContain(OTHER_MARK);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
+});
+
+// Each hook event reports the permission mode the agent's actions run under at that moment, also the events no tool
+// step comes before: Stop, StopFailure, a compaction before the first request, and a child's SubagentStop.
+describe("fx ask hooks report the mode the turn runs under", () => {
+  type Payload = { hook_event_name: string; permission_mode: string; agent_id?: string };
+
+  // Hooks run at once in a subagent run, so each run writes a file of its own.
+  function modeHooks(dir: string, events: string[]) {
+    const record = `cat > "$(mktemp '${dir}/payload.XXXXXX')"`;
+    return { hooks: Object.fromEntries(events.map((event) => [event, [{ hooks: [{ type: "command", command: record }] }]])) };
+  }
+
+  function payloadDir(root: Root): string {
+    const dir = join(root.workspace, "hook-payloads");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function payloads(dir: string): Payload[] {
+    return readdirSync(dir).map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as Payload);
+  }
+
+  function modes(list: Payload[]): string[] {
+    return list.map((payload) => `${payload.hook_event_name} ${payload.permission_mode}`).sort();
+  }
+
+  // A reply with no usage, so the resumed turn does not calibrate its size estimate.
+  function textWithoutUsage(text: string) {
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }
+
+  test("a full-access turn reports full-access from Stop and from the compaction before its first request", async () => {
+    // A small window, so the saved story alone passes the compaction threshold of the next turn.
+    const root = createRoot({ experimental: { hooks: true }, auto_compact_percent: 10 });
+    const models = () => [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 86_192, max_tokens: 8192 }];
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["Stop", "PreCompact", "PostCompact"]));
+
+    const seed = await runAsk(root, "Tell me a long story.", startFakeGateway([textWithoutUsage("alpha beta gamma ".repeat(6_000))], { models }), ["--full-access"]);
+    expect(seed.result.code).toBe(0);
+
+    // The resumed turn compacts the story before its first request, before any tool step.
+    const resumed = await runAsk(root, "Go on.", startDynamicFakeGateway(() => textWithoutUsage("STORY_DONE"), { models }),
+      ["--full-access", "--resume", "last"]);
+    expect(resumed.result.code).toBe(0);
+    expect(askJson(resumed.result.stdout).final_output).toContain("STORY_DONE");
+
+    expect(modes(payloads(dir))).toEqual(["PostCompact full-access", "PreCompact full-access", "Stop full-access", "Stop full-access"]);
+  }, TIMEOUT * 2);
+
+  test("a full-access turn whose first request fails reports full-access from StopFailure", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["StopFailure"]));
+
+    const { result } = await ask(root, "Say hi.", [
+      Response.json({ error: { type: "invalid_request_error", message: "bad request" } }, { status: 400 }),
+    ], ["--full-access", "--no-save"]);
+
+    expect(result.code).not.toBe(0);
+    expect(modes(payloads(dir))).toEqual(["StopFailure full-access"]);
+  }, TIMEOUT);
+
+  test("an auto child of a full-access turn reports auto from every hook, also SubagentStop with no tool call", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const dir = payloadDir(root);
+    writeProjectHooks(root, modeHooks(dir, ["SubagentStart", "PreModelRequest", "SubagentStop"]));
+    const profileDir = join(root.home, ".fx", "agents", "careful");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "A careful child", tools: ["glob_files"], permission_mode: "auto" }));
+
+    const { result } = await askWith(root, "Delegate the mode report.", async (body) => {
+      if (isChildRequest(body)) {
+        await waitForRootTurnCommitted(root.home);
+        return fakeGatewayFinalText("CHILD_MODE_REPORT");
+      }
+      if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_MODE_DONE");
+      if (body.includes("delegate-mode")) return fakeGatewayFinalText("PARENT_MODE_SENT");
+      return fakeGatewayToolCall("delegate-mode", "subagent", {
+        request: { action: "message", agent: "careful-child", profile: "careful", message: "Report the mode." },
+      });
+    }, ["--full-access"]);
+
+    expect(result.code).toBe(0);
+    const all = payloads(dir);
+    const child = all.filter((payload) => payload.agent_id !== undefined);
+    expect(modes(child)).toEqual(["PreModelRequest auto", "SubagentStart auto", "SubagentStop auto"]);
+    for (const payload of all.filter((payload) => payload.agent_id === undefined)) expect(payload.permission_mode).toBe("full-access");
+  }, TIMEOUT * 2);
 });
