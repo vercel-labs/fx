@@ -4396,12 +4396,17 @@ fn discard_restarted_json_preview(ctx: *AskContext) void {
     ctx.has_model_output = ctx.response_has_model_output_start;
     ctx.raw_has_output = ctx.assistant_output.items.len > 0;
     ctx.raw_boundary_pending = ctx.raw_has_output;
-    ctx.raw_trailing_newlines = if (std.mem.endsWith(u8, ctx.assistant_output.items, "\n\n"))
-        2
-    else if (std.mem.endsWith(u8, ctx.assistant_output.items, "\n"))
-        1
-    else
-        0;
+    ctx.raw_trailing_newlines = trailingLineBreaks(ctx.assistant_output.items).count;
+}
+
+/// The line breaks that end a text, at most 2, with `\r\n` as one, and
+/// whether the text holds nothing else.
+fn trailingLineBreaks(text: []const u8) struct { count: u8, only: bool } {
+    const rest = std.mem.trimEnd(u8, text, "\r\n");
+    return .{
+        .count = @intCast(@min(2, std.mem.count(u8, text[rest.len..], "\n"))),
+        .only = rest.len == 0,
+    };
 }
 
 fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
@@ -4436,12 +4441,13 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     if (text.len == 0) return;
     if (ctx.output_mode == .raw) ctx.answer_line_open.store(text[text.len - 1] != '\n', .release);
     ctx.raw_has_output = true;
-    var trailing: usize = 0;
-    while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
-    ctx.raw_trailing_newlines = if (trailing == text.len)
-        @min(2, ctx.raw_trailing_newlines + @as(u8, @intCast(@min(trailing, 2))))
+    // Line breaks alone, such as a `\r\n` in a chunk of its own, add to the
+    // ones before them.
+    const trailing = trailingLineBreaks(text);
+    ctx.raw_trailing_newlines = if (trailing.only)
+        @min(2, ctx.raw_trailing_newlines + trailing.count)
     else
-        @intCast(@min(trailing, 2));
+        trailing.count;
 }
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
@@ -11687,7 +11693,7 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
     // which gets the same separator as after a tool start.
     // A new answer that brings its own line breaks, as the text of a reply's
     // later message does, still gets one blank line.
-    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, first: []const u8 = "", next: []const u8, answer: []const u8 };
+    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, text: []const u8 = "Writing numbers.txt now.", firsts: []const []const u8 = &.{}, next: []const u8, answer: []const u8 };
     const cases = [_]Case{
         .{ .name = "new answer", .mode = .raw, .answer_break = true, .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
         .{ .name = "continued text", .mode = .raw, .answer_break = false, .next = " And the rest.", .answer = "Writing numbers.txt now. And the rest." },
@@ -11696,9 +11702,13 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
         .{ .name = "new answer that brings its blank line", .mode = .raw, .answer_break = true, .next = "\n\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
         .{ .name = "new answer that brings its blank line, --json", .mode = .json, .answer_break = true, .next = "\n\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
         .{ .name = "new answer that brings a line break", .mode = .raw, .answer_break = true, .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
-        .{ .name = "new answer whose line breaks come first on their own", .mode = .raw, .answer_break = true, .first = "\n", .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
-        .{ .name = "new answer whose line breaks come first on their own, --json", .mode = .json, .answer_break = true, .first = "\n", .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer whose line breaks come first on their own", .mode = .raw, .answer_break = true, .firsts = &.{"\n"}, .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer whose line breaks come first on their own, --json", .mode = .json, .answer_break = true, .firsts = &.{"\n"}, .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
         .{ .name = "new answer that brings a CRLF blank line", .mode = .raw, .answer_break = true, .next = "\r\n\r\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\r\n\r\nWrote it in smaller steps." },
+        .{ .name = "new answer whose CRLF line breaks come in two chunks", .mode = .raw, .answer_break = true, .firsts = &.{ "\r\n", "\r\n" }, .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\r\n\r\nWrote it in smaller steps." },
+        .{ .name = "new answer whose CRLF line breaks come in two chunks, --json", .mode = .json, .answer_break = true, .firsts = &.{ "\r\n", "\r\n" }, .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\r\n\r\nWrote it in smaller steps." },
+        .{ .name = "an answer that ends with a CRLF blank line", .mode = .raw, .answer_break = true, .text = "Writing numbers.txt now.\r\n\r\n", .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\r\n\r\nWrote it in smaller steps." },
+        .{ .name = "an answer that ends its line, then a lone CR", .mode = .raw, .answer_break = true, .text = "Writing numbers.txt now.\n", .firsts = &.{"\r"}, .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\r\nWrote it in smaller steps." },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -11716,13 +11726,13 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
         ctx.output_mode = case.mode;
 
         const deps = agentRuntimeDeps(&ctx);
-        try deps.push_text(deps.ctx, .{ .assistant_source = "Writing numbers.txt now." });
+        try deps.push_text(deps.ctx, .{ .assistant_source = case.text });
         try deps.push_text(deps.ctx, .{ .operational = "\n" });
         try deps.push_text(deps.ctx, .{ .operational = "The reply reached the limit." });
         try deps.push_text(deps.ctx, .{ .operational = "\n" });
         if (case.answer_break) try deps.push_text(deps.ctx, .answer_break);
         try deps.push_text(deps.ctx, .assistant_started);
-        if (case.first.len > 0) try deps.push_text(deps.ctx, .{ .assistant_source = case.first });
+        for (case.firsts) |first| try deps.push_text(deps.ctx, .{ .assistant_source = first });
         try deps.push_text(deps.ctx, .{ .assistant_source = case.next });
 
         const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;

@@ -170,8 +170,11 @@ pub const StreamChunkContext = struct {
     saw_tool_start: bool = false,
     /// A tool with no row of its own, such as a provider's code execution,
     /// started after text. That text stays buffered as it was; the next text
-    /// starts a new answer after it (`streamAssistantChunk`).
+    /// starts a new paragraph after it (`streamAssistantChunk`).
     answer_after_tool_pending: bool = false,
+    /// The text after such a tool has started, with line breaks only so far;
+    /// the first text after them decides the paragraph break it still needs.
+    paragraph_break_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
@@ -321,6 +324,8 @@ pub const StreamChunkContext = struct {
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
+        self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.tool_starts.clear();
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
@@ -370,6 +375,8 @@ pub const StreamChunkContext = struct {
         self.raw_text.clearRetainingCapacity();
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
+        self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
         self.response_language_next_probe_bytes = 5;
@@ -568,12 +575,38 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
     }
 }
 
+/// How many line breaks a run of `\r` and `\n` bytes holds, with `\r\n` as one.
+fn lineBreaksIn(run: []const u8) usize {
+    return std.mem.count(u8, run, "\n");
+}
+
+/// The line breaks the text after a tool with no row needs before it, so it
+/// sits one blank line from the text before the tool, as if the model wrote
+/// the break: none when that text or this chunk already brings them.
+fn paragraphBreakAfterTool(text_before: []const u8, chunk: []const u8) []const u8 {
+    const before = std.mem.trimEnd(u8, text_before, "\r\n");
+    if (std.mem.trim(u8, before, &std.ascii.whitespace).len == 0) return "";
+    const after = std.mem.trimStart(u8, chunk, "\r\n");
+    const have = lineBreaksIn(text_before[before.len..]) + lineBreaksIn(chunk[0 .. chunk.len - after.len]);
+    return "\n\n"[@min(2, have)..];
+}
+
 fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     if (chunk.len == 0) return;
     if (stream_ctx.answer_after_tool_pending) {
         stream_ctx.answer_after_tool_pending = false;
         try flushAssistantStream(stream_ctx);
         startAnswerAfterTool(stream_ctx);
+        stream_ctx.paragraph_break_pending = true;
+    }
+    // Line breaks alone count for the text after them, so the break waits,
+    // with no flush between them and that text: a `\r\n` split over two
+    // chunks stays one line break.
+    if (stream_ctx.paragraph_break_pending and std.mem.trimStart(u8, chunk, "\r\n").len > 0) {
+        stream_ctx.paragraph_break_pending = false;
+        // The break goes into the reply's own text, so every host shows it
+        // and the saved reply keeps it.
+        try streamAssistantChunk(stream_ctx, paragraphBreakAfterTool(stream_ctx.raw_text.items, chunk));
     }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
