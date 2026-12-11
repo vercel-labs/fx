@@ -3834,22 +3834,25 @@ fn shellWordEnd(seg: Segment, start: usize) usize {
 /// Where a value that `quote` opens ends: before the quote that closes it
 /// (`endsString`), also on a later line, since a shell's quote can span
 /// lines, as in a password with a line break in it. A closing quote is looked
-/// for at most `max_field_line_bytes` past the first line break, so text full
-/// of unclosed quotes costs linear time. With none there, it ends at its
-/// first line break, or at the segment's end when that comes within the
-/// bound, as when a cut ends the text inside the value. A backslash run and
-/// the quote after it that does not close it are part of the value.
+/// for at most `max_field_line_bytes` past the opening quote, and as far past
+/// the first line break, so text full of unclosed quotes costs linear time,
+/// also when a span's cover reads a value inside a value. With none there,
+/// it ends at its first line break, or at the segment's end when that comes
+/// within the bound or the value has no line break, as when a cut ends the
+/// text inside the value. A backslash run and the quote after it that does
+/// not close it are part of the value.
 fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
     const string: OpenQuote = .{ .begin = quote.end, .char = quote.char, .escapes = quote.escapes };
-    // Past the first line break, every read stops at `view.end`.
+    // Every read stops at `view.end`.
     var view = seg;
+    view.end = @min(seg.end, quote.end + max_field_line_bytes);
     var first_break: ?usize = null;
     var i = quote.end;
     while (i < view.end) {
         const unit = view.unitAt(i);
         if ((unit.byte == '\n' or unit.byte == '\r') and first_break == null) {
             first_break = i;
-            view.end = @min(seg.end, i + max_field_line_bytes);
+            view.end = @min(seg.end, @max(view.end, i + max_field_line_bytes));
         }
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
             if (quoteAt(view, i)) |inner| {
@@ -5027,6 +5030,35 @@ test "a password flag's value is its whole shell word, across a line continuatio
     }
     // The word after the value stays.
     try std.testing.expectEqualStrings("psql --password \"[redacted] -h db", try maskSecrets(arena, "psql --password \"pre\"suf -h db"));
+}
+
+test "nested flags with unclosed quoted values inside a password field mask in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    // Each flag's value opens with a quote after a different number of
+    // backslashes, so no later quote closes it.
+    var nested: std.ArrayList(u8) = .empty;
+    try nested.appendSlice(arena, "\"password\":\"");
+    for (1..600) |escapes| {
+        try nested.appendSlice(arena, "--password ");
+        try nested.appendNTimes(arena, '\\', escapes);
+        try nested.appendSlice(arena, "'x ");
+    }
+    const letters = try arena.alloc(u8, nested.items.len);
+    @memset(letters, 'a');
+    @memcpy(letters[0.."\"password\":\"".len], "\"password\":\"");
+
+    const t0 = std.Io.Clock.awake.now(io);
+    _ = try maskSecrets(arena, letters);
+    const t1 = std.Io.Clock.awake.now(io);
+    const masked = try maskSecrets(arena, nested.items);
+    const t2 = std.Io.Clock.awake.now(io);
+    try std.testing.expect(std.mem.startsWith(u8, masked, "\"password\":\"[redacted]"));
+    const letters_ms = t0.durationTo(t1).toMilliseconds();
+    const nested_ms = t1.durationTo(t2).toMilliseconds();
+    try std.testing.expect(nested_ms <= 20 * letters_ms + 500);
 }
 
 test "a shell operator ends a password flag's value, and one right after the flag leaves no value" {
