@@ -2153,7 +2153,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -5354,7 +5354,9 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        // A notice already starts a new message for the reply after it.
+        // Every reply ends with an answer break. A client reads each reply
+        // as its own message, which `.assistant_started` begins, so the break
+        // adds nothing here.
         .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
