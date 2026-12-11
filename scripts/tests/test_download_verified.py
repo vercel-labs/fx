@@ -9,6 +9,7 @@ expected bytes. No test uses the network.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import pathlib
@@ -21,13 +22,30 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
-GITHUB = REPO_ROOT / ".github"
-# Every step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
+# Every CI step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
 # A new model check job adds one; change this number with it.
 TLA_DOWNLOAD_SITES = 16
-TLA_CALL = 'scripts/download-tla2tools.sh "$jar"'
-TLA_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
-TLA_DIGEST = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+# A call of the script with its output, not its name in the Shellcheck list.
+TLA_CALL = re.compile(r"scripts/download-tla2tools\.sh[ \t]+\S")
+# The pin, read from the script, so this file holds no copy of it.
+TLA_SCRIPT_TEXT = TLA_SCRIPT.read_text(encoding="utf-8")
+TLA_URL = re.search(r"https://\S+/tla2tools\.jar", TLA_SCRIPT_TEXT).group(0)
+TLA_DIGEST = re.search(r"\b[0-9a-f]{64}\b", TLA_SCRIPT_TEXT).group(0)
+# Part of the URL, so a copy of it at another version or in another case counts.
+TLA_RELEASES = "tlaplus/tlaplus/releases"
+# The tracked files that may name the jar's release URL or digest besides
+# the script: the drivers check a jar the person already has against the pin
+# and say where to get it, and the docs name the latest release. None of them
+# downloads anything.
+TLA_PIN_READERS = {
+    "tests/tla/drivers/fuzzy_match/lib.ts",
+    "tests/tla/drivers/image_route/lib.ts",
+    "tests/tla/drivers/mcp_call/lib.ts",
+    "tests/tla/drivers/transcript_window/lib.ts",
+    "tests/tla/README.md",
+    "tests/tla/sdk/check.sh",
+    "tests/tla/session_manager/check.sh",
+}
 BENCH = REPO_ROOT / ".github" / "workflows" / "bench.yml"
 SETUP_PGSO = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 URL = "https://example.com/tool.deb"
@@ -243,130 +261,111 @@ class TlaToolsDownloadTests(unittest.TestCase):
                 self.assertEqual(2, result.returncode, result.stdout + result.stderr)
                 self.assertFalse((self.tmp / "calls").exists())
 
-    def test_every_step_fetches_the_jar_through_the_script(self) -> None:
-        files = github_yaml_files()
-        # The read covers the workflows and the actions, so it cannot pass on none.
-        self.assertIn(".github/workflows/ci.yml", files)
-        self.assertIn(".github/actions/setup-zig/action.yml", files)
-        self.assertEqual([], tla_download_problems(files))
+    def test_only_the_script_downloads_the_jar(self) -> None:
+        texts = tracked_texts()
+        # The read covers the repository, so it cannot pass on none.
+        self.assertIn("scripts/download-tla2tools.sh", texts)
+        self.assertIn(".github/workflows/ci.yml", texts)
+        self.assertEqual([], tla_pin_problems(texts))
 
-    def test_every_yaml_file_under_github_is_read(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp) / ".github"
-            (root / "workflows").mkdir(parents=True)
-            (root / "actions" / "fetch").mkdir(parents=True)
-            for name in ("workflows/a.yml", "workflows/b.yaml", "actions/fetch/action.yml", "actions/fetch/action.yaml"):
-                (root / name).write_text("x: 1\n")
-            (root / "workflows" / "notes.md").write_text("x\n")
-            self.assertEqual(
-                [".github/actions/fetch/action.yaml", ".github/actions/fetch/action.yml",
-                 ".github/workflows/a.yml", ".github/workflows/b.yaml"],
-                sorted(github_yaml_files(root)),
-            )
+    def test_a_call_in_an_action_or_a_yaml_workflow_counts(self) -> None:
+        texts = tracked_texts()
+        call = '      - run: scripts/download-tla2tools.sh "$RUNNER_TEMP/tla2tools.jar"\n'
+        for name in (".github/actions/fetch-tla/action.yml", ".github/workflows/tla-extra.yaml"):
+            with self.subTest(file=name):
+                self.assertEqual(
+                    [f"{TLA_DOWNLOAD_SITES + 1} steps under .github call scripts/download-tla2tools.sh, expected {TLA_DOWNLOAD_SITES}"],
+                    tla_pin_problems({**texts, name: "steps:\n" + call}),
+                )
 
-    def test_each_way_around_the_script_fails(self) -> None:
-        files = github_yaml_files()
-        ci = ".github/workflows/ci.yml"
-        site = f"          {TLA_CALL}\n"
-        self.assertEqual(11, files[ci].count(site))
-        download_step = (
-            "      - name: Model-check\n"
-            "        run: |\n"
-            '          jar="$RUNNER_TEMP/tla2tools.jar"\n'
-            "{download}"
-            '          TLA2TOOLS_JAR="$jar" tests/tla/x/check.sh\n'
-        )
-        workflow = "on:\n  push:\njobs:\n  tla:\n    runs-on: ubuntu-24.04\n    steps:\n" + download_step
-        action = 'name: Fetch\nruns:\n  using: composite\n  steps:\n' + download_step.replace("      ", "    ", 1).replace("\n        ", "\n      ")
-        curl = '          curl -fsSL -o "$jar" "$TLA_JAR_URL"\n'
-        refused = "downloads with curl or wget in a step that names tla2tools; use scripts/download-tla2tools.sh"
+    def test_a_copy_of_the_pin_anywhere_fails(self) -> None:
+        texts = tracked_texts()
+        upper_url = TLA_URL.replace("tlaplus/tlaplus", "TLAplus/TLAplus")
         cases = {
-            "a download in an action": ({".github/actions/fetch-tla/action.yml": action.format(download=curl.replace("    ", "", 1))}, refused),
-            "a download in a .yaml workflow": ({".github/workflows/tla-extra.yaml": workflow.format(download=curl)}, refused),
-            "a URL in a variable": ({ci: files[ci].replace(site, curl, 1)}, refused),
-            "curl with its URL on a continued line": (
-                {ci: files[ci].replace(site, '          curl -fsSL \\\n            -o "$jar" \\\n            "$URL"\n', 1)}, refused),
-            "wget": ({ci: files[ci].replace(site, '          wget -qO "$jar" "$URL"\n', 1)}, refused),
-            "the pinned URL": ({".github/workflows/tla-extra.yaml": workflow.format(
-                download="          scripts/download-tla2tools.sh \"$jar\"  # https://github.com/tlaplus/tlaplus/releases\n")},
-                "names the jar's URL or digest; use scripts/download-tla2tools.sh"),
-            "two sites replaced by true": (
-                {ci: files[ci].replace(site, "          true\n", 2)},
-                f"{TLA_DOWNLOAD_SITES - 2} steps call scripts/download-tla2tools.sh, expected {TLA_DOWNLOAD_SITES}"),
+            "the URL in an action": (".github/actions/fetch-tla/action.yml",
+                f'runs:\n  using: composite\n  steps:\n    - run: curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" {TLA_URL}\n'),
+            "the URL in a .yaml workflow": (".github/workflows/tla-extra.yaml",
+                f"jobs:\n  a:\n    steps:\n      - run: wget {TLA_URL}\n"),
+            "the URL in an env value": (".github/workflows/tla-env.yml",
+                f'env:\n  TLA_URL: "{TLA_URL}"\njobs:\n  a:\n    steps:\n      - run: curl -fsSL -o t.jar "$TLA_URL"\n'),
+            "the URL on a continued curl line": (".github/workflows/tla-continued.yml",
+                f"jobs:\n  a:\n    steps:\n      - run: |\n          curl -fsSL \\\n            {upper_url}\n"),
+            "the digest in a second script": ("scripts/get-tla.sh",
+                f'#!/bin/sh\necho "{TLA_DIGEST.upper()}  tla2tools.jar" | sha256sum -c -\n'),
+            "the URL at another version": ("tests/tla/drivers/new/lib.ts",
+                "// https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar\n"),
         }
-        for case, (changes, problem) in cases.items():
+        for case, (name, text) in cases.items():
             with self.subTest(case=case):
-                problems = tla_download_problems({**files, **changes})
-                self.assertTrue(any(found.endswith(problem) for found in problems), problems)
+                problems = tla_pin_problems({**texts, name: text})
+                self.assertEqual(
+                    [f"{name} names tla2tools.jar's release URL or digest; download it with scripts/download-tla2tools.sh"],
+                    problems,
+                )
 
-    def test_a_step_without_tla2tools_may_use_curl(self) -> None:
-        files = github_yaml_files()
-        workflow = (
-            "on:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
-            "      - run: curl -fsSL -o tool.deb https://example.com/tool.deb\n"
-        )
-        self.assertEqual([], tla_download_problems({**files, ".github/workflows/other.yml": workflow}))
+    def test_a_removed_caller_fails(self) -> None:
+        texts = tracked_texts()
+        ci = ".github/workflows/ci.yml"
+        call = 'scripts/download-tla2tools.sh "$jar"'
+        self.assertIn(call, texts[ci])
+        for removed, replacement in ((1, "true"), (2, "true"), (1, "")):
+            with self.subTest(removed=removed, replacement=replacement):
+                changed = {**texts, ci: texts[ci].replace(call, replacement, removed)}
+                self.assertEqual(
+                    [f"{TLA_DOWNLOAD_SITES - removed} steps under .github call scripts/download-tla2tools.sh, expected {TLA_DOWNLOAD_SITES}"],
+                    tla_pin_problems(changed),
+                )
+
+    def test_a_pin_reader_that_stops_naming_the_pin_fails(self) -> None:
+        # The list stays exact, so it cannot keep a file that no longer needs it.
+        texts = tracked_texts()
+        name = "tests/tla/README.md"
+        changed = {**texts, name: texts[name].replace(TLA_RELEASES, "example/releases")}
+        self.assertEqual([f"{name} is a listed reader of the jar's pin but no longer names it"], tla_pin_problems(changed))
 
 
-def github_yaml_files(root: pathlib.Path = GITHUB) -> dict[str, str]:
-    """Every .yml and .yaml file under `root`, workflows and actions, keyed by
-    its path from the repository root."""
-    return {
-        str(pathlib.Path(".github") / path.relative_to(root)): path.read_text(encoding="utf-8")
-        for path in sorted(root.rglob("*"))
-        if path.suffix in (".yml", ".yaml") and path.is_file() and not path.is_symlink()
-    }
+@functools.cache
+def tracked_texts() -> dict[str, str]:
+    """Every file git tracks in this checkout, as text, keyed by its path. A
+    file that is not UTF-8 text is read with its bad bytes replaced."""
+    names = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+    ).stdout.split("\0")
+    texts = {}
+    for name in filter(None, names):
+        path = REPO_ROOT / name
+        if path.is_file() and not path.is_symlink():
+            texts[name] = path.read_bytes().decode("utf-8", errors="replace")
+    return texts
 
 
-def yaml_steps(text: str) -> list[tuple[int, str]]:
-    """Each item of every steps: list in `text`, with the 1-based number of
-    its first line: from its `- ` to the next item or the end of the list."""
-    lines = text.splitlines()
+def tla_pin_problems(texts: dict[str, str], expected: int = TLA_DOWNLOAD_SITES) -> list[str]:
+    """What keeps scripts/download-tla2tools.sh from being the one way to get
+    tla2tools.jar in `texts`, which maps each tracked file to its text: a file
+    other than the script and its listed readers that names the jar's release
+    URL or digest, in any case, a listed reader that no longer does, and a
+    number of calls to the script in .github's YAML files other than
+    `expected`. It looks for copies of the old download, not for a URL built
+    to hide."""
     found = []
-    for at, line in enumerate(lines):
-        key = re.match(r"^( *)steps:[ \t]*(?:#.*)?$", line)
-        if key is None:
+    holders = set()
+    for name, text in texts.items():
+        if name == "scripts/tests/test_download_verified.py":
             continue
-        rest = [k for k in range(at + 1, len(lines)) if lines[k].strip()]
-        if not rest or not lines[rest[0]].lstrip(" ").startswith("- "):
-            continue
-        item_indent = len(lines[rest[0]]) - len(lines[rest[0]].lstrip(" "))
-        start = None
-        for k in range(rest[0], len(lines) + 1):
-            line_k = lines[k] if k < len(lines) else ""
-            if line_k.lstrip(" ").startswith("#"):
-                # A comment at any indent neither starts nor ends an item.
-                continue
-            indent = len(line_k) - len(line_k.lstrip(" "))
-            ends_list = k == len(lines) or (line_k.strip() and (indent < item_indent or (indent == item_indent and not line_k.lstrip(" ").startswith("- "))))
-            starts_item = not ends_list and line_k.strip() and indent == item_indent
-            if (ends_list or starts_item) and start is not None:
-                found.append((start + 1, "\n".join(lines[start:k])))
-                start = None
-            if ends_list:
-                break
-            if starts_item:
-                start = k
-    return found
-
-
-def tla_download_problems(files: dict[str, str], expected: int = TLA_DOWNLOAD_SITES) -> list[str]:
-    """Every way `files`, which maps each YAML file under .github to its text,
-    fetches tla2tools.jar other than through scripts/download-tla2tools.sh:
-    the jar's URL or digest written out, curl or wget in a step that names
-    tla2tools, and a number of calls to the script other than `expected`."""
-    found = []
-    callers = 0
-    for name, text in files.items():
-        if "tlaplus/releases" in text.lower() or TLA_DIGEST in text:
-            found.append(f"{name} names the jar's URL or digest; use scripts/download-tla2tools.sh")
-        for number, step in yaml_steps(text):
-            code = "\n".join(line for line in step.splitlines() if not line.lstrip().startswith("#"))
-            callers += code.count(TLA_CALL)
-            if re.search(r"tla2tools", code, re.IGNORECASE) and re.search(r"\b(?:curl|wget)\b", code):
-                found.append(f"{name}:{number} downloads with curl or wget in a step that names tla2tools; use scripts/download-tla2tools.sh")
+        lowered = text.lower()
+        if TLA_RELEASES in lowered or TLA_DIGEST in lowered:
+            holders.add(name)
+    for name in sorted(holders - TLA_PIN_READERS - {"scripts/download-tla2tools.sh"}):
+        found.append(f"{name} names tla2tools.jar's release URL or digest; download it with scripts/download-tla2tools.sh")
+    for name in sorted(TLA_PIN_READERS - holders):
+        found.append(f"{name} is a listed reader of the jar's pin but no longer names it")
+    callers = sum(
+        len(TLA_CALL.findall(text))
+        for name, text in texts.items()
+        if name.startswith(".github/") and name.endswith((".yml", ".yaml"))
+    )
     if callers != expected:
-        found.append(f"{callers} steps call scripts/download-tla2tools.sh, expected {expected}")
+        found.append(f"{callers} steps under .github call scripts/download-tla2tools.sh, expected {expected}")
     return found
 
 
