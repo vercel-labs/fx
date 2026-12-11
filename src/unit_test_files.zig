@@ -59,6 +59,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
