@@ -5,6 +5,7 @@ const file_index = @import("file_index.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 pub const QueryMode = enum {
     workspace_index,
@@ -75,6 +76,13 @@ pub fn completeCancellable(
         else => return error.PathUnavailable,
     };
 
+    // `@` completion never offers the guard's folder or what it keeps (`control_files.guardStateInWalk`).
+    var guard_storage: [file_index.max_path_len * 6]u8 = undefined;
+    var guard_fba = std.heap.FixedBufferAllocator.init(&guard_storage);
+    const guard_state = control_files.guardStateInWalk(guard_fba.allocator(), resolved) catch return error.PathUnavailable;
+    if (guard_state == .inside) return 0;
+    const guard_entry: ?[]const u8 = if (guard_state == .below and std.mem.findScalar(u8, guard_state.below, '/') == null) guard_state.below else null;
+
     const io = io_mod.getIo();
     try checkCancellation(cancel);
     var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch |err| switch (err) {
@@ -97,6 +105,7 @@ pub fn completeCancellable(
         const entry = (iterator.next(io) catch return error.PathUnavailable) orelse break;
         try checkCancellation(cancel);
         if (!text_utils.isTerminalSafe(entry.name)) continue;
+        if (guard_entry) |name| if (std.ascii.eqlIgnoreCase(entry.name, name)) continue;
         const score = matcher.score(entry.name) orelse continue;
         // candidateKind may stat symlinks or unknown kinds.
         try checkCancellation(cancel);

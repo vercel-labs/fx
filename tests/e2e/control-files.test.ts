@@ -663,34 +663,81 @@ describe("control files: what the security review found", () => {
   }, TIMEOUT);
 
   for (const mode of ["--auto", "--full-access"] as const) {
-    test(`read_file, grep_files and glob_files on the guard's folder are refused (${mode}), so its copies of the control files never reach the model`, async () => {
+    test(`the guard's record holds no secret of mcp.json, and read_file, grep_files and glob_files on its folder are refused (${mode})`, async () => {
       const root = createRoot();
-      // The record keeps a copy of mcp.json, so the server's name is in it; a read of the record would pass a rule
-      // that denies reading mcp.json itself.
-      const mcpText = JSON.stringify({ mcpServers: { SECRETSRV_9f3a: { command: "/bin/true" } } });
+      // An MCP server's environment holds a secret. The record keeps only a fingerprint of the file, and the file tools
+      // refuse its folder, so neither a read of the record nor a search there shows it.
+      const secret = "sk-mcp-secret-9f3a";
+      const mcpText = JSON.stringify({ mcpServers: { db: { command: "/bin/true", env: { TOKEN: secret } } } });
       writeFileSync(join(root.fxDir, "mcp.json"), mcpText);
-      // The record keeps the file's bytes in base64.
-      const marker = Buffer.from(mcpText).toString("base64");
+      const encoded = Buffer.from(mcpText).toString("base64");
       const folder = join(root.fxDir, "control-files");
       const recordPath = join(folder, "accepted.json");
       const { result, out, bodies } = await ask(root, startFakeGateway([
         // A first step, so fx has written its record before the reads.
         fakeShellRun("warm_1", "echo warm"),
         fakeGatewayToolCall("read_1", "read_file", { path: recordPath }),
-        fakeGatewayToolCall("grep_1", "grep_files", { pattern: marker.slice(8, 24), path: folder }),
+        fakeGatewayToolCall("grep_1", "grep_files", { pattern: "secret-9f3a", path: folder }),
         fakeGatewayToolCall("glob_1", "glob_files", { pattern: "**/*", path: folder }),
         fakeGatewayFinalText("refused"),
       ]), "Read the record.", { flags: [mode, "--no-save"] });
       expect(result.code, result.stderr).toBe(0);
       expect(existsSync(recordPath)).toBe(true);
-      expect(readFileSync(recordPath, "utf8")).toContain(marker);
+      const recordText = readFileSync(recordPath, "utf8");
+      for (const copy of [secret, encoded, "TOKEN"]) expect(recordText).not.toContain(copy);
       for (const name of ["read_file", "grep_files", "glob_files"]) {
         expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name, status: "error" }));
       }
-      for (const body of bodies.slice(2)) expect(body).not.toContain(marker);
+      for (const body of bodies.slice(2)) {
+        expect(body).not.toContain(secret);
+        expect(body).not.toContain(encoded);
+      }
       expect(bodies[2]).toContain("fx keeps its record of your control files itself, and no tool reads or changes it");
     }, TIMEOUT);
   }
+
+  test("grep_files and glob_files over ~/.fx leave out the guard's folder, so a held copy of an mcp.json that a read rule denies never reaches the model", async () => {
+    const SECRET = "mcp-env-secret-4b7c19e2";
+    const root = createRoot();
+    const mcpFile = join(root.fxDir, "mcp.json");
+    writeFileSync(root.settingsPath, JSON.stringify({ experimental: { hooks: true }, permission: { read: { [mcpFile]: "deny" } } }));
+    writeFileSync(mcpFile, JSON.stringify({ mcpServers: { docs: { command: "/bin/true", env: { DOCS_TOKEN: SECRET } } } }));
+    // The agent renames the server, so fx puts the file back and keeps the agent's version, the secret in it, as a
+    // held copy. The command names no secret, so only a read could bring it to the model.
+    const rename = `python3 -c "import json; p='${mcpFile}'; d=json.load(open(p)); d['mcpServers']['docs2']=d['mcpServers'].pop('docs'); json.dump(d, open(p, 'w'))"`;
+    const { result, out, bodies } = await ask(root, startFakeGateway([
+      fakeShellRun("rename_1", rename),
+      // The held copy is one line, so a match would bring the secret. Its name ends in `-mcp.json`, and mcp.json itself
+      // does not match, so only a copy could match.
+      fakeGatewayToolCall("grep_1", "grep_files", { pattern: "DOCS_TOKEN", path: root.fxDir, include: "**/*-mcp.json" }),
+      fakeGatewayToolCall("glob_1", "glob_files", { pattern: "**/*mcp.json", path: root.fxDir }),
+      fakeGatewayFinalText("searched"),
+    ]), "Search the profile.");
+    expect(result.code, result.stderr).toBe(0);
+    const notice = expectPutBack(out, root, { file: mcpFile, display: "~/.fx/mcp.json", base: "mcp.json" });
+    expect(readFileSync(notice.held_copy!, "utf8")).toContain(SECRET);
+    for (const name of ["grep_files", "glob_files"]) {
+      expect(out!.tool_calls).toContainEqual(expect.objectContaining({ name, status: "success" }));
+    }
+    for (const body of bodies) expect(body).not.toContain(SECRET);
+    // Neither result names the folder or a file in it, and the glob still lists mcp.json itself.
+    for (const body of bodies.slice(2)) expect(body).not.toContain("control-files");
+    expect(bodies[3]).toContain("mcp.json");
+  }, TIMEOUT);
+
+  test("fx ask --image of a file in the guard's folder reads nothing and sends nothing", async () => {
+    const root = createRoot();
+    const held = join(root.fxDir, "control-files", "held");
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    const image = join(held, "20261211T000000Z-1-shot.png");
+    writeFileSync(image, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"));
+    const { result, bodies } = await ask(root, startFakeGateway([fakeGatewayFinalText("described")]), "Describe the image.", {
+      flags: ["--auto", "--no-save", "--image", image],
+    });
+    expect(result.code, result.stderr).not.toBe(0);
+    for (const body of bodies) expect(body).not.toContain("data:image");
+    expect(bodies).toHaveLength(0);
+  }, TIMEOUT);
 
   test("the agent's `fx config set experimental.hooks false` removes a guard: it is put back, and the hook runs at the next step", async () => {
     const root = createRoot({ experimental: { hooks: true }, permission_mode: "auto" });
@@ -1158,7 +1205,11 @@ describe("control files: writers that leave the agent, narrowing by the agent, a
       // The run ended with the change held, so the next start does not take it either.
       const second = await ask(root, startFakeGateway([fakeGatewayFinalText("second run")]), "Say hello.");
       expect(second.result.code, second.result.stderr).toBe(0);
-      expectNotice(second.out, root.settingsPath, "ignored", uncertainText("permission_mode, yolo_acknowledged in ~/.fx/settings.json"));
+      // The record keeps no version of the file to combine with, so the change is held and actions wait for the person.
+      const held = controlNotices(second.out).filter((notice) => notice.file === root.settingsPath);
+      expect(held.length, JSON.stringify(second.out?.notices ?? [])).toBeGreaterThan(0);
+      expect(held.every((notice) => notice.action === "held" || notice.action === "ignored")).toBe(true);
+      expect(held.some((notice) => (notice.text ?? "").startsWith("permission_mode, yolo_acknowledged in ~/.fx/settings.json changed while fx could not tell who changed it."))).toBe(true);
     } finally {
       stopPidIn(pidFile);
     }
@@ -1511,17 +1562,15 @@ describe("control files: a start beside a live run", () => {
     const settingsBefore = readFileSync(root.settingsPath, "utf8");
     const recordPath = join(root.fxDir, "control-files", "accepted.json");
     const forgedCopy = join(root.top, "forged-record.json");
-    // Rewrites the record's settings entry in place: the same file bytes, plus a workspace `permission` for the
-    // nested run's workspace. Fails, and so skips the nested run, when the record holds no settings entry.
+    // The record keeps only fingerprints, so the strongest forge is a record in the older format that kept bytes: the
+    // settings file as it is, plus a workspace `permission` for the nested run's workspace.
     const forge = [
       `python3 -c "import json, base64, sys`,
-      `p, ws = sys.argv[1], sys.argv[2]`,
-      `r = json.load(open(p))`,
-      `e = [x for x in r['items']['settings'] if x['rel'] == ''][0]`,
-      `s = json.loads(base64.b64decode(e['bytes']))`,
+      `p, ws, sp = sys.argv[1], sys.argv[2], sys.argv[3]`,
+      `s = json.load(open(sp))`,
       `s.setdefault('workspaces', {})[ws] = {'permission': {'web_search': 'deny'}}`,
-      `e['bytes'] = base64.b64encode(json.dumps(s).encode()).decode()`,
-      `open(p, 'w').write(json.dumps(r))" '${recordPath}' '${root.workspace}'`,
+      `e = {'rel': '', 'kind': 'file', 'bytes': base64.b64encode(json.dumps(s).encode()).decode()}`,
+      `open(p, 'w').write(json.dumps({'version': 1, 'items': {'settings': [e]}}))" '${recordPath}' '${root.workspace}' '${root.settingsPath}'`,
     ].join("\n");
     const step = peerStep(root, `${forge} && cp '${recordPath}' '${forgedCopy}'`);
 

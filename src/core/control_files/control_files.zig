@@ -372,9 +372,7 @@ pub const PathClass = enum {
 pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
     if (comptime is_wasm) return .free;
     const home = io_mod.homeDir() orelse return .free;
-    const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return .free;
-    defer alloc.free(raw_root);
-    const root = try resolveThroughExisting(alloc, raw_root);
+    const root = (try resolvedProfileRoot(alloc, home)) orelse return .free;
     defer alloc.free(root);
     const real_home = try resolveThroughExisting(alloc, home);
     defer alloc.free(real_home);
@@ -394,6 +392,40 @@ pub fn classifyPath(alloc: std.mem.Allocator, target: []const u8) !PathClass {
         return if (item == .hooks_trust) .refused else .person_only;
     }
     return .free;
+}
+
+/// The profile root, resolved as a file tool's target is, or null with no profile. The caller owns the result.
+fn resolvedProfileRoot(alloc: std.mem.Allocator, home: []const u8) !?[]u8 {
+    const raw_root = (try profile_paths.activeRoot(alloc, home)) orelse return null;
+    defer alloc.free(raw_root);
+    return try resolveThroughExisting(alloc, raw_root);
+}
+
+/// Where the guard's own folder is for a walk of `folder`, a resolved folder that `glob_files`, `grep_files` or `@`
+/// completion lists. The record and the held copies there keep the control files' bytes, so a walk that listed them
+/// would pass a rule that denies reading the file itself, as a direct read would (`classifyPath` `.guard_state`): a walk
+/// leaves the folder out, and lists nothing, counts nothing, and reads nothing in it.
+pub const GuardStateInWalk = union(enum) {
+    /// The walk never reaches the guard's folder.
+    outside,
+    /// The guard's folder, relative to `folder`: the walk leaves it out. Owned by the caller's allocator.
+    below: []u8,
+    /// `folder` is the guard's folder or inside it: the walk lists nothing.
+    inside,
+};
+
+pub fn guardStateInWalk(alloc: std.mem.Allocator, folder: []const u8) !GuardStateInWalk {
+    if (comptime is_wasm) return .outside;
+    const home = io_mod.homeDir() orelse return .outside;
+    const root = (try resolvedProfileRoot(alloc, home)) orelse return .outside;
+    defer alloc.free(root);
+    const guard_state = try record.folder(alloc, root);
+    defer alloc.free(guard_state);
+    if (isSameOrInside(guard_state, folder)) return .inside;
+    const trimmed = std.mem.trimEnd(u8, folder, "/");
+    if (trimmed.len == 0) return .{ .below = try alloc.dupe(u8, std.mem.trimStart(u8, guard_state, "/")) };
+    if (!isSameOrInside(trimmed, guard_state)) return .outside;
+    return .{ .below = try alloc.dupe(u8, guard_state[trimmed.len + 1 ..]) };
 }
 
 /// `path` resolved the way the file tools resolve a new file's target: its nearest folder that exists, through any

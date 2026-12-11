@@ -596,3 +596,36 @@ test.skipIf(!tmuxAvailable())(
   },
   TEST_TIMEOUT,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "`@` completion of ~/.fx never offers the guard's folder, and lists nothing in it",
+  async () => {
+    const root = createRoot();
+    // A held copy, as a put-back leaves one: its bytes are a control file's, which a read rule may deny.
+    const held = join(root.fxDir, "control-files", "held");
+    mkdirSync(held, { recursive: true, mode: 0o700 });
+    writeFileSync(join(held, "20261211T000000Z-1-mcp.json"), JSON.stringify({ mcpServers: {} }));
+    const session = await launch(root, startFakeGateway([]));
+
+    // The folder's other entries are offered, so the listing ran.
+    await session.sendLiteral("@~/.fx/");
+    const outer = await session.waitForPane((pane) => pane.includes("settings.json"), TIMEOUT);
+    expect(outer).toContain("settings.json");
+    expect(outer).not.toContain("control-files");
+
+    // Typed by hand, the guard's folder lists nothing: no row for it, its held folder, or its files. Nothing would
+    // show, so the test watches for a while for what it must never see.
+    await session.sendLiteral("control-files/");
+    await session.waitForPane((pane) => pane.includes("@~/.fx/control-files/"), TIMEOUT);
+    const deadline = Date.now() + 3_000;
+    let inner = "";
+    while (Date.now() < deadline) {
+      inner = await session.capturePane();
+      if (inner.includes("held/") || inner.includes("accepted.json")) break;
+      await Bun.sleep(100);
+    }
+    expect(inner).not.toContain("held/");
+    expect(inner).not.toContain("accepted.json");
+  },
+  TEST_TIMEOUT,
+);
