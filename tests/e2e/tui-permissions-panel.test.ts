@@ -6,6 +6,7 @@
 // from the recorded tape through fx's own virtual terminal (vt_emulator),
 // then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   closedAsBefore,
@@ -14,6 +15,7 @@ import {
   keystrokeFrames,
   lastTranscriptRow,
   PERMISSIONS_PANEL_LABELS,
+  PERMISSIONS_WARNING_LABEL,
   replayGrids,
   submittedFrames,
   waitForPanel,
@@ -77,6 +79,60 @@ scenario("the panel shows the mode, each configured rule, and how to change them
   expect(first!.fields["Saved rules"]).toBe("none");
   expectPanel(second!, "ask");
   expect(second!.items["Configured rules"]).toEqual(first!.items["Configured rules"]);
+});
+
+// A rule names an MCP tool by its permission name, mcp_<server>_<tool> in
+// full, whatever the tool's alias is. An older fx cut a long name short or
+// ended one with a number, so a rule that names a tool that way may cover it
+// no more. The panel says so under the rules, and a rule for a plain name
+// gets no warning, though a_b overlaps a and a's tools have hashed aliases.
+scenario("only a rule that names an MCP tool the way an older fx did shows a warning under the configured rules", async (profile) => {
+  const older = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const server = (index: number) => {
+    const tools = join(profile.root, `panel-tools-${index}.json`);
+    writeFileSync(tools, "[]");
+    return { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: tools, FX_MCP_CALL_LOG: join(profile.root, `panel-calls-${index}.jsonl`) } };
+  };
+  writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server(0), a_b: server(1) } }));
+  profile.settings({ permission: { [older]: "deny", mcp_a_b_c: "deny", mcp_fixture_echo: "deny" } });
+  const shell = await profile.launch({ width: 200, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  expect(report!.items["Configured rules"]).toEqual([`deny ${older} → *`, "deny mcp_a_b_c → *", "deny mcp_fixture_echo → *"]);
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
+    `The rule deny ${older} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.`,
+  );
+});
+
+// An exact allow of a permission name that is no tool's alias, here because
+// the servers a and a_b overlap and every tool of both is hashed, runs no tool
+// without asking, so the panel says so and how to allow the tool again.
+scenario("an exact allow of an MCP permission name that is no tool's alias shows that fx now asks for that tool", async (profile) => {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const server = (index: number, tools: string[]) => {
+    const file = join(profile.root, `shared-tools-${index}.json`);
+    writeFileSync(file, JSON.stringify(tools));
+    return { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_TOOLS_FILE: file, FX_MCP_CALL_LOG: join(profile.root, `shared-calls-${index}.jsonl`) } };
+  };
+  writeFileSync(join(profile.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server(0, ["b_c"]), a_b: server(1, ["c"]) } }));
+  profile.settings({ permission: { mcp_a_b_c: "allow" } });
+  const shell = await profile.launch({ width: 200, env: { FX_PERMISSION_MODE: "auto" } });
+  await shell.permissions();
+  expect(await shell.quit()).toBeNull();
+  expect(shell.stderrText()).toBe("");
+
+  const [report] = shell.reports("Permissions");
+  expectPanel(report!, "auto");
+  expect(report!.labels).toEqual(["Mode", "Configured rules", PERMISSIONS_WARNING_LABEL, ...PERMISSIONS_PANEL_LABELS.slice(2)]);
+  expect(report!.fields[PERMISSIONS_WARNING_LABEL]).toBe(
+    "The rule allow mcp_a_b_c names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.",
+  );
 });
 
 scenario("a remembered rule shows with the id /permissions revoke takes, and is gone once revoked", async (profile) => {
