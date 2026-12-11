@@ -2237,7 +2237,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // A credential the Keychain holds is read beside the setup below, when
     // it may be there; the step that needs it waits for it.
     if (startup.deferred_credential) |request| {
-        if (credentials.savedGatewayCredentialMayExist(cfg.secret_store, request.preferred)) {
+        if (credentials.savedCredentialMayExist(cfg.secret_store, request.provider, request.preferred)) {
             scope.startup_read = try startup_credential_read.Read.start(alloc, startup_transport.provider(), cfg.secret_store, request, null);
         }
     }

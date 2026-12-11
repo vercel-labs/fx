@@ -4333,7 +4333,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
                     // The reply needs only to know that a credential may be
                     // there, which asks nothing of the person; the Keychain
                     // read runs beside the request loop.
-                    if (!credentials.savedGatewayCredentialMayExist(state.cfg.secret_store, preferred)) {
+                    if (!credentials.savedCredentialMayExist(state.cfg.secret_store, state.provider, preferred)) {
                         return state.writer.writeError(alloc, msg.id, .{
                             .code = ErrorCode.invalid_request,
                             .message = missingCredentialMessage(state.provider),
