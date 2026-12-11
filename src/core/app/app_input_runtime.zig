@@ -1431,7 +1431,8 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
-            // A prompt over the sign-in or key picker hides it, so the picker
+            // A prompt over the sign-in or key picker hides it, and so does a
+            // running turn that does not wait for the sign-in, so the picker
             // sees none of its keys. A paste is never the picker's keys: the
             // paste start below captures it whole.
             if (authPickerTakesAction(app, resolved)) return .done;
@@ -2889,7 +2890,7 @@ pub fn Runtime(comptime App: type) type {
         /// it takes the keys and pastes. A prompt over it hides it, and so
         /// does a turn that does not wait for it (`composer_menu.SignInPicker.place`);
         /// the composer takes them then.
-        fn authPickerShows(app: *App, agent: *AppAgent) bool {
+        pub fn authPickerShows(app: *App, agent: *AppAgent) bool {
             return !modalPromptShows(app, agent) and composer_menus.signInPlace(app, agent) != .hidden;
         }
 
@@ -15717,6 +15718,30 @@ test "app_input_runtime a typed key goes to the composer while a turn hides the 
 
         try std.testing.expectEqualStrings("b", entry.field(&app));
         try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+    }
+    // Ctrl+C and Ctrl+D cancel an entry that shows. A hidden one keeps
+    // them from it: Ctrl+C goes to the turn, and Ctrl+D to the composer.
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        for ([_]u8{ 3, 4 }) |byte| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            if (byte == 4) {
+                try app.input_runtime.edit_state.input.appendSlice(alloc, "xy");
+                app.input_runtime.edit_state.cursor = 0;
+            }
+            try entry.open(&app, alloc);
+            app.agent().stream.active = true;
+
+            try feedRoutingBytes(&app, &.{byte});
+
+            try std.testing.expect(entry.stillOpen(&app));
+            try std.testing.expectEqualStrings("", entry.field(&app));
+            if (byte == 3) {
+                try std.testing.expect(app.agent().worker.cancel_requested);
+            } else {
+                try std.testing.expectEqualStrings("y", app.input_runtime.edit_state.input.items);
+            }
+        }
     }
 }
 
