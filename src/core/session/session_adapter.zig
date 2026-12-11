@@ -11481,7 +11481,9 @@ const CountedProfile = struct {
         errdefer p.tmp.cleanup();
         p.home = try io_mod.dirRealpathAlloc(testing.allocator, p.tmp.dir, ".");
         errdefer testing.allocator.free(p.home);
-        p.live = .{ .child = testing.allocator };
+        // Without resizes, so an arena grows the same way in every build
+        // mode and the peaks compare.
+        p.live = .{ .child = testing_allocator.no_resize };
         p.store = try Store.open(p.live.allocator(), p.home);
     }
 
@@ -11504,7 +11506,12 @@ const CountedProfile = struct {
 
 /// Writes `pages` pages of about 1 KB settings lines.
 fn writeSettingsPages(s: *Session, pages: usize) !void {
-    var name: [1024]u8 = @splat('m');
+    try writeSettingsPagesOf(s, pages, 1024);
+}
+
+/// Writes `pages` pages of settings lines of about `line_bytes` bytes.
+fn writeSettingsPagesOf(s: *Session, pages: usize, comptime line_bytes: usize) !void {
+    var name: [line_bytes]u8 = @splat('m');
     for (0..pages * replay_page_lines) |line| {
         name[0] = if (line % 2 == 0) 'a' else 'b';
         try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
@@ -11512,8 +11519,9 @@ fn writeSettingsPages(s: *Session, pages: usize) !void {
 }
 
 /// The most bytes the report lines read holds, its pages and the lines it
-/// keeps in the caller's arena both counted, after one page of about 1 KB
+/// keeps in the caller's arena both counted, after one page of about 4 KB
 /// settings lines, when `big_page`, and then `works` works that each ended.
+/// That page is several times one page of the report lines.
 fn reportLinesPeakAfterBigPage(big_page: bool, works: usize) !usize {
     var p: CountedProfile = undefined;
     try p.init();
@@ -11521,16 +11529,18 @@ fn reportLinesPeakAfterBigPage(big_page: bool, works: usize) !usize {
     var model = "m".*;
     const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    if (big_page) try writeSettingsPages(s, 1);
+    if (big_page) try writeSettingsPagesOf(s, 1, 4096);
     var data: [256]u8 = @splat('d');
     data[0] = '"';
     data[data.len - 1] = '"';
-    var name_buffer: [32]u8 = undefined;
+    // One child with many works, so the state, and each snapshot of it,
+    // stays small and the pages hold report lines.
+    var work_buffer: [32]u8 = undefined;
     for (0..works) |index| {
-        const child = try std.mem.print(&name_buffer, "child-{d}", .{index});
+        const work = try std.mem.print(&work_buffer, "w{d}", .{index});
         try s.appendChildLines(&.{
-            .{ .spawned = .{ .child = child, .work_id = "w", .data = &data } },
-            .{ .finished = .{ .child = child, .work_id = "w", .outcome = .ok, .data = &data } },
+            .{ .spawned = .{ .child = "child", .work_id = work, .data = &data } },
+            .{ .finished = .{ .child = "child", .work_id = work, .outcome = .ok, .data = &data } },
         });
     }
     const id = try testing.allocator.dupe(u8, s.id());
