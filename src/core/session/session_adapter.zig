@@ -476,11 +476,14 @@ pub const Store = struct {
     /// so each session's children come from its folded state, as `peek`
     /// reads it, down to the depth `Manager.delete` follows; a session
     /// deleted meanwhile is skipped, and any other failure returns null.
+    /// Each catalog page and each peeked state is read in the store's
+    /// allocator and freed at once, so `arena` keeps only the ids.
     pub fn sessionIds(store: *Store, arena: Allocator) ?[]const []const u8 {
+        const gpa = store.manager.gpa;
         var ids: std.ArrayList([]const u8) = .empty;
         var cursor: ?sm.ListCursor = null;
         while (true) {
-            var page = store.manager.list(arena, .all, cursor, 512) catch return null;
+            var page = store.manager.list(gpa, .all, cursor, 512) catch return null;
             defer page.deinit();
             for (page.items) |item| {
                 const id = arena.dupe(u8, item.id) catch return null;
@@ -494,11 +497,11 @@ pub const Store = struct {
         while (level_start < ids.items.len and depth <= 8) : (depth += 1) {
             const level_end = ids.items.len;
             for (level_start..level_end) |index| {
-                var peeked = store.manager.peek(arena, ids.items[index]) catch |err| switch (err) {
+                var peeked = store.manager.peek(gpa, ids.items[index]) catch |err| switch (err) {
                     error.NotFound => continue,
                     else => return null,
                 };
-                defer peeked.deinit(arena);
+                defer peeked.deinit(gpa);
                 for (peeked.state.children.items) |child| {
                     const id = arena.dupe(u8, child.id) catch return null;
                     ids.append(arena, id) catch return null;
@@ -560,8 +563,8 @@ pub const Store = struct {
     /// once it opened the child (`Session.interruptedRequest`), of the same
     /// lines, so the two never disagree. False for a child with no log. Read
     /// without the child's lock.
-    pub fn childTurnStoppedByFx(store: *Store, alloc: Allocator, child_id: []const u8) !bool {
-        const found = (readStoppedTurn(.{ .store = store, .id = child_id }, alloc) catch |err| switch (err) {
+    pub fn childTurnStoppedByFx(store: *Store, child_id: []const u8) !bool {
+        const found = (readStoppedTurn(.{ .store = store, .id = child_id }) catch |err| switch (err) {
             error.NotFound => return false,
             else => return err,
         }) orelse return false;
@@ -569,10 +572,11 @@ pub const Store = struct {
     }
 
     /// A child's newest preferences, read without its lock. Caller owns.
+    /// Each page is read in the store's allocator and freed before the next.
     pub fn childPreferences(store: *Store, alloc: Allocator, child_id: []const u8) !session_codec.DurableSessionPreferences {
         var from: sm.From = .end;
         while (true) {
-            var page = try store.manager.read(alloc, child_id, from, .backward, replay_page_lines);
+            var page = try store.manager.read(store.manager.gpa, child_id, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
@@ -2203,7 +2207,7 @@ pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8
     const id = (store.manager.lastOpened(alloc, workspace, .app) catch return false) orelse return false;
     defer alloc.free(id);
     if (store.manager.isBusy(id) catch true) return false;
-    const found = readStoppedTurn(.{ .store = store, .id = id }, alloc) catch |err| {
+    const found = readStoppedTurn(.{ .store = store, .id = id }) catch |err| {
         debug_trace.logf("session", "event=interrupted_turn_unread session={s} err={s}", .{ id, @errorName(err) });
         return false;
     };
@@ -4153,7 +4157,9 @@ pub const Session = struct {
             if (cancel_requested) |flag| {
                 if (flag.load(.acquire)) return error.PendingInputRestoreCancelled;
             }
-            var page = try src.readTo(alloc, from, .forward, replay_page_lines);
+            // In the store's allocator, so each page is freed before the
+            // next whatever `alloc` is; the accepted items copy what they keep.
+            var page = try src.readTo(src.store.manager.gpa, from, .forward, replay_page_lines);
             defer page.deinit();
             var reached_limit = false;
             for (page.entries) |entry| {
@@ -4342,7 +4348,7 @@ pub const Session = struct {
         var state = try self.handle.state(self.alloc);
         defer state.deinit(self.alloc);
         if (state.last_interrupted == null or state.open_turn != null) return null;
-        return readStoppedTurn(self.source(), self.alloc);
+        return readStoppedTurn(self.source());
     }
 
     /// What `interruptedRequest` reads of a newest turn that ended `cancel`
@@ -5524,15 +5530,15 @@ pub const Session = struct {
         // A kept place lies past the fork point: the open that kept it read
         // only lines past it (D115).
         var fork_seq: u64 = 0;
-        // Each page is read into its own arena, so a long log costs one page
-        // at a time and only the report lines stay in `arena`.
-        var page_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer page_arena.deinit();
+        // Each page owns its arena (`sm.Page`) in the store's allocator and
+        // is freed before the next, so a long log costs one page at a time
+        // and only the report lines stay in `arena`. A report item's data
+        // lives only while its line is read.
+        var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer piece_arena.deinit();
         var first_page = true;
         while (true) {
-            _ = page_arena.reset(.retain_capacity);
-            const pa = page_arena.allocator();
-            var page = src.read(pa, from, replay_page_lines) catch |err| {
+            var page = src.read(src.store.manager.gpa, from, replay_page_lines) catch |err| {
                 if (first_page and kept != null and err != error.OutOfMemory) return null;
                 return err;
             };
@@ -5564,6 +5570,8 @@ pub const Session = struct {
                     } }),
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
+                        _ = piece_arena.reset(.retain_capacity);
+                        const pa = piece_arena.allocator();
                         const data = try src.pieceData(pa, piece);
                         const taken = (try decodeChildReport(pa, data)) orelse {
                             debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
@@ -7575,13 +7583,18 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     var keep_from_turn: ?u64 = null;
     if (state.compaction_offset) |offset| {
         const cursor: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq.? };
-        var page = try src.read(sa, .{ .at = cursor }, 1);
+        // The line, and the summary decoded from it, live only in this
+        // block: the history keeps its own copy, so neither stays in `sa`
+        // while the replay builds the turns after it.
+        var page = try src.read(src.store.manager.gpa, .{ .at = cursor }, 1);
         defer page.deinit();
         const data = compactedData(&page) orelse {
             debug_trace.logf("session", "event=sessions_v2_compaction_unreadable session={s} offset={d}", .{ src.id, offset });
             return error.InvalidSessionFormat;
         };
-        const compacted = try decodeCompacted(sa, data);
+        var line_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer line_arena.deinit();
+        const compacted = try decodeCompacted(line_arena.allocator(), data);
         const line_turn = page.entries[0].body.?.compacted.turn;
         try history.ensureUnusedCapacity(alloc, 1);
         if (numbers) |n| try n.list.append(n.alloc, null);
@@ -8972,12 +8985,13 @@ fn endsTurnUnfinished(events: []const sm.Event) bool {
 /// (`endFailedContinuation`), are passed over, since readers drop them
 /// whole. Null when the newest turn did not stop that way, completed, or has
 /// no prompt, and `error.InvalidSessionFormat` when a damaged line hides
-/// part of the turn. Each page goes back to `alloc` before the next.
-fn readStoppedTurn(src: Source, alloc: Allocator) !?Session.InterruptedRequest {
+/// part of the turn. Each page is read in the store's allocator and freed
+/// before the next; the scan keeps only values, never a slice of a page.
+fn readStoppedTurn(src: Source) !?Session.InterruptedRequest {
     var scan: StoppedTurnScan = .{};
     var from: sm.From = .end;
     while (true) {
-        var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+        var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             const body = entry.body orelse continue;
@@ -11453,6 +11467,249 @@ test "a resume frees a big page of the log before it keeps the turns after it" {
     try testing.expect(both -| turns_only < page_only / 4);
 }
 
+/// A counted profile for the page reader tests: the store, its sessions and
+/// the caller's arena share one counted allocator, so every page a reader
+/// reads, in whichever allocator, is counted.
+const CountedProfile = struct {
+    tmp: testing.TmpDir,
+    home: []u8,
+    live: testing_allocator.LiveBytes,
+    store: Store,
+
+    fn init(p: *CountedProfile) !void {
+        p.tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer p.tmp.cleanup();
+        p.home = try io_mod.dirRealpathAlloc(testing.allocator, p.tmp.dir, ".");
+        errdefer testing.allocator.free(p.home);
+        // Without resizes, so an arena grows the same way in every build
+        // mode and the peaks compare.
+        p.live = .{ .child = testing_allocator.no_resize };
+        p.store = try Store.open(p.live.allocator(), p.home);
+    }
+
+    fn deinit(p: *CountedProfile) void {
+        p.store.deinit(p.live.allocator());
+        testing.allocator.free(p.home);
+        p.tmp.cleanup();
+    }
+
+    fn counted(p: *CountedProfile) Allocator {
+        return p.live.allocator();
+    }
+
+    /// Starts a peak count from what is live now.
+    fn mark(p: *CountedProfile) usize {
+        p.live.peak = p.live.live;
+        return p.live.live;
+    }
+};
+
+/// Writes `pages` pages of about 1 KB settings lines.
+fn writeSettingsPages(s: *Session, pages: usize) !void {
+    try writeSettingsPagesOf(s, pages, 1024);
+}
+
+/// Writes `pages` pages of settings lines of about `line_bytes` bytes.
+fn writeSettingsPagesOf(s: *Session, pages: usize, comptime line_bytes: usize) !void {
+    var name: [line_bytes]u8 = @splat('m');
+    for (0..pages * replay_page_lines) |line| {
+        name[0] = if (line % 2 == 0) 'a' else 'b';
+        try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
+    }
+}
+
+/// The most bytes the report lines read holds, its pages and the lines it
+/// keeps in the caller's arena both counted, after one page of about 4 KB
+/// settings lines, when `big_page`, and then `works` works that each ended.
+/// That page is several times one page of the report lines.
+fn reportLinesPeakAfterBigPage(big_page: bool, works: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    if (big_page) try writeSettingsPagesOf(s, 1, 4096);
+    var data: [256]u8 = @splat('d');
+    data[0] = '"';
+    data[data.len - 1] = '"';
+    // One child with many works, so the state, and each snapshot of it,
+    // stays small and the pages hold report lines.
+    var work_buffer: [32]u8 = undefined;
+    for (0..works) |index| {
+        const work = try std.mem.print(&work_buffer, "w{d}", .{index});
+        try s.appendChildLines(&.{
+            .{ .spawned = .{ .child = "child", .work_id = work, .data = &data } },
+            .{ .finished = .{ .child = "child", .work_id = work, .outcome = .ok, .data = &data } },
+        });
+    }
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(p.counted(), &p.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const lines = try r.reportLines(arena.allocator());
+    try testing.expectEqual(works * 2, lines.len);
+    return p.live.peak - before;
+}
+
+test "the report lines read frees a big page of the log before it keeps the report lines after it" {
+    // As a resume does: a read that keeps the largest page's blocks until
+    // it ends adds about that page's own peak to the lines' peak.
+    const page_only = try reportLinesPeakAfterBigPage(true, 0);
+    const works_only = try reportLinesPeakAfterBigPage(false, 4000);
+    const both = try reportLinesPeakAfterBigPage(true, 4000);
+    try testing.expect(both -| works_only < page_only / 4);
+}
+
+test "the session ids keep only the ids in the caller's arena, not the catalog pages or states they read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    for (0..60) |_| {
+        const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try commitPlainTurn(s, "first");
+    }
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const ids = p.store.sessionIds(arena.allocator()) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 60), ids.len);
+    // The ids and their list, whose earlier copies an arena keeps.
+    var needed: usize = 0;
+    for (ids) |id| needed += id.len;
+    needed += 2 * (std.math.ceilPowerOfTwo(usize, ids.len) catch unreachable) * @sizeOf([]const u8);
+    try testing.expect(arena_live.live <= needed + 8 * 1024);
+}
+
+/// The most bytes a read of a session's newest preferences holds, when
+/// `pages` pages of turns came after them.
+fn childPreferencesPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try s.setPreferences(.{ .model = @constCast("kept-model"), .effort = .auto, .fast_mode = false });
+    var reply: [1024]u8 = @splat('r');
+    for (0..pages * replay_page_lines / 4) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const prefs = try p.store.childPreferences(arena.allocator(), id);
+    try testing.expectEqualStrings("kept-model", prefs.model);
+    return p.live.peak - before;
+}
+
+test "a read of a child's newest preferences holds one page of its log at a time, however far back they are" {
+    const short = try childPreferencesPeak(2);
+    const long = try childPreferencesPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
+/// The most bytes a scan of the accepted inputs holds over a log with
+/// `pages` pages of settings lines after one input.
+fn pendingInputsPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    _ = try s.recordInputAccepted("pending one");
+    try writeSettingsPages(s, pages);
+    var arena = std.heap.ArenaAllocator.init(p.counted());
+    defer arena.deinit();
+    const before = p.mark();
+    const pending = try s.pendingAcceptedInputs(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), pending.ids.len);
+    return p.live.peak - before;
+}
+
+test "a scan of the accepted inputs holds one page of the log at a time, however long the log is" {
+    const short = try pendingInputsPeak(2);
+    const long = try pendingInputsPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
+/// The most bytes a resume holds after a compaction whose summary is about
+/// 256 KB, when `big_summary`, and then `turns` short turns.
+fn restorePeakAfterBigSummary(big_summary: bool, turns: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const summary = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    var short_summary = "summary".*;
+    try s.commitCompaction(.{ .summary = if (big_summary) summary else &short_summary, .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    var reply: [256]u8 = @splat('r');
+    for (0..turns) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(p.counted(), &p.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const before = p.mark();
+    var restored = try r.restore(p.counted());
+    const peak = p.live.peak - before;
+    defer restored.deinit(p.counted());
+    try testing.expectEqual(turns + 1, restored.history.len);
+    return peak;
+}
+
+test "a resume frees the compaction line it read before it keeps the turns after it" {
+    // The history keeps its own copy of the summary. The line read, and the
+    // summary decoded from it, are free before the turns' history grows, so
+    // they add only that copy to the turns' peak.
+    const summary_only = try restorePeakAfterBigSummary(true, 0);
+    const turns_only = try restorePeakAfterBigSummary(false, 3000);
+    const both = try restorePeakAfterBigSummary(true, 3000);
+    try testing.expect(both -| turns_only < summary_only / 2);
+}
+
+/// The most bytes a read of whether fx stopped a session's newest turn holds,
+/// when that turn holds `pages` pages of settings lines.
+fn stoppedTurnPeak(pages: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try writeSettingsPages(s, pages);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // The close leaves the turn open for the next launch.
+    s.close();
+
+    const before = p.mark();
+    try testing.expect(try p.store.childTurnStoppedByFx(id));
+    return p.live.peak - before;
+}
+
+test "a read of how a turn stopped holds one page of the log at a time, however long the turn is" {
+    const short = try stoppedTurnPeak(2);
+    const long = try stoppedTurnPeak(8);
+    try testing.expect(long < short + short / 2);
+}
+
 test "a resume and a history range hold one page of the log at a time, however long the log is" {
     // Two pages of settings lines, then eight: a read that keeps the pages
     // it read holds four times as much for the longer log.
@@ -12530,7 +12787,7 @@ test "a line damaged inside the newest turn points plain fx at nothing and conti
     defer testing.allocator.free(id);
     try damageLineWith(&t, id, "DAMAGE_ME");
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/damaged"));
-    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expectError(error.InvalidSessionFormat, t.store.childTurnStoppedByFx(id));
 }
 
 test "a turn longer than a page of the log reads as stopped by fx as a short one does" {
@@ -12546,7 +12803,7 @@ test "a turn longer than a page of the log reads as stopped by fx as a short one
     for (0..replay_page_lines + 10) |_| try events.append(a, .{ .item = .{ .type = model_recovery_type, .data = "{}" } });
     const id = "1786460757753-long-closed-turn";
     try importOpenTurn(&t, id, events.items);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
     try testing.expect(try resumeFindsFxStop(&t, id));
 }
 
@@ -12709,7 +12966,7 @@ test "a child whose newest turn ends in the yield marker reads as yielded" {
     try testing.expect(try s.markYielded());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a model recovery status still reads as yielded" {
@@ -12723,7 +12980,7 @@ test "a child's yield marker followed by a model recovery status still reads as 
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a tool call, in a turn a crash stopped, does not read as stopped by fx" {
@@ -12739,7 +12996,7 @@ test "a child's yield marker followed by a tool call, in a turn a crash stopped,
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's yield marker followed by a turn end does not read as yielded" {
@@ -12754,7 +13011,7 @@ test "a child's yield marker followed by a turn end does not read as yielded" {
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's turn that began after a yielded one, and that a crash stopped, does not read as stopped by fx" {
@@ -12770,14 +13027,14 @@ test "a child's turn that began after a yielded one, and that a crash stopped, d
     try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
     const id = try crashForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child with no log does not read as yielded" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, "1786460757753-none"));
+    try testing.expect(!try t.store.childTurnStoppedByFx("1786460757753-none"));
 }
 
 test "a child's turn that fx's close marked reads as stopped by fx, after the step it saved later too" {
@@ -12794,7 +13051,7 @@ test "a child's turn that fx's close marked reads as stopped by fx, after the st
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     const id = try closeForId(s);
     defer testing.allocator.free(id);
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, id));
+    try testing.expect(try t.store.childTurnStoppedByFx(id));
 }
 
 test "a child's turn whose request a close saved clean reads as stopped by fx, also once a reopen ended it" {
@@ -12805,10 +13062,10 @@ test "a child's turn whose request a close saved clean reads as stopped by fx, a
     defer arena.deinit();
     const open_id = "1786460757753-child-clean-open";
     try importTurn(&t, open_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true) });
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, open_id));
+    try testing.expect(try t.store.childTurnStoppedByFx(open_id));
     const repaired_id = "1786460757753-child-clean-repaired";
     try importTurn(&t, repaired_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), true), .{ .turn_interrupted = .crash } });
-    try testing.expect(try t.store.childTurnStoppedByFx(testing.allocator, repaired_id));
+    try testing.expect(try t.store.childTurnStoppedByFx(repaired_id));
 }
 
 test "a child's turn that crashed, or that a cancel or a commit ended after the close's mark, does not read as stopped by fx" {
@@ -12820,10 +13077,10 @@ test "a child's turn that crashed, or that a cancel or a commit ended after the 
     const closing: sm.Event = .{ .item = .{ .type = closing_type, .data = "{}" } };
     const crashed_id = "1786460757753-child-crashed";
     try importTurn(&t, crashed_id, &.{ .turn_started, try userItem(arena.allocator()), try recordItem(arena.allocator(), false), .{ .turn_interrupted = .crash } });
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, crashed_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(crashed_id));
     const cancelled_id = "1786460757753-child-cancelled";
     try importTurn(&t, cancelled_id, &.{ .turn_started, try userItem(arena.allocator()), closing, .{ .turn_interrupted = .cancel } });
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, cancelled_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(cancelled_id));
 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
@@ -12833,7 +13090,7 @@ test "a child's turn that crashed, or that a cancel or a commit ended after the 
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const committed_id = try closeForId(s);
     defer testing.allocator.free(committed_id);
-    try testing.expect(!try t.store.childTurnStoppedByFx(testing.allocator, committed_id));
+    try testing.expect(!try t.store.childTurnStoppedByFx(committed_id));
 }
 
 test "a turn that fx's close stopped reads as closed, and a crashed one does not" {
@@ -12908,10 +13165,10 @@ test "a child's turn reads as stopped by fx exactly when its resume finds the re
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.id});
         try importOpenTurn(&t, case.id, case.events);
-        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(testing.allocator, case.id));
+        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(case.id));
         try testing.expectEqual(case.stopped, try resumeFindsFxStop(&t, case.id));
         // The resume repaired the log; the question still has the same answer.
-        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(testing.allocator, case.id));
+        try testing.expectEqual(case.stopped, try t.store.childTurnStoppedByFx(case.id));
     }
 }
 

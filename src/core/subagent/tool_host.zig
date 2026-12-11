@@ -2077,7 +2077,7 @@ pub const Runtime = struct {
         for (initial.children) |child| {
             const candidate = yieldedContinuationCandidate(child, self.closingIndexLocked(child.id) != null);
             if (candidate == .skip) continue;
-            const stopped = self.children.parent.store.childTurnStoppedByFx(a, child.id) catch |err| {
+            const stopped = self.children.parent.store.childTurnStoppedByFx(child.id) catch |err| {
                 debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={s}", .{ child.id, child.last_work_id.?, @errorName(err) });
                 continue;
             };
