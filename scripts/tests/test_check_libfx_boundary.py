@@ -397,6 +397,18 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
     def test_this_repository_keeps_libfx_out_of_the_terminal_app(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))
 
+    def test_a_banned_folder_that_is_gone_is_named(self) -> None:
+        for gone in check_libfx_boundary.BANNED:
+            with self.subTest(gone=gone), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                write_tree(root, {f"{folder}placeholder.zig": "" for folder in check_libfx_boundary.BANNED if folder != gone})
+                self.assertEqual([gone], check_libfx_boundary.missing_banned(root))
+
+    def test_this_repository_holds_every_banned_folder(self) -> None:
+        # The #5542 deep review: a banned folder that moved left the check
+        # nothing to guard, and it passed. CI runs this test after the check.
+        self.assertEqual([], check_libfx_boundary.missing_banned(REPO_ROOT))
+
 
 if __name__ == "__main__":
     unittest.main()

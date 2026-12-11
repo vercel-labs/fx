@@ -912,6 +912,8 @@ pub fn PasteEditRuntime(comptime App: type) type {
             if (comptime !@hasField(App, "skills")) return;
             // A pasted `$name` is part of a borrowed query, not a mention.
             if (composerBorrowedAsQuery(app)) return;
+            // A `$` list's highlight is its draft's.
+            defer if (comptime @hasDecl(App, "keepSkillHighlightWithDraft")) app.keepSkillHighlightWithDraft();
             const input = app.input_runtime.edit_state.input.items;
             // The paste can end the `$` mention a menu follows, as `. $beta`
             // after `$alpha` does, so the menu follows the text first.
