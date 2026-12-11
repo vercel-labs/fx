@@ -3586,13 +3586,7 @@ fn liveAuthorityUnavailable(
     return resolved.decision == .unavailable;
 }
 
-fn permissionModeForAction(
-    captured: types.PermissionMode,
-    root_live: ?types.PermissionMode,
-    child_live: ?types.PermissionMode,
-) types.PermissionMode {
-    return child_live orelse root_live orelse captured;
-}
+const permissionModeForAction = runtime_deps.permissionModeForAction;
 
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
     const snapshot = deps.snapshot_root_permission_mode orelse return null;
@@ -9724,10 +9718,96 @@ pub const BeforeSummary = struct {
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
 
+/// The capabilities a `/compact` works with for `model`. It runs outside a
+/// turn, so when the ones at hand name no context window, as right after a
+/// switch to a provider that no request reached yet, it resolves them as a
+/// turn's first request does. When they cannot be resolved, it goes on with
+/// the ones at hand; a cancel stops the compaction by its own flag.
+pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) model_capabilities.Capabilities {
+    const available = deps.available_model_capabilities(deps.ctx, model);
+    if (available.context_window != null) return available;
+    compactor.traceLog(false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
+    return deps.resolve_model_capabilities(deps.ctx, arena, model) catch |err| {
+        compactor.traceLog(false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
+        return available;
+    };
+}
+
+test "a /compact resolves capabilities that name no context window, and keeps the ones at hand when that fails" {
+    const Stand = struct {
+        var resolves: usize = 0;
+        var fails = false;
+        fn available(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn known(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{ .context_window = 8192 };
+        }
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_capabilities.Capabilities {
+            resolves += 1;
+            if (fails) return error.ModelCatalogUnavailable;
+            return .{ .context_window = 65536 };
+        }
+    };
+    var unused: u8 = 0;
+    // Only the capability callbacks are read.
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &unused;
+    deps.available_model_capabilities = Stand.available;
+    deps.resolve_model_capabilities = Stand.resolve;
+    try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 1), Stand.resolves);
+
+    Stand.fails = true;
+    try std.testing.expectEqual(@as(?u32, null), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+
+    // Capabilities that name a window need no resolve.
+    deps.available_model_capabilities = Stand.known;
+    try std.testing.expectEqual(@as(?u32, 8192), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 2), Stand.resolves);
+}
+
+/// The sizes a `/compact` works with. It runs outside a turn, so first it
+/// takes the calibration `history` saved for `provider`'s `model`, as a
+/// turn's first request does: after a resume, or once the conversation came
+/// back to them from another provider or model.
+pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
+    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    return compactionSize(agent, capabilities, percent, provider, model);
+}
+
+test "a /compact takes the calibration its history saved for its own provider and model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &calls },
+    } }};
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    // Another provider that names the same model measured the last request.
+    agent.storeRequestTokenCalibration("codex\x00fixture/model", .{ .request = measured, .exact_input_tokens = 7 });
+
+    const size = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "fixture/model");
+    const correction = size.correction orelse return error.TestExpectedCorrection;
+    try std.testing.expectEqual(@as(usize, 100), correction.estimated);
+    try std.testing.expectEqual(@as(usize, 90), correction.measured);
+
+    // A provider and model with no saved call of their own get none.
+    const elsewhere = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "other/model");
+    try std.testing.expect(elsewhere.correction == null);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, and how
 /// far fx's token estimate ran from the provider's count.
-pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
+fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
@@ -10672,6 +10752,7 @@ fn processQueuedPromptLoop(
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
         .arena = arena,
+        .workspace_root = config.workspace_root,
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
     };
@@ -15097,7 +15178,9 @@ fn processQueuedPromptLoop(
             if (tool_call.argument_integrity != .valid) {
                 unreachable;
             }
-            if (config.cancel_flag.load(.seq_cst)) {
+            // The step's previous tool call can return normally while a cancel
+            // waits in a one-thread host, which only the pulse reads.
+            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 try finishPendingCancelledCalls(
                     deps,
@@ -16193,7 +16276,7 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (config.cancel_flag.load(.seq_cst)) {
+            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 _ = try stream_ctx.provisional_statuses.finishDeniedCall(
                     deps,
@@ -16830,7 +16913,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_provider_completion) {
-            const raw_final = completion.content.?;
+            // The streamed text, as on the other paths: it holds the paragraph
+            // break after a tool with no row that the provider's content lacks,
+            // and it matches the reply that keeps the provider's replay.
+            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 
