@@ -27,6 +27,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { showsStatusPanel } from "./info-panel";
+import { writtenBytes } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -1209,7 +1210,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForText("attached image: switch-draft.png", 15_000);
         await session.sendLiteralText("SWITCH_MAIN_DRAFT");
         await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_DRAFT") && pane.includes("Image 1"), 15_000);
-        const beforeSwitches = statSync(tape).size;
+        const beforeSwitches = (await writtenBytes(tape, TIMEOUT)).length;
 
         // Ctrl+X opens the list over the draft. The subagent's screen has its
         // own composer, and a draft typed there stays there.
@@ -1233,7 +1234,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
         // Every switch redrew the screen inline: the recording after the
         // first one holds both drafts and no alternate-screen switch.
-        const switches = readFileSync(tape).subarray(beforeSwitches);
+        const switches = (await writtenBytes(tape, TIMEOUT)).subarray(beforeSwitches);
         expect(switches.includes(Buffer.from("SWITCH_CHILD_DRAFT"))).toBe(true);
         expect(switches.includes(Buffer.from("SWITCH_MAIN_DRAFT"))).toBe(true);
         expect(switches.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
@@ -2267,7 +2268,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
         // fx never wrote the sequences themselves to the terminal.
-        const written = readFileSync(tape).toString("latin1");
+        const written = (await writtenBytes(tape, TIMEOUT)).toString("latin1");
         expect(written).not.toContain("\u001b]2;pwned");
         expect(written).not.toContain("\u001b[31mred");
         expect(written).not.toContain("\u00c2\u009b2J");
