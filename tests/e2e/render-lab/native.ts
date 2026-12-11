@@ -60,7 +60,13 @@ type NativeContext = {
   fixture: Fixture;
   manifest: RenderLabManifest;
   binarySha256: string;
+  /// Where the shell writes the exit status of the fx it launched last,
+  /// until a wait sees it (`waitForFxExit`).
+  fxExitPath: string | null;
 };
+
+// How long fx may take to exit after `/quit`.
+const FX_EXIT_TIMEOUT_MS = 20_000;
 
 type NativeController = {
   start(): Promise<void>;
@@ -218,7 +224,7 @@ export async function runNativeRenderLab(
   writeReproScript(manifest, scenario);
 
   const fixture = createFixture(runId);
-  const context = { fixture, manifest, binarySha256 };
+  const context: NativeContext = { fixture, manifest, binarySha256, fxExitPath: null };
   let controller: NativeController | null = null;
   try {
     controller = createController(scenario, fixture, manifest, 120, 40);
@@ -232,6 +238,9 @@ export async function runNativeRenderLab(
       await runNativeRelaunchScenario(context, controller);
     }
 
+    // The replay and the analysis read the tape and the trace, which are
+    // whole only once fx has exited.
+    await waitForFxExit(context);
     await controller.sendText("exit");
     await sleep(500);
     await controller.close();
@@ -363,8 +372,10 @@ async function launchFx(
   controller: NativeController,
   label: string,
 ): Promise<void> {
+  const exitPath = join(context.manifest.artifactDir, `fx-exit-${label}.txt`);
+  context.fxExitPath = exitPath;
   await controller.sendText(
-    `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}`,
+    `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`,
   );
   await capture(context, controller, `${label}-fx-launch-requested`);
   await waitForText(controller, "Run /help for commands", 30_000);
@@ -386,8 +397,27 @@ async function submitSlashCommand(
 async function quitFx(context: NativeContext, controller: NativeController, label: string): Promise<void> {
   await controller.sendText("/quit");
   await capture(context, controller, `${label}-fx-quit-requested`);
+  await waitForFxExit(context);
   await waitForText(controller, PROMPT_TEXT, 20_000);
   await capture(context, controller, `${label}-post-quit-shell-prompt`);
+}
+
+/// Waits until the shell has written the exit status of the fx it launched
+/// last, which it does only once fx has exited. The shell's prompt is no
+/// sign of that: the line that launched fx already shows it.
+async function waitForFxExit(context: NativeContext): Promise<void> {
+  const exitPath = context.fxExitPath;
+  if (exitPath === null) return;
+  const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
+  while (!existsSync(exitPath) || readFileSync(exitPath, "utf8").trim() === "") {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so its tape and trace may be cut short`,
+      );
+    }
+    await sleep(100);
+  }
+  context.fxExitPath = null;
 }
 
 async function runShellCommand(

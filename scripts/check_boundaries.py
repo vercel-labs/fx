@@ -387,7 +387,7 @@ class StartDoor:
     function that `exceptions` names, as (file, function, reason). Each named
     file must be in the tree."""
 
-    sources: str
+    sources: str | tuple[str, ...]
     message: str
     allowed: tuple[str, ...] = ()
     exceptions: tuple[tuple[str, str, str], ...] = ()
@@ -412,9 +412,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
-    # A test helper after the file's first test, from #5119, which merged after
-    # this rule began to read code below a file's first test (#5335).
-    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
@@ -602,7 +599,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
@@ -734,6 +731,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
                 ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
             ),
+        ),
+    ),
+    "image-fit": (
+        FrontDoor("src/core/images/image_fit", "image_fit.zig", "Only src/core/images/image_fit/image_fit.zig may be imported from outside the image_fit module:"),
+        OwnImports(
+            "src/core/images/image_fit",
+            "The image_fit module may import only std and its own files; its tests may also use the shared fuzz and allocator helpers:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+            paths=("src/core/shared/testing_allocator.zig",),
         ),
     ),
     "recovery": (
@@ -979,6 +985,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
             "Read one with toolDetailForEntry, or add a setter:",
             allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
+        ),
+    ),
+    "transcript-derived": (
+        FrontDoor(
+            "src/ui/transcript/derived",
+            "derived.zig",
+            "Only src/ui/transcript/derived/derived.zig may be imported from outside the transcript's derived state:",
+        ),
+        OwnImports(
+            "src/ui/transcript/derived",
+            "The transcript's derived state may import only std, the transcript entries, and the tool-group projection:",
+            paths=(
+                "src/ui/render_engine/transcript_blocks.zig",
+                "src/ui/transcript/tool_group_projection.zig",
+                "src/core/shared/testing_allocator.zig",
+            ),
         ),
     ),
     "capability-resolver": (

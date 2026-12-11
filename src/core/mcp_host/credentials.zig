@@ -127,7 +127,7 @@ pub const Store = struct {
             error.DurablePathUnsafe => "it isn't a plain file",
             error.NoSpaceLeft, error.DiskQuota => "the disk is full",
             error.ReadOnlyFileSystem => "its disk is read-only",
-            error.KeychainReadFailed, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
+            error.KeychainReadFailed, error.KeychainReadTimedOut, error.KeychainReplyTooLarge, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
             else => @errorName(err),
         };
     }

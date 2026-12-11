@@ -34,7 +34,9 @@ const max_secret_bytes = 16 * 1024;
 pub const max_models_bytes = 4 * 1024 * 1024;
 
 /// Reads a successful streamed reply. `progress` is told about each event.
-pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) anyerror!streams.Result;
+/// `secrets` are the token and header values the request sent, borrowed for
+/// the call, which a failure detail masks before it is cut.
+pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8) anyerror!streams.Result;
 
 /// The connection's extra headers with their values read from the
 /// environment (and any helper headers), plus the header its protocol needs.
@@ -110,6 +112,21 @@ pub const Headers = struct {
         if (token) |value| masked = try maskOne(alloc, masked, value);
         for (self.list[0..self.owned]) |header| masked = try maskOne(alloc, masked, header.value);
         return masked;
+    }
+
+    /// The values `mask` replaces, borrowed: the bearer token and every
+    /// header value. `out` holds at least `owned + 1` entries.
+    fn secretsInto(self: *const Headers, out: [][]const u8, token: ?[]const u8) []const []const u8 {
+        var count: usize = 0;
+        if (token) |value| {
+            out[count] = value;
+            count += 1;
+        }
+        for (self.list[0..self.owned]) |header| {
+            out[count] = header.value;
+            count += 1;
+        }
+        return out[0..count];
     }
 };
 
@@ -311,7 +328,11 @@ fn post(
         detail = try headers.mask(alloc, detail, token);
         return .{ .failed = .{ .kind = client_mod.httpFailureKind(alloc, .fromHttpStatus(response.head.status), detail), .http_status = response.head.status, .detail = detail, .retry_after_seconds = retry_after, .ownership = .owned } };
     }
-    var result = consume(alloc, reader, request, watch.progress()) catch |err| return watch.failure(err);
+    // A reply's own failure detail masks these before it is cut.
+    const secret_list = try alloc.alloc([]const u8, headers.owned + 1);
+    defer alloc.free(secret_list);
+    const secrets = headers.secretsInto(secret_list, token);
+    var result = consume(alloc, reader, request, watch.progress(), secrets) catch |err| return watch.failure(err);
     if (watch.finish()) |err| {
         result.deinit(alloc);
         return err;
@@ -742,7 +763,7 @@ const CaptureServer = struct {
     }
 };
 
-fn testConsume(alloc: Allocator, reader: *std.Io.Reader, _: streams.ModelRequest, _: ?sse.Progress) anyerror!streams.Result {
+fn testConsume(alloc: Allocator, reader: *std.Io.Reader, _: streams.ModelRequest, _: ?sse.Progress, _: []const []const u8) anyerror!streams.Result {
     const body = try reader.allocRemaining(alloc, .limited(1024));
     defer alloc.free(body);
     return .{ .completed = .{
@@ -815,7 +836,7 @@ fn sendTestRequestWith(
 /// cancel that the watch sees before `post` masks the detail.
 fn LateCancelConsume(comptime completed: bool) type {
     return struct {
-        fn consume(alloc: Allocator, _: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) anyerror!streams.Result {
+        fn consume(alloc: Allocator, _: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) anyerror!streams.Result {
             const detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK");
             errdefer alloc.free(detail);
             request.cancel_flag.store(true, .seq_cst);
@@ -907,6 +928,46 @@ test "a configured connection masks the key and a header value that a reply's er
         try std.testing.expect(masked);
         try scan.expectWiped();
     }
+}
+
+test "a configured connection's detail shows none of the bytes of a key or a header value that its cut splits" {
+    const configured_responses = @import("configured_responses.zig");
+    const types = @import("../core/shared/types.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const header = "HEADER_MARK_9876543210";
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ "LOCAL_MODEL_HEADER", header }});
+    defer env.deinit();
+    const stars: [token.len]u8 = @splat('*');
+    // The detail keeps its first 253 bytes and marks the cut with "...".
+    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    const before_cut = 9;
+    for ([_][]const u8{ token, header }) |quoted| for ([_]bool{ false, true }) |escaped| {
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, quoted, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try CaptureServer.start(alloc, &.{answer});
+        defer server.deinit();
+        const base_url = try server.url(alloc, "/v1");
+        defer alloc.free(base_url);
+        const json = try alloc.print(
+            "{{\"local\":{{\"protocol\":\"openai-responses\",\"base_url\":\"{s}\",\"auth\":{{\"type\":\"bearer\",\"env\":\"LOCAL_MODEL_KEY\"}},\"headers\":{{\"X-Org\":{{\"env\":\"LOCAL_MODEL_HEADER\"}}}}}}}}",
+            .{base_url},
+        );
+        defer alloc.free(json);
+        var registry = try definitions.Registry.parse_json(alloc, json);
+        defer registry.deinit(alloc);
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var result = try sendTestRequestWith(alloc, registry.get("local").?, &cancel, token, configured_responses.consume);
+        defer result.deinit(alloc);
+        try server.finish();
+        const detail = result.completed.completion.provider_failure_detail.?;
+        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
 }
 
 fn readTmpCounter(dir: std.Io.Dir) ![]u8 {

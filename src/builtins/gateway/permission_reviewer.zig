@@ -141,8 +141,8 @@ fn buildGatewayReview(
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
     const config: *const GatewayConfig = @ptrCast(@alignCast(raw_config));
-    // No later request shares a review's prefix: the review data sits inside
-    // the policy instructions. A cache write would only add its premium.
+    // The system policy is identical across reviews; cache only that prefix
+    // without Gateway automatic tail writes on per-action data.
     return vercel_protocol.buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
         alloc,
         tools_json,
@@ -151,7 +151,8 @@ fn buildGatewayReview(
         follow_up,
         target_call_id,
         config.routing.apply(.{
-            .skip_cache_writes = vercel_model_policy.takesPromptCacheOptions(model),
+            .explicit_prefix_caching = true,
+            .cache_markers = vercel_model_policy.cacheMarkers(model),
             .single_system_message = vercel_model_policy.singleSystemMessage(model),
         }, .side),
         2048,
@@ -497,28 +498,36 @@ test "gateway review offers the read tool only when the review has stored answer
     try std.testing.expect(plain.first_offers_decision);
 }
 
-test "gateway review asks GPT-5.6 and later to skip cache writes" {
+test "gateway review caches only the static policy prefix per model family" {
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
         .clock = .awake,
         .raw = .fromMilliseconds(1000),
     });
-    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call." }};
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call.", .cache_breakpoint = true }};
     const messages = [_]types.ChatMessage{
         .{ .role = .user, .content = "review_context_kind: normal\n" },
         .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
     };
-    for ([_]struct { model: []const u8, skip: bool }{
-        .{ .model = reviewer_model, .skip = true },
-        .{ .model = "openai/gpt-6.1-sol", .skip = true },
-        .{ .model = "openai/gpt-5", .skip = false },
-        .{ .model = "anthropic/claude-haiku-5.5", .skip = false },
+    for ([_]struct { model: []const u8, openai_mode: bool, marker: ?[]const u8 }{
+        .{ .model = reviewer_model, .openai_mode = true, .marker = "\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}" },
+        .{ .model = "openai/gpt-6.1-sol", .openai_mode = true, .marker = "\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}" },
+        .{ .model = "openai/gpt-5", .openai_mode = false, .marker = null },
+        .{ .model = "anthropic/claude-haiku-5.5", .openai_mode = false, .marker = "\"cacheControl\":{\"type\":\"ephemeral\"}" },
+        .{ .model = "amazon/nova-pro", .openai_mode = false, .marker = "\"cachePoint\":{\"type\":\"default\"}" },
     }) |case| {
         var config: GatewayConfig = .{ .api_key = null, .chat_url = "" };
         const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
-        try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
-        // A review never asks the Gateway to cache.
+        try std.testing.expectEqual(case.openai_mode, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        if (case.marker) |needle| {
+            try std.testing.expect(std.mem.find(u8, body, needle) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
+            try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
+            try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+        }
+        // A review never asks the Gateway for automatic tail caching.
         try std.testing.expect(std.mem.find(u8, body, "\"caching\"") == null);
     }
 }

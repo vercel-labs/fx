@@ -2067,7 +2067,7 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
+    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
     // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
@@ -2153,7 +2153,7 @@ fn handleManualCompact(
         .compactor = .{
             .history = history,
             .append_messages = session_runtime.appendHistoryChatMessages,
-            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
+            .size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model),
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
@@ -3559,6 +3559,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.state.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
         .describe_tool_action = describeToolAction,
@@ -4089,6 +4090,13 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
         permission_mode,
         merged_grants,
     );
+}
+
+fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = try ctx.toolContext(arena);
+    const merged_grants = try grantsForAdmission(arena, local_grants, tool_ctx.permission_grants, live_authority);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
 }
 
 const TestReviewTurn = struct {
@@ -5346,7 +5354,10 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        // A notice already starts a new message for the reply after it.
+        // Every reply ends with an answer break. A client reads each reply
+        // as its own message, which `.assistant_started` begins, so the break
+        // adds nothing here. After a tool with no row in the middle of a
+        // reply, the text after it brings its own paragraph break.
         .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
@@ -5591,7 +5602,7 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     const message_id = ctx.operationalMessageId();
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, payload.preview) catch |err| {
+    ctx.sendOwnText(message_id, payload.preview) catch |err| {
         debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
     };
 }
@@ -7555,6 +7566,39 @@ test "fx's failure text starts a line of its own after open agent text" {
     }
 }
 
+test "fx's own text after open agent text adds no second break, sends nothing when empty, and keeps a notice's paragraph" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    const Step = union(enum) { reply: []const u8, notice: []const u8, failure: []const u8, http_error, diff: []const u8 };
+    const Run = struct { name: []const u8, notices: bool, steps: []const Step, joined: []const u8 };
+    const runs = [_]Run{
+        .{ .name = "failure text that starts its own line", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .failure = "\nThe model stopped." } }, .joined = "The first half\nThe model stopped." },
+        .{ .name = "empty failure text", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .failure = "" } }, .joined = "The first half" },
+        .{ .name = "failure text after a notice shown as text", .notices = false, .steps = &.{ .{ .reply = "The first half" }, .{ .notice = "a notice" }, .http_error }, .joined = "The first half\n\na notice\n\nHTTP 500: boom" },
+        .{ .name = "a diff after open text", .notices = true, .steps = &.{ .{ .reply = "The first half" }, .{ .diff = "  │ + added line" } }, .joined = "The first half\n  │ + added line" },
+        .{ .name = "a diff after text that ended its line", .notices = true, .steps = &.{ .{ .reply = "a line\n" }, .{ .diff = "  │ + added line" } }, .joined = "a line\n  │ + added line" },
+    };
+    for (runs) |run| {
+        errdefer std.debug.print("failed case: {s}\n", .{run.name});
+        state.client_notices = run.notices;
+        capture.text.clearRetainingCapacity();
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        for (run.steps) |step| switch (step) {
+            .reply => |text| try pushText(@ptrCast(&ctx), .{ .assistant_source = text }),
+            .notice => |text| try pushSystemNotice(@ptrCast(&ctx), text),
+            .failure => |text| try pushTurnFailureNotice(@ptrCast(&ctx), text),
+            .http_error => try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null),
+            // pushDiffBlock owns the payload and frees it with c_allocator.
+            .diff => |text| try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, text) }),
+        };
+        try std.testing.expectEqualStrings(run.joined, capture.text.items);
+    }
+}
+
 test "a text part that fails to send leaves how the text ends as it was" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -7644,6 +7688,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     try pushSystemNotice(@ptrCast(&ctx), "warning");
     // pushDiffBlock owns the payload and frees it with c_allocator.
     try pushDiffBlock(@ptrCast(&ctx), .{ .preview = try std.heap.c_allocator.dupe(u8, "+ added line") });
+    try pushHttpError(@ptrCast(&ctx), .internal_server_error, "boom", null);
     debug_trace.shutdown();
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -7666,7 +7711,8 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
             "[acp] dropped system notice for ACP: bytes=13: BrokenPipe\n" ++
             "[acp] dropped operational notice for ACP: bytes=22: BrokenPipe\n" ++
             "[acp] dropped system notice for ACP: bytes=7: BrokenPipe\n" ++
-            "[acp] dropped diff preview for ACP: bytes=12: BrokenPipe\n",
+            "[acp] dropped diff preview for ACP: bytes=12: BrokenPipe\n" ++
+            "[acp] dropped HTTP error text for ACP: bytes=14: BrokenPipe\n",
         lines.items,
     );
 }

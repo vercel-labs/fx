@@ -16,6 +16,7 @@ const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
@@ -53,7 +54,7 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{"install_skill"};
+pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
 
 /// What a search that names no server looks through, as its row says it.
 pub const all_searched = "skills and tools";
@@ -194,8 +195,13 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// arguments as JSON, "{}" when it gives none. Null for any other call and
 /// for arguments the tool's decode doesn't read as a run, such as a run that
 /// also opens or searches, so that call reaches decode and gets its reason.
+/// Null too for arguments nested past `json_depth.stringify_max_depth`,
+/// which std.json.Stringify cannot write back. fx refuses such a call before
+/// decode (`types.ToolArgumentIntegrity.classifySerialized`), but a
+/// transcript row can still hold the text a provider streamed.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
     if (!isCall(name)) return null;
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -323,6 +329,28 @@ test "a run's arguments written as JSON text are carried as their object, and ot
     for (0..300) |_| try deep.writer.writeAll("}");
     try deep.writer.writeAll("\"}");
     try std.testing.expect(try carriedCall(arena, tool_name, deep.written()) == null);
+}
+
+test "a run whose object arguments nest past the stringify limit is refused, not carried" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Nested = struct {
+        /// A run whose arguments nest `levels` objects, so the call nests one more.
+        fn run(comptime levels: usize) []const u8 {
+            return "{\"run\":\"edit_file\",\"arguments\":" ++ arguments(levels) ++ "}";
+        }
+        fn arguments(comptime levels: usize) []const u8 {
+            return text_utils.repeat("{\"a\":", levels) ++ "1" ++ text_utils.repeat("}", levels);
+        }
+    };
+    const limit = json_depth.stringify_max_depth;
+    try std.testing.expect(try carriedCall(arena, tool_name, comptime Nested.run(300)) == null);
+    try std.testing.expect(try carriedCall(arena, tool_name, comptime Nested.run(limit)) == null);
+    // At the limit, the run is carried as it was written.
+    const carried = (try carriedCall(arena, tool_name, comptime Nested.run(limit - 1))).?;
+    try std.testing.expectEqualStrings("edit_file", carried.name);
+    try std.testing.expectEqualStrings(comptime Nested.arguments(limit - 1), carried.arguments_json);
 }
 
 test "only a call that is just a run is carried, so any other reaches the tool's decode" {

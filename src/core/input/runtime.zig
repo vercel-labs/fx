@@ -314,6 +314,7 @@ pub const Runtime = struct {
             .edit_history = &self.edit_history,
             .vertical_navigation = &self.vertical_navigation,
             .composer_history = &self.composer_history,
+            .picker = &self.picker,
         };
     }
 
@@ -471,8 +472,8 @@ test "runtime initInto preserves defaults without copying file picker scratch bu
     actual.initInto();
 
     var expected: Runtime = .{};
-    @memset(expected.picker.file_completion.raw_query[0..], 0xa5);
-    @memset(expected.picker.file_completion.lookup_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.raw_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.lookup_query[0..], 0xa5);
     // The effort menu's options are undefined past `option_count`, so both
     // get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);

@@ -25,6 +25,9 @@ def job_key(job: str, key: str) -> str | None:
 
 FX_BUILD = "fx-linux-x86_64"
 
+# The jobs that run the checks and model checks that need no fx binary.
+CHECK_JOBS = ("checks", "checks-recovery-model", "checks-recovery-driver", "checks-models")
+
 
 def downloads_fx_build(job: str) -> bool:
     """Whether a step of `job` names the fx build, as an artifact name or a
@@ -152,6 +155,20 @@ class CiJobLimitTests(unittest.TestCase):
         self.assertTrue(downloads_fx_build(job))
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
+    def test_build_and_test_requires_every_check_job(self) -> None:
+        # The checks and model checks that need no fx binary run in these
+        # jobs side by side, and a failure in any of them fails Build & Test.
+        jobs = workflow_jobs(CI.read_text(encoding="utf-8"))
+        gate = jobs["zig"]
+        self.assertEqual("Build & Test", job_key(gate, "name"))
+        needs = [name.strip() for name in job_key(gate, "needs").strip("[]").split(",")]
+        for name in CHECK_JOBS:
+            self.assertIn(name, jobs)
+            self.assertIn(name, needs)
+        counted = re.search(r"jq -e 'length == (\d+) and all\(\.\[\]; \. == \"success\"\)'", gate)
+        self.assertIsNotNone(counted)
+        self.assertEqual(len(needs), int(counted.group(1)))
 
     def test_the_build_job_still_makes_the_fx_build(self) -> None:
         build = workflow_jobs(CI.read_text(encoding="utf-8"))["build"]
