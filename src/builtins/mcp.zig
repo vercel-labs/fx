@@ -1922,6 +1922,48 @@ test "a reload waits at its hook after it read the config, and one cancelled the
     try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
 }
 
+test "a host's destroy returns only once the store cleanup of its mod versions has ended" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":[\"node\",\"srv.js\"]}}}",
+    });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+
+    // Another fx holds alpha's store lock, so the cleanup that the stop of a replaced host starts for alpha's version
+    // waits for it, up to its deadline.
+    var held = switch (try mods_mod.realOps().acquire_lock(null, io, mods_dir, "alpha", 0)) {
+        .acquired => |lock| lock,
+        .busy => return error.TestUnexpectedResult,
+    };
+    defer held.release(io);
+    // Cleanups that earlier tests' skill loaders left running can only end meanwhile.
+    const before = mods_mod.mod_pins.cleanupsRunning();
+    h.retire();
+    h.destroy();
+    // Nothing of the host still runs: its cleanup no longer reads the profile's environment or its folder, which this
+    // test frees next.
+    try std.testing.expect(mods_mod.mod_pins.cleanupsRunning() <= before);
+}
+
 test "a reload whose mod pins can't be copied asks its hook again before it builds a new host, and builds none once fx closes" {
     if (comptime build_options.libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;

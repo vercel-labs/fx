@@ -423,14 +423,10 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 /// input, render, or runtime threads never wait on another fx's store lock.
 /// Logs under `"mods"` when the background job cannot start.
 pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
-    const job = alloc.create(CleanupJob) catch {
-        dropCleanup(alloc, root, names, "out of memory");
-        return;
-    };
-    job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
     if (comptime builtin.single_threaded) {
-        alloc.destroy(job);
-        dropCleanup(alloc, root, names, "threads are unavailable");
+        job.release();
+        debug_trace.logf("mods", "mod cleanup not started: threads are unavailable; the next change of the mod collects", .{});
         return;
     }
     const thread = std.Thread.spawn(.{}, CleanupJob.run, .{job}) catch {
@@ -441,16 +437,50 @@ pub fn collectDetached(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops:
     thread.detach();
 }
 
+/// Takes ownership of `root` and `names`, freeing both with `alloc` once
+/// done, and runs best-effort store cleanup as a task of `group`, so the
+/// caller never waits on another fx's store lock and the group's owner awaits
+/// or cancels it (`RULES.md` R3.9). `alloc` must be thread-safe. Logs under
+/// `"mods"` when the task cannot start; the next change of the mod collects.
+pub fn collectInGroup(group: *std.Io.Group, io: std.Io, alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
+    const job = CleanupJob.create(alloc, root, names, ops) orelse return;
+    group.concurrent(io, CleanupJob.run, .{job}) catch {
+        job.release();
+        debug_trace.logf("mods", "mod cleanup not started: no task available; the next change of the mod collects", .{});
+    };
+}
+
+/// Test only: the cleanups started and not yet ended.
+var cleanups_running: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
+
+/// Test only: how many cleanups started and have not ended yet.
+pub fn cleanupsRunning() u32 {
+    if (!builtin.is_test) @compileError("cleanupsRunning is for tests");
+    return cleanups_running.load(.acquire);
+}
+
 const CleanupJob = struct {
     alloc: std.mem.Allocator,
     root: []u8,
     names: [][]u8,
     ops: ModPins.Ops,
 
+    /// Null when there is no memory for it; then `root` and `names` are freed.
+    fn create(alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) ?*CleanupJob {
+        const job = alloc.create(CleanupJob) catch {
+            dropCleanup(alloc, root, names, "out of memory");
+            return null;
+        };
+        job.* = .{ .alloc = alloc, .root = root, .names = names, .ops = ops };
+        if (builtin.is_test) _ = cleanups_running.fetchAdd(1, .acq_rel);
+        return job;
+    }
+
     fn release(job: *CleanupJob) void {
         freeCleanupNames(job.alloc, job.names);
         job.alloc.free(job.root);
         job.alloc.destroy(job);
+        if (builtin.is_test) _ = cleanups_running.fetchSub(1, .acq_rel);
     }
 
     fn run(job: *CleanupJob) void {

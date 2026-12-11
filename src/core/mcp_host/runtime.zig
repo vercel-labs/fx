@@ -705,8 +705,11 @@ pub const Runtime = struct {
         fn prepare(_: *@This(), _: Allocator, _: std.Io, _: ModPinsArg, _: ModsRootArg, _: []mcp.engine.Config, _: []const usize, _: []const config.Server, _: ?*const mcp.engine.Engine) !void {}
         fn rollback(_: *@This(), _: Allocator) void {}
         fn commit(_: *@This(), _: Allocator, _: ModPinsArg) void {}
+        fn awaitCleanups(_: *@This(), _: std.Io) void {}
     } else struct {
         io: std.Io = undefined,
+        /// The store cleanups `sweepUnused` started, which `awaitCleanups` awaits.
+        cleanups: std.Io.Group = .init,
         mods_root: ?[]u8 = null,
         held_versions: std.ArrayList(HeldVersion) = .empty,
         slot_tags: std.ArrayList(SlotTag) = .empty,
@@ -903,7 +906,14 @@ pub const Runtime = struct {
                 debug_trace.logf("mods", "mod cleanup not started: out of memory; the next change of the mod collects", .{});
                 return;
             };
-            mods.mod_pins.collectDetached(bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+            mods.mod_pins.collectInGroup(&pt.cleanups, pt.io, bg_alloc, root_copy, owned_names, mods.realModPinsOps());
+        }
+
+        /// Waits until every store cleanup `sweepUnused` started has ended. Each waits on another fx's store
+        /// lock at most `mods.default_lock_deadline_ms` for each mod it collects.
+        fn awaitCleanups(pt: *@This(), io: std.Io) void {
+            // A cancel of the caller still waits for every task (`std.Io.Group.await`), so none runs after this.
+            pt.cleanups.await(io) catch {};
         }
     };
 
@@ -1102,7 +1112,8 @@ pub const Runtime = struct {
         if (r.teardown()) retireEnded();
     }
 
-    /// Ends every waiting request, stops the servers, and joins the owner. Returns whether the runtime was retired:
+    /// Ends every waiting request, stops the servers, joins the owner, and awaits the store cleanups it started.
+    /// Returns whether the runtime was retired:
     /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
     /// that memory is still allocated.
     pub fn teardown(r: *Runtime) bool {
@@ -1115,6 +1126,10 @@ pub const Runtime = struct {
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
         // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
+        // The owner started its store cleanups and has ended, so no more start: once they end, nothing of this
+        // runtime still runs. fx's own exit never tears a runtime down (`signalServersForExit`), so this wait is
+        // not part of its exit budget.
+        r.pin_tracker.awaitCleanups(r.io);
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
         r.tool_waiters.deinit(r.gpa);
