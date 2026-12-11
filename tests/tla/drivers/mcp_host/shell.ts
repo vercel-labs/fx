@@ -83,6 +83,10 @@ export class Shell {
   }
 
   async stop() {
+    // The empty catch: stop runs at the end of every test, also one that
+    // failed, and the TUI's pane can be gone by then (quit ended fx, or tmux
+    // already closed it); a failed capture or kill must not hide the test's
+    // own result, and the files below are still saved.
     try { if (this.tui) { save(join(this.f.base, "final-pane.txt"), await this.tui.capturePane().catch(() => "")); await this.tui.kill(); } } catch {}
     this.gateway?.stop();
     save(join(this.f.base, "panes.json"), this.panes);
