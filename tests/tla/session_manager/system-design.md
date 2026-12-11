@@ -2796,7 +2796,10 @@ not drop the cached prompt):
   A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
   with Super+R typed early, keeps the prompt for the new session the launch
   opened: Esc sends it there, a session the person opens gets it in its
-  composer, unsent, and a restart prints it as for another session. A host
+  composer, unsent, and a restart prints it as for another session. A `/new`,
+  `/clear`, or `/reset` that runs before the prompt goes, such as one a host
+  passes on from keys typed while fx loads, replaces that session too, and
+  the prompt waits in the composer of the one it opened, unsent. A host
   with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
   and for a resume it cannot open (a missing id, an empty `last`, or a session
   it cannot read, which the native TUI refuses at launch), and the prompt
