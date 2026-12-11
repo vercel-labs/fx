@@ -896,8 +896,11 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       });
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
-      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
-      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("monitor");
+      // Every instance runs monitors, and the default placement puts monitor behind toolbox on each.
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_SECOND")).toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
     120_000,
@@ -915,7 +918,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         const startThenAnswer = (body: string): Response =>
           answered(body)
             ? text("monitor_started", "MONITOR_CLOSE_STARTED")
-            : call("start_monitor", "monitor", { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" });
+            : call("start_monitor", "toolbox", { run: "monitor", arguments: { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" } });
         await withHost(startThenAnswer, {
           reuse,
           instances: 2,
