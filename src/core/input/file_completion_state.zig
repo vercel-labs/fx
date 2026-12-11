@@ -624,7 +624,9 @@ test "file picker keeps its highlighted path through an empty folder" {
     state.navigate(&index, &window, 2);
     state.stage(alloc, .{}, .empty, null);
     state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
-    try std.testing.expect(state.selected(index) == null);
+    try std.testing.expectEqual(Status.empty, state.view(index, window).status);
+    const held = state.held orelse return error.TestExpectedHeldRow;
+    try std.testing.expectEqualStrings("./c.txt", held.path[0..held.len]);
     // The folder has its files again.
     state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
     const view = state.view(index, window);

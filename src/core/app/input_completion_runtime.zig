@@ -3208,8 +3208,12 @@ test "a folder list without its highlighted path takes no row on Enter or Tab un
     try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteFilePickerSelection(&app, (&app).agent(), 4096));
     try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
-    // Tab lists the folder again, and its rows still lack the path.
+    // Tab asks for the folder again, the next frame lists it, and its rows
+    // still lack the path.
+    try std.testing.expect(state.lookup_dirty);
+    const listings = app.file_completion_calls;
     try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(listings + 1, app.file_completion_calls);
     try std.testing.expectEqual(file_completion_state.Status.stale, rt.filePickerView(&app).status);
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
