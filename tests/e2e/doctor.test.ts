@@ -2,7 +2,7 @@
 // that works, fails, or hangs on purpose.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -81,6 +81,28 @@ function env(r: Root, extra: Record<string, string | undefined> = {}): Record<st
     ...extra,
   };
   return Object.fromEntries(Object.entries(merged).filter(([, v]) => v !== undefined)) as Record<string, string>;
+}
+
+/** setpriv's flags that drop every capability, so a file's mode decides who reads it. */
+const DROP_CAPABILITIES = "--inh-caps=-all --ambient-caps=-all --bounding-set=-all";
+
+/** The full path of a setpriv whose `DROP_CAPABILITIES` leave a file of mode
+ * 0111 unreadable, as it is for a user who is not root; null when this machine
+ * has none, such as macOS. */
+function setprivThatDropsReads(): string | null {
+  if (!existsSync("/proc/self/exe")) return null;
+  const setpriv = Bun.which("setpriv");
+  if (!setpriv) return null;
+  const dir = mkdtempSync(join("/tmp", "fx-doctor-setpriv-"));
+  try {
+    const probe = join(dir, "probe");
+    writeFileSync(probe, "");
+    chmodSync(probe, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} /bin/sh -c 'test ! -r "$1"' sh "$2"`, "sh", setpriv, probe]);
+    return run.status === 0 ? setpriv : null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** doctor's text report: a check line is two spaces, its mark, its name in
@@ -590,6 +612,47 @@ describe("fx doctor exit code and output", () => {
     copyFileSync(FX_BIN, binary);
     chmodSync(binary, 0o755);
     const run = spawnSync("/bin/sh", ["-c", 'exec "$1" doctor install --json', "sh", binary], { cwd: r.workspace, env: env(r), timeout: 30_000 });
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${binary} (`);
+  }, TIMEOUT);
+
+  test.skipIf(!existsSync("/proc/self/exe"))("a named pipe where the kernel names the replaced fx does not hold up doctor", () => {
+    const r = makeRoot();
+    const installed = join(r.bin, "fx");
+    copyFileSync(FX_BIN, installed);
+    chmodSync(installed, 0o755);
+    const staged = join(r.bin, "fx.new");
+    copyFileSync(FX_BIN, staged);
+    chmodSync(staged, 0o755);
+    // A pipe that no one writes: fx looks at what is there, and never opens it.
+    expect(spawnSync("mkfifo", [`${installed} (deleted)`]).status).toBe(0);
+    // A doctor that waits on the pipe is stopped, and fails the test.
+    const run = spawnSync("/bin/sh", ["-c", 'exec 3< "$1"; /bin/mv "$2" "$1"; exec /proc/self/fd/3 doctor install --json', "sh", installed, staged], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 10_000,
+      killSignal: "SIGKILL",
+    });
+    expect(run.signal, "doctor waited on the pipe").toBeNull();
+    expect(run.status, run.stderr.toString()).toBe(0);
+    const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
+    expect(install.map((check: any) => check.status)).toEqual(["ok"]);
+    expect(install[0].detail).toContain(` at ${installed} (`);
+  }, TIMEOUT);
+
+  const setpriv = setprivThatDropsReads();
+  test.skipIf(setpriv === null)("an fx that its user may run but not read, whose own file name ends in \" (deleted)\", is named by that whole name", () => {
+    const r = makeRoot();
+    const binary = join(r.bin, "fx (deleted)");
+    copyFileSync(FX_BIN, binary);
+    chmodSync(binary, 0o111);
+    const run = spawnSync("/bin/sh", ["-c", `exec "$1" ${DROP_CAPABILITIES} "$2" doctor install --json`, "sh", setpriv!, binary], {
+      cwd: r.workspace,
+      env: env(r),
+      timeout: 30_000,
+    });
     expect(run.status, run.stderr.toString()).toBe(0);
     const install = JSON.parse(run.stdout.toString()).checks.filter((check: any) => check.name === "install");
     expect(install.map((check: any) => check.status)).toEqual(["ok"]);
