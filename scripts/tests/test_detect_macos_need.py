@@ -620,6 +620,67 @@ test "windows and wasi skip" {
 }
 """
 
+# Structs that an OS branch is or picks: each method runs only on that OS.
+OS_STRUCTS_ZIG = """const builtin = @import("builtin");
+
+pub const Backend = switch (builtin.os.tag) {
+    .macos => struct {
+        pub fn start() u32 {
+            return 5;
+        }
+    },
+    .linux => struct {
+        pub fn start() u32 {
+            return 6;
+        }
+    },
+    else => struct {
+        pub fn start() u32 {
+            return 7;
+        }
+    },
+};
+
+const Inline = if (builtin.os.tag == .linux) struct {
+    pub fn close() u32 {
+        return 3;
+    }
+} else struct {
+    pub fn close() u32 {
+        return 4;
+    }
+};
+
+const Selected = if (builtin.os.tag == .macos) MacOnly else Other;
+
+const MacOnly = struct {
+    pub fn go() u32 {
+        return 9;
+    }
+};
+
+const Other = struct {
+    pub fn go() u32 {
+        return 10;
+    }
+};
+
+const Plain = struct {
+    pub fn stay() u32 {
+        return 11;
+    }
+
+    pub fn other() u32 {
+        return 12;
+    }
+};
+
+test "runs on linux and macos" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    _ = Plain.stay();
+}
+"""
+
 UNIT_TEST_FILES_ZIG = """test {
     _ = @import("core/a.zig");
     _ = @import("core/execution/darwin_pidinfo.zig");
@@ -646,6 +707,7 @@ class ZigPlatformChangeTests(unittest.TestCase):
         self.write(PLATFORM_LIST, "[]\n")
         self.write("src/platform.zig", PLATFORM_ZIG)
         self.write("src/unit_test_files.zig", UNIT_TEST_FILES_ZIG)
+        self.write("src/os_structs.zig", OS_STRUCTS_ZIG)
         self.base = self.commit("base")
 
     def tearDown(self) -> None:
@@ -767,6 +829,52 @@ class ZigPlatformChangeTests(unittest.TestCase):
         self.write("src/broken.zig", "fn broken() void {\n    return;\n")
         self.base = self.commit("broken")
         self.assertIn("every change counts", self.assert_counts("    return;", "    return; // edit", path="src/broken.zig"))
+
+    def test_a_method_of_a_struct_an_os_switch_picks_counts(self) -> None:
+        text = self.assert_counts("            return 5;", "            return 55;", path="src/os_structs.zig")
+        self.assertIn("inside Backend, an OS branch", text)
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("            return 6;", "            return 66;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_an_os_if_is_counts(self) -> None:
+        self.assertIn("inside Inline, an OS branch", self.assert_counts("        return 3;", "        return 33;", path="src/os_structs.zig"))
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("        return 4;", "        return 44;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_an_os_if_picks_by_name_counts_without_a_caller(self) -> None:
+        text = self.assert_counts("        return 9;", "        return 99;", path="src/os_structs.zig")
+        self.assertIn("inside MacOnly, a unit that an OS branch picks", text)
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("        return 10;", "        return 100;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_that_only_an_os_test_uses_skips(self) -> None:
+        # The test runs on Linux and macOS and calls Plain.stay, so stay counts,
+        # but a test that uses a struct does not pick the struct by OS.
+        self.assert_counts("        return 11;", "        return 111;", path="src/os_structs.zig")
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_skips("        return 12;", "        return 13;", path="src/os_structs.zig")
+
+    def test_a_file_whose_brackets_do_not_balance_counts_whole(self) -> None:
+        self.write("src/plain.zig", "pub fn plain() u8 {\n    return 1;\n}\n")
+        self.base = self.commit("plain")
+        text = self.assert_counts("}\n", "}\n}\n", path="src/plain.zig")
+        self.assertIn("every change counts", text)
+
+    def test_a_file_that_is_not_utf8_counts_whole(self) -> None:
+        (self.root / "src/bytes.zig").write_bytes(b"const a = 1;\n")
+        self.base = self.commit("bytes")
+        (self.root / "src/bytes.zig").write_bytes(b"const a = 1;\nconst b = \"\xff\";\n")
+        self.commit("not utf-8")
+        code, needed, text = self.detect()
+        self.assertEqual(0, code, text)
+        self.assertEqual("true", needed, text)
+        self.assertIn("not UTF-8 text", text)
+
+    def test_a_scripts_folder_in_the_checked_repository_is_not_the_helper(self) -> None:
+        self.write("scripts/__init__.py", "")
+        self.write("scripts/zig_platform_code.py", "import sys\nsys.exit(0)\n")
+        self.base = self.commit("decoy helper")
+        self.assert_counts('return "Library";', 'return "Library/Preferences";')
 
     def test_a_helper_that_fails_fails_the_check(self) -> None:
         self.replace("src/platform.zig", "    return 3;", "    return 6;")

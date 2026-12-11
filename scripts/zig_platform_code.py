@@ -19,11 +19,15 @@ A change counts when, on either side of the diff:
   compares the OS with Windows-family tags does not count, since macOS and
   Linux share its other path;
 - a changed line sits in a unit that such a unit names, such as the function
-  a `switch (builtin.os.tag)` picks, or in a unit that calls such a unit.
+  a `switch (builtin.os.tag)` picks, or in a unit that calls such a unit;
+- a changed line sits anywhere inside such a unit, or inside a unit it names,
+  such as a method of the struct `if (builtin.os.tag == .macos) struct {...}`
+  is, or of the struct `MacOnly` that `if (...) MacOnly else Other` picks.
 
 A `.macos` value passed as data, a string such as "Darwin", a comment, and an
-unchanged darwin import do not count. When the file cannot be split into
-units, every change in it counts.
+unchanged darwin import do not count. When the file is not UTF-8 or cannot
+be split into units, such as when its brackets do not balance, every change
+in it counts.
 """
 
 from __future__ import annotations
@@ -61,6 +65,10 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 class CannotDecide(Exception):
     pass
+
+
+class NotText(Exception):
+    """A side of the file is not UTF-8, so it cannot be read as Zig."""
 
 
 @dataclass
@@ -229,9 +237,13 @@ def os_names(code: list[str], units: list[Unit], bodies: set[int]) -> OsNames:
 class Analysis:
     code: list[str]
     imports: list[list[str]]
+    units: list[Unit]
     owner: list[Unit | None]
     names: OsNames
     os_units: list[Unit]
+    # The units an OS declaration outside any body names, such as the struct
+    # `const Selected = if (builtin.os.tag == .macos) MacOnly else Other;` picks.
+    picked: list[Unit]
     related: list[Unit]
 
 
@@ -244,15 +256,37 @@ def mac_named(text: str) -> bool:
     return False
 
 
+def check_balanced(code: list[str]) -> None:
+    """Brackets balance over the whole file, as they do in Zig that builds.
+    A file where they do not cannot be split into units."""
+    depth = 0
+    for index, line in enumerate(code):
+        for char in line:
+            if char in OPENERS:
+                depth += 1
+            elif char in CLOSERS:
+                depth -= 1
+                if depth < 0:
+                    raise CannotDecide(f"line {index + 1} closes more than the file opened")
+    if depth != 0:
+        raise CannotDecide("the file's brackets do not balance")
+
+
 def analyze(source: str) -> Analysis:
     stripped = [strip_line(line) for line in source.split("\n")]
     code = [line.code for line in stripped]
+    check_balanced(code)
     units, owner = split_units(code)
     bodies = {unit.start for unit in units if FN_HEADER.match(code[unit.start]) or TEST_HEADER.match(code[unit.start])}
     names = os_names(code, units, bodies)
     os_units = [unit for unit in units if names.selects("\n".join(unit.own))]
     os_unit_names = {unit.name for unit in os_units if unit.name}
     named_by_os = {ident for unit in os_units for line in unit.own for ident in IDENT.findall(line)}
+    # A test or a function that only uses a type does not pick it by OS.
+    named_by_os_declarations = {
+        ident for unit in os_units if unit.start not in bodies for line in unit.own for ident in IDENT.findall(line)
+    }
+    picked = [unit for unit in units if unit.name is not None and unit.name in named_by_os_declarations]
     related = [
         unit
         for unit in units
@@ -260,7 +294,7 @@ def analyze(source: str) -> Analysis:
         or (unit.name is not None and unit.name in named_by_os)
         or any(ident in os_unit_names for line in unit.own for ident in IDENT.findall(line))
     ]
-    return Analysis(code, [line.imports for line in stripped], owner, names, os_units, related)
+    return Analysis(code, [line.imports for line in stripped], units, owner, names, os_units, picked, related)
 
 
 def line_reason(analysis: Analysis, number: int) -> str | None:
@@ -277,6 +311,14 @@ def line_reason(analysis: Analysis, number: int) -> str | None:
         label = f" {unit.name}" if unit.name else ""
         kind = "an OS branch" if unit in analysis.os_units else "a unit that an OS branch picks or that calls one"
         return f"line {number} is in{label}, {kind}"
+    # A method of a struct that an OS branch is, or picks, runs only there.
+    for outer in analysis.units:
+        if outer is unit or not outer.start <= index <= outer.end:
+            continue
+        if outer in analysis.os_units or outer in analysis.picked:
+            label = f" {outer.name}" if outer.name else ""
+            kind = "an OS branch" if outer in analysis.os_units else "a unit that an OS branch picks"
+            return f"line {number} is inside{label}, {kind}"
     for near in (index - 1, index + 1):
         if 0 <= near < len(analysis.code) and analysis.names.selects(analysis.code[near]):
             return f"line {number} is next to OS code on line {near + 1}"
@@ -322,7 +364,7 @@ def show(revision: str, path: str) -> str | None:
     try:
         return result.stdout.decode("utf-8")
     except UnicodeDecodeError:
-        raise CannotDecide(f"{path} at {revision} is not UTF-8") from None
+        raise NotText from None
 
 
 def decide(base: str, head: str, path: str) -> str | None:
@@ -332,7 +374,10 @@ def decide(base: str, head: str, path: str) -> str | None:
         return "a macOS-only file"
     removed, added = changed_lines(base, head, path)
     for revision, numbers in ((base, removed), (head, added)):
-        source = show(revision, path)
+        try:
+            source = show(revision, path)
+        except NotText:
+            return "it is not UTF-8 text, so every change counts"
         if source is None or not numbers:
             continue
         try:

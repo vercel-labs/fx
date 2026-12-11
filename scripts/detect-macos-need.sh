@@ -188,8 +188,9 @@ done < "$tmp"
 # decide, the check fails instead of skipping macOS.
 if [ "${#zig_paths[@]}" -gt 0 ]; then
   zig_out="$(mktemp)"
+  # The helper beside this script, never a scripts/ folder in the checked repository.
   repo_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-  if ! printf '%s\0' "${zig_paths[@]}" | PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.zig_platform_code "$base" "$head" > "$zig_out"; then
+  if ! printf '%s\0' "${zig_paths[@]}" | PYTHONSAFEPATH=1 PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.zig_platform_code "$base" "$head" > "$zig_out"; then
     rm -f "$zig_out"
     printf 'error: scripts/zig_platform_code.py failed; the macOS check cannot decide\n' >&2
     exit 1
