@@ -394,6 +394,19 @@ describe("fx doctor areas", () => {
     expect(s.requests()).toBe(asked);
   }, TIMEOUT);
 
+  test("the git check's gh gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const r = makeRoot();
+    gitRepo(r);
+    const seenPath = join(r.root, "gh-seen.txt");
+    writeScript(join(r.bin, "gh"), `printf 'socket=%s token=%s prompt=%s' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GH_PROMPT_DISABLED" > '${seenPath}'\nexit 0`);
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const result = await doctor(r, env(r, outer), ["git", "--json"]);
+    expect(JSON.parse(result.stdout).areas).toEqual(["git"]);
+    // gh still gets the rest of what doctor gives it, such as its prompts turned off.
+    expect(readFileSync(seenPath, "utf8")).toBe("socket= token= prompt=1");
+  }, TIMEOUT);
+
   test("a gateway and an MCP server that never answer cost nothing to a run that names neither", async () => {
     const s = markedSetup(() => new Promise<Response>(() => {}));
     const local = ["install", "config", "sessions", "git", "skills", "themes"];
