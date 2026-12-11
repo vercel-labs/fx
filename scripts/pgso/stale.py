@@ -17,11 +17,21 @@ function lists the night's candidate build wrote to `logs/`.
 that profile with the night's lists, outlines, runs the `ir_size.py` passes,
 links, and runs the candidate gates: the ELF layout against the control, the
 release-safe IR evidence, the size ceiling and the preferred headroom, and the
-candidate's `help` and `--version`. Code changed since the night no longer
-matches its profile records, and LLVM compiles those functions as unprofiled
-after a hash-mismatch warning. This mode accepts such warnings for at most
-MAX_STALE_MISMATCH_SHARE of the profile's functions; any other stderr from
-profile use is judged by the nightly's own rule (`check_profile_use_stderr`).
+candidate's `help` and `--version`.
+
+Code changed since the night no longer fits all of the profile: a function
+whose control flow changed has a record with another hash, and a new function,
+or a Zig generic whose `__func_N` number moved, has no record at all. LLVM
+compiles both as unprofiled, at -O2, where the nightly, whose profile has a
+record for every function, compiles a function that never ran as `cold` and
+`minsize`. So before profile use, a probe run of the same profile use, with
+`-pgo-warn-missing-function`, names every such function, and `ir_size.py
+mark-cold` gives each the nightly's cold treatment, but for the night's
+startup-exempt functions, whose records the nightly removes on purpose. The
+mode refuses a profile when such functions pass MAX_STALE_MISMATCH_SHARE of
+its functions. Every other line profile use writes to stderr is judged by the
+nightly's own rule (`check_profile_use_stderr`). `fidelity` compares a stale
+candidate of a night's own source commit with the candidate that night built.
 
 `report` opens or comments on the issue STALE_ISSUE_TITLE when a run on main
 fails, and closes it when one passes.
@@ -29,6 +39,7 @@ fails, and closes it when one passes.
 Usage:
   python3 -m scripts.pgso.stale find-profile --repo OWNER/NAME [--target T]
   python3 -m scripts.pgso.stale candidate --profile-dir DIR --output-dir DIR --llvm-bin DIR [--zig ZIG]
+  python3 -m scripts.pgso.stale fidelity --stale-manifest FILE --night-dir DIR
   python3 -m scripts.pgso.stale report --repo OWNER/NAME --result success|failure --run-url URL --commit SHA
 """
 
@@ -37,13 +48,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import release_dry_run
-from scripts.pgso.model import PgsoError, copy_file, read_sha256, read_text, write_text
+from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, write_text
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -51,7 +63,9 @@ from scripts.pgso.pipeline import (
     build_control,
     check_profile_use_stderr,
     emit_bitcode,
+    ir_size_argv,
     link_candidate,
+    profile_use_argv,
     verify_candidate,
 )
 from scripts.pgso.runner import emit_progress, run_checked
@@ -60,12 +74,20 @@ from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# The share of the night's profiled functions whose records may no longer
-# match this commit's code. Past it, the profile has drifted too far from the
-# code for the candidate to show what the nightly would build. Measured on
-# Dec 11: a profile 508 commits old had 343 of 15,512 functions mismatched
-# (2.2%).
+# The most functions of this commit that the night's profile may have no
+# usable record for, as a share of the profile's functions: a record whose
+# hash no longer matches, and a function with no record at all, such as a new
+# one or a Zig generic whose `__func_N` number moved. Past it, the profile has
+# drifted too far from the code for the candidate to show what the nightly
+# would build. Measured on Dec 11: a profile 508 commits old had 343 of 15,512
+# functions mismatched (2.2%), before functions with no record were counted.
 MAX_STALE_MISMATCH_SHARE = 0.10
+
+# How close the stale candidate built on a night's own source commit, with that
+# night's profile, must come to the size of the candidate the night built.
+# `fidelity` checks it; past it, the stale path does not build what the
+# nightly builds.
+MAX_FIDELITY_SIZE_GAP_MIB = 0.05
 
 # Where each target's nightly qualification puts its verdict and its profile:
 # the aggregate job as the release dry run names it, and the candidate
@@ -89,38 +111,119 @@ _STALE_RECORD_WARNING = re.compile(
     r" \((?:hash|counter) mismatch\) (\S+) Hash = \d+(?: up to \d+ count discarded)?",
     re.IGNORECASE,
 )
+# LLVM's warning, with `-pgo-warn-missing-function`, for a function the
+# profile has no record for.
+_MISSING_RECORD_WARNING = re.compile(
+    r"warning: \S+: no profile data available for function (\S+) Hash = \d+(?: up to \d+ count discarded)?",
+    re.IGNORECASE,
+)
 _TOTAL_FUNCTIONS = re.compile(r"(?m)^Total functions: (\d+)$")
 
 
-@dataclasses.dataclass
-class StaleProfileUse:
-    """The stderr rule for profile use with an older commit's profile."""
+def split_stale_warnings(stderr: str) -> tuple[set[str], set[str], str]:
+    """The functions profile use found a mismatched record for, the functions
+    it found no record for, and every other line of `stderr`."""
+    mismatched: set[str] = set()
+    missing: set[str] = set()
+    rest = []
+    for line in stderr.splitlines():
+        if found := _STALE_RECORD_WARNING.fullmatch(line.strip()):
+            mismatched.add(found.group(1))
+        elif found := _MISSING_RECORD_WARNING.fullmatch(line.strip()):
+            missing.add(found.group(1))
+        else:
+            rest.append(line)
+    return mismatched, missing, "\n".join(rest)
 
-    profiled_functions: int
-    mismatched: tuple[str, ...] = ()
 
-    def __call__(self, stderr: str) -> None:
-        mismatched: set[str] = set()
-        rest = []
-        for line in stderr.splitlines():
-            found = _STALE_RECORD_WARNING.fullmatch(line.strip())
-            if found:
-                mismatched.add(found.group(1))
-            else:
-                rest.append(line)
-        check_profile_use_stderr("\n".join(rest))
-        if self.profiled_functions <= 0:
+def stale_profile_use_stderr(stderr: str) -> None:
+    """The stderr rule for profile use with an older commit's profile: the
+    nightly's own rule, after the warnings for records that no longer fit."""
+    check_profile_use_stderr(split_stale_warnings(stderr)[2])
+
+
+@dataclasses.dataclass(frozen=True)
+class StaleRecords:
+    """The functions of this commit that the night's profile has no usable
+    record for. `exempt` are the night's startup-exempt functions, whose
+    records the nightly removes on purpose, so they stay unprofiled here too."""
+
+    mismatched: frozenset[str]
+    missing: frozenset[str]
+    exempt: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_probe(cls, stderr: str, exempt: frozenset[str] = frozenset()) -> StaleRecords:
+        mismatched, missing, rest = split_stale_warnings(stderr)
+        check_profile_use_stderr(rest)
+        return cls(frozenset(mismatched), frozenset(missing), exempt)
+
+    @property
+    def unusable(self) -> tuple[str, ...]:
+        """The functions that get the nightly's cold treatment: every one with
+        no usable record, but the exempt ones."""
+        return tuple(sorted((self.mismatched | self.missing) - self.exempt))
+
+    def check_share(self, profiled_functions: int) -> float:
+        if profiled_functions <= 0:
             raise PgsoError("the night's profile has no functions")
-        self.mismatched = tuple(sorted(mismatched))
-        share = len(mismatched) / self.profiled_functions
+        share = len(self.unusable) / profiled_functions
         emit_progress(
-            f"stale profile: {len(mismatched)} of {self.profiled_functions} profiled functions no longer match ({share:.1%})"
+            f"stale profile: {len(self.unusable)} functions have no usable record"
+            f" ({len(self.mismatched - self.exempt)} mismatched, {len(self.missing - self.exempt)} with none)"
+            f" against {profiled_functions} profiled functions ({share:.1%})"
         )
         if share > MAX_STALE_MISMATCH_SHARE:
             raise PgsoError(
-                f"{len(mismatched)} of {self.profiled_functions} profiled functions no longer match the night's profile"
+                f"{len(self.unusable)} functions have no usable record in the night's profile of {profiled_functions}"
                 f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%})"
             )
+        return share
+
+
+def probe_profile_use(toolchain: Toolchain, paths: PipelinePaths, exempt: frozenset[str]) -> StaleRecords:
+    """Runs profile use as the candidate will, with LLVM naming every function
+    the profile has no record for, and keeps only what it names."""
+    probe = paths.candidate / f"{paths.binary_name}.stale-probe.bc"
+    argv = list(profile_use_argv(toolchain, paths, output=probe))
+    argv.insert(1, "-pgo-warn-missing-function")
+    try:
+        result = run_checked(
+            argv,
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "stale-profile-probe.json",
+        )
+    finally:
+        remove_file(probe, "stale profile probe bitcode", missing_ok=True)
+    return StaleRecords.from_probe(result.stderr, exempt)
+
+
+def mark_unusable_cold(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> int:
+    """Gives every function without a usable record `cold` and `minsize`, what
+    profile use with `-pgo-cold-func-opt=minsize` gives the nightly's functions
+    whose records have zero counts, so the candidate's size tracks what the
+    nightly would build. Returns how many functions it marked."""
+    names = records.unusable
+    if not names:
+        return 0
+    listing = paths.logs / "stale-cold-functions.txt"
+    write_text(listing, "\n".join(names) + "\n", "stale cold function list")
+    marked = paths.bitcode.with_name(paths.bitcode.name + ".cold")
+    result = run_checked(
+        ir_size_argv(toolchain, "mark-cold", paths.bitcode, marked, ("--functions", str(listing))),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / "stale-mark-cold.json",
+        require_empty_stderr=True,
+    )
+    move_file(marked, paths.bitcode, "stale candidate bitcode")
+    try:
+        return int(json.loads(result.stdout)["marked_functions"])
+    except (ValueError, KeyError, TypeError):
+        raise PgsoError("ir_size.py mark-cold did not report how many functions it marked") from None
 
 
 def profiled_function_count(toolchain: Toolchain, profile: pathlib.Path, log_dir: pathlib.Path) -> int:
@@ -177,6 +280,18 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     return NightProfile(profile, lists, source_sha, update_channel, profile_sha256)
 
 
+def checkout_sha(log_dir: pathlib.Path) -> str:
+    result = run_checked(
+        ("git", "rev-parse", "HEAD"),
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        timeout_s=60,
+        log_path=log_dir / "source-sha.json",
+        require_empty_stderr=True,
+    )
+    return result.stdout.strip()
+
+
 def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     paths = PipelinePaths.create(arguments.output_dir)
     night = load_night_profile(arguments.profile_dir, arguments.target)
@@ -190,7 +305,13 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     copy_file(night.profile, paths.merged_profile, "night's profile", "stale candidate profile")
     for name, path in night.lists.items():
         copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
-    profile_use = StaleProfileUse(profiled_function_count(toolchain, paths.merged_profile, paths.logs))
+    profiled_functions = profiled_function_count(toolchain, paths.merged_profile, paths.logs)
+    exempt = frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
+    records = probe_profile_use(toolchain, paths, exempt)
+    share = records.check_share(profiled_functions)
+    marked = mark_unusable_cold(toolchain, paths, records)
+    if marked:
+        bitcode_sha256 = read_sha256(paths.bitcode, "stale candidate bitcode")
     apply_profile(
         toolchain,
         paths,
@@ -199,7 +320,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         no_outline_functions=paths.startup_order,
         no_merge_functions=paths.no_merge_functions,
         cold_rodata_exclude_functions=paths.logs / "cold-rodata-exclude.txt",
-        stderr_check=profile_use,
+        stderr_check=stale_profile_use_stderr,
     )
     link_candidate(toolchain, paths)
     candidate = verify_candidate(toolchain, paths, control_identity)
@@ -214,12 +335,18 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         "eligible": False,
         "evidence": {
             "bitcode_sha256": bitcode_sha256,
+            "source_sha": checkout_sha(paths.logs),
             "night": {"source_sha": night.source_sha, "profile_sha256": night.profile_sha256},
             "profile_use": {
-                "profiled_functions": profile_use.profiled_functions,
-                "mismatched_functions": len(profile_use.mismatched),
+                "profiled_functions": profiled_functions,
+                "mismatched_functions": len(records.mismatched - records.exempt),
+                "missing_functions": len(records.missing - records.exempt),
+                "unusable_functions": len(records.unusable),
+                "cold_marked_functions": marked,
+                "share": share,
                 "limit_share": MAX_STALE_MISMATCH_SHARE,
-                "mismatched": list(profile_use.mismatched),
+                "mismatched": sorted(records.mismatched - records.exempt),
+                "missing": sorted(records.missing - records.exempt),
             },
             "candidate": {
                 "sha256": candidate.sha256,
@@ -231,6 +358,40 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     manifest = paths.root / "manifest.json"
     write_text(manifest, json.dumps(payload, indent=2, sort_keys=True) + "\n", "stale candidate manifest")
     return manifest
+
+
+def _read_manifest(path: pathlib.Path, what: str) -> dict:
+    try:
+        manifest = json.loads(read_text(path, what))
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"the {what} is not JSON: {error.msg}") from None
+    if not isinstance(manifest, dict):
+        raise PgsoError(f"the {what} is not an object")
+    return manifest
+
+
+def check_fidelity(stale_manifest: pathlib.Path, night_dir: pathlib.Path) -> str:
+    """Whether a stale candidate built on a night's own source commit, with
+    that night's profile, is the size of the candidate the night built, within
+    MAX_FIDELITY_SIZE_GAP_MIB."""
+    built = _read_manifest(stale_manifest, "stale candidate manifest")
+    night = _read_manifest(night_dir / "manifest.json", "night's candidate manifest")
+    try:
+        evidence = built["evidence"]
+        source_sha, night_sha = evidence["source_sha"], evidence["night"]["source_sha"]
+        size = evidence["candidate"]["size"]["size_mib"]
+        night_source = night["evidence"]["identity"]["source_sha"]
+        night_size = night["evidence"]["artifacts"]["candidate"]["size"]["size_mib"]
+        share = evidence["profile_use"]["share"]
+    except (KeyError, TypeError):
+        raise PgsoError("a manifest lacks the commit, the night, the candidate size, or the share") from None
+    if not (source_sha == night_sha == night_source):
+        raise PgsoError(f"the stale candidate is of {source_sha}, not the night's source commit {night_source}")
+    gap = size - night_size
+    summary = f"stale candidate {size:.3f} MiB, the night's {night_size:.3f} MiB ({gap:+.3f} MiB); {share:.2%} of functions without a usable record"
+    if abs(gap) > MAX_FIDELITY_SIZE_GAP_MIB:
+        raise PgsoError(f"{summary}: past the {MAX_FIDELITY_SIZE_GAP_MIB:.3f} MiB the stale path may differ from the nightly")
+    return summary
 
 
 # Answers `gh api PATH`. With `every_page`, it reads every page and joins the
@@ -337,6 +498,9 @@ def _parser() -> argparse.ArgumentParser:
     checked.add_argument("--repo", required=True)
     checked.add_argument("--sha", required=True)
     checked.add_argument("--run-id", required=True, type=int)
+    fidelity = commands.add_parser("fidelity", help="compare a stale candidate of a night's own commit with the night's candidate")
+    fidelity.add_argument("--stale-manifest", required=True, type=pathlib.Path)
+    fidelity.add_argument("--night-dir", required=True, type=pathlib.Path)
     reporter = commands.add_parser("report", help="open, update, or close the stale-profile issue")
     reporter.add_argument("--repo", required=True)
     reporter.add_argument("--result", required=True, choices=("success", "failure"))
@@ -352,6 +516,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(find_night_profile(arguments.repo, arguments.target)))
         elif arguments.command == "candidate":
             print(run_candidate(arguments))
+        elif arguments.command == "fidelity":
+            print(check_fidelity(arguments.stale_manifest, arguments.night_dir))
         elif arguments.command == "already-checked":
             print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id) else "false")
         else:

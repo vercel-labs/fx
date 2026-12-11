@@ -8,7 +8,9 @@ import json
 import pathlib
 import re
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
@@ -23,46 +25,143 @@ def mismatch(name: str, kind: str = "control flow", which: str = "hash") -> str:
 RETURN_PATH = "warning: /tmp/fx.bc: Profile in core.loop partially ignored, possibly due to the lack of a return path."
 
 
-class StaleProfileUseTests(unittest.TestCase):
-    def test_mismatched_records_within_the_share_pass_and_are_recorded(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join([mismatch("core.b"), mismatch("core.a", "basic block count", "counter"), RETURN_PATH, ""]))
-        self.assertEqual(("core.a", "core.b"), check.mismatched)
+def missing(name: str) -> str:
+    return f"warning: /tmp/fx.bc: no profile data available for function {name} Hash = 742261418966908927 up to 0 count discarded"
 
-    def test_the_line_llvm_writes_counts_as_a_mismatch(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=15512)
-        check(
+
+def records(mismatched=(), missing_names=(), exempt=()) -> stale.StaleRecords:
+    return stale.StaleRecords(frozenset(mismatched), frozenset(missing_names), frozenset(exempt))
+
+
+class StaleWarningTests(unittest.TestCase):
+    def test_both_lines_llvm_writes_are_read_by_name(self) -> None:
+        # The lines LLVM 22 writes, the second only with -pgo-warn-missing-function.
+        stderr = "\n".join([
             "warning: /home/runner/work/_temp/fx-pgso-stale/candidate/fx.opt-size.bc: function control flow change detected"
-            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded"
-        )
-        self.assertEqual(("core.shared.text_utils.SecretSpans.nextBefore",), check.mismatched)
+            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded",
+            missing("mem.Allocator.free__func_16513"),
+            mismatch("core.a", "basic block count", "counter"),
+            RETURN_PATH,
+        ])
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual({"core.shared.text_utils.SecretSpans.nextBefore", "core.a"}, mismatched)
+        self.assertEqual({"mem.Allocator.free__func_16513"}, missing_names)
+        self.assertEqual(RETURN_PATH, rest)
 
-    def test_a_mismatch_line_with_other_text_after_it_is_strict_stderr(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
-            check(mismatch("core.a") + " up to 12 count discarded and more")
+    def test_a_warning_with_other_text_after_it_is_strict_stderr(self) -> None:
+        for line in (mismatch("core.a") + " up to 12 count discarded and more", missing("core.b") + " extra"):
+            with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+                stale.stale_profile_use_stderr(line)
 
-    def test_a_share_past_the_limit_fails(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=10)
-        too_many = int(10 * stale.MAX_STALE_MISMATCH_SHARE) + 1
-        with self.assertRaisesRegex(PgsoError, f"{too_many} of 10 profiled functions no longer match"):
-            check("\n".join(mismatch(f"core.f{index}") for index in range(too_many)))
-
-    def test_exactly_the_limit_passes(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join(mismatch(f"core.f{index}") for index in range(int(100 * stale.MAX_STALE_MISMATCH_SHARE))))
-
-    def test_any_other_stderr_is_judged_by_the_strict_rule(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
+    def test_the_real_run_strips_only_record_warnings_then_applies_the_strict_rule(self) -> None:
+        stale.stale_profile_use_stderr("\n".join([mismatch("core.a"), missing("core.b"), RETURN_PATH, ""]))
         with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: error: something broke"):
-            check(mismatch("core.a") + "\nerror: something broke")
+            stale.stale_profile_use_stderr(mismatch("core.a") + "\nerror: something broke")
         many_return_paths = "\n".join(RETURN_PATH.replace("core.loop", f"core.loop{index}") for index in range(pipeline.MAX_RETURN_PATH_WARNINGS + 1))
         with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
-            check(many_return_paths)
+            stale.stale_profile_use_stderr(many_return_paths)
 
-    def test_an_empty_profile_is_refused(self) -> None:
+    def test_the_probe_applies_the_strict_rule_too(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+            stale.StaleRecords.from_probe(missing("core.b") + "\nerror: something broke")
+
+
+class TreatmentTests(unittest.TestCase):
+    def test_every_function_without_a_usable_record_is_treated_but_the_exempt(self) -> None:
+        # The nightly removes the startup-exempt functions' records on purpose,
+        # so they stay unprofiled, not cold.
+        found = stale.StaleRecords.from_probe(
+            "\n".join([mismatch("core.changed"), missing("core.renamed__func_7"), missing("core.startup_cold")]),
+            frozenset({"core.startup_cold"}),
+        )
+        self.assertEqual(("core.changed", "core.renamed__func_7"), found.unusable)
+
+    def test_the_share_counts_records_that_do_not_fit_and_functions_with_none(self) -> None:
+        share = records(mismatched=("a",), missing_names=("b", "c"), exempt=("c",)).check_share(20)
+        self.assertEqual(2 / 20, share)
+        limit = int(100 * stale.MAX_STALE_MISMATCH_SHARE)
+        records(missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
+        with self.assertRaisesRegex(PgsoError, f"{limit + 1} functions have no usable record"):
+            records(mismatched=["m"], missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
         with self.assertRaisesRegex(PgsoError, "no functions"):
-            stale.StaleProfileUse(profiled_functions=0)("")
+            records().check_share(0)
+
+    def fake_runs(self, stdout: str = "", stderr: str = ""):
+        calls = []
+
+        def run(argv, **options):
+            calls.append((list(map(str, argv)), options))
+            argv = list(map(str, argv))
+            for output in (argv[argv.index("-o") + 1] if "-o" in argv else None, argv[argv.index("mark-cold") + 2] if "mark-cold" in argv else None):
+                if output:
+                    pathlib.Path(output).write_bytes(b"BC\xc0\xde")
+            return types.SimpleNamespace(stdout=stdout, stderr=stderr)
+
+        return run, calls
+
+    def paths(self) -> pipeline.PipelinePaths:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        paths = pipeline.PipelinePaths.create(pathlib.Path(temp.name) / "out")
+        paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        paths.bitcode.write_bytes(b"BC\xc0\xde unmarked")
+        return paths
+
+    def toolchain(self):
+        return types.SimpleNamespace(
+            opt=pathlib.Path("/llvm/bin/opt"), libllvm=pathlib.Path("/llvm/lib/libLLVM.so"), target="aarch64-linux"
+        )
+
+    def test_the_treated_functions_get_mark_cold_before_profile_use(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs(stdout=json.dumps({"pass": "mark-cold", "listed_functions": 2, "marked_functions": 2}))
+        with mock.patch.object(stale, "run_checked", run), mock.patch.object(stale, "ir_size_argv", lambda toolchain, command, source, output, options=(): ("python3", "ir_size.py", "--libllvm", "lib", command, str(source), str(output), *options)):
+            marked = stale.mark_unusable_cold(self.toolchain(), paths, records(mismatched=("core.b",), missing_names=("core.a",)))
+        self.assertEqual(2, marked)
+        argv = calls[0][0]
+        self.assertEqual("mark-cold", argv[4])
+        self.assertEqual("core.a\ncore.b\n", pathlib.Path(argv[argv.index("--functions") + 1]).read_text())
+        self.assertEqual(b"BC\xc0\xde", paths.bitcode.read_bytes())
+
+    def test_nothing_is_marked_when_every_record_fits(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs()
+        with mock.patch.object(stale, "run_checked", run):
+            self.assertEqual(0, stale.mark_unusable_cold(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
+        self.assertEqual([], calls)
+        self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
+
+    def test_the_probe_runs_profile_use_naming_missing_records_and_keeps_no_bitcode(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs(stderr="\n".join([mismatch("core.b"), missing("core.a")]))
+        with mock.patch.object(stale, "run_checked", run), mock.patch.object(stale, "profile_use_argv", lambda toolchain, paths, output=None: ("/llvm/bin/opt", "--disable-vp", "-profile-file=p", "in.bc", "-o", str(output))):
+            found = stale.probe_profile_use(self.toolchain(), paths, frozenset())
+        argv = calls[0][0]
+        self.assertEqual(["/llvm/bin/opt", "-pgo-warn-missing-function", "--disable-vp"], argv[:3])
+        self.assertFalse(pathlib.Path(argv[argv.index("-o") + 1]).exists())
+        self.assertEqual(("core.a", "core.b"), found.unusable)
+
+
+class FidelityTests(unittest.TestCase):
+    def manifests(self, *, stale_size: float, night_size: float, stale_sha: str = "a" * 40, night_sha: str = "a" * 40):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        (root / "night").mkdir()
+        built = {"evidence": {"source_sha": stale_sha, "night": {"source_sha": night_sha}, "candidate": {"size": {"size_mib": stale_size}}, "profile_use": {"share": 0.001}}}
+        night = {"evidence": {"identity": {"source_sha": night_sha}, "artifacts": {"candidate": {"size": {"size_mib": night_size}}}}}
+        (root / "stale.json").write_text(json.dumps(built))
+        (root / "night" / "manifest.json").write_text(json.dumps(night))
+        return root / "stale.json", root / "night"
+
+    def test_a_candidate_within_the_gap_passes_and_one_past_it_fails(self) -> None:
+        self.assertIn("+0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.83, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, "past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79))
+
+    def test_only_the_nights_own_commit_compares(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "not the night's source commit"):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40))
 
 
 class NightlyPathTests(unittest.TestCase):
@@ -70,6 +169,15 @@ class NightlyPathTests(unittest.TestCase):
         # None means the strict rule, looked up when profile use ends.
         self.assertIsNone(inspect.signature(pipeline.apply_profile).parameters["stderr_check"].default)
         self.assertIn("(stderr_check or check_profile_use_stderr)(profile_use.stderr)", inspect.getsource(pipeline.apply_profile))
+
+    def test_only_the_stale_mode_marks_functions_cold(self) -> None:
+        scripts = PGSO.parent
+        callers = sorted(
+            str(path.relative_to(scripts))
+            for path in scripts.glob("**/*.py")
+            if '"mark-cold"' in path.read_text(encoding="utf-8") and "tests" not in path.parts
+        )
+        self.assertEqual(["pgso/ir_size.py", "pgso/stale.py"], callers)
 
     def test_only_the_stale_mode_passes_another_stderr_rule(self) -> None:
         scripts = PGSO.parent
