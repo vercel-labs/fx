@@ -21,7 +21,11 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
-WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+GITHUB = REPO_ROOT / ".github"
+# Every step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
+# A new model check job adds one; change this number with it.
+TLA_DOWNLOAD_SITES = 16
+TLA_CALL = 'scripts/download-tla2tools.sh "$jar"'
 TLA_URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 TLA_DIGEST = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 BENCH = REPO_ROOT / ".github" / "workflows" / "bench.yml"
@@ -239,19 +243,131 @@ class TlaToolsDownloadTests(unittest.TestCase):
                 self.assertEqual(2, result.returncode, result.stdout + result.stderr)
                 self.assertFalse((self.tmp / "calls").exists())
 
-    def test_every_workflow_fetches_the_jar_through_the_script(self) -> None:
-        callers = 0
-        for path in sorted(WORKFLOWS.glob("*.yml")):
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(workflow=path.name):
-                self.assertFalse("tlaplus/releases" in text, "names the jar's URL; use scripts/download-tla2tools.sh")
-                self.assertFalse(TLA_DIGEST in text, "names the jar's digest; use scripts/download-tla2tools.sh")
-                for line in text.splitlines():
-                    if "tla2tools.jar" in line:
-                        self.assertIsNone(re.search(r"\b(?:curl|wget)\b", line), line)
-            callers += text.count('scripts/download-tla2tools.sh "$jar"')
-        # An empty read would pass with nothing checked.
-        self.assertGreaterEqual(callers, 14)
+    def test_every_step_fetches_the_jar_through_the_script(self) -> None:
+        files = github_yaml_files()
+        # The read covers the workflows and the actions, so it cannot pass on none.
+        self.assertIn(".github/workflows/ci.yml", files)
+        self.assertIn(".github/actions/setup-zig/action.yml", files)
+        self.assertEqual([], tla_download_problems(files))
+
+    def test_every_yaml_file_under_github_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / ".github"
+            (root / "workflows").mkdir(parents=True)
+            (root / "actions" / "fetch").mkdir(parents=True)
+            for name in ("workflows/a.yml", "workflows/b.yaml", "actions/fetch/action.yml", "actions/fetch/action.yaml"):
+                (root / name).write_text("x: 1\n")
+            (root / "workflows" / "notes.md").write_text("x\n")
+            self.assertEqual(
+                [".github/actions/fetch/action.yaml", ".github/actions/fetch/action.yml",
+                 ".github/workflows/a.yml", ".github/workflows/b.yaml"],
+                sorted(github_yaml_files(root)),
+            )
+
+    def test_each_way_around_the_script_fails(self) -> None:
+        files = github_yaml_files()
+        ci = ".github/workflows/ci.yml"
+        site = f"          {TLA_CALL}\n"
+        self.assertEqual(11, files[ci].count(site))
+        download_step = (
+            "      - name: Model-check\n"
+            "        run: |\n"
+            '          jar="$RUNNER_TEMP/tla2tools.jar"\n'
+            "{download}"
+            '          TLA2TOOLS_JAR="$jar" tests/tla/x/check.sh\n'
+        )
+        workflow = "on:\n  push:\njobs:\n  tla:\n    runs-on: ubuntu-24.04\n    steps:\n" + download_step
+        action = 'name: Fetch\nruns:\n  using: composite\n  steps:\n' + download_step.replace("      ", "    ", 1).replace("\n        ", "\n      ")
+        curl = '          curl -fsSL -o "$jar" "$TLA_JAR_URL"\n'
+        refused = "downloads with curl or wget in a step that names tla2tools; use scripts/download-tla2tools.sh"
+        cases = {
+            "a download in an action": ({".github/actions/fetch-tla/action.yml": action.format(download=curl.replace("    ", "", 1))}, refused),
+            "a download in a .yaml workflow": ({".github/workflows/tla-extra.yaml": workflow.format(download=curl)}, refused),
+            "a URL in a variable": ({ci: files[ci].replace(site, curl, 1)}, refused),
+            "curl with its URL on a continued line": (
+                {ci: files[ci].replace(site, '          curl -fsSL \\\n            -o "$jar" \\\n            "$URL"\n', 1)}, refused),
+            "wget": ({ci: files[ci].replace(site, '          wget -qO "$jar" "$URL"\n', 1)}, refused),
+            "the pinned URL": ({".github/workflows/tla-extra.yaml": workflow.format(
+                download="          scripts/download-tla2tools.sh \"$jar\"  # https://github.com/tlaplus/tlaplus/releases\n")},
+                "names the jar's URL or digest; use scripts/download-tla2tools.sh"),
+            "two sites replaced by true": (
+                {ci: files[ci].replace(site, "          true\n", 2)},
+                f"{TLA_DOWNLOAD_SITES - 2} steps call scripts/download-tla2tools.sh, expected {TLA_DOWNLOAD_SITES}"),
+        }
+        for case, (changes, problem) in cases.items():
+            with self.subTest(case=case):
+                problems = tla_download_problems({**files, **changes})
+                self.assertTrue(any(found.endswith(problem) for found in problems), problems)
+
+    def test_a_step_without_tla2tools_may_use_curl(self) -> None:
+        files = github_yaml_files()
+        workflow = (
+            "on:\n  push:\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - run: curl -fsSL -o tool.deb https://example.com/tool.deb\n"
+        )
+        self.assertEqual([], tla_download_problems({**files, ".github/workflows/other.yml": workflow}))
+
+
+def github_yaml_files(root: pathlib.Path = GITHUB) -> dict[str, str]:
+    """Every .yml and .yaml file under `root`, workflows and actions, keyed by
+    its path from the repository root."""
+    return {
+        str(pathlib.Path(".github") / path.relative_to(root)): path.read_text(encoding="utf-8")
+        for path in sorted(root.rglob("*"))
+        if path.suffix in (".yml", ".yaml") and path.is_file() and not path.is_symlink()
+    }
+
+
+def yaml_steps(text: str) -> list[tuple[int, str]]:
+    """Each item of every steps: list in `text`, with the 1-based number of
+    its first line: from its `- ` to the next item or the end of the list."""
+    lines = text.splitlines()
+    found = []
+    for at, line in enumerate(lines):
+        key = re.match(r"^( *)steps:[ \t]*(?:#.*)?$", line)
+        if key is None:
+            continue
+        rest = [k for k in range(at + 1, len(lines)) if lines[k].strip()]
+        if not rest or not lines[rest[0]].lstrip(" ").startswith("- "):
+            continue
+        item_indent = len(lines[rest[0]]) - len(lines[rest[0]].lstrip(" "))
+        start = None
+        for k in range(rest[0], len(lines) + 1):
+            line_k = lines[k] if k < len(lines) else ""
+            if line_k.lstrip(" ").startswith("#"):
+                # A comment at any indent neither starts nor ends an item.
+                continue
+            indent = len(line_k) - len(line_k.lstrip(" "))
+            ends_list = k == len(lines) or (line_k.strip() and (indent < item_indent or (indent == item_indent and not line_k.lstrip(" ").startswith("- "))))
+            starts_item = not ends_list and line_k.strip() and indent == item_indent
+            if (ends_list or starts_item) and start is not None:
+                found.append((start + 1, "\n".join(lines[start:k])))
+                start = None
+            if ends_list:
+                break
+            if starts_item:
+                start = k
+    return found
+
+
+def tla_download_problems(files: dict[str, str], expected: int = TLA_DOWNLOAD_SITES) -> list[str]:
+    """Every way `files`, which maps each YAML file under .github to its text,
+    fetches tla2tools.jar other than through scripts/download-tla2tools.sh:
+    the jar's URL or digest written out, curl or wget in a step that names
+    tla2tools, and a number of calls to the script other than `expected`."""
+    found = []
+    callers = 0
+    for name, text in files.items():
+        if "tlaplus/releases" in text.lower() or TLA_DIGEST in text:
+            found.append(f"{name} names the jar's URL or digest; use scripts/download-tla2tools.sh")
+        for number, step in yaml_steps(text):
+            code = "\n".join(line for line in step.splitlines() if not line.lstrip().startswith("#"))
+            callers += code.count(TLA_CALL)
+            if re.search(r"tla2tools", code, re.IGNORECASE) and re.search(r"\b(?:curl|wget)\b", code):
+                found.append(f"{name}:{number} downloads with curl or wget in a step that names tla2tools; use scripts/download-tla2tools.sh")
+    if callers != expected:
+        found.append(f"{callers} steps call scripts/download-tla2tools.sh, expected {expected}")
+    return found
 
 
 if __name__ == "__main__":
