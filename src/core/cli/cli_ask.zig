@@ -3112,6 +3112,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -3809,6 +3810,12 @@ fn withMcpEventName(ctx: *AskContext, arena: Allocator, event: types.ToolLifecyc
     return named;
 }
 
+fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(ctx.toolContext(), advertised_dynamic_tool_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
+}
+
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
@@ -4416,7 +4423,6 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
     if (text.len == 0) return;
-    if (ctx.output_mode == .raw) ctx.answer_line_open.store(text[text.len - 1] != '\n', .release);
     ctx.raw_has_output = true;
     // Line breaks alone, such as a `\r\n` in a chunk of its own, add to the
     // ones before them.
@@ -4425,6 +4431,8 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
         @min(2, ctx.raw_trailing_newlines + trailing.count)
     else
         trailing.count;
+    // A lone `\r` after a line break leaves the line ended.
+    if (ctx.output_mode == .raw) ctx.answer_line_open.store(ctx.raw_trailing_newlines == 0, .release);
 }
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
@@ -11599,6 +11607,37 @@ const FailFirstLineBreak = struct {
         try self.bytes.appendSlice(std.testing.allocator, text);
     }
 };
+
+test "piped fx ask ends stderr's next line after the answer only when the answer's line is open" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, chunks: []const []const u8, stderr: []const u8 };
+    const notice = "The reply reached its output limit.\n";
+    const cases = [_]Case{
+        .{ .name = "a line break, then a lone CR", .chunks = &.{ "Line one.\n", "\r" }, .stderr = notice },
+        .{ .name = "a CRLF", .chunks = &.{"Line one.\r\n"}, .stderr = notice },
+        .{ .name = "an open line", .chunks = &.{"Line one."}, .stderr = "\n" ++ notice },
+        .{ .name = "an open line, then a lone CR", .chunks = &.{ "Line one.", "\r" }, .stderr = "\n" ++ notice },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+        const deps = agentRuntimeDeps(&ctx);
+        for (case.chunks) |chunk| try deps.push_text(deps.ctx, .{ .assistant_source = chunk });
+        try deps.push_text(deps.ctx, .{ .turn_failure = notice });
+        try std.testing.expectEqualStrings(case.stderr, stderr_capture.bytes.items);
+    }
+}
 
 test "fx ask keeps a command's output line open when its line break fails to write" {
     const alloc = std.testing.allocator;

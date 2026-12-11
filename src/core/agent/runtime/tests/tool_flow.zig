@@ -7203,6 +7203,7 @@ test "initial session grants follow active registry metadata" {
         &local_grants,
         "/tmp/workspace",
         .{ .id = "provider-glob", .name = "provider_glob", .arguments_json = "{\"pattern\":\"*\"}" },
+        null,
         "/tmp/workspace/src",
         shell_snapshot.processOwner().approvalEpoch(),
     );
@@ -11346,6 +11347,7 @@ test "2019_T3: applyInitialSessionGrants stores terminal grant for shell interac
             .name = "shell",
             .arguments_json = "{\"action\":\"interact\",\"session_id\":\"sh-1\",\"chars\":\"hi\\n\"}",
         },
+        null,
         workspace,
         0,
     );
