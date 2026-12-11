@@ -2716,5 +2716,48 @@ class DestructureTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:5: _ = try p.spawn(io, .{ .argv = &.{"x"} });', starts.stderr)
 
 
+class ResolveEdgeTests(unittest.TestCase):
+    """What Source.resolve reads (#5518's review): for the eql facts, a chain
+    past the old limit of 64 and a comptime value give the name, and two
+    constants that name each other give none; a field of a string gives no
+    @field name."""
+
+    PRELUDE = NameFrontDoorTests.PRELUDE
+    found = NameFrontDoorTests.found
+
+    def test_a_compare_through_many_constants_or_comptime_is_found(self) -> None:
+        cases = {
+            "through 70 constants": 'const t0 = "toolbox";\n'
+            + "".join(f"const t{i} = t{i - 1};\n" for i in range(1, 70))
+            + "fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, t69);\n}\n",
+            "through a comptime value": 'fn f(n: []const u8) bool {\n    const own = comptime "toolbox";\n    return std.mem.eql(u8, n, own);\n}\n',
+        }
+        for case, text in cases.items():
+            with self.subTest(case):
+                result = self.found(text)
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b": return std.mem.eql(u8, n, ", result.stderr)
+
+    def test_two_constants_that_name_each_other_are_no_name(self) -> None:
+        text = "const a = b;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, a);\n}\n"
+        result = self.found(text)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_a_field_of_a_string_is_no_field_name(self) -> None:
+        # The eql facts read each string inside an argument by itself, so a
+        # whole argument is read only as a @field name.
+        text = (
+            "fn f(w: anytype) void {\n"
+            '    _ = @field(w, "agent_turn_settings".len);\n'
+            "    _ = @field(w, (\n        \\\\agent_turn_settings\n    ).len);\n"
+            "}\n"
+        )
+        self.assertTrue(zig_accepts(text.encode()), text)
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
