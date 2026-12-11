@@ -411,11 +411,13 @@ const AgentTextEnd = enum {
 
     /// How the text ends once `text` follows text that ended at `end`. Text
     /// streams in chunks, so a chunk of line breaks alone adds to the line
-    /// breaks before it. Line breaks before any text show nothing.
+    /// breaks before it. Line breaks before any text show nothing. A `\r\n`
+    /// counts as one line break, and a lone `\r` changes nothing.
     fn after(end: AgentTextEnd, text: []const u8) AgentTextEnd {
         if (text.len == 0) return end;
-        const breaks = text.len - std.mem.trimEnd(u8, text, "\n").len;
-        if (breaks == text.len) return switch (end) {
+        const rest = std.mem.trimEnd(u8, text, "\r\n");
+        const breaks = std.mem.count(u8, text[rest.len..], "\n");
+        if (rest.len == 0) return if (breaks == 0) end else switch (end) {
             .none => .none,
             .open_line => if (breaks == 1) .line_break else .blank_line,
             .line_break, .blank_line => .blank_line,
@@ -436,6 +438,17 @@ const AgentTextEnd = enum {
         };
     }
 };
+
+/// How much of a notice's text to keep so that it ends with at most a blank
+/// line, with `\r\n` as one line break.
+fn keptForBlankLine(text: []const u8) usize {
+    var end = std.mem.trimEnd(u8, text, "\r\n").len;
+    var breaks: usize = 0;
+    while (end < text.len and breaks < AgentTextEnd.blank_line_breaks) : (end += 1) {
+        if (text[end] == '\n') breaks += 1;
+    }
+    return end;
+}
 
 /// What a turn reads of the session's model route.
 const RouteView = struct {
@@ -721,7 +734,7 @@ const AcpContext = struct {
     fn sendAgentTextPart(self: *AcpContext, message_id: []const u8, text: []const u8, part: enum { text, notice }) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        const content = std.mem.trimStart(u8, plain, "\n");
+        const content = std.mem.trimStart(u8, plain, "\r\n");
         const leading = plain[0 .. plain.len - content.len];
         // Line breaks alone start no paragraph: they only add to how the text
         // ends. fx sets the line breaks around its notice itself, so the
@@ -742,7 +755,7 @@ const AcpContext = struct {
             .notice => if (content.len == 0)
                 plain[0..@min(plain.len, self.text_end.paragraphBreak().len)]
             else
-                content[0..@min(content.len, std.mem.trimEnd(u8, content, "\n").len + AgentTextEnd.blank_line_breaks)],
+                content[0..keptForBlankLine(content)],
         };
         const chunk = if (lead.len == 0) body else try std.mem.concat(self.alloc, u8, &.{ lead, body });
         defer if (lead.len > 0) self.alloc.free(chunk);
@@ -7470,6 +7483,8 @@ test "fx's notice that a client without notices reads as text is its own paragra
         .{ .before = "answer to remember plums", .after = "", .joined = "answer to remember plums\n\n" ++ notice },
         .{ .before = "a line\n", .after = "", .joined = "a line\n\n" ++ notice },
         .{ .before = "a paragraph\n\n", .after = "", .joined = "a paragraph\n\n" ++ notice },
+        .{ .before = "a paragraph\r\n\r\n", .after = "", .joined = "a paragraph\r\n\r\n" ++ notice },
+        .{ .before = "a line\r\n", .after = "", .joined = "a line\r\n\n" ++ notice },
         .{ .before = "", .after = "", .joined = notice },
         .{ .before = "", .after = "the reply", .joined = notice ++ "\n\nthe reply" },
     };
@@ -7494,6 +7509,9 @@ test "fx's notice that a client without notices reads as text is its own paragra
     const Run = struct { steps: []const Step, joined: []const u8 };
     const runs = [_]Run{
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\n" }, .{ .system = notice } }, .joined = "a line\n\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\r\n" }, .{ .reply = "\r\n" }, .{ .system = notice } }, .joined = "a line\r\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\r" }, .{ .system = notice } }, .joined = "a line\n\r\n" ++ notice },
+        .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\r\nthe reply" } }, .joined = notice ++ "\n\r\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .system = notice } }, .joined = notice ++ "\n\n" ++ notice },
         .{ .steps = &.{ .{ .reply = "a line\n" }, .{ .reply = "\x1b[0m" }, .{ .system = notice }, .{ .reply = "\x1b[1m" }, .{ .reply = "the reply" } }, .joined = "a line\n\n" ++ notice ++ "\n\nthe reply" },
         .{ .steps = &.{ .{ .system = notice }, .{ .reply = "\nthe reply" } }, .joined = notice ++ "\n\nthe reply" },
