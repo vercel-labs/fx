@@ -19,7 +19,6 @@ pub const default_deadline_ms: u64 = 5000;
 
 const trace_scope = "rex_rule";
 const poll_step_ms: u64 = 20;
-const read_buf_bytes = 4096;
 const max_stdout_bytes = records.max_answer_bytes;
 
 pub const Cli = struct {
@@ -102,16 +101,17 @@ pub const Cli = struct {
         const pid = child.id orelse return null;
         const stdout = child.stdout orelse return null;
         const budget_ms: i64 = std.math.cast(i64, self.deadline_ms) orelse std.math.maxInt(i64);
+        const deadline_at_ms = io_mod.awakeMilliTimestamp() +| budget_ms;
         var watch: Watch = .{
             .pid = pid,
-            .deadline_at_ms = io_mod.awakeMilliTimestamp() +| budget_ms,
+            .deadline_at_ms = deadline_at_ms,
             .cancel = self.cancel,
         };
         var watcher = startWatch(io, &watch) catch |err| {
             traceFailure("watch task", err);
             return null;
         };
-        const bytes = readBounded(io, stdout, out);
+        const bytes = readBounded(stdout, out, deadline_at_ms, self.cancel);
         if (bytes == null) killGroup(pid);
         waitForLeader(pid);
         watch.done.store(true, .release);
@@ -136,9 +136,11 @@ pub const Cli = struct {
 };
 
 /// Kills the child's process group when the deadline passes or the cancel flag
-/// turns true. It runs as its own task until the caller sets `done`, so it also
-/// stops a child that closed stdout and then hangs. The caller awaits it before
-/// the group is killed again, so no pid is signalled after it was reaped.
+/// turns true. The read ends by itself then (`readBounded`), so the kill only
+/// ends what the call left running. It runs as its own task until the caller
+/// sets `done`, so it also stops a child that closed stdout and then hangs. The
+/// caller awaits it before the group is killed again, so no pid is signalled
+/// after it was reaped.
 const Watch = struct {
     pid: std.process.Child.Id,
     deadline_at_ms: i64,
@@ -151,8 +153,9 @@ const Watch = struct {
                 killGroup(self.pid);
                 return;
             }
-            // A blocked read has no deadline of its own, so this watcher checks the clock and
-            // the cancel flag every step, like the DeadlineWatch in app_agent_runtime.zig.
+            // A child that closed stdout can hang after the read ended, so this watcher checks
+            // the clock and the cancel flag every step, like the DeadlineWatch in
+            // app_agent_runtime.zig, until the child has exited.
             io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
         }
     }
@@ -243,24 +246,50 @@ var test_signal_sent: if (builtin.is_test) ?*const fn (Sent, std.process.Child.I
 /// Test builds only: a test sets it to make the call's watch fail to start.
 var test_watch_start_fails: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
-/// Reads at most `out.len` bytes. Null when the answer is longer, or on a read error.
-fn readBounded(io: std.Io, file: std.Io.File, out: []u8) ?[]const u8 {
-    var read_buf: [read_buf_bytes]u8 = undefined;
-    var reader = file.readerStreaming(io, &read_buf);
-    const got = reader.interface.readSliceShort(out) catch |err| {
-        traceFailure("read", err);
-        return null;
-    };
-    if (got < out.len) return out[0..got];
-    _ = reader.interface.takeByte() catch |err| switch (err) {
-        error.EndOfStream => return out[0..got],
-        else => {
+/// Reads at most `out.len` bytes. Null when the answer is longer, on a read error,
+/// or when the deadline passes or the cancel flag turns true first. The read ends
+/// by itself then, so a process that keeps stdout open cannot hold the call, not
+/// even one that no group kill may reach. It waits for the answer in steps of at
+/// most `poll_step_ms` and reads only what poll reported, so no read blocks.
+fn readBounded(
+    file: std.Io.File,
+    out: []u8,
+    deadline_at_ms: i64,
+    cancel: *const std.atomic.Value(bool),
+) ?[]const u8 {
+    var got: usize = 0;
+    var spare: [1]u8 = undefined;
+    while (true) {
+        if (cancel.load(.acquire)) {
+            debug_trace.logf(trace_scope, "rex call failed step=read reason=cancel", .{});
+            return null;
+        }
+        const left_ms = deadline_at_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) {
+            debug_trace.logf(trace_scope, "rex call failed step=read reason=deadline", .{});
+            return null;
+        }
+        var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const step_ms: i32 = @intCast(@min(left_ms, @as(i64, poll_step_ms)));
+        const ready = std.posix.poll(&fds, step_ms) catch |err| {
             traceFailure("read", err);
             return null;
-        },
-    };
-    debug_trace.logf(trace_scope, "rex output over the cap bytes={d}", .{out.len});
-    return null;
+        };
+        if (ready == 0) continue;
+        // An answer, its end, or an error waits, so the read returns at once.
+        // Once `out` is full, one more byte shows that the answer is longer.
+        const room = if (got < out.len) out[got..] else spare[0..];
+        const count = std.posix.read(file.handle, room) catch |err| {
+            traceFailure("read", err);
+            return null;
+        };
+        if (count == 0) return out[0..got];
+        if (got == out.len) {
+            debug_trace.logf(trace_scope, "rex output over the cap bytes={d}", .{out.len});
+            return null;
+        }
+        got += count;
+    }
 }
 
 fn traceFailure(step: []const u8, err: anyerror) void {
@@ -268,6 +297,7 @@ fn traceFailure(step: []const u8, err: anyerror) void {
 }
 
 const testing = std.testing;
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const block_answer = "{\"records\":[{\"owner\":{\"pid\":7}}]}";
 const gone_deadline_ms: i64 = 1000;
 
@@ -295,6 +325,10 @@ const Fake = struct {
 
     fn join(self: *Fake, name: []const u8) ![]const u8 {
         return std.Io.Dir.path.join(self.arena.allocator(), &.{ self.root, name });
+    }
+
+    fn joinZ(self: *Fake, name: []const u8) ![:0]const u8 {
+        return std.Io.Dir.path.joinZ(self.arena.allocator(), &.{ self.root, name });
     }
 
     fn writeRex(self: *Fake, script: []const u8) !void {
@@ -548,6 +582,128 @@ test "rex resume cli kills a hung rex and its group at its deadline while the ke
 
     try expectGone(try fake.readPid("child.pid"));
     try expectGone(try fake.readPid("bg.pid"));
+}
+
+/// How long past its deadline, or its cancel, a call may take to end.
+const end_margin_ms: i64 = 2000;
+
+/// Runs one records call on a thread of its own, so a test can bound its wait
+/// for the call and fail, instead of hanging, when the call blocks.
+const BoundedCall = struct {
+    cli: *Cli,
+    buf: [records.max_answer_bytes]u8 = undefined,
+    result: ?[]const u8 = null,
+    done: std.Io.Event = .unset,
+    task: std.Io.Future(void) = undefined,
+
+    fn start(self: *BoundedCall) !void {
+        self.task = try io_mod.getIo().concurrent(run, .{self});
+    }
+
+    /// Waits for the call to end.
+    fn finish(self: *BoundedCall) void {
+        self.task.await(io_mod.getIo());
+    }
+
+    fn run(self: *BoundedCall) void {
+        var r = self.cli.rex();
+        self.result = r.records(r.ctx, &self.buf);
+        self.done.set(io_mod.getIo());
+    }
+
+    /// Whether the call has ended within `limit_ms`. A wait that wakes early
+    /// without the event does not end the limit.
+    fn endsWithin(self: *BoundedCall, limit_ms: i64) bool {
+        const until_ms = io_mod.awakeMilliTimestamp() + limit_ms;
+        while (!self.done.isSet()) {
+            const left_ms = until_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(left_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return false,
+            };
+        }
+        return true;
+    }
+};
+
+/// Blocks until the fake rex writes a line into the FIFO at `path`. The guard
+/// ends the wait after its bound, so a script that never writes fails the test.
+fn waitForLine(path: [:0]const u8) !void {
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path);
+    defer guard.finish();
+    // The open waits for the script to open its end.
+    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return error.TestFifoOpenFailed;
+    defer _ = std.c.close(fd);
+    var byte: [1]u8 = undefined;
+    while (true) {
+        if (try std.posix.read(fd, &byte) == 0) return error.TestFifoEndedEarly;
+        if (byte[0] == '\n') return;
+    }
+}
+
+/// Ends the sleep that a test's fake rex left in the call's group. Nothing else
+/// ends it, so it still runs and its pid is still its own.
+fn endMember(fake: *Fake) void {
+    const pid = fake.readPid("member.pid") catch return;
+    _ = std.c.kill(pid, std.posix.SIG.KILL);
+}
+
+test "rex resume cli ends a call at its deadline while a member holds the output of a leader the kernel collected" {
+    var fake = try Fake.create("");
+    defer fake.deinit();
+    // The sleep stays in the call's group with the output, and rex exits at once.
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\nsleep 30 &\necho $! > \"{s}\"\nexit 0\n",
+        .{try fake.join("member.pid")},
+    );
+    try fake.writeRex(script);
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 300;
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    var call: BoundedCall = .{ .cli = &cli };
+    try call.start();
+    const ended = call.endsWithin(300 + end_margin_ms);
+    endMember(&fake);
+    call.finish();
+    try testing.expect(ended);
+    try testing.expect(call.result == null);
+}
+
+test "rex resume cli ends a call on a cancel while a member holds the output of a leader the kernel collected" {
+    var fake = try Fake.create("");
+    defer fake.deinit();
+    const started = try fake.joinZ("started");
+    try testing_fifo.makeFifo(started);
+    // The sleep stays in the call's group with the output, rex exits at once,
+    // and a second member reports well after the kernel collected rex.
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\nsleep 30 &\necho $! > \"{s}\"\n(sleep 0.2; echo ready > \"{s}\") &\nexit 0\n",
+        .{ try fake.join("member.pid"), started },
+    );
+    try fake.writeRex(script);
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 30_000;
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    var call: BoundedCall = .{ .cli = &cli };
+    try call.start();
+    const ready = waitForLine(started);
+    cancel.store(true, .release);
+    const ended = call.endsWithin(end_margin_ms);
+    endMember(&fake);
+    call.finish();
+    try ready;
+    try testing.expect(ended);
+    try testing.expect(call.result == null);
 }
 
 /// Records, at each group kill, whether the process door still listed the child.
