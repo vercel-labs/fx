@@ -414,7 +414,12 @@ pub fn Runtime(comptime App: type) type {
         /// A subagent turn's live tool authority: every tool call is decided
         /// against the child's admission, resolved fresh for each call.
         fn childLiveToolAuthority(run: *agents.ChildRun) runtime_deps.LiveToolAuthorityProvider {
-            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction };
+            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
+        }
+
+        fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
+            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
@@ -1793,7 +1798,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
-            user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            user_hooks.mode = if (childRun(agent)) |run| childLiveToolAuthority(run).livePermissionMode(arena) orelse root_mode else root_mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
