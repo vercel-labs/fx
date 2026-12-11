@@ -1576,8 +1576,9 @@ fn callBridgeToolWithin(
     const answer = while (true) {
         // The runtime sends no call cancelled before it is queued
         // (`Runtime.submit`). This check, also after a wait for room, ends
-        // such a call before its binding check and its row, with a reply
-        // that says nothing ran.
+        // such a call before the catalog checks its binding, loads its list,
+        // or reports its start to the observer, with a reply that says
+        // nothing ran.
         if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,

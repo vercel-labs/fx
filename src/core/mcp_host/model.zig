@@ -385,6 +385,8 @@ pub const Catalog = struct {
         access: Access,
         cancel: Cancel,
     ) !selected_schema.AlwaysLoadedTools {
+        // As `searchTools`: tools cancelled before they load start no server.
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         const servers = c.currentServers();
         for (servers) |s| if (s.always_loaded) c.runtime.prepare(s.name) catch {};
         for (servers) |s| if (s.always_loaded) try c.refresh(s.name, cancel);
@@ -716,6 +718,9 @@ pub const Catalog = struct {
             break :found .{ c.servers[i], c.lists[i].token };
         };
         if (server.held != null) return;
+        // The runtime's tools wait starts the list before it reads its
+        // cancel, so a list cancelled before it is asked for is not asked for.
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
         // Read first: a change that comes while the list is on its way
@@ -1231,12 +1236,64 @@ test "a search cancelled before it starts starts no server and ends cancelled" {
     var cancel: std.atomic.Value(bool) = .init(true);
     const query = try lexical_relevance.prepare("echo");
     try testing.expectError(error.Cancelled, c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, &cancel));
-    // The runtime takes its requests in turn, so once a later one is
-    // answered, a start asked for before it shows in the statuses.
-    _ = try r.tools(a, "other", null);
+    try expectNeverStarted(&r, a, "fake", "other");
+}
+
+test "always-loaded tools cancelled before they load start no server and end cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server, .always_loaded = true },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, c.snapshotAlwaysLoadedTools(a, .{}, .{}, .unrestricted, &cancel));
+    try expectNeverStarted(&r, a, "fake", "other");
+}
+
+test "a call cancelled before its list loads starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // No list holds the tool yet, so the call would load `fake`'s first.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .cancel_flag = &cancel }));
+    try expectNeverStarted(&r, a, "fake", "other");
+}
+
+/// Fails unless server `name` never started. The runtime takes its requests
+/// in turn, so once a later request for server `later` is answered, a start
+/// asked for before it shows in the statuses.
+fn expectNeverStarted(r: *Runtime, a: Allocator, name: []const u8, later: []const u8) !void {
+    _ = try r.tools(a, later, null);
     var seen: usize = 0;
     for (try r.statusesNow(a)) |status| {
-        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        if (!std.mem.eql(u8, status.name, name)) continue;
         seen += 1;
         try testing.expectEqual(runtime_mod.State.idle, status.state);
     }
