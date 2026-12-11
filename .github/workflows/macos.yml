@@ -71,6 +71,12 @@ jobs:
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      # The matrix's size, so the count cannot disagree with the shards that run.
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
     strategy:
       fail-fast: false
       matrix:
@@ -83,12 +89,6 @@ jobs:
             label: "3/4"
           - shard: 3
             label: "4/4"
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-      UNIT_SHARD: ${{ matrix.shard }}
-      # The matrix's size, so the count cannot disagree with the shards that run.
-      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v4
 
