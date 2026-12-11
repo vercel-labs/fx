@@ -575,7 +575,7 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch something that takes time. Start a command, and its new output arrives as messages: you never poll it with shell or a subagent. To watch CI checks, logs, deploys or health checks, or to tell the user when something happens, start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+    "Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
@@ -988,9 +988,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "48730f356e40f374cb8f2dec317ac243482cd5ebccc02256a89b59eaf93105f7"
+            "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
         else
-            "12d01dcef2bf695b230f0e093073f74693c81013a1f6ab36322f6d7d21f7d186",
+            "fd2291e3bd854bd957df22cd18fa68a494acafe2833cfebb5f1d5a654c1fb21b",
         &actual_hex,
     );
 }
@@ -1884,6 +1884,16 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
         try std.testing.expect(found);
     }
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
+}
+
+test "monitor toolbox menu line fits without truncation and names what it watches" {
+    const toolbox_core = @import("../core/tooling/toolbox.zig");
+    const line = toolbox_core.shortLine(monitor.description, (toolbox_core.Limits{}).line_bytes);
+    try std.testing.expect(!line.cut);
+    try std.testing.expect(std.mem.find(u8, line.text, "CI") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "PRs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "logs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "messages") != null);
 }
 
 /// Runs intake's validate-then-repair on one call of a real built-in tool.

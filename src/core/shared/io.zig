@@ -1428,6 +1428,9 @@ pub fn readFileToEndWithReaderErr(
     const zio = getIo();
     var read_buf: [read_chunk_bytes]u8 = undefined;
     var r = file.reader(zio, &read_buf);
+    // The reader's buffer, `read_buf`, keeps file bytes past the last step, and a file can hold a
+    // secret, such as a saved login. A test hook may give the reader a buffer of its own to look at.
+    defer std.crypto.secureZero(u8, r.interface.buffer);
     if (comptime builtin.is_test) {
         if (test_after_reader_init) |hook| hook(&r);
     }
@@ -3399,6 +3402,58 @@ test "FXC-2317: readFileToEnd reads a file that grows between size check and dat
     defer capped_file.close(getIo());
     try std.testing.expectError(error.StreamTooLong, readFileToEnd(alloc, &capped_file, 250));
     try std.testing.expectEqual(@as(?anyerror, null), HookState.err);
+}
+
+/// Tests only: the file reader's own buffer is a stack array that no test can see once
+/// `readFileToEnd` returns, so this hook gives the reader this one instead.
+const SeenReadBuffer = struct {
+    var buffer: [read_chunk_bytes]u8 = undefined;
+
+    /// Starts each read with an empty buffer, so one read's bytes never count against the next.
+    fn swap(r: *std.Io.File.Reader) void {
+        @memset(&buffer, 0);
+        r.interface.buffer = &buffer;
+    }
+
+    fn holds(needle: []const u8) bool {
+        return std.mem.find(u8, &buffer, needle) != null;
+    }
+};
+
+// A read fills the caller's slice first and the reader's buffer with the rest of what the file
+// gives, so the needle lands in the buffer only when it starts past the slice.
+const read_buffer_needle = "SECRET_MARK_read_buffer";
+const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
+
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    // The one step asks for 8 bytes, so the needle after them goes to the reader's buffer.
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    try std.testing.expectError(error.StreamTooLong, readFileToEnd(std.testing.allocator, &file, 8));
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
+}
+
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The first step takes the filler, so the needle after it goes to the reader's buffer.
+    const content = read_buffer_filler ++ read_buffer_needle ++ "\n";
+    try writeTempFile(tmp.dir, "login.json", content);
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    const data = try readFileToEnd(std.testing.allocator, &file, 1024 * 1024);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualStrings(content, data);
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
 }
 
 test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same handle" {

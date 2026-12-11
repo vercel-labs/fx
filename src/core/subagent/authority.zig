@@ -462,6 +462,19 @@ pub const Resolver = struct {
     /// the mode its own subagents follow. Reads the registry without the
     /// store lock, so the main loop can call it while a save runs.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
+        return self.liveMode(alloc, child_id, null);
+    }
+
+    /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
+    /// the mode its work was sent under, as `resolveForUser` decides it. It
+    /// reads only the registry and the hosts' modes and keeps nothing in
+    /// `alloc`, so its hooks can ask it at every event.
+    pub fn liveMode(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        user_mode: ?types.PermissionMode,
+    ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
@@ -474,7 +487,7 @@ pub const Resolver = struct {
         const child = registry.findById(child_id) orelse return error.ChildNotAttached;
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
-        const sent: types.PermissionMode = if (child.active) |work| work.permission_mode else .ask;
+        const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
     }
 

@@ -19,7 +19,7 @@ pub const StopDiscard = enum { ignored, process_group_leads_session };
 /// whose parent is in another group of the session keeps it from being
 /// orphaned, and then the kernel stops fx after the forecast. An orphan this
 /// cannot see, such as a group whose parent shell exited, gets null.
-pub fn likelyDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
+fn likelyDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
     if (stop_ignored) return .ignored;
     if (group == session) return .process_group_leads_session;
     return null;
@@ -29,7 +29,7 @@ extern "c" fn getpgrp() std.c.pid_t;
 extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
 
 /// The forecast for a stop raised now, with SIGTSTP's disposition as it is
-/// now. Async-signal-safe: sigaction(2), getpgrp(2), and getsid(2).
+/// now. Callers run it on a normal thread, never in a signal handler.
 pub fn forecast() ?StopDiscard {
     var stop_action: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.TSTP, null, &stop_action);

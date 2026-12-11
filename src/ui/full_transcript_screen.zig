@@ -1658,6 +1658,87 @@ test "a character drawn as ? takes its marks off the next piece of its text, not
     }
 }
 
+// From #5363's deep review (FXC-3805): the rows skipped the marks after a
+// `?` with no work counted for them, so a key pressed while they dropped a
+// run of marks, in one piece or over whole pages, stopped nothing (R2.1).
+test "a pending key stops the rows while they drop the marks after a ?" {
+    const alloc = std.testing.allocator;
+    // More marks than the checkpoint's work between two polls.
+    const marks = try alloc.alloc(u8, 2 * 4096 * "\u{301}".len);
+    defer alloc.free(marks);
+    for (0..marks.len / 2) |index| @memcpy(marks[2 * index ..][0..2], "\u{301}");
+    for ([_]bool{ true, false }) |one_piece| {
+        errdefer std.debug.print("marks in one piece: {}\n", .{one_piece});
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), &checkpoint);
+        defer walker.deinit();
+        walker.beginText();
+        if (one_piece) {
+            const text = try std.mem.concat(alloc, u8, &.{ "日", marks, "x" });
+            defer alloc.free(text);
+            try std.testing.expectError(error.InputPending, walker.appendTextPiece(text, ""));
+        } else {
+            // A page of the text that holds only marks.
+            _ = try walker.appendTextPiece("日", "");
+            try std.testing.expectError(error.InputPending, walker.appendTextPiece(marks, ""));
+        }
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+test "a pending key stops a stored result's rows on its pages of marks after a ?" {
+    // FXC-3805: the stored result's pages reach the rows through the same
+    // walk, which no other step of the measure counts.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "results");
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
+    defer alloc.free(result_dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .writable,
+    );
+    defer capability.deinit();
+
+    // A wide character, then three pages of its marks.
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    try content.appendSlice(alloc, "日");
+    for (0..3 * result_store.full_read_chunk_bytes / 2) |_| try content.appendSlice(alloc, "\u{301}");
+    try content.appendSlice(alloc, " end\n");
+    const handle = try result_store.storeLargeResultManaged(alloc, &capability, "marks-after-wide", "read_file", content.items);
+    defer alloc.free(handle);
+    // Cleanup only: `tmp.cleanup()` removes the folder anyway.
+    defer result_store.deleteManaged(&capability, handle) catch {};
+
+    var projection = Projection{ .styles = .{} };
+    defer projection.deinit(alloc);
+    try projection.segments.append(alloc, .{ .stored_result = .{
+        .kind = .tool_result,
+        .handle = handle,
+        .preview = null,
+        .line_prefix = detail_indent,
+    } });
+    var probe = PendingInputProbe{};
+    var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    try std.testing.expectError(
+        error.InputPending,
+        measureProjectionInterruptible(alloc, &projection, &capability, 1, &checkpoint),
+    );
+    // At 2 columns the character draws, and so does each mark, so the same
+    // pages stop the measure there too.
+    probe = .{};
+    checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+    try std.testing.expectError(
+        error.InputPending,
+        measureProjectionInterruptible(alloc, &projection, &capability, 2, &checkpoint),
+    );
+}
+
 test "stored result projection preserves line breaks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4504,9 +4585,12 @@ const ProjectionRowWalker = struct {
     ) !bool {
         var index: usize = 0;
         if (self.drops_marks) {
-            index = transcript_blocks.marksRunEnd(bytes, 0);
+            index = display_width.marksRunEnd(bytes, 0);
             // The marks go on into the next piece only when they fill this one.
             self.drops_marks = index == bytes.len;
+            // The bytes of the marks it drops count as work, so a page of them
+            // still polls for input (R2.1).
+            try build_checkpoint.consume(self.build_checkpoint, index);
         }
         while (index < bytes.len) {
             try build_checkpoint.tick(self.build_checkpoint);
@@ -4549,7 +4633,11 @@ const ProjectionRowWalker = struct {
             }
             // A character wider than the row draws as `?`, which the
             // terminal holds where the row count puts it (FXC-3620).
-            const drawn = transcript_blocks.unitOnRow(bytes, index, display_width.displayUnitAt(bytes, index), self.cols);
+            const unit = display_width.displayUnitAt(bytes, index);
+            const drawn = transcript_blocks.unitOnRow(bytes, index, unit, self.cols);
+            // A `?` takes its marks with it in one step, so their bytes count
+            // as work, as each mark that draws counts one.
+            if (drawn.replaced) try build_checkpoint.consume(self.build_checkpoint, drawn.end - index - unit.byte_len);
             const width = drawn.cell_width;
             if (width > 0 and display_width.shouldWrapAt(self.col, @intCast(width), self.cols)) {
                 self.row +|= 1;
@@ -4928,6 +5016,10 @@ const PagedLiteralCommandRecord = struct {
     zero_width_run_bytes: usize = 0,
     /// The command decoder hands the text on one codepoint at a time.
     carry: UnitCarry = .{},
+    /// The last piece of the text ended with a character the row drew as
+    /// `?`, so the zero-width marks that start the next piece are that
+    /// character's, and go with it, as in the shared wrap.
+    drops_marks: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4956,6 +5048,10 @@ const PagedLiteralCommandRecord = struct {
 
     fn appendUnits(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
         var offset: usize = 0;
+        if (self.drops_marks) {
+            offset = display_width.marksRunEnd(text, 0);
+            self.drops_marks = offset == text.len;
+        }
         while (offset < text.len) {
             const byte = text[offset];
             if (byte == '\n') {
@@ -4992,6 +5088,12 @@ const PagedLiteralCommandRecord = struct {
                 self.zero_width_run_bytes = 0;
                 const width: u16 = @intCast(width_usize);
                 try self.appendVisibleUnit(alloc, text[offset .. offset + unit.byte_len], width);
+                if (width > self.contentCols()) {
+                    // The row draws it as `?`, and its marks go with it.
+                    offset = display_width.marksRunEnd(text, offset + unit.byte_len);
+                    self.drops_marks = offset == text.len;
+                    continue;
+                }
             }
             offset += unit.byte_len;
         }
@@ -5065,6 +5167,8 @@ const PagedLiteralCommandRecord = struct {
     fn reset(self: *PagedLiteralCommandRecord) void {
         self.exact.clearRetainingCapacity();
         self.carry.reset();
+        // The next record's marks are its own.
+        self.drops_marks = false;
         self.streaming = false;
         self.pending_row.clearRetainingCapacity();
         self.pending_separator_spaces = 0;
@@ -5317,6 +5421,64 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        // FXC-3646: a character drawn as `?` takes its marks with it.
+        if (cols == 1) try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
+    }
+}
+
+test "a paged command record keeps the marks a line starts with after a line that ends in a ? character" {
+    // From #5422's ship gate: each line ends its record, and `reset` kept
+    // `drops_marks`, so after a line past the exact limit that ended in a
+    // character drawn as `?` with its marks, the next long line lost the
+    // marks it starts with.
+    const alloc = std.testing.allocator;
+    const long = command_record_exact_bytes + 1024;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendNTimes(alloc, 'a', long);
+    try text.appendSlice(alloc, "\u{65e5}\u{301}\n\u{301}");
+    try text.appendNTimes(alloc, 'b', long);
+    try text.append(alloc, '\n');
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const Lines = struct {
+        projector: *PagedLiteralCommandRecord,
+        alloc: Allocator,
+
+        pub fn appendText(self: *@This(), bytes: []const u8) !void {
+            try self.projector.append(self.alloc, bytes);
+        }
+
+        /// A line ends its record, as `StreamProjectionReader.completeRecord`
+        /// ends it.
+        pub fn finishLine(self: *@This()) !void {
+            try self.projector.finish(self.alloc);
+            self.projector.reset();
+        }
+
+        pub fn replaceLine(_: *@This()) !void {}
+    };
+    for ([_]u16{ 1, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        var decoder: command_output_content.Decoder = .{};
+        var sink = Lines{ .projector = &projector, .alloc = alloc };
+        try decoder.append(text.items, &sink);
+        try decoder.finish(&sink);
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        // At 1 column the `?` takes the first line's mark, and the second
+        // line keeps its own.
+        const marks: usize = if (cols == 1) 1 else 2;
+        try std.testing.expectEqual(marks, std.mem.count(u8, actual, "\u{301}"));
     }
 }
 

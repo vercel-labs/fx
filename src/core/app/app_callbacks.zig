@@ -1079,10 +1079,10 @@ pub fn Bindings(comptime App: type) type {
             return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
         }
 
-        fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !bool {
+        fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.instructionReadAllowed(agent, arena, path, permission_mode, local_grants);
+            return app.instructionReadAllowed(agent, arena, path, permission_mode, local_grants, live_authority);
         }
 
         fn agentSnapshotRootPermissionMode(ctx: *anyopaque) PermissionMode {
@@ -1443,7 +1443,8 @@ pub fn Bindings(comptime App: type) type {
                 }),
                 // Every reply ends with an answer break. The TUI ends a reply's
                 // open line with the `.assistant_rendered` "\n" that comes with
-                // it, and shows each reply as a block of its own.
+                // it, and shows each reply as a block of its own. After a tool
+                // with no row, the text after it brings its own paragraph break.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.
