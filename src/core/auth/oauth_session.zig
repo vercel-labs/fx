@@ -662,7 +662,13 @@ const LoginStore = struct {
 
     fn lockCredential(self: *LoginStore, id: []const u8) !leased_lock.Taken {
         const name = StoreName.of(id, lock_suffix);
-        return leased_lock.acquire(&self.credentials_dir, name.slice(), io_mod.awakeMilliTimestamp(), mutation_lock_wait_ms, .{}, "auth", "fx login");
+        // A test that waits for a holder of this lock sees it as it sees one
+        // of `auth.lock` (`FX_TEST_AUTH_LOCK_CONTENTION`).
+        var probe = MutationLockProbe{ .fx_dir = self.fx_dir.dir };
+        return leased_lock.acquire(&self.credentials_dir, name.slice(), io_mod.awakeMilliTimestamp(), mutation_lock_wait_ms, .{
+            .ctx = &probe,
+            .try_lock = MutationLockProbe.tryLock,
+        }, "auth", "fx login");
     }
 
     /// The index; an empty one when there is none. The caller owns it.
@@ -860,6 +866,22 @@ const LoginStore = struct {
         return credential;
     }
 
+    /// Whether a listed entry names credential `id`. An entry fx cannot read
+    /// may name it, so it counts as one that does.
+    fn credentialNamed(self: *LoginStore, alloc: Allocator, id: []const u8) !bool {
+        var index = try self.readIndex(alloc);
+        defer index.deinit(alloc);
+        for (index.keys.items) |listed| {
+            var entry = (self.readEntry(alloc, listed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return true,
+            }) orelse continue;
+            defer entry.deinit(alloc);
+            if (std.mem.eql(u8, entry.credential, id)) return true;
+        }
+        return false;
+    }
+
     /// Removes credential `id` under its lock when no listed entry names it
     /// any more. The login that replaced it is saved either way, so a busy
     /// lock or a failed read or delete keeps the file, and the trace says so.
@@ -869,23 +891,14 @@ const LoginStore = struct {
             return;
         };
         defer taken.lock.release();
-        var index = self.readIndex(alloc) catch |err| switch (err) {
+        const named = self.credentialNamed(alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("auth", "unused login credential kept reason=index err={s}", .{@errorName(err)});
                 return;
             },
         };
-        defer index.deinit(alloc);
-        for (index.keys.items) |listed| {
-            // An entry fx cannot read may still name it, so it stays.
-            var entry = (self.readEntry(alloc, listed) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return,
-            }) orelse continue;
-            defer entry.deinit(alloc);
-            if (std.mem.eql(u8, entry.credential, id)) return;
-        }
+        if (named) return;
         _ = self.deleteCredential(alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -981,10 +994,20 @@ fn newCredentialId(session: Session) !login_store.CredentialBuffer {
 fn entryOf(session: Session, credential: []const u8) login_store.Entry {
     return .{
         .team_id = session.team_id,
-        .team_slug = session.team_slug,
+        // A slug the store cannot name, such as one with control characters
+        // an old record kept, is left out; the team id names the team.
+        .team_slug = if (session.team_slug) |slug| (if (types.validGatewayTeam(slug)) slug else null) else null,
         .account_id = session.account_id,
         .credential = @constCast(credential),
     };
+}
+
+/// Whether two entries name the same team, account, and credential.
+fn sameEntryFields(left: login_store.Entry, right: login_store.Entry) bool {
+    return optionalBytesEqual(left.team_id, right.team_id) and
+        optionalBytesEqual(left.team_slug, right.team_slug) and
+        optionalBytesEqual(left.account_id, right.account_id) and
+        std.mem.eql(u8, left.credential, right.credential);
 }
 
 /// Whether two logins hold the same tokens and expiry.
@@ -1031,7 +1054,15 @@ fn fileNewLogin(alloc: Allocator, store: *LoginStore, session: Session) !login_s
         var taken = try store.lockCredential(credential.slice());
         defer taken.lock.release();
         try store.writeCredential(alloc, credential.slice(), session);
-        try store.fileEntry(alloc, key.slice(), entryOf(session, credential.slice()), true, null);
+        store.fileEntry(alloc, key.slice(), entryOf(session, credential.slice()), true, null) catch |err| {
+            // No entry names the credential just written, so its live
+            // tokens go with the failed sign-in (R4.8).
+            const named = store.credentialNamed(alloc, credential.slice()) catch true;
+            if (!named) _ = store.deleteCredential(alloc, credential.slice()) catch |delete_err| {
+                debug_trace.logf("auth", "unfiled login credential kept err={s}", .{@errorName(delete_err)});
+            };
+            return err;
+        };
     }
     // The key's earlier login, now named by no entry, holds a live refresh
     // token: it goes, so no copy of it outlives its use (R4.8).
@@ -1134,7 +1165,16 @@ const KeyMutation = struct {
         var current = (try self.store.readCredential(alloc, self.credential.slice())) orelse return error.LoginCredentialNotSaved;
         defer current.deinit(alloc);
         if (!sameTokens(current, session)) try self.store.writeCredential(alloc, self.credential.slice(), session);
-        if (std.mem.eql(u8, key.slice(), self.key.slice())) return;
+        if (std.mem.eql(u8, key.slice(), self.key.slice())) {
+            // A pick of the same team, by its id, still saves the slug it
+            // has now; a renewal changes no entry and so writes none.
+            const wanted = entryOf(session, self.credential.slice());
+            var filed = (try self.store.readEntry(alloc, key.slice())) orelse return error.LoginCredentialNotSaved;
+            defer filed.deinit(alloc);
+            if (sameEntryFields(filed, wanted)) return;
+            try self.store.fileEntry(alloc, key.slice(), wanted, true, null);
+            return;
+        }
         const replaced: ?[]const u8 = if (std.mem.eql(u8, self.key.slice(), login_store.no_team)) self.key.slice() else null;
         try self.store.fileEntry(alloc, key.slice(), entryOf(session, self.credential.slice()), true, replaced);
         try bindKey(key.slice());
@@ -1175,7 +1215,70 @@ const KeyMutation = struct {
     }
 };
 
-pub const Mutation = if (host_target.is_wasm) HostMutation else KeyMutation;
+pub const Mutation = if (host_target.is_wasm) HostMutation else StoreMutation;
+
+/// The lock of the login a change goes to: this process's key in the login
+/// store, or the old one-login record when fx cannot move it into the store,
+/// such as one it cannot read, one others can read, or a profile it cannot
+/// write. That record then changes as it did before the store: a sign-out
+/// removes it, and a renewal saves it in place.
+pub const StoreMutation = union(enum) {
+    key: KeyMutation,
+    old_record: NativeMutation,
+
+    pub fn deinit(self: *StoreMutation) void {
+        switch (self.*) {
+            inline else => |*mutation| mutation.deinit(),
+        }
+    }
+
+    pub fn requireWritable(self: *StoreMutation) error{CredentialStorageUnavailable}!void {
+        switch (self.*) {
+            inline else => |*mutation| return mutation.requireWritable(),
+        }
+    }
+
+    pub fn restamp(self: *StoreMutation) void {
+        switch (self.*) {
+            inline else => |*mutation| mutation.restamp(),
+        }
+    }
+
+    pub fn load(self: *StoreMutation, alloc: Allocator) !?Session {
+        switch (self.*) {
+            .key => |*mutation| return mutation.load(alloc),
+            .old_record => |*mutation| return mutation.load(alloc),
+        }
+    }
+
+    pub fn save(self: *StoreMutation, alloc: Allocator, session: Session) !void {
+        switch (self.*) {
+            .key => |*mutation| return mutation.save(alloc, session),
+            .old_record => |*mutation| return mutation.save(alloc, session),
+        }
+    }
+
+    pub fn delete(self: *StoreMutation, alloc: Allocator) !DeleteResult {
+        switch (self.*) {
+            .key => |*mutation| return mutation.delete(alloc),
+            .old_record => |*mutation| return mutation.delete(alloc),
+        }
+    }
+
+    pub fn keepTeam(self: *StoreMutation, alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !void {
+        switch (self.*) {
+            .key => |*mutation| return mutation.keepTeam(alloc, team_id, team_slug),
+            .old_record => |*mutation| return mutation.keepTeam(alloc, team_id, team_slug),
+        }
+    }
+
+    pub fn forgetTeam(self: *StoreMutation) !bool {
+        switch (self.*) {
+            .key => |*mutation| return mutation.forgetTeam(),
+            .old_record => |*mutation| return mutation.forgetTeam(),
+        }
+    }
+};
 
 const NativeMutation = struct {
     fx_dir: io_mod.VerifiedDir,
@@ -1515,15 +1618,21 @@ pub fn load(alloc: Allocator) !?Session {
         debug_trace.logf("auth", "session load skipped step=home err=HomeNotSet", .{});
         return null;
     }
-    moveOldRecord(alloc) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        // A login another fx holds the lock of moves at a later read.
-        error.LockBusy => debug_trace.logf("auth", "old login move deferred reason=lock_busy", .{}),
-        else => return session_presence.storageError(auth_file_name, err),
+    // An old record that stays in place is read where it is, as before the
+    // login store, once the store has no login of this process's key.
+    try moveOldRecordOrKeep(alloc);
+    var store = (LoginStore.open(false) catch |err| {
+        // A profile the store cannot open, such as one fx may not write,
+        // still serves the old record it holds.
+        if (err != error.OutOfMemory and oldRecordPresent()) return loadOldRecord(alloc);
+        return session_presence.storageError(auth_file_name, err);
+    }) orelse {
+        return if (oldRecordPresent()) loadOldRecord(alloc) else null;
     };
-    var store = (LoginStore.open(false) catch |err| return session_presence.storageError(auth_file_name, err)) orelse return null;
     defer store.close();
-    const key = (store.processKeyFor(alloc) catch |err| return session_presence.storageError(auth_file_name, err)) orelse return null;
+    const key = (store.processKeyFor(alloc) catch |err| return session_presence.storageError(auth_file_name, err)) orelse {
+        return if (oldRecordPresent()) loadOldRecord(alloc) else null;
+    };
     return store.readLogin(alloc, key.slice()) catch |err| switch (err) {
         error.OutOfMemory, error.InvalidAuthSession => return err,
         else => return session_presence.storageError(auth_file_name, err),
@@ -1624,21 +1733,47 @@ pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     return beginKeyMutation(alloc) catch |err| return session_presence.storageError(auth_file_name, err);
 }
 
-fn beginKeyMutation(alloc: Allocator) !?KeyMutation {
-    moveOldRecord(alloc) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.LockBusy => debug_trace.logf("auth", "old login move deferred reason=lock_busy", .{}),
-        else => return err,
-    };
-    var store = (try LoginStore.open(false)) orelse return null;
-    const key = (store.processKeyFor(alloc) catch |err| {
-        store.close();
+fn beginKeyMutation(alloc: Allocator) !?StoreMutation {
+    try moveOldRecordOrKeep(alloc);
+    const opened_store = LoginStore.open(false) catch |err| {
+        if (err != error.OutOfMemory and oldRecordPresent()) return beginOldRecordMutation();
         return err;
-    }) orelse {
-        store.close();
-        return null;
     };
-    return try KeyMutation.begin(alloc, store, key);
+    if (opened_store) |opened| {
+        var store = opened;
+        const key = (store.processKeyFor(alloc) catch |err| {
+            store.close();
+            return err;
+        }) orelse {
+            store.close();
+            return beginOldRecordMutation();
+        };
+        if (try KeyMutation.begin(alloc, store, key)) |mutation| return .{ .key = mutation };
+    }
+    return beginOldRecordMutation();
+}
+
+/// The old record's own lock, when the login store has no login of this
+/// process's key: an old record that fx could not move stays in place there,
+/// and a profile with no login at all still has the team fx kept for the
+/// next sign-in, which a sign-out forgets. Null when the profile is missing.
+fn beginOldRecordMutation() !?StoreMutation {
+    const legacy = (if (storageBackend() == .macos_keychain and oldRecordPresent())
+        try beginMutation()
+    else
+        (try beginExistingNativeMutation()) orelse return null);
+    return .{ .old_record = legacy };
+}
+
+/// Moves the old record into the login store (`moveOldRecord`), or leaves
+/// it in place when fx cannot move it now: another fx holds its lock, fx
+/// cannot read it, or the store cannot take it. Every read and change then
+/// goes to the old record as before the store, until a later read moves it.
+fn moveOldRecordOrKeep(alloc: Allocator) Allocator.Error!void {
+    moveOldRecord(alloc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => debug_trace.logf("auth", "old login left in place err={s}", .{@errorName(err)}),
+    };
 }
 
 fn beginExistingNativeMutation() !?NativeMutation {
@@ -3321,6 +3456,77 @@ test "a new sign-in or a second move for a team leaves no copy of that team's ea
     try std.testing.expectEqual(@as(usize, 2), credentials);
 }
 
+fn credentialFileCount(home: *StoreTestHome) !usize {
+    var dir = try home.tmp.dir.openDir(std.testing.io, ".fx/" ++ credentials_dir_name, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    var count: usize = 0;
+    while (try it.next(std.testing.io)) |item| {
+        if (std.mem.endsWith(u8, item.name, json_suffix)) count += 1;
+    }
+    return count;
+}
+
+test "a sign-in whose entry cannot be filed leaves no credential with its tokens" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    var team_b = try testLogin(alloc, "token-b", "team_b", null, null);
+    defer team_b.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    // A folder where team B's entry goes: its write fails.
+    try home.tmp.dir.createDirPath(std.testing.io, ".fx/logins/team_b.json/blocked");
+
+    try std.testing.expect(std.meta.isError(signInAsAnotherFx(alloc, team_b)));
+    try std.testing.expectEqual(@as(usize, 1), try credentialFileCount(&home));
+    try expectLoadedToken(alloc, "token-a");
+}
+
+test "a sign-out with no saved login still forgets the team kept for the next sign-in" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var team_a = try testLogin(alloc, "token-a", "team_a", null, null);
+    defer team_a.deinit(alloc);
+    try signInAsAnotherFx(alloc, team_a);
+    {
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        try mutation.keepTeam(alloc, "team_a", null);
+        _ = try mutation.delete(alloc);
+    }
+    try std.testing.expect(home.exists(".fx/" ++ kept_team_file_name));
+    // The login is gone, and a later sign-out still reaches the kept team.
+    var mutation = (try beginExistingMutation(alloc)).?;
+    defer mutation.deinit();
+    try std.testing.expect((try mutation.load(alloc)) == null);
+    try std.testing.expect(try mutation.forgetTeam());
+    try std.testing.expect(!home.exists(".fx/" ++ kept_team_file_name));
+}
+
+test "an old login whose team slug cannot be a store name moves under its team id and stays readable" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    try home.tmp.dir.createDirPath(std.testing.io, profile_paths.rootName());
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    defer fx_dir.close(std.testing.io);
+    try writeTestAuthFile(fx_dir, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"old-token\",\"refresh_token\":\"r\",\"expires_at_ms\":4102444800000,\"scope\":\"openid\",\"token_type\":\"Bearer\",\"team_id\":\"team_123\",\"team_slug\":\"bad\\u001bslug\"}\n");
+
+    var loaded = (try load(alloc)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("old-token", loaded.access_token);
+    try std.testing.expectEqualStrings("team_123", loaded.team_id.?);
+    try std.testing.expect(loaded.team_slug == null);
+    try std.testing.expect(!home.exists(".fx/" ++ auth_file_name));
+    try expectLoadedToken(alloc, "old-token");
+}
+
 test "another fx's sign-in for team B leaves this process on team A" {
     const alloc = std.testing.allocator;
     var home = try StoreTestHome.init(alloc);
@@ -3410,7 +3616,7 @@ test "a renewal the full disk cannot save keeps the saved login" {
 
     var mutation = (try beginExistingMutation(alloc)).?;
     defer mutation.deinit();
-    mutation.store.durable_ops = .{ .sync_file = FullDisk.syncFile };
+    mutation.key.store.durable_ops = .{ .sync_file = FullDisk.syncFile };
     try std.testing.expectError(error.DurableReplacePreRenameFailed, mutation.save(alloc, renewed));
     try expectLoadedToken(alloc, "token-a1");
 }
@@ -3544,6 +3750,51 @@ fn entryCredential(alloc: Allocator, key: []const u8) ![]u8 {
     var entry = (try store.readEntry(alloc, key)).?;
     defer entry.deinit(alloc);
     return alloc.dupe(u8, entry.credential);
+}
+
+test "a team pick of the same team id saves the slug the team has now, and a renewal writes no entry" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try testLogin(alloc, "token-a", "team_a", "old-slug", null);
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+
+    var store = (try LoginStore.open(false)).?;
+    defer store.close();
+    const entry_name = "logins/team_a.json";
+    var dir = try home.tmp.dir.openDir(std.testing.io, ".fx", .{});
+    defer dir.close(std.testing.io);
+    const before = try dir.readFileAlloc(std.testing.io, entry_name, alloc, .limited(4096));
+    defer alloc.free(before);
+    {
+        // A renewal: new tokens, the same team.
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        var renewed = (try mutation.load(alloc)).?;
+        defer renewed.deinit(alloc);
+        secret.zeroAndFree(alloc, renewed.access_token);
+        renewed.access_token = try alloc.dupe(u8, "token-a2");
+        try mutation.save(alloc, renewed);
+    }
+    const after_renewal = try dir.readFileAlloc(std.testing.io, entry_name, alloc, .limited(4096));
+    defer alloc.free(after_renewal);
+    try std.testing.expectEqualStrings(before, after_renewal);
+    {
+        // The team's slug changed; a pick of the team saves the new one.
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        var picked = (try mutation.load(alloc)).?;
+        defer picked.deinit(alloc);
+        alloc.free(picked.team_slug.?);
+        picked.team_slug = try alloc.dupe(u8, "new-slug");
+        try mutation.save(alloc, picked);
+    }
+    var read = (try store.readLogin(alloc, "team_a")).?;
+    defer read.deinit(alloc);
+    try std.testing.expectEqualStrings("new-slug", read.team_slug.?);
+    try std.testing.expectEqualStrings("token-a2", read.access_token);
 }
 
 test "a team pick on a working login files a second entry that names the same credential and copies no token" {
