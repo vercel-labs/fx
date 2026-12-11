@@ -206,6 +206,9 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
+            // A turn that does not wait for the sign-in hides its picker, and
+            // the composer takes the paste (`composer_menu.SignInPicker.place`).
+            const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
             const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (prompt_shows and agent.approval_prompt.isAmending())
@@ -214,12 +217,12 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .decision_prompt
             else if (forkMenuAsking(agent) or folderQuestionShows(agent))
                 .decision_prompt
-            else if (authCodeEntryActive(app))
+            else if (sign_in_shows and authCodeEntryActive(app))
                 .auth_code
                 // After the code entry: a subagent's card can be lent while it is open.
             else if (prompt_shows and waitCardActive(agent))
                 .decision_prompt
-            else if (authPickerEntryActive(app))
+            else if (sign_in_shows and authPickerEntryActive(app))
                 .auth_picker
             else
                 .composer;

@@ -458,10 +458,13 @@ fn buildFooterSurfaceProjection(
     // The key field takes the keys whenever the composer shows it, under a
     // running turn too (`composer_menu.SignInPicker.place`), so the column
     // draws it and the hint row names its keys (`paint_plan.signInOnScreen`).
-    // The rest of the `/provider` flow moves no row while a turn runs.
+    // The column stays in the composer while its key saves, after the field
+    // closed, and says so (`provider_picker_runtime.settleKeyColumn`). The
+    // rest of the `/provider` flow moves no row while a turn runs.
     const show_key_field = input_visible and top_surface == null and signInPickerOf(ctx).place() == .composer;
+    const show_key_column = show_key_field or (input_visible and top_surface == null and ctx.provider_picker_stage == .api_key);
     const show_provider_query = !viewer_active and !show_auth_picker and !show_inline_catalog and !show_skills_query and !modal_active and
-        (show_key_field or !ctx.stream.active) and ctx.provider_query_active and !show_model_query;
+        (show_key_column or !ctx.stream.active) and ctx.provider_query_active and !show_model_query;
     const show_file_query = !viewer_active and !show_inline_catalog and !show_skills_query and !modal_active and ctx.file_query_active and !show_model_query and !show_provider_query;
     const prepared_slash_prefix = if (!show_auth_picker and
         !show_inline_catalog and
@@ -2302,7 +2305,7 @@ fn surfaceTestFooterScreen(
     }
 }
 
-test "the key field shows in the composer column with its hint under a running turn too, and neither shows under a prompt" {
+test "the key field, and its row while the key saves, shows in the composer column under a running turn too, and the field shows under no prompt" {
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const provider_picker_catalog = @import("../../core/auth/provider_picker_catalog.zig");
     const question_prompt = @import("../../core/agent/question_prompt.zig");
@@ -2351,7 +2354,13 @@ test "the key field shows in the composer column with its hint under a running t
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
     try question.syncFrom(alloc, &entries);
 
-    const Column = enum { key_field, provider_list };
+    // Enter handed the key to the save thread: the sign-in picker left the
+    // key stage, and the column says the key saves until the save ends
+    // (`provider_picker_runtime.settleKeyColumn`).
+    const saving_row = "saving the key...";
+    const saving_items = [_][]const u8{saving_row};
+
+    const Column = enum { key_field, key_saving, provider_list };
     const Cover = enum { none, turn, wait_card, question, approval };
     const cases = [_]struct {
         column: Column,
@@ -2367,6 +2376,10 @@ test "the key field shows in the composer column with its hint under a running t
         .{ .column = .key_field, .cover = .wait_card, .shows = &.{model_line}, .hides = &.{ field_row, key_hint } },
         .{ .column = .key_field, .cover = .question, .shows = &.{"enter answer"}, .hides = &.{ field_row, key_hint } },
         .{ .column = .key_field, .cover = .approval, .shows = &.{"esc"}, .hides = &.{ field_row, key_hint } },
+        // The column stays in the composer while its key saves, so its row
+        // says so whatever the turn does.
+        .{ .column = .key_saving, .cover = .none, .shows = &.{saving_row}, .hides = &.{} },
+        .{ .column = .key_saving, .cover = .turn, .shows = &.{saving_row}, .hides = &.{} },
         // The `/provider` list moves no row while a turn runs, so it hides.
         .{ .column = .provider_list, .cover = .none, .shows = &.{"google"}, .hides = &.{} },
         .{ .column = .provider_list, .cover = .turn, .shows = &.{model_line}, .hides = &.{"google"} },
@@ -2380,6 +2393,12 @@ test "the key field shows in the composer column with its hint under a running t
                 ctx.auth_picker = key_field;
                 ctx.provider_picker_stage = .api_key;
                 ctx.provider_picker_completions = &field_items;
+                ctx.provider_picker_annotations = no_annotations[0..1];
+            },
+            .key_saving => {
+                try input.textReplacementState().replace(alloc, "/provider google api-key ");
+                ctx.provider_picker_stage = .api_key;
+                ctx.provider_picker_completions = &saving_items;
                 ctx.provider_picker_annotations = no_annotations[0..1];
             },
             .provider_list => {

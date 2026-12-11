@@ -1355,7 +1355,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (!modalPromptShows(app, agent)) {
+                if (authPickerShows(app, agent)) {
                     if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
                 }
             }
@@ -1486,8 +1486,8 @@ pub fn Runtime(comptime App: type) type {
                     @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive"))
                 {
                     // A sign-in that takes a code opens its code entry for
-                    // the paste, unless a prompt hides it.
-                    if (!modalPromptShows(app, screen_agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+                    // the paste, unless a prompt or a turn hides it.
+                    if (authPickerShows(app, screen_agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
@@ -2728,7 +2728,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn dismissAuthPickerForComposerEdit(app: *App, agent: *AppAgent) bool {
             if (comptime !@hasField(App, "auth")) return false;
-            if (!app.auth.pickerView().active) return false;
+            // A picker a turn hides waits unseen for the turn's end
+            // (`composer_menu.SignInPicker.place`): an edit it never saw
+            // does not close it.
+            if (composer_menus.signInPlace(app, agent) == .hidden) return false;
             cancelPromptRetryAfterAuth(app, agent);
             app.auth.closePicker(app.alloc);
             // Now, not at the next tick: Ctrl+X over a prompt that covers the
@@ -2876,11 +2879,18 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether the sign-in or key picker takes `action` as its key. A
-        /// prompt over the picker hides it, so the picker sees none of its
-        /// keys. A paste marker is never its key (`routeAuthPickerEscapeAction`).
+        /// paste marker is never its key (`routeAuthPickerEscapeAction`).
         fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
-            if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
+            if (!authPickerShows(app, agents.screenAgentOf(app))) return false;
             return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
+        }
+
+        /// Whether the sign-in or key picker shows on `agent`'s screen, so
+        /// it takes the keys and pastes. A prompt over it hides it, and so
+        /// does a turn that does not wait for it (`composer_menu.SignInPicker.place`);
+        /// the composer takes them then.
+        fn authPickerShows(app: *App, agent: *AppAgent) bool {
+            return !modalPromptShows(app, agent) and composer_menus.signInPlace(app, agent) != .hidden;
         }
 
         /// Whether a question, an approval, a wait card, or `/fork`'s
@@ -15645,6 +15655,122 @@ test "app_input_runtime a long key-field paste whose reads come with no settle b
 
     try std.testing.expect(app.auth.apiKeyEntryActive());
     try std.testing.expectEqual(@as(usize, 6), app.auth.pickerView().api_key_mask_count);
+}
+
+/// The entries of the sign-in picker that take typed text, none of them the
+/// composer's key field, so each hides under a turn that does not wait for
+/// the sign-in (`composer_menu.SignInPicker.place`).
+const HiddenPickerEntry = enum {
+    sign_in_code,
+    team_search,
+    key_entry,
+
+    fn open(entry: HiddenPickerEntry, app: *RoutingFakeApp, alloc: std.mem.Allocator) !void {
+        switch (entry) {
+            .sign_in_code => {
+                try enterPendingTestSignIn(app, alloc, true);
+                try std.testing.expect(app.auth.toggleSignInCodeEntry());
+            },
+            .team_search => {
+                app.auth.picker_active = true;
+                app.auth.picker_stage = .change_team;
+            },
+            .key_entry => app.auth.openApiKeyPicker(alloc),
+        }
+    }
+
+    /// The text the entry holds.
+    fn field(entry: HiddenPickerEntry, app: *const RoutingFakeApp) []const u8 {
+        return switch (entry) {
+            .sign_in_code => app.auth.sign_in_code_input.items,
+            .team_search => app.auth.team_query.items,
+            .key_entry => app.auth.api_key_input.items,
+        };
+    }
+
+    fn stillOpen(entry: HiddenPickerEntry, app: *const RoutingFakeApp) bool {
+        return switch (entry) {
+            .sign_in_code => app.auth.signInCodeEntryActive(),
+            .team_search => app.auth.teamPickerActive(),
+            .key_entry => app.auth.apiKeyEntryActive(),
+        };
+    }
+};
+
+test "app_input_runtime a typed key goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+        try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, composer_menu.Menus(RoutingFakeApp).signInPlace(&app, app.agent()));
+
+        try feedRoutingBytes(&app, "a");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+
+        app.agent().stream.active = false;
+        try feedRoutingBytes(&app, "b");
+
+        try std.testing.expectEqualStrings("b", entry.field(&app));
+        try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "app_input_runtime a key action goes to the composer while a turn hides the sign-in picker" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.edit_state.input.appendSlice(alloc, "ab");
+        app.input_runtime.edit_state.cursor = 2;
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+
+        // Left arrow, an action the picker would drop as its key.
+        try feedRoutingBytes(&app, "\x1b[D");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 1), app.input_runtime.edit_state.cursor);
+    }
+}
+
+test "app_input_runtime a paste goes to the composer while a turn hides the sign-in picker, and to the picker once it shows" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(HiddenPickerEntry)) |entry| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try entry.open(&app, alloc);
+        app.agent().stream.active = true;
+
+        try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+
+        try std.testing.expectEqualStrings("", entry.field(&app));
+        try std.testing.expect(entry.stillOpen(&app));
+        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+
+        // The team search takes no paste, even when it shows.
+        if (entry == .team_search) continue;
+        app.agent().stream.active = false;
+        try feedRoutingBytes(&app, "\x1b[200~uvw\x1b[201~");
+
+        try std.testing.expectEqualStrings("uvw", entry.field(&app));
+        try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
+    }
+    // A sign-in that takes a code opens no code entry for a paste it does
+    // not see.
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try enterPendingTestSignIn(&app, alloc, true);
+    app.agent().stream.active = true;
+    try feedRoutingBytes(&app, "\x1b[200~xyz\x1b[201~");
+    try std.testing.expect(!app.auth.signInCodeEntryActive());
+    try std.testing.expectEqualStrings("xyz", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {
