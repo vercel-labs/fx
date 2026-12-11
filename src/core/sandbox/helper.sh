@@ -172,7 +172,7 @@ write_exclude_rules() {
   [ -s "$exc_src" ] || return 0
   common=$(git_common_dir "$repo") || return 0
   target="$common/info/exclude"
-  mkdir -p "$(dirname "$target")" || return 0
+  mkdir -p "$(dirname -- "$target")" || return 0
   start_m="# >>> fx-sandbox: ignore rules from host"
   end_m="# <<< fx-sandbox"
   tmp="$target.tmp.$$"
@@ -389,7 +389,7 @@ case "$op" in
     umask 077
     top=$(map_path "$top_raw")
     payload=$(map_path "$payload_raw")
-    unpack_dir="$(dirname "$payload")/unpack-$nonce"
+    unpack_dir="$(dirname -- "$payload")/unpack-$nonce"
     mkdir -p "$unpack_dir" || {
       printf 'fxerr:%s:cannot create unpack dir\n' "$nonce" >&2
       exit 125
@@ -444,7 +444,7 @@ case "$op" in
         printf 'fxerr:%s:path exists and is not a git worktree\n' "$nonce" >&2
         exit 125
       fi
-      ensure_dir "$(dirname "$top")" || {
+      ensure_dir "$(dirname -- "$top")" || {
         printf 'fxerr:%s:cannot create worktree parent directory\n' "$nonce" >&2
         exit 125
       }
@@ -639,11 +639,11 @@ case "$op" in
       printf 'fxerr:%s:sandbox folder does not exist\n' "$nonce" >&2
       exit 125
     fi
-    mkdir -p "$(dirname "$out_path")" || {
+    mkdir -p "$(dirname -- "$out_path")" || {
       printf 'fxerr:%s:cannot create archive directory\n' "$nonce" >&2
       exit 125
     }
-    list_file="$(dirname "$out_path")/list-$nonce.txt"
+    list_file="$(dirname -- "$out_path")/list-$nonce.txt"
     : > "$list_file"
     found=0
     for rel in "$@"; do
