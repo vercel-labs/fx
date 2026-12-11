@@ -306,7 +306,6 @@ function startAuthFixture(
   };
   let refreshCancellations = 0;
   let revocations = 0;
-  const revokedTokens: string[] = [];
   const revocationWaiters: Array<() => void> = [];
   let registrations = 0;
   let protectedToolCalls = 0;
@@ -589,7 +588,6 @@ function startAuthFixture(
       }
       if (url.pathname === "/revoke") {
         revocations += 1;
-        revokedTokens.push(new URLSearchParams(body).get("token") ?? "");
         for (const wake of revocationWaiters.splice(0)) wake();
         if (options.revokeDelayMs) await Bun.sleep(options.revokeDelayMs);
         return new Response("", { status: options.revokeStatus ?? 200 });
@@ -677,10 +675,6 @@ function startAuthFixture(
     },
     get revocations() {
       return revocations;
-    },
-    /** The token each revocation named, in the order they came. */
-    get revokedTokens() {
-      return [...revokedTokens];
     },
     /** Resolves once a revocation request has arrived, before it is answered. */
     revocationArrived(): Promise<void> {
@@ -4633,7 +4627,49 @@ describe("MCP login", () => {
     await tui.waitForText("Signed out of fixture", 20_000);
     // The logout ends once its revocations are answered. Both logins stay valid at the server until each is
     // revoked: the one the shell holds, and the one saved.
-    expect(auth.revokedTokens.sort()).toEqual([REFRESH_INITIAL, REFRESH_ROTATED].sort());
+    expect(revokedTokens(auth).sort()).toEqual([REFRESH_INITIAL, REFRESH_ROTATED].sort());
+  }, 120_000);
+
+  // From the deep review of #5400: a second login whose save failed left no saved login as the shell's own, so
+  // after another fx logged out of the saved first login, the shell's refresh saved a login back.
+  test.skipIf(!tmuxAvailable())("a second login whose save failed stays logged out after another fx logs out of the first", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rotateAuthorizationToken?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    const storePath = join(root.home, ".fx", "mcp-credentials", "credentials-v3.json");
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("select", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall("call", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "after logout" } }),
+      fakeGatewayFinalText("Call done."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 120, height: 40,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+    // The shell signs in again and gets a second login, which it can't save: another fx keeps the store busy.
+    options.rotateAuthorizationToken = true;
+    const holder = await holdStoreLock(root, 30);
+    try {
+      await tui.sendText("/mcp login fixture");
+      await tui.waitForText("Signed in to fixture.", 30_000);
+      await tui.waitForText("Couldn't save fixture's new login", 30_000);
+    } finally {
+      holder.kill();
+    }
+    // Another fx logs out of the saved first login.
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    expect(readFileSync(storePath, "utf8")).not.toContain(REFRESH_INITIAL);
+    // The shell's second login stops working: the shell signs out too, refreshes nothing, and saves no login.
+    auth.validTokens.delete(ACCESS_REFRESHED);
+    await tui.waitForComposer(10_000);
+    await tui.sendText("Call the fixture.");
+    await tui.waitForReplyAndTurnEnd("Call done.", 20_000);
+    expect(auth.refreshes).toBe(0);
+    expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
   }, 120_000);
 
   // A login that asked for more access still works for what it had, so when it drops later, that is news:
