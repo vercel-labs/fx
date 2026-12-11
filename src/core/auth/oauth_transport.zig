@@ -81,8 +81,9 @@ pub const Response = struct {
     /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
     /// The HTTP status, or 0 when the transport doesn't say. Every transport
-    /// fx sends requests through sets it, so `redirected` sees each 3xx. A
-    /// caller that takes any 2xx, as an RFC 7009 revocation does, reads it.
+    /// fx sends requests through sets it, so `redirected` sees each 3xx and
+    /// `refusedByIssuer` each refusal. A caller that takes any 2xx, as an
+    /// RFC 7009 revocation does, reads it.
     status: u16 = 0,
     /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
@@ -103,6 +104,16 @@ pub const Response = struct {
     /// answer of the endpoint fx asked, and a caller fails it unread.
     pub fn redirected(self: Response) bool {
         return self.status >= 300 and self.status <= 399;
+    }
+
+    /// True for a 4xx other than 429: the only answer whose body can end a
+    /// saved login, such as a refresh's `invalid_grant`. A 3xx, a 429, or a
+    /// 5xx can be a proxy's or a CDN's page and passes on a retry, so the
+    /// login stays whatever its body says. MCP logins keep the same rule in
+    /// `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
+    /// only `std` and its own files.
+    pub fn refusedByIssuer(self: Response) bool {
+        return self.status >= 400 and self.status <= 499 and self.status != 429;
     }
 
     /// Transfers ownership of `body` to the caller.

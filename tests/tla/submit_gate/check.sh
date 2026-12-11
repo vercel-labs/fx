@@ -15,7 +15,10 @@
 # a held prompt that takes the place of one whose sign-in the person
 # cancelled asks for that sign-in again; and a session switch whose notice
 # counts the agent's dropped prompts but not its hidden subagent's drops
-# those silently. current-foreign-credential.cfg shows fx before the change
+# those silently. Three close mutants let the closed agent's worker begin its
+# queued prompt before the close counts it: one only cancels the turn, one
+# joins the subagents' threads before it stops the worker, and one cancels the
+# turn and sets the stop in two steps. current-foreign-credential.cfg shows fx before the change
 # queuing a prompt with the credential another agent's check chose while it
 # was hidden. Three mutants send a prompt with such a credential: one never
 # clears a passed check, one clears it only in a hidden tick and not at the
@@ -57,6 +60,8 @@ SubmitGate mutant-promote-on-sign-in-cancel NoWaitOnCancelledSignIn
 SubmitGate mutant-switch-misses-child-prompts NoSilentDrop
 SubmitGate mutant-misses-queued-prompts NoSilentDrop
 SubmitGate mutant-close-cancels-only NoSilentDrop
+SubmitGate mutant-join-before-stop NoSilentDrop
+SubmitGate mutant-cancel-then-stop NoSilentDrop
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
 SubmitGate mutant-clear-after-hook-return NoForeignCredential

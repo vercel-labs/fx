@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
+import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1297,6 +1297,10 @@ describe("tape helpers", () => {
         );
         expect(outcome).toBeInstanceOf(Error);
         expect((outcome as Error).message).toContain(error);
+        // The message says the read waited, so a reader can tell a frame
+        // that never finished from one that was cut as fx ended.
+        expect((outcome as Error).message).toContain(`still half-written after a wait of ${TAPE_FRAME_WAIT_TIMEOUT_MS} ms`);
+        expect((outcome as Error).cause).toBeInstanceOf(Error);
         expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
       }
     } finally {
@@ -1309,11 +1313,16 @@ describe("tape helpers", () => {
     const limit = TAPE_FRAME_WAIT_TIMEOUT_MS * 20;
     try {
       const magic = Buffer.from("FXTP\x01", "binary");
+      // A frame header whose length no write in a test comes near: a cut can
+      // shorten a header, but never changes the length it holds.
+      const corrupt = tapeFrameBytes(1, 0, "x");
+      corrupt.writeUInt32LE(MAX_TAPE_FRAME_BYTES + 1, 5);
       for (const [name, bytes, error] of [
         ["missing", undefined, "ENOENT"],
         ["not-a-tape", Buffer.from("not a tape at all"), "invalid tape magic"],
         ["short-header", magic, "truncated tape header"],
         ["short-version", Buffer.concat([magic, Buffer.alloc(2 + 2 + 8), Buffer.from([3])]), "truncated tape version"],
+        ["corrupt-length", Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "paint"), corrupt]), "corrupt tape frame at"],
       ] as const) {
         const tapePath = join(dir, `${name}.fxtape`);
         if (bytes !== undefined) writeFileSync(tapePath, bytes);
@@ -1321,6 +1330,22 @@ describe("tape helpers", () => {
         expect(outcome).toBeInstanceOf(Error);
         expect((outcome as Error).message).toContain(error);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readTapeFrames throws a corrupt frame length even when it leaves out a cut tail", () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    try {
+      const tapePath = join(dir, "corrupt.fxtape");
+      const corrupt = tapeFrameBytes(1, 0, "x");
+      corrupt.writeUInt32LE(MAX_TAPE_FRAME_BYTES + 1, 5);
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "paint"), corrupt]));
+      expect(() => readTapeFrames(tapePath, { ignoreTruncatedTail: true })).toThrow("corrupt tape frame at");
+      // A cut tail with a length a frame can have is still left out.
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "paint"), tapeFrameBytes(1, 4, "late").subarray(0, 11)]));
+      expect(readTapeFrames(tapePath, { ignoreTruncatedTail: true }).map((frame) => frame.payload.toString())).toEqual(["paint"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

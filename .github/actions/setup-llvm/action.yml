@@ -45,10 +45,10 @@ runs:
             ;;
         esac
         archive="$RUNNER_TEMP/$name.tar.xz"
-        curl -fsSL \
+        "$GITHUB_WORKSPACE/scripts/download-verified.sh" \
           "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/$name.tar.xz" \
-          -o "$archive"
-        printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+          "$digest" \
+          "$archive"
         llvm="$RUNNER_TEMP/llvm"
         mkdir -p "$llvm"
         # The archive holds hundreds of xz blocks, so xz can unpack them on
