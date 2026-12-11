@@ -1050,6 +1050,14 @@ pub fn prepareToolExecutionOutput(
         skill_prepared.memory.truncated = false;
         break :blk skill_prepared;
     };
+    if (execution.status == .success and std.mem.eql(u8, tool_call.name, types.user_question_tool_name)) {
+        const clean_answer = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        if (try types.isUserAnswer(arena, tool_call.name, .success, clean_answer)) {
+            prepared.memory.user_answer_text = clean_answer;
+        } else {
+            arena.free(clean_answer);
+        }
+    }
     if (execution.status == .failure and !prepared.memory.truncated) {
         if (execution.display_output) |display| {
             const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
@@ -1401,6 +1409,9 @@ pub fn applyToolResultMemory(
     prepared.command_placement = source_memory.command_placement;
     if (source_memory.display_output) |display| {
         if (prepared.display_output == null) prepared.display_output = display;
+    }
+    if (source_memory.user_answer_text) |answer_text| {
+        if (prepared.user_answer_text == null) prepared.user_answer_text = answer_text;
     }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;

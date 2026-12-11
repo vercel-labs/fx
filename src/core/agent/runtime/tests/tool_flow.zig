@@ -8826,26 +8826,35 @@ test "a question's answers stored behind a preview are marked for the review onl
         .output_bytes = answered.len,
         .stored_output_bytes = answered.len,
     };
+    const uncut_nosave: types.ToolResultMemory = .{
+        .output_bytes = answered.len,
+        .stored_output_bytes = answered.len,
+        .truncated = false,
+        .user_answer_text = answered,
+    };
+    const ExpectedKind = ?std.meta.Tag(types.UserAnswerSource);
     const cases = [_]struct {
         call: ToolCall,
         output: []const u8,
         memory: ?types.ToolResultMemory = null,
         status: ?types.PersistedToolStatus = null,
-        stored_answer: bool,
+        expected: ExpectedKind,
     }{
-        .{ .call = direct, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = carried, .output = preview, .memory = stored, .stored_answer = true },
-        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .stored_answer = false },
-        .{ .call = read, .output = preview, .memory = stored, .stored_answer = false },
-        .{ .call = direct, .output = answered, .memory = kept_whole, .stored_answer = false },
-        .{ .call = direct, .output = answered, .stored_answer = false },
-        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .stored_answer = false },
-        .{ .call = carried, .output = invalid, .stored_answer = false },
+        .{ .call = direct, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = carried, .output = preview, .memory = stored, .expected = .stored },
+        .{ .call = direct, .output = preview, .memory = stored, .status = .failure, .expected = null },
+        .{ .call = read, .output = preview, .memory = stored, .expected = null },
+        .{ .call = direct, .output = answered, .memory = kept_whole, .expected = .text },
+        .{ .call = direct, .output = preview, .memory = uncut_nosave, .expected = .text },
+        .{ .call = direct, .output = answered, .expected = .text },
+        .{ .call = direct, .output = ask_user_question.cancel_sentinel, .expected = null },
+        .{ .call = carried, .output = invalid, .expected = null },
     };
     for (cases) |case| {
         try runtime_tool_batch.appendToolResultContent(arena, &suffix, &completed_tool_names, &batch, case.call, case.output, case.memory, .{ .status = case.status });
         const message = suffix.items[suffix.items.len - 1];
-        try std.testing.expectEqual(case.stored_answer, message.stored_user_answer);
+        const actual: ExpectedKind = if (message.user_answer_source) |src| std.meta.activeTag(src) else null;
+        try std.testing.expectEqual(case.expected, actual);
     }
 }
 
