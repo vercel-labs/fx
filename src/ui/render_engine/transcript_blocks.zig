@@ -2817,6 +2817,14 @@ fn noticeReset(styles: Styles, styled: bool) []const u8 {
     return if (styled) "\x1b[0m" else "";
 }
 
+/// Sets `active` to the link open after `logical[start..end]`, from the one
+/// open before it, over the text after the label only: the label ends the
+/// links its topic opens (FXC-3836).
+fn followNoticeTextLink(logical: []const u8, label_end: usize, start: usize, end: usize, active: *?[]const u8) void {
+    const text_start = @max(start, label_end);
+    if (end > text_start) link_rows.updateLink(logical[text_start..end], active);
+}
+
 /// Whether `text` holds an SGR sequence.
 fn containsSgr(text: []const u8) bool {
     var index: usize = 0;
@@ -2863,6 +2871,9 @@ fn appendNoticeRow(
         try out.appendSlice(alloc, label_style);
         try out.appendSlice(alloc, label);
         try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0 or containsSgr(label)));
+        // A link the topic opens ends with the label, as its styles do
+        // (FXC-3836).
+        if (openLinkAfter(label) != null) try out.appendSlice(alloc, notice_osc8_close);
     }
     // A blank row writes no style: the row above reset, and it draws nothing.
     const text_start = @max(start, label_end);
@@ -2880,8 +2891,8 @@ fn appendNoticeRow(
         try appendNoticeText(out, alloc, text, on_row != null);
         try out.appendSlice(alloc, noticeReset(styles, styles.system_notice_text_style.len > 0 or carried.isActive() or containsSgr(text)));
     }
-    link_rows.updateLink(logical[start..end], active_hyperlink);
-    link_rows.updateLink(logical[start..end], &on_row);
+    followNoticeTextLink(logical, label_end, start, end, active_hyperlink);
+    followNoticeTextLink(logical, label_end, start, end, &on_row);
     if (on_row != null) {
         try out.appendSlice(alloc, notice_link_underline_off);
         try out.appendSlice(alloc, notice_osc8_close);
@@ -2945,17 +2956,19 @@ pub fn renderSemanticNoticeForPresentation(
     var in_detail = false;
     while (cursor < logical.items.len) : (row += 1) {
         if (row > 0) try out.append(alloc, '\n');
+        if (cursor >= detail_start and !in_detail) {
+            // The detail is a line of its own, so it takes none of the
+            // styles the body left open (FXC-3807), and not its link
+            // (FXC-3836).
+            carried = .{};
+            active_hyperlink = null;
+            in_detail = true;
+        }
         const indent: usize = if (row > 0) noticeContinuationIndent(logical.items, cursor, cols) else 0;
         const available: usize = @max(@as(usize, cols) -| indent, 1);
         const line = scanNoticeLine(logical.items, cursor, available, active_hyperlink != null);
         var row_styles = styles;
-        if (cursor >= detail_start) {
-            row_styles.system_notice_text_style = styles.dim_style;
-            // The detail is a line of its own, so it takes none of the
-            // styles the body left open (FXC-3807).
-            if (!in_detail) carried = .{};
-            in_detail = true;
-        }
+        if (in_detail) row_styles.system_notice_text_style = styles.dim_style;
         try appendNoticeRow(
             &out,
             alloc,
@@ -2974,7 +2987,7 @@ pub fn renderSemanticNoticeForPresentation(
         if (line.next > label_end) _ = trackToolStatusStyle(&carried, logical.items[@max(cursor, label_end)..line.next]);
         // The spaces where the row breaks, and the openers before them,
         // which no row writes, still set the link the next row takes back.
-        link_rows.updateLink(logical.items[line.end..line.next], &active_hyperlink);
+        followNoticeTextLink(logical.items, label_end, line.end, line.next, &active_hyperlink);
         std.debug.assert(line.next > cursor);
         cursor = line.next;
     }
@@ -6781,10 +6794,33 @@ test "a notice row opens again the styles its text carries in" {
     };
 }
 
+/// Checks that the two indent cells of each row of `rendered` after the
+/// first are plain spaces on `grid`: no style and no link (FXC-3836).
+/// Returns how many rows it checked.
+fn expectPlainContinuationIndent(rendered: []const u8, grid: *const vt_emulator.Grid) !usize {
+    var checked: usize = 0;
+    var rows = std.mem.splitScalar(u8, rendered, '\n');
+    _ = rows.next();
+    var row: u16 = 2;
+    while (rows.next()) |text| : (row += 1) {
+        if (!std.mem.startsWith(u8, text, "  ")) continue;
+        for ([_]u16{ 1, 2 }) |col| {
+            const cell = grid.cellAt(row, col) orelse return error.TestUnexpectedResult;
+            errdefer std.debug.print("indent cell at row {d}, column {d}: {any}\n", .{ row, col, cell });
+            try std.testing.expectEqual(@as(u21, ' '), cell.codepoint);
+            try std.testing.expect(cell.style.eql(.{}));
+        }
+        checked += 1;
+    }
+    return checked;
+}
+
 /// Renders `notice` in `styles` at `cols` columns on a VT grid and returns
 /// the cells of the last characters it draws, which are `after`, a text
-/// with no space. The caller owns the cells.
-fn noticeLastCells(alloc: Allocator, notice: types.SemanticNotice, styles: Styles, cols: u16, after: []const u8) ![]vt_emulator.Cell {
+/// with no space. It checks each continuation row's indent
+/// (`expectPlainContinuationIndent`) and adds the rows it checked to
+/// `indent_rows`. The caller owns the cells.
+fn noticeLastCells(alloc: Allocator, notice: types.SemanticNotice, styles: Styles, cols: u16, after: []const u8, indent_rows: *usize) ![]vt_emulator.Cell {
     const rendered = try renderSemanticNotice(alloc, notice, styles, cols);
     defer alloc.free(rendered);
     errdefer std.debug.print("rendered {f}\n", .{std.zig.fmtString(rendered)});
@@ -6793,6 +6829,7 @@ fn noticeLastCells(alloc: Allocator, notice: types.SemanticNotice, styles: Style
     var grid = try vt_emulator.Grid.init(alloc, cols, 12);
     defer grid.deinit();
     try grid.feed(fed);
+    indent_rows.* += try expectPlainContinuationIndent(rendered, &grid);
     var drawn: std.ArrayList(vt_emulator.Cell) = .empty;
     defer drawn.deinit(alloc);
     for (1..grid.rows + 1) |row| for (1..grid.cols + 1) |col| {
@@ -6823,9 +6860,10 @@ test "a notice's detail and wrapped body rows take no style that ended before th
         .{ .notice = .{ .topic = "\x1b[1m\x1b[31minfo", .tone = .information, .body = "first second" }, .cols = 14, .after = "second", .bold = false },
         .{ .notice = .{ .topic = "\x1b[1m\x1b[31minfo", .tone = .information, .body = "first second" }, .cols = 40, .after = "second", .bold = false },
     };
+    var indent_rows: usize = 0;
     for (cases) |case| for (notice_link_test_styles) |styles| {
         errdefer std.debug.print("notice {any} at {d} columns, reset {f}\n", .{ case.notice, case.cols, std.zig.fmtString(styles.reset_style) });
-        const cells = try noticeLastCells(alloc, case.notice, styles, case.cols, case.after);
+        const cells = try noticeLastCells(alloc, case.notice, styles, case.cols, case.after, &indent_rows);
         defer alloc.free(cells);
         // The detail draws in the dim style, and the body in its own color.
         const in_detail = std.mem.find(u8, case.notice.detail, case.after) != null;
@@ -6836,6 +6874,7 @@ test "a notice's detail and wrapped body rows take no style that ended before th
             try std.testing.expectEqual(in_detail and styles.dim_style.len > 0, cell.style.flags.dim);
         }
     };
+    try std.testing.expect(indent_rows > 0);
 }
 
 // From #5465's deep review (FXC-3807): with styles that reset nothing, a row
@@ -6859,9 +6898,10 @@ test "a notice row break keeps the styles its skipped escapes leave, colors too,
         .{ .body = "aa\x1b[31mbb\x1b[39m cccccc", .cols = 9, .after = "cccccc", .bold = false, .underline = false },
         .{ .body = "aa\x1b[44mbb \x1b[49m cccccc", .cols = 9, .after = "cccccc", .bold = false, .underline = false },
     };
+    var indent_rows: usize = 0;
     for (cases) |case| for (notice_link_test_styles) |styles| {
         errdefer std.debug.print("body {f} at {d} columns, reset {f}\n", .{ std.zig.fmtString(case.body), case.cols, std.zig.fmtString(styles.reset_style) });
-        const cells = try noticeLastCells(alloc, .{ .topic = "", .tone = .warning, .body = case.body }, styles, case.cols, case.after);
+        const cells = try noticeLastCells(alloc, .{ .topic = "", .tone = .warning, .body = case.body }, styles, case.cols, case.after, &indent_rows);
         defer alloc.free(cells);
         const base_fg: vt_emulator.Color = if (styles.system_notice_text_style.len == 0) .default else .{ .indexed = 250 };
         for (cells) |cell| {
@@ -6871,6 +6911,7 @@ test "a notice row break keeps the styles its skipped escapes leave, colors too,
             try std.testing.expect(cell.style.bg.eql(case.bg));
         }
     };
+    try std.testing.expect(indent_rows > 0);
 }
 
 // From #5465's deep review (FXC-3807): a blank row after the label wrote the
@@ -6897,6 +6938,60 @@ test "a blank notice row writes no style, and a plain notice no escape" {
         errdefer std.debug.print("{d} columns: rendered {f}\n", .{ cols, std.zig.fmtString(rendered) });
         try std.testing.expect(std.mem.findScalar(u8, rendered, 0x1b) == null);
     };
+}
+
+// From #5522's deep review (FXC-3836): the detail and the label end the
+// styles before them, but a link went on. One the body left open covered the
+// detail, and one the topic left open covered the body after it, on the
+// label's row and on the rows it wrapped to.
+test "a notice's open link stays out of its detail and out of the body after its topic" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    // `linked` letters draw only in the link's own text, and `plain` ones
+    // only in the text after the boundary.
+    const Case = struct { notice: types.SemanticNotice, cols: u16, linked: []const u8, plain: []const u8 };
+    const cases = [_]Case{
+        // The body's link goes on over its own wrapped rows, not the detail's.
+        .{ .notice = .{ .topic = "warn", .tone = .warning, .body = link ++ "bcd efg", .detail = "XYZ" }, .cols = 40, .linked = "bcdefg", .plain = "XYZ" },
+        .{ .notice = .{ .topic = "warn", .tone = .warning, .body = link ++ "bcd efg", .detail = "XYZ WVU" }, .cols = 8, .linked = "bcdefg", .plain = "XYZWVU" },
+        // The topic's link covers the topic, not the body after the label.
+        .{ .notice = .{ .topic = link ++ "info", .tone = .information, .body = "XXX YYYY" }, .cols = 40, .linked = "nfo", .plain = "XY" },
+        .{ .notice = .{ .topic = link ++ "info", .tone = .information, .body = "XXX YYYY" }, .cols = 14, .linked = "nfo", .plain = "XY" },
+    };
+    var indent_rows: usize = 0;
+    for (cases) |case| for (notice_link_test_styles) |styles| {
+        errdefer std.debug.print("notice {any} at {d} columns, reset {f}\n", .{ case.notice, case.cols, std.zig.fmtString(styles.reset_style) });
+        const rendered = try renderSemanticNotice(alloc, case.notice, styles, case.cols);
+        defer alloc.free(rendered);
+        errdefer std.debug.print("rendered {f}\n", .{std.zig.fmtString(rendered)});
+        const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, case.cols, 12);
+        defer grid.deinit();
+        try grid.feed(fed);
+        indent_rows += try expectPlainContinuationIndent(rendered, &grid);
+
+        var plain_cells: usize = 0;
+        for (1..grid.rows + 1) |row| for (1..grid.cols + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.width == 0 or cell.codepoint > 0x7f) continue;
+            errdefer std.debug.print("cell {u} at row {d}, column {d}: {any}\n", .{ cell.codepoint, row, col, cell });
+            const byte: u8 = @intCast(cell.codepoint);
+            if (std.mem.findScalar(u8, case.linked, byte) != null) try std.testing.expect(cell.style.hyperlink_id != 0);
+            if (std.mem.findScalar(u8, case.plain, byte) != null) {
+                try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+                try std.testing.expect(!cell.style.flags.underline);
+                plain_cells += 1;
+            }
+        };
+        // Every character after the boundary drew.
+        var want: usize = 0;
+        for ([_][]const u8{ case.notice.body, case.notice.detail }) |text| for (text) |byte| {
+            if (std.mem.findScalar(u8, case.plain, byte) != null) want += 1;
+        };
+        try std.testing.expectEqual(want, plain_cells);
+    };
+    try std.testing.expect(indent_rows > 0);
 }
 
 test "a notice line cut at a run of spaces ends at its last word" {
