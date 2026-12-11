@@ -1741,7 +1741,7 @@ fn resolveFileMutationPreflightAdmission(
 /// does not know keeps only its alias (`tool_mcp_runtime.fallbackPermission`).
 /// A call that has them already, and a call of no MCP tool, stays as it is.
 /// Lives in `arena`.
-pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
+pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!ToolCall {
     if (call.mcp_permission != null) return call;
     const alias = (try mcpAliasOfCall(input, arena, call)) orelse return call;
     var resolved = call;
@@ -1755,7 +1755,7 @@ pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) Allocat
 /// The names of the MCP tool `call` runs, directly or through a toolbox run
 /// (`withMcpPermission`), for the hooks that match it. Null for any other
 /// call, and for a toolbox open, which the hooks match as `toolbox`.
-pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) Allocator.Error!?types.McpPermission {
+pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!?types.McpPermission {
     if (call.toolbox_lookup != null) return null;
     return (try withMcpPermission(input, arena, call)).mcp_permission;
 }
@@ -5236,7 +5236,7 @@ test "an MCP call is denied by either of its names, allowed only by its alias, a
             return true;
         }
 
-        fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+        fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
             return .{ .found = .{
                 .name = try arena.dupe(u8, "mcp_files_delete"),
                 .alias = try arena.dupe(u8, alias),
@@ -5305,7 +5305,7 @@ const OneMcpTool = struct {
         return true;
     }
 
-    fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+    fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         return .{ .found = .{
             .name = try arena.dupe(u8, self.permission_name),
