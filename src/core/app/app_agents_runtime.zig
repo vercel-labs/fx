@@ -3492,8 +3492,10 @@ pub fn Runtime(comptime App: type) type {
             // A hidden instance is never polled, so its picker closes and its
             // open is dropped before it leaves the screen, or that open would
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
-            // SwitchAway, OpenFromCard, ThemeNotWedged).
-            if (comptime @hasDecl(App, "closeComposerMenusOf")) app.closeComposerMenusOf(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // SwitchAway, OpenFromCard, ThemeNotWedged). Help, `/effort`, and
+            // `/usage` close too, with no key, so each gives its draft back to
+            // the agent leaving and never shows over the next one's (R3.8).
+            if (comptime @hasDecl(App, "closeComposerMenusForSwitch")) app.closeComposerMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
             if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();

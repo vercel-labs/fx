@@ -118,10 +118,15 @@ pub const ComposerMenuSet = std.EnumSet(ComposerMenu);
 
 /// Help, `/effort`, `/usage`, and the agent list keep the draft they set
 /// aside themselves; the others set it aside in the input runtime. The
-/// sign-in picker opening and an agent switch close only the others
-/// (`App.closeComposerMenusOf`): the agent list switches the agent it shows
-/// while it stays open.
+/// sign-in picker opening closes only the others
+/// (`App.closeComposerMenusOf`), and it covers these until it closes.
 pub const own_draft_menus = ComposerMenuSet.initMany(&.{ .agents, .help, .effort, .usage });
+
+/// An agent switch closes every other menu, help, `/effort`, and `/usage`
+/// too, so each gives its draft back to the agent that leaves
+/// (`App.closeComposerMenusForSwitch`): the agent list switches the agent it
+/// shows while it stays open.
+pub const agent_switch_keeps = ComposerMenuSet.initOne(.agents);
 
 pub fn Menus(comptime App: type) type {
     return struct {
