@@ -900,7 +900,15 @@ function assertObservabilityMarkerOrder(
   let previous = -1;
   for (const marker of markers) {
     const index = frame.scrollback.indexOf(marker);
-    if (index < 0) return;
+    if (index < 0) {
+      push(
+        failures,
+        "observability-scrollback-order",
+        frame,
+        `marker ${JSON.stringify(marker)} is missing, so its transcript order cannot be checked`,
+      );
+      return;
+    }
     if (index <= previous) {
       push(
         failures,
