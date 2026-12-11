@@ -107,6 +107,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -121,6 +122,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
