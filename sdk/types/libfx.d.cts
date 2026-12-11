@@ -643,7 +643,12 @@ export interface FxEngineTurnResult {
   usage: FxUsage;
 }
 
-/** A steer: resolves to `{ id }` once accepted, and carries the same `id` at once. */
+/**
+ * A steer, which carries its `id` at once. It resolves to `{ id }` once the turn takes it at a boundary, and in a
+ * session with persistence once its acceptance is stored too, or to `{ id, withdrawn: true }` after `withdraw()`. It
+ * rejects with "the turn ended before it took the steer" when the turn ends first, as a cancel or an abort ends it,
+ * so the model never saw it. A steer sent while a tool runs waits for that tool, so don't await it inside the tool.
+ */
 export type FxSteer = Promise<{ id: string; withdrawn?: true }> & { readonly id: string };
 
 /** One engine turn: an async iterable of its events with one consumer. Breaking out of the iterator cancels the turn. */

@@ -74,6 +74,10 @@ async function fetch(_input, init = {}) {
 let streamOpens = 0;
 // Once the host aborts, every read of its steering state the core makes.
 let readsAfterAbort = null;
+// The last module's own steering state, which the test reads without the
+// core, and that state each time the core closed its steering itself.
+let hostSteeringState = null;
+let coreCloseStates = null;
 const instantiateModule = WebAssembly.instantiate;
 WebAssembly.instantiate = (module, imports) => {
   const open = imports?.fx?.fx_http_stream_open;
@@ -85,10 +89,18 @@ WebAssembly.instantiate = (module, imports) => {
   }
   const steeringState = imports?.fx?.fx_steering_state;
   if (typeof steeringState === "function") {
+    hostSteeringState = steeringState;
     imports.fx.fx_steering_state = () => {
       const state = steeringState();
       readsAfterAbort?.push(state);
       return state;
+    };
+  }
+  const steeringClose = imports?.fx?.fx_steering_close;
+  if (typeof steeringClose === "function" && typeof steeringState === "function") {
+    imports.fx.fx_steering_close = () => {
+      coreCloseStates?.push(steeringState());
+      return steeringClose();
     };
   }
   return instantiateModule.call(WebAssembly, module, imports);
@@ -210,4 +222,193 @@ try {
   console.log(`core steering abort passed: abort() during a tool closed steering, a later steer was refused, the core read steering as closed ${readsAfterAbort.length} times, opened no request, and its run ${ended}`);
 } finally {
   await withTimeout(aborting.close().catch(() => {}), "close the aborted agent");
+}
+
+// A steer the host queued before its steering closed never reaches the model:
+// the closed turn takes nothing, and the turn's end hands the steer back
+// (`tests/tla/sdk/DurableSteer.tla` Cancel, HandBack, NothingLost), so its
+// promise rejects, with or without a journal. With a journal, the journal
+// never says the turn accepted it, so a durable session runs it next. Each
+// way the host closes steering runs while the turn's tool runs, so the steer
+// waits in the host's queue. The core closes steering itself only as a turn
+// ends with nothing queued, so its close never drops a steer.
+const queuedSteerText = "QUEUED_STEER_NEVER_SENT";
+
+function memoryJournal() {
+  const events = [];
+  return {
+    events,
+    async load() { return { journal: [] }; },
+    async append({ data }) {
+      events.push(...JSON.parse(new TextDecoder().decode(data)).events);
+      return { cursor: String(events.length) };
+    },
+  };
+}
+
+async function queuedSteerThroughClose(close, journaled) {
+  const label = `${close} ${journaled ? "with" : "without"} a journal`;
+  modelRequests.length = 0;
+  streamOpens = 0;
+  coreCloseStates = [];
+  const journal = journaled ? memoryJournal() : null;
+  const id = `queued-${close}-${journaled ? "journal" : "plain"}`;
+  const closeError = new Error(`the host gave up on the core (${label})`);
+  let closingRuntime;
+  let turn;
+  let steer;
+  let queuedAtClose = null;
+  const agent = await createFxEngine({
+    apiKey: "steering-close-key",
+    model: "steering/model",
+    fetch,
+    ...(journal ? { persistence: journal } : {}),
+    runtimeFactory: async (options) => (closingRuntime = await wasmRuntimeFactory(wasm)(options)),
+    tools: [{
+      name: "work",
+      description: "Work while a steer waits and the host closes steering",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        steer = turn.steer(queuedSteerText, id);
+        steer.catch(() => {});
+        queuedAtClose = hostSteeringState();
+        if (close === "cancel") turn.cancel();
+        else if (close === "closeSteering") closingRuntime.closeSteering();
+        else if (close === "closeStdin") closingRuntime.closeStdin();
+        else closingRuntime.abort(closeError);
+        return "WORK_DONE";
+      },
+    }],
+  });
+  try {
+    turn = agent.prompt("do the work");
+    const events = [];
+    const drain = (async () => { try { for await (const event of turn) events.push(event); } catch {} })();
+    const ended = await withTimeout(turn.result.then((value) => value.stopReason, (error) => error), `the turn (${label})`);
+    await drain;
+    assert.equal(queuedAtClose, 2, `the steer waited in the host's queue as steering closed (${label})`);
+    assert.equal(ended, close === "abort" ? closeError : "cancelled", `how the turn ended (${label})`);
+    await withTimeout(
+      assert.rejects(steer, /the turn ended before it took the steer/, `the steer is handed back (${label})`),
+      `the steer's hand-back (${label})`,
+    );
+    if (journaled) {
+      assert.ok(
+        !journal.events.some((event) => event.type === "input_accepted" && event.data?.id === id),
+        `the journal never says the turn accepted the steer (${label})`,
+      );
+      assert.ok(
+        !journal.events.some((event) => (event.inputs ?? []).includes(id)),
+        `no progress places the steer (${label})`,
+      );
+    }
+    assert.ok(!events.some((event) => event.type === "user_message"), `no steer joined the closed turn (${label})`);
+    assert.ok(modelRequests.every((body) => !body.includes(queuedSteerText)), `no model request carries the steer (${label})`);
+    if (close === "cancel" || close === "closeSteering") {
+      const next = agent.prompt("go on");
+      await withTimeout((async () => { for await (const _event of next) {} })(), `the next prompt (${label})`);
+      assert.equal((await next.result).stopReason, "end_turn", `the next prompt answers (${label})`);
+      assert.equal(modelRequests.length, 2, `only the next prompt's request follows the close (${label})`);
+      assert.ok(!modelRequests[1].includes(queuedSteerText), `the next prompt does not carry the steer (${label})`);
+      assert.ok(coreCloseStates.length > 0, `the next prompt's end closed its steering (${label})`);
+    } else {
+      assert.equal(modelRequests.length, 1, `no model request follows the close (${label})`);
+    }
+    assert.ok(
+      coreCloseStates.every((state) => state === 0),
+      `the core closed its steering only with nothing queued (${label}): ${JSON.stringify(coreCloseStates)}`,
+    );
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), `close (${label})`);
+  }
+}
+
+const closePaths = ["cancel", "closeSteering", "closeStdin", "abort"];
+for (const journaled of [true, false]) {
+  for (const close of closePaths) await queuedSteerThroughClose(close, journaled);
+}
+console.log(`core steering hand-back passed: a steer queued before ${closePaths.join(", ")} was handed back with or without a journal, never reached the model or the next prompt, and was never accepted`);
+
+// Steering closed, and the turn has not ended yet: the steer still waits in
+// the host's queue, so `withdraw()` takes it back as one the model never saw,
+// and the steer settles as withdrawn.
+async function withdrawnAfterClose(close, journaled) {
+  const label = `withdraw after ${close} ${journaled ? "with" : "without"} a journal`;
+  modelRequests.length = 0;
+  const journal = journaled ? memoryJournal() : null;
+  const id = `withdrawn-${close}-${journaled ? "journal" : "plain"}`;
+  let closingRuntime;
+  let turn;
+  let steer;
+  let withdrawal = null;
+  const agent = await createFxEngine({
+    apiKey: "steering-close-key",
+    model: "steering/model",
+    fetch,
+    ...(journal ? { persistence: journal } : {}),
+    runtimeFactory: async (options) => (closingRuntime = await wasmRuntimeFactory(wasm)(options)),
+    tools: [{
+      name: "work",
+      description: "Work while a steer waits, then close steering and take the steer back",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        steer = turn.steer(queuedSteerText, id);
+        steer.catch(() => {});
+        if (close === "cancel") turn.cancel();
+        else closingRuntime.closeSteering();
+        withdrawal = await turn.withdraw(id);
+        return "WORK_DONE";
+      },
+    }],
+  });
+  try {
+    turn = agent.prompt("do the work");
+    const drain = (async () => { try { for await (const _event of turn) {} } catch {} })();
+    await withTimeout(turn.result.catch(() => {}), `the turn (${label})`);
+    await drain;
+    assert.equal(withdrawal, "withdrawn", `the model never saw the steer (${label})`);
+    assert.deepEqual(await withTimeout(steer, `the withdrawn steer (${label})`), { id, withdrawn: true }, `the steer settles as withdrawn (${label})`);
+    assert.ok(modelRequests.every((body) => !body.includes(queuedSteerText)), `no model request carries the steer (${label})`);
+    if (journal) {
+      assert.ok(!journal.events.some((event) => event.type === "input_accepted" && event.data?.id === id), `the journal never says the turn accepted it (${label})`);
+    }
+  } finally {
+    await withTimeout(agent.close().catch(() => {}), `close (${label})`);
+  }
+}
+
+for (const journaled of [true, false]) {
+  for (const close of ["cancel", "closeSteering"]) await withdrawnAfterClose(close, journaled);
+}
+console.log("core steering withdraw after close passed: a steer withdrawn after steering closed, before the turn ended, settled as withdrawn and never reached the model");
+
+// abort() while no prompt runs, then a prompt and a steer at once, before the
+// engine sees the exit: the aborted runtime opens no steering for that
+// prompt, so the steer is refused instead of taken in and lost, and a handoff
+// or yield finds no running turn.
+modelRequests.length = 0;
+let idleRuntime;
+const idleAbort = new Error("the host gave up on the idle core");
+const idle = await createFxEngine({
+  apiKey: "steering-close-key",
+  model: "steering/model",
+  fetch,
+  runtimeFactory: async (options) => (idleRuntime = await wasmRuntimeFactory(wasm)(options)),
+});
+try {
+  idleRuntime.abort(idleAbort);
+  const lateTurn = idle.prompt("after the abort");
+  const sneaky = lateTurn.steer("sneaky steer", "in_sneaky");
+  sneaky.catch(() => {});
+  const lateHandOff = idleRuntime.handOffSteering();
+  const lateYield = idleRuntime.requestYield();
+  await withTimeout(assert.rejects(sneaky, /no prompt is running/, "a steer after abort() is refused"), "the steer after abort()");
+  assert.equal(lateHandOff, false, "a handoff after abort() finds no running turn");
+  assert.equal(lateYield, false, "a yield after abort() finds no running turn");
+  assert.equal(hostSteeringState(), -1, "steering reads closed after abort()");
+  await withTimeout(assert.rejects(lateTurn.result), "the prompt after abort()");
+  assert.equal(modelRequests.length, 0, "no model request follows the abort");
+  console.log("core steering idle abort passed: a prompt and a steer right after abort() opened no steering, the steer was refused, and a handoff or yield found no turn");
+} finally {
+  await withTimeout(idle.close().catch(() => {}), "close the idle agent");
 }
