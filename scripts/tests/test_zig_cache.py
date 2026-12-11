@@ -118,129 +118,54 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The files that build or qualify a release binary. No Zig cache from an
-# earlier run may reach them, so every Zig install there turns the cache off.
+# earlier run may reach them.
 RELEASE_BUILDS = (
     ".github/actions/setup-pgso/action.yml",
     ".github/workflows/release.yml",
     ".github/workflows/release-dry-run.yml",
+    ".github/workflows/pgso-linux-arm64.yml",
+    ".github/workflows/pgso-linux-x86_64.yml",
+    ".github/workflows/pgso-macos-arm64.yml",
 )
-# A block-style mapping key, quoted or not, with its value. The check reads
-# only this plain form; any other way to write a step is refused.
-KEY_LINE = re.compile(r"""^(?P<indent>[ ]*)(?P<dash>-[ ]+)?(?P<quote>["']?)(?P<key>[A-Za-z0-9_-]+)(?P=quote)[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$""")
-BLOCK_SCALAR = re.compile(r"^[|>][-+0-9]*$")
-QUOTED = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'""")
-MLUGG = re.compile(r"mlugg/setup-zig", re.IGNORECASE)
-SHARED_SETUP_ZIG = re.compile(r"\.github/actions/setup-zig\b", re.IGNORECASE)
-ACTIONS_CACHE = re.compile(r"\bactions/cache\b", re.IGNORECASE)
-# An anchor (&name), an alias (*name), or a merge key (<<), where YAML reads one.
-ANCHOR = re.compile(r"(?:^|[\s\[{,:])[&*][A-Za-z0-9_]|<<[ \t]*:")
-
-
-def without_comment(line: str) -> str:
-    """`line` without its comment: a # at the start or after a space, outside quotes."""
-    quote = ""
-    for at, char in enumerate(line):
-        if quote:
-            if char == quote:
-                quote = ""
-        elif char in "\"'":
-            quote = char
-        elif char == "#" and (at == 0 or line[at - 1] in " \t"):
-            return line[:at].rstrip()
-    return line.rstrip()
-
-
-def yaml_lines(text: str) -> list[tuple[int, str]]:
-    """Each line of `text` that YAML reads as structure, with its 1-based
-    number and without its comment: block scalars, such as a run: script,
-    and blank lines are left out."""
-    found = []
-    block_indent = None
-    for number, raw in enumerate(text.splitlines(), 1):
-        if block_indent is not None:
-            if not raw.strip() or len(raw) - len(raw.lstrip(" ")) > block_indent:
-                continue
-            block_indent = None
-        line = without_comment(raw)
-        if not line.strip():
-            continue
-        found.append((number, line))
-        key = KEY_LINE.match(line)
-        if key and key.group("value") is not None and BLOCK_SCALAR.match(key.group("value")):
-            block_indent = len(key.group("indent")) + len(key.group("dash") or "")
-    return found
-
-
-def step_inputs(lines: list[tuple[int, str]], at: int) -> list[tuple[str, str]]:
-    """Each key and value under the with: of the step that holds lines[at]:
-    from the step's `- ` line to the next line at its indent or less."""
-    def dash_of(line: str) -> re.Match[str] | None:
-        key = KEY_LINE.match(line)
-        return key if key and key.group("dash") else None
-
-    start = at
-    while start >= 0 and dash_of(lines[start][1]) is None:
-        start -= 1
-    if start < 0:
-        raise AssertionError(f"line {lines[at][0]} is in no step")
-    dash = dash_of(lines[start][1])
-    dash_indent = len(dash.group("indent"))
-    key_indent = dash_indent + len(dash.group("dash"))
-    inputs = []
-    inside_with = False
-    for offset, (_, line) in enumerate(lines[start:]):
-        indent = len(line) - len(line.lstrip(" "))
-        if offset > 0 and indent <= dash_indent:
-            break
-        key = KEY_LINE.match(line)
-        if key is None:
-            continue
-        if (key_indent if offset == 0 else indent) == key_indent:
-            inside_with = key.group("key") == "with" and key.group("value") is None
-        elif inside_with and key.group("dash") is None:
-            inputs.append((key.group("key"), unquoted(key.group("value") or "")))
-    return inputs
+NO_CACHE = "use-cache: false"
+# Each Zig install there is a mlugg/setup-zig uses: line followed by these
+# lines, with nothing between them.
+ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
+# The other lines in those files that name a cache, each trimmed: two CDN
+# headers in Release's upload and the Zig runtime files the PGSO seed keeps.
+# None of them restores a cache. A new line that names one must be added here.
+ALLOWED_CACHE_LINES = frozenset({
+    '-H "x-cache-control-max-age: 31536000" \\',
+    '-H "x-cache-control-max-age: 60" \\',
+    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/crt1.o",
+    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/libc.a",
+    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/libcompiler_rt.a",
+})
 
 
 def release_cache_problems(files: dict[str, str]) -> list[str]:
-    """Every way a Zig cache could reach a release binary in `files`, which
-    maps each of RELEASE_BUILDS to its text: a mlugg/setup-zig step whose
-    with: does not set use-cache to false exactly once or that names a cache
-    key, the shared setup-zig action, which restores main's cache, any
-    actions/cache step, which could restore one, a form of
-    YAML this check does not read (a flow mapping, an anchor, an alias, a
-    merge key, or mlugg/setup-zig outside a plain uses: line), and a file
-    with no Zig install at all, which this check would pass without reading."""
+    """Every line of `files`, which maps each of RELEASE_BUILDS to its text,
+    that could let a Zig cache reach a release binary. The rule reads lines,
+    not YAML, so a new way of writing a step cannot slip past it: every line
+    that is not a comment and names a cache, in any case, must be
+    `use-cache: false` or an allowed line; every mlugg/setup-zig line must be
+    followed by `with:`, the Zig version, and `use-cache: false`; and the shared
+    setup-zig action, which restores main's cache, must not appear at all. It
+    looks for an accidental cache, not for one written to hide."""
     found = []
     for name, text in files.items():
-        lines = yaml_lines(text)
-        installs = 0
-        for at, (number, line) in enumerate(lines):
-            bare = QUOTED.sub('""', EXPRESSION.sub("", line))
-            if "{" in bare or re.search(r"\[[^\]]*:", bare):
-                found.append(f"{name}:{number} uses a flow mapping, which this check does not read")
-            if ANCHOR.search(bare):
-                found.append(f"{name}:{number} uses a YAML anchor, alias, or merge key, which this check does not read")
-            if SHARED_SETUP_ZIG.search(line):
-                found.append(f"{name}:{number} uses ./.github/actions/setup-zig, which restores a Zig cache")
-            if ACTIONS_CACHE.search(line):
-                found.append(f"{name}:{number} uses actions/cache, which could restore a Zig cache")
-            if not MLUGG.search(line):
-                continue
-            key = KEY_LINE.match(line)
-            uses = unquoted(key.group("value") or "") if key and key.group("key") == "uses" else ""
-            if not uses.lower().startswith("mlugg/setup-zig@"):
-                found.append(f"{name}:{number} names mlugg/setup-zig outside a plain uses: line")
-                continue
-            installs += 1
-            inputs = step_inputs(lines, at)
-            use_cache = [value for input_name, value in inputs if input_name == "use-cache"]
-            if use_cache != ["false"]:
-                found.append(f"{name}:{number} installs Zig without use-cache: false")
-            if any(input_name == "cache-key" for input_name, _ in inputs):
-                found.append(f"{name}:{number} names a Zig cache key")
-        if installs == 0:
-            found.append(f"{name} installs no Zig with mlugg/setup-zig")
+        lines = [(number, line.strip()) for number, line in enumerate(text.splitlines(), 1)]
+        code = [(number, line) for number, line in lines if line and not line.startswith("#")]
+        for number, line in lines:
+            if ".github/actions/setup-zig" in line.lower():
+                found.append(f"{name}:{number} names .github/actions/setup-zig, which restores a Zig cache")
+        for at, (number, line) in enumerate(code):
+            if "cache" in line.lower() and line != NO_CACHE and line not in ALLOWED_CACHE_LINES:
+                found.append(f"{name}:{number} names a cache: {line}")
+            if "mlugg/setup-zig" in line.lower():
+                tail = tuple(following for _, following in code[at + 1 : at + 1 + len(ZIG_INSTALL_TAIL)])
+                if tail != ZIG_INSTALL_TAIL:
+                    found.append(f"{name}:{number} installs Zig without with:, its version, and use-cache: false on the next lines")
     return found
 
 
@@ -355,111 +280,81 @@ class ZigCacheTests(unittest.TestCase):
         )
 
     def test_no_zig_cache_reaches_a_release_binary(self) -> None:
-        self.assertEqual([], release_cache_problems(release_files()))
+        files = release_files()
+        self.assertEqual([], release_cache_problems(files))
+        # The rule reads every Zig install there, so it cannot pass on none.
+        self.assertEqual(4, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
 
     def test_a_cache_key_back_in_setup_pgso_fails(self) -> None:
         files = release_files()
         name = ".github/actions/setup-pgso/action.yml"
-        self.assertEqual(2, files[name].count("        use-cache: false\n"))
-        files[name] = files[name].replace("        use-cache: false\n", "        cache-key: pgso-macos-arm64\n", 1)
+        self.assertEqual(2, files[name].count(f"        {NO_CACHE}\n"))
+        files[name] = files[name].replace(f"        {NO_CACHE}\n", "        cache-key: pgso-macos-arm64\n", 1)
         problems = release_cache_problems(files)
-        self.assertEqual(2, len(problems), problems)
-        self.assertTrue(problems[0].endswith("installs Zig without use-cache: false"), problems)
-        self.assertTrue(problems[1].endswith("names a Zig cache key"), problems)
+        self.assertEqual(
+            [
+                f"{name}:40 installs Zig without with:, its version, and use-cache: false on the next lines",
+                f"{name}:43 names a cache: cache-key: pgso-macos-arm64",
+            ],
+            problems,
+        )
 
     def test_a_cache_in_either_intel_build_fails(self) -> None:
         for name in (".github/workflows/release.yml", ".github/workflows/release-dry-run.yml"):
             for mutation in ("          use-cache: true\n", ""):
                 with self.subTest(file=name, mutation=mutation or "line removed"):
                     files = release_files()
-                    self.assertEqual(1, files[name].count("          use-cache: false\n"))
-                    files[name] = files[name].replace("          use-cache: false\n", mutation)
+                    self.assertEqual(1, files[name].count(f"          {NO_CACHE}\n"))
+                    files[name] = files[name].replace(f"          {NO_CACHE}\n", mutation)
                     problems = release_cache_problems(files)
-                    self.assertEqual(1, len(problems), problems)
-                    self.assertTrue(problems[0].startswith(f"{name}:"), problems)
-                    self.assertTrue(problems[0].endswith("installs Zig without use-cache: false"), problems)
-
-    def test_the_shared_setup_zig_in_a_release_build_fails(self) -> None:
-        files = release_files()
-        name = ".github/workflows/release.yml"
-        files[name] = files[name].replace(
-            "        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2\n",
-            "        uses: ./.github/actions/setup-zig\n",
-        )
-        line = files[name].splitlines().index("        uses: ./.github/actions/setup-zig") + 1
-        self.assertEqual(
-            [f"{name}:{line} uses ./.github/actions/setup-zig, which restores a Zig cache",
-             f"{name} installs no Zig with mlugg/setup-zig"],
-            release_cache_problems(files),
-        )
+                    self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
+                    self.assertTrue(any("installs Zig without" in found for found in problems), problems)
 
     def test_each_way_to_write_a_cached_zig_install_fails(self) -> None:
+        tail = '  with:\n    version: "0.17.1"\n'
         cases = {
-            "a quoted uses value": (
-                f'- name: Zig\n  uses: "mlugg/setup-zig@{ZIG_PIN}"\n  with:\n    version: "0.17.1"\n    use-cache: true\n',
-                "installs Zig without use-cache: false",
-            ),
-            "an upper-case owner": (
-                f"- name: Zig\n  uses: MLUGG/Setup-Zig@{ZIG_PIN}\n  with:\n    version: \"0.17.1\"\n    use-cache: true\n",
-                "installs Zig without use-cache: false",
-            ),
-            "a flow-style mlugg step": (
-                f'- {{name: Zig, uses: mlugg/setup-zig@{ZIG_PIN}, with: {{version: "0.17.1", use-cache: true}}}}\n',
-                "uses a flow mapping, which this check does not read",
-            ),
-            "a flow-style shared setup-zig step": (
-                '- {name: Zig, uses: ./.github/actions/setup-zig, with: {version: "0.17.1", cache-key: release}}\n',
-                "uses ./.github/actions/setup-zig, which restores a Zig cache",
-            ),
-            "a YAML anchor": (
-                f'- name: Zig\n  uses: &zig mlugg/setup-zig@{ZIG_PIN}\n  with:\n    version: "0.17.1"\n    use-cache: true\n',
-                "uses a YAML anchor, alias, or merge key, which this check does not read",
-            ),
-            "a YAML alias": (
-                '- name: Zig\n  uses: *zig\n  with:\n    version: "0.17.1"\n',
-                "uses a YAML anchor, alias, or merge key, which this check does not read",
-            ),
-            "use-cache under env, not with": (
-                f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n  env:\n    use-cache: false\n  with:\n    version: "0.17.1"\n',
-                "installs Zig without use-cache: false",
-            ),
-            "a quoted cache-key": (
-                f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n  with:\n    version: "0.17.1"\n    use-cache: false\n    "cache-key": release\n',
-                "names a Zig cache key",
-            ),
-            "a quoted use-cache set to true": (
-                f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n  with:\n    version: "0.17.1"\n    "use-cache": true\n',
-                "installs Zig without use-cache: false",
-            ),
-            "use-cache given twice": (
-                f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n  with:\n    use-cache: false\n    use-cache: true\n',
-                "installs Zig without use-cache: false",
-            ),
-            "an actions/cache step": (
-                "- name: Restore Zig\n  uses: actions/cache/restore@v4\n  with:\n    path: .zig-cache\n    key: zig\n",
-                "uses actions/cache, which could restore a Zig cache",
-            ),
+            "a quoted uses value": f'- name: Zig\n  uses: "mlugg/setup-zig@{ZIG_PIN}"\n{tail}    use-cache: true\n',
+            "an upper-case owner": f"- name: Zig\n  uses: MLUGG/Setup-Zig@{ZIG_PIN}\n{tail}    use-cache: true\n",
+            "an upper-case input beside use-cache: false": f"- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n{tail}    use-cache: false\n    USE-CACHE: true\n",
+            "a flow-style mlugg step": f'- {{name: Zig, uses: mlugg/setup-zig@{ZIG_PIN}, with: {{version: "0.17.1", use-cache: true}}}}\n',
+            "a flow-style shared setup-zig step": '- {name: Zig, uses: ./.github/actions/setup-zig, with: {version: "0.17.1"}}\n',
+            "a YAML anchor": f"- name: Zig\n  uses: &zig mlugg/setup-zig@{ZIG_PIN}\n{tail}    use-cache: true\n",
+            "a YAML alias with an anchored with": "- name: Zig\n  uses: *zig\n  with: &w {use-cache: true}\n",
+            "use-cache under env, not with": f"- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n  env:\n    use-cache: false\n{tail}",
+            "a quoted cache-key": f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n{tail}    use-cache: false\n    "cache-key": release\n',
+            "a quoted use-cache set to true": f'- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n{tail}    "use-cache": true\n',
+            "use-cache given twice": f"- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n{tail}    use-cache: false\n    use-cache: true\n",
+            "use-cache false with a comment": f"- name: Zig\n  uses: mlugg/setup-zig@{ZIG_PIN}\n{tail}    use-cache: false # on\n",
+            "an actions/cache step": "- name: Restore Zig\n  uses: actions/cache/restore@v4\n  with:\n    path: .zig-cache\n    key: zig\n",
+            "a Zig cache folder in a run script": "- name: Seed\n  run: cp -R \"$HOME/.cache/zig\" .zig-cache\n",
         }
-        for name in RELEASE_BUILDS:
-            for case, (step, problem) in cases.items():
+        names = (".github/actions/setup-pgso/action.yml", ".github/workflows/release.yml", ".github/workflows/release-dry-run.yml")
+        for name in names:
+            for case, step in cases.items():
                 with self.subTest(file=name, case=case):
                     files = release_files()
                     files[name] = with_step_before_zig(files[name], step)
                     problems = release_cache_problems(files)
-                    self.assertTrue(any(found.startswith(f"{name}:") and found.endswith(problem) for found in problems), problems)
+                    self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
 
-    def test_a_run_script_that_names_these_actions_is_not_a_step(self) -> None:
+    def test_a_cache_in_a_pgso_workflow_fails(self) -> None:
+        for name in (".github/workflows/pgso-linux-arm64.yml", ".github/workflows/pgso-linux-x86_64.yml", ".github/workflows/pgso-macos-arm64.yml"):
+            with self.subTest(file=name):
+                files = release_files()
+                self.assertIn("      - uses: actions/checkout@", files[name])
+                files[name] = files[name].replace(
+                    "      - uses: actions/checkout@",
+                    "      - uses: actions/cache/restore@v4\n        with:\n          path: .zig-cache\n          key: pgso\n      - uses: actions/checkout@",
+                    1,
+                )
+                problems = release_cache_problems(files)
+                self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
+
+    def test_a_comment_that_names_a_cache_is_not_a_step(self) -> None:
         files = release_files()
         name = ".github/workflows/release.yml"
-        step = "- name: Note\n  run: |\n    echo 'uses: ./.github/actions/setup-zig and mlugg/setup-zig {a: b} &x'\n"
-        files[name] = with_step_before_zig(files[name], step)
+        files[name] = with_step_before_zig(files[name], "# This step must never restore a cache.\n")
         self.assertEqual([], release_cache_problems(files))
-
-    def test_a_release_file_with_no_zig_install_fails(self) -> None:
-        files = release_files()
-        name = ".github/workflows/release-dry-run.yml"
-        files[name] = "on:\n  workflow_dispatch:\njobs:\n" + job("      - run: true\n")
-        self.assertEqual([f"{name} installs no Zig with mlugg/setup-zig"], release_cache_problems(files))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")
