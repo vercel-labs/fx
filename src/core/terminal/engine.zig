@@ -2787,8 +2787,10 @@ pub const Grid = struct {
         const top = @max(top_row, 1);
         const bot = @min(bottom_row, next.rows);
 
+        // Only the link follows what the terminal holds. The pen stays the
+        // model's, link included, so a later band's first cell with another
+        // link, or none, still writes its style after an earlier band reset.
         var cur_style = prev.current_style;
-        cur_style.hyperlink_id = held_link;
         var cur_hyperlink = held_link;
         var r: u16 = top;
         while (r <= bot) : (r += 1) {

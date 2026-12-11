@@ -2797,6 +2797,61 @@ test "a diff frame of two bands closes a link the terminal holds once" {
     try std.testing.expect(physical.sameVisibleState(previous));
 }
 
+test "a diff frame of two bands keeps a held style on its later band while it closes a held link once" {
+    // From #5528's gate: the later band took the frame's held bold as its
+    // pen once its link was 0, so its first bold cell wrote no SGR, though
+    // the first band had reset the terminal's style.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    const seed = "r1\r\nr2\r\nr3\r\nr4\x1b[1m" ++ open;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    const plan = testPlan();
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(plan.transcript_band.top, 1, "hi", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "\x1b[1mYG", .footer, .same_owner);
+    surface.cursor_target = .{ .row = plan.footer_band.top, .col = 1, .visible = true };
+    var window = paint_plan.FrameRepaintWindow{};
+    try window.set.append(.{ .reason = .owned_band_change, .top = 2, .bottom = 2 });
+    try window.set.append(.{ .reason = .owned_band_change, .top = 4, .bottom = 4 });
+    var metrics: Metrics = .{};
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = window,
+        .synchronized_update = true,
+        .history_reset_uses_ris = false,
+        .paste_events_enabled = true,
+        .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
+        .document_append = .{},
+        .terminal_transition = .none,
+        .prepared_movement = null,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    errdefer std.debug.print("frame {f}\n", .{std.zig.fmtString(sink.bytes.items)});
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    const closes = countLinkCloses(sink.bytes.items, true);
+    try std.testing.expectEqual(@as(usize, 1), closes.all);
+    try std.testing.expectEqual(@as(usize, 0), closes.lone);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(seed);
+    try physical.feed(sink.bytes.items);
+    for ([_]u16{ 1, 2 }) |col| {
+        const cell = physical.cellAt(4, col).?;
+        try std.testing.expect(previous.cellAt(4, col).?.style.flags.bold);
+        try std.testing.expect(cell.style.flags.bold);
+        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    }
+    try std.testing.expect(physical.sameVisibleState(previous));
+}
+
 test "append pending wrap sink boundary controls and accepted prefixes" {
     const alloc = std.testing.allocator;
     const painter = @import("../transcript/painter.zig");
