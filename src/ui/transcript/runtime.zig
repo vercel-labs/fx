@@ -1510,7 +1510,7 @@ test "appendTurnSummaryEntry stores classified dim transcript row" {
 
     const rendered = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, runtime.layout.cols, .{});
     defer alloc.free(rendered);
-    try std.testing.expectEqualStrings("\x1b[38;5;245m  2m 10s (↑10k ↓5k)\x1b[0m\n", rendered);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.dim_style ++ "  2m 10s (↑10k ↓5k)\x1b[0m\n", rendered);
 }
 
 test "appendTurnSummaryEntry leaves terminal route status visible" {
@@ -3625,7 +3625,7 @@ test "nonzero command remains Ran in the current compact projection" {
 
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mfalse\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "false\x1b[39m") != null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source.bytes, "│ exit code 7"));
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
 }
@@ -3774,10 +3774,10 @@ test "nonzero streamed command reuses its active output block" {
 
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;252mprintf\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;252m;\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;252mexit\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;250m7\x1b[39m") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.operator_style ++ ";\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.function_style ++ "exit\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.number_style ++ "7\x1b[39m") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "Failed") == null);
 }
 
@@ -4644,7 +4644,7 @@ test "historical nonzero command keeps replay ownership outside compact sideband
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source.bytes, "│ "));
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mfalse\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "false\x1b[39m") != null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ exit code 7") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ … 2 lines more") == null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "│ five") == null);
@@ -5579,7 +5579,7 @@ test "retintEntriesForTheme rewrites owned presentation without touching externa
     );
     const assistant_id = try runtime.appendAssistantTurnEntry(alloc);
     const segments = runtime.lookupAssistantSegments(assistant_id).?;
-    try segments.text.appendSlice(alloc, "\x1b[38;5;245mcode\x1b[39m \x1b[38;5;252m✓\x1b[39m\n");
+    try segments.text.appendSlice(alloc, shared_theme.fx_dark.dim_style ++ "code\x1b[39m " ++ shared_theme.fx_dark.task_completed_open ++ "✓\x1b[39m\n");
 
     try runtime.retintEntriesForTheme(alloc, shared_theme.fx_dark, shared_theme.fx_light);
 
@@ -5600,7 +5600,7 @@ test "retintEntriesForTheme rewrites owned presentation without touching externa
         runtime.notebook.entries.items[2].raw_bytes.bytes,
     );
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;247mcode\x1b[39m \x1b[38;5;238m✓\x1b[39m\n",
+        shared_theme.fx_light.dim_style ++ "code\x1b[39m " ++ shared_theme.fx_light.task_completed_open ++ "✓\x1b[39m\n",
         runtime.notebook.entries.items[3].assistant_turn.segments.text.items,
     );
 }
@@ -7057,10 +7057,15 @@ pub const TranscriptRuntime = struct {
         debug_trace.logf("scroll", "session_scrollback_handoff_cancel remaining_rows={d} reason={s}", .{ pending.remaining_rows, reason });
     }
 
+    /// `keep_terminal_background` goes to the handoff's frame
+    /// (`frame_builder.BuildFrameOptions.keep_terminal_background`), so the
+    /// frame keeps the terminal's background while a read of it waits to
+    /// ask, as the app's frames do.
     pub fn commitVisibleTranscriptBeforeFreshSession(
         self: *TranscriptRuntime,
         alloc: Allocator,
         metrics: *Metrics,
+        keep_terminal_background: bool,
     ) !void {
         if (self.pending_session_scrollback_handoff == null) {
             if (!self.has_committed_frame) return;
@@ -7148,7 +7153,7 @@ pub const TranscriptRuntime = struct {
             alloc,
             self,
             metrics,
-            .{ .plan = plan, .body = .none, .scroll_plan = scroll_plan },
+            .{ .plan = plan, .body = .none, .scroll_plan = scroll_plan, .keep_terminal_background = keep_terminal_background },
         );
         const receipt = result.scrollCommit(scroll_plan);
         if (receipt.unplanned_terminal_scroll_rows != 0) return error.InvalidFrameScrollPlan;

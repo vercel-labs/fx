@@ -125,9 +125,17 @@ class ShellScriptTests(unittest.TestCase):
                     names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
+                    # A reach rule's banned and step-banned files and folders.
+                    for place in (*getattr(rule, "banned", ()), *getattr(rule, "step_banned", ())):
+                        names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
+            # A front-door module declares the constant its rule names.
+            for rules in check_boundaries.RULES.values():
+                for rule in rules:
+                    if hasattr(rule, "constant"):
+                        (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
             git(repo, "add", "-A")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:

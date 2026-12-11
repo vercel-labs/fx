@@ -13,6 +13,7 @@ const mode_contract = @import("../modes/mode_contract.zig");
 const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
+const tool_names = @import("../mcp/tool_names.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -3277,6 +3278,13 @@ pub const PermissionsSnapshot = struct {
     /// The open saved session's remembered rules, which only the
     /// `/permissions` panel shows. `fx permissions` leaves it null.
     saved_rules: ?[]const SavedRule = null,
+    /// The permission names of the MCP tools fx has listed, so a rule that
+    /// names one is never taken for an older fx's name of a tool
+    /// (`tool_names.ruleNamesOlderAlias`).
+    mcp_permission_names: []const []const u8 = &.{},
+    /// The names exact allow rules give that are an MCP tool's permission
+    /// name and not its alias, so the allow no longer runs it and fx asks.
+    mcp_permission_only_names: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -3302,6 +3310,21 @@ pub const PermissionsSnapshot = struct {
         try w.writeAll(permissions.permissionModeDisplayLabel(self.mode));
         try w.writeByte('\n');
         try writePermissionRulesText(w, self.rules);
+        for (self.rules.rules) |rule| {
+            if (self.namesOlderAlias(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writeOlderAliasWarning(w, "the", rule);
+                try w.writeByte('\n');
+            } else if (self.allowsByPermissionOnly(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writePermissionOnlyAllowWarning(w, "the", rule);
+                try w.writeByte('\n');
+            } else if (allowsLongWildcard(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writeLongWildcardWarning(w, "the", rule);
+                try w.writeByte('\n');
+            }
+        }
         if (self.grants.len == 0) {
             try w.writeAll("[permissions] session grants: (none)\n");
             return try out.toOwnedSlice();
@@ -3333,6 +3356,17 @@ pub const PermissionsSnapshot = struct {
             "{s} {s} → {s}",
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
+        for (self.rules.rules) |rule| {
+            var warning: std.Io.Writer.Allocating = .init(alloc);
+            if (self.namesOlderAlias(rule)) {
+                try writeOlderAliasWarning(&warning.writer, "The", rule);
+            } else if (self.allowsByPermissionOnly(rule)) {
+                try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
+            } else if (allowsLongWildcard(rule)) {
+                try writeLongWildcardWarning(&warning.writer, "The", rule);
+            } else continue;
+            try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
+        }
         try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
         for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
             "{s} → {s}",
@@ -3349,6 +3383,28 @@ pub const PermissionsSnapshot = struct {
         try rows.append(alloc, .{ .label = "Remember", .value = "/permissions remember allow|deny <tool-name> <arguments-json>" });
         try rows.append(alloc, .{ .label = "Revoke", .value = "/permissions revoke <rule-id>" });
         return rows.toOwnedSlice(alloc);
+    }
+
+    /// Whether a configured rule names one MCP tool the way only an older fx
+    /// did, so it may cover no tool now; false for a rule with a pattern in
+    /// its name.
+    fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+        if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
+        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
+    }
+
+    /// Whether a configured rule allows, by one exact name, an MCP tool's
+    /// permission name that is not its alias (`mcp_permission_only_names`).
+    fn allowsByPermissionOnly(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+        if (rule.action != .allow) return false;
+        for (self.mcp_permission_only_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
+        return false;
+    }
+
+    /// Whether a configured rule allows MCP tools by a wildcard that spells
+    /// out more than a hashed alias keeps (`tool_names.wildcardMissesHashed`).
+    fn allowsLongWildcard(rule: types.PermissionRule) bool {
+        return rule.action == .allow and tool_names.wildcardMissesHashed(rule.permission);
     }
 
     pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
@@ -4940,6 +4996,23 @@ fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types
     return alloc.dupe(u8, grant.target_path);
 }
 
+/// What `/permissions` and `fx permissions` say of a rule that names an MCP
+/// tool the way only an older fx did. `article` is "the" or "The".
+/// Terminal-safe.
+fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
+}
+
+/// What `/permissions` and `fx permissions` say of an exact allow of a
+/// permission name more than one MCP tool could have. Terminal-safe.
+fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.", .{ article, text_utils.terminalSafe(rule.permission) });
+}
+
+fn writeLongWildcardWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.", .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
+}
+
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
     if (rules.rules.len == 0) {
         try writer.writeAll("[permissions] configured rules: (none)\n");
@@ -5015,6 +5088,9 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
     var encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
     defer encoded.deinit(alloc);
     var rest = display_width.trimBreakWhitespace(encoded.bytes);
+    // Rows of only zero-width characters go with the break next to them
+    // (`display_width.zeroWidthRowsLen`).
+    rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, true)..];
     var first = true;
     while (rest.len > 0) {
         var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
@@ -5026,6 +5102,7 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
         }
         try w.writeAll(std.mem.trimEnd(u8, line, " \t"));
         rest = display_width.trimBreakWhitespace(rest[line.len..]);
+        rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, false)..];
         first = false;
     }
 }
@@ -5915,6 +5992,52 @@ test "core permissions snapshot text and json stay stable" {
         "{\"kind\":\"permissions\",\"mode\":\"auto\",\"grant_count\":2,\"grant_scope\":\"session\",\"runtime_grants_available\":true,\"rules_scope\":\"persistent_config\",\"rules\":[{\"permission\":\"edit\",\"pattern\":\"src/*\",\"action\":\"allow\"},{\"permission\":\"open_url\",\"pattern\":\"*\",\"action\":\"ask\"}],\"grants\":[{\"tool_name\":\"write_file\",\"target_path\":\"/tmp/workspace/src/app.zig\",\"display_target\":\"src/app.zig\"},{\"tool_name\":\"run_command\",\"target_path\":\"/tmp/workspace::npm test\",\"display_target\":\"/tmp/workspace::npm test\"}]}",
         json,
     );
+}
+
+test "a rule that names an MCP tool the way an older fx did, or an exact allow of a shared name, is warned about in text and the panel, and JSON keeps its fields" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cut = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+    // A rule for a plain name covers its tool whatever its alias, so only
+    // the cut and the numbered names are warned about, and a listed tool
+    // whose own name ends in a number is not.
+    const rules = [_]types.PermissionRule{
+        .{ .permission = @constCast(cut), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_b_c_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_my-srv_step_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const snapshot = PermissionsSnapshot{
+        .workspace_root = "/Users/example/w",
+        .mode = .auto,
+        .grants = &.{},
+        .rules = .{ .rules = @constCast(&rules) },
+        .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
+        .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
+    };
+    const text = try snapshot.renderText(arena);
+    const words = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule covers no tool now: a rule names an MCP tool by mcp_, its server, _, and its own name, in full. Add the rule again with that name.\n";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ words) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ words) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name toolbox search shows for it, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name toolbox search shows.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name toolbox search shows for it keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name toolbox search shows for it.\n") != null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "[permissions] warning:"));
+    const rows = try snapshot.panelRows(arena);
+    var warned: usize = 0;
+    for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
+        warned += 1;
+        try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
+    };
+    try std.testing.expectEqual(@as(usize, 4), warned);
+    try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
 }
 
 test "permissions snapshot text draws escapes in rules and grants as text" {
@@ -6921,6 +7044,31 @@ test "doctor text wraps every header value, and breaks a long word between whole
     try std.testing.expect(std.mem.find(u8, text, "  ! skills     " ++ text_utils.repeat(smile, 17) ++ "\n               " ++ smile ++ "\n") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
+}
+
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a line of its own, which showed only the
+// indent.
+test "doctor text leaves no blank line for a mark that a break leaves alone" {
+    const alloc = std.testing.allocator;
+    const a20 = text_utils.repeat("a", 20);
+    const b20 = text_utils.repeat("b", 20);
+    const Case = struct { raw: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = a20 ++ " \u{301} " ++ b20, .text = a20 ++ "\n  " ++ b20 },
+        .{ .raw = a20 ++ " \u{301}", .text = a20 },
+        .{ .raw = "\u{301} " ++ b20 ++ " c", .text = b20 ++ "\n  c" },
+        // A text of only a mark keeps its line.
+        .{ .raw = "\u{301}", .text = "\u{301}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("raw {f}\n", .{std.zig.fmtString(case.raw)});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        // 20 columns of text after a 2-column indent.
+        try writeDoctorWrapped(&out.writer, alloc, case.raw, 2, 22);
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
 }
 
 test "doctor text escapes hostile check details while json preserves data" {

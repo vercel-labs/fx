@@ -550,6 +550,52 @@ noinline fn runeWidth(codepoint: u21) usize {
     return 1;
 }
 
+// From #5539's ship gate (FXC-3837): a row `max_cell_width` columns wide
+// skips the check for a unit wider than itself, so no unit may be wider.
+test "no character, variation, or emoji sequence is wider than max_cell_width" {
+    // Each scalar alone, and with what can join it into one unit: text or
+    // emoji presentation, a keycap mark, a joiner, or a skin tone.
+    const joiners = [_][]const u8{ "", "\u{fe0e}", "\u{fe0f}", "\u{20e3}", "\u{200d}", "\u{1f3fb}" };
+    var buffer: [8]u8 = undefined;
+    var codepoint: u21 = 0;
+    while (codepoint <= 0x10ffff) : (codepoint += 1) {
+        if (codepoint >= 0xd800 and codepoint <= 0xdfff) continue;
+        errdefer std.debug.print("U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(runeWidth(codepoint) <= max_cell_width);
+        const len = try std.unicode.utf8Encode(codepoint, &buffer);
+        for (joiners) |joiner| {
+            @memcpy(buffer[len..][0..joiner.len], joiner);
+            try std.testing.expect(displayUnitAt(buffer[0 .. len + joiner.len], 0).cell_width <= max_cell_width);
+        }
+    }
+    // Every RGI emoji sequence, from the trie `matchRgiSequence` reads.
+    var sequence: [max_unit_bytes]u8 = undefined;
+    var sequences: usize = 0;
+    if (rgiSequenceThatDoesNotFit(0, &sequence, 0, &sequences)) |misfit| {
+        std.debug.print("RGI sequence {f}\n", .{std.zig.fmtString(misfit)});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(sequences > 0);
+}
+
+/// The first RGI sequence that ends at or below trie node `node_index` and is
+/// not one unit at most `max_cell_width` wide, or null. `sequence` holds the
+/// first `len` bytes of the path to the node, and `sequences` counts the
+/// sequences checked.
+fn rgiSequenceThatDoesNotFit(node_index: u32, sequence: []u8, len: usize, sequences: *usize) ?[]const u8 {
+    const node = unicode_data.rgi_trie_nodes[node_index];
+    if (node.terminal) {
+        sequences.* += 1;
+        const unit = displayUnitAt(sequence[0..len], 0);
+        if (unit.byte_len != len or unit.cell_width > max_cell_width) return sequence[0..len];
+    }
+    for (unicode_data.rgi_trie_edges[node.edge_start..][0..node.edge_len]) |edge| {
+        const codepoint_len = std.unicode.utf8Encode(edge.codepoint, sequence[len..]) catch return sequence[0..len];
+        if (rgiSequenceThatDoesNotFit(edge.child, sequence, len + codepoint_len, sequences)) |misfit| return misfit;
+    }
+    return null;
+}
+
 /// Returns whether width `w` at one-based `col` exceeds `cols` under DECAWM-OFF.
 /// Requires non-zero inputs and widens arithmetic to avoid `u16` overflow.
 pub fn shouldWrapAt(col: u16, w: u16, cols: u16) bool {
@@ -720,6 +766,68 @@ pub noinline fn trimBreakWhitespace(text: []const u8) []const u8 {
     var index: usize = 0;
     while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
     return text[index..];
+}
+
+/// Whether `text` holds a zero-width character, such as a joiner or a
+/// combining mark, and nothing else but break spaces and tabs, so a row of
+/// it draws no cell of its own. Text with an escape sequence is not.
+pub fn onlyZeroWidthCharacters(text: []const u8) bool {
+    var zero_width = false;
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == ' ' or byte == '\t') {
+            index += 1;
+            continue;
+        }
+        if (byte == 0x1b) return false;
+        const unit = displayUnitAt(text, index);
+        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
+        zero_width = true;
+        index += unit.byte_len;
+    }
+    return zero_width;
+}
+
+/// How many bytes at the start of `rest`, one line from a row's start, are
+/// rows of only zero-width characters when `wrapCutIgnoringAnsi` cuts it into
+/// rows of `columns`, with the break spaces after them. A break can leave
+/// such characters alone, such as a combining mark between two spaces. tmux
+/// 3.6 draws such a character on the space before it, which the wrap drops at
+/// the break, so the characters go with that break and make no row of their
+/// own (FXC-3803). After a break, a rest of only such characters goes with it
+/// too. A `whole_line` of only such characters keeps its last row, as an
+/// empty line keeps its row.
+pub fn zeroWidthRowsLen(rest: []const u8, columns: usize, whole_line: bool) usize {
+    var skipped: usize = 0;
+    while (skipped < rest.len) {
+        const row = wrapCutIgnoringAnsi(rest[skipped..], columns);
+        if (!onlyZeroWidthCharacters(row)) return skipped;
+        const after = trimBreakWhitespace(rest[skipped + row.len ..]);
+        if (after.len == 0) return if (whole_line) skipped else rest.len;
+        skipped = rest.len - after.len;
+    }
+    return skipped;
+}
+
+test "the rows of only zero-width characters that a break leaves alone make no row" {
+    // A mark or a zero-width space between two break spaces.
+    try std.testing.expectEqual(@as(usize, "\u{301} ".len), zeroWidthRowsLen("\u{301} cd", 2, true));
+    try std.testing.expectEqual(@as(usize, "\u{301} \u{200b} ".len), zeroWidthRowsLen("\u{301} \u{200b} cd", 2, false));
+    // A row with a cell, or one that a zero-width character starts before
+    // its text with no break, stays.
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("ab cd", 2, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301}cd", 2, false));
+    // After a break, a rest of only such characters goes with the break; a
+    // line of only them keeps its last row.
+    try std.testing.expectEqual(@as(usize, "\u{301}".len), zeroWidthRowsLen("\u{301}", 2, false));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\u{301}", 2, true));
+    try std.testing.expectEqual(@as(usize, "\u{301}  ".len), zeroWidthRowsLen("\u{301}  \u{302}", 1, true));
+    // An escape draws no cell, but it is no zero-width character.
+    try std.testing.expect(!onlyZeroWidthCharacters("\x1b[1m\u{301}"));
+    try std.testing.expect(!onlyZeroWidthCharacters(" \t"));
+    try std.testing.expect(onlyZeroWidthCharacters(" \u{301}\t"));
+    try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLen("\x1b[1m\u{301} cd", 2, false));
 }
 
 fn isCombining(codepoint: u21) bool {
@@ -1537,7 +1645,7 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
         const unit = displayUnitAt(text, index);
         try std.testing.expect(unit.byte_len > 0);
         try std.testing.expect(unit.byte_len <= text.len - index);
-        try std.testing.expect(unit.cell_width <= 2);
+        try std.testing.expect(unit.cell_width <= max_cell_width);
         try std.testing.expectEqual(unit, displayUnitAt(text, index));
         expected_width +|= unit.cell_width;
         index += unit.byte_len;
