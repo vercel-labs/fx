@@ -1888,6 +1888,17 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
 }
 
+test "monitor toolbox menu line fits without truncation and names what it watches" {
+    const toolbox_core = @import("../core/tooling/toolbox.zig");
+    const line = toolbox_core.shortLine(monitor.description, (toolbox_core.Limits{}).line_bytes);
+    try std.testing.expect(!line.cut);
+    try std.testing.expect(std.mem.find(u8, line.text, "CI") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "PRs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "logs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "reminder") != null);
+}
+
 /// Runs intake's validate-then-repair on one call of a real built-in tool.
 fn intakeRepair(arena: std.mem.Allocator, tool: ToolSpec, arguments_json: []const u8) !@import("../core/tool_repair/tool_repair.zig").Outcome {
     return @import("../core/tooling/tool_input_repair.zig").validateThenRepair(arena, tool, .{ .allocator = arena }, arguments_json);

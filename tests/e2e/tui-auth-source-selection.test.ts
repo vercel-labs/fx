@@ -5289,81 +5289,88 @@ tmuxTest(
   60_000,
 );
 
+// Opens the agent list with the search "main", over which a sign-in opens
+// on its own: main's next request is refused for its token, and the token
+// refresh is held until the list is open. Returns the trace path.
+async function openSignInOverAgentList(tmpPrefix: string, traceScopes: string): Promise<string> {
+  home = mkdtempSync(join(tmpdir(), tmpPrefix));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  let refreshArrived!: () => void;
+  const arrived = new Promise<void>((resolve) => {
+    refreshArrived = resolve;
+  });
+  let releaseRefresh!: () => void;
+  const released = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  // Main hands a task to a subagent, so the agent list has a second row.
+  // The next prompt's request is refused for its token.
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    if (body.includes("AGENTS_SIGN_IN_TRIGGER")) {
+      return Response.json({ error: { message: "token expired" } }, { status: 401 });
+    }
+    if (!body.includes("AGENTS_MAIN_TASK")) {
+      return fakeGatewaySse([
+        { type: "text-delta", id: "child_done", delta: "AGENTS_CHILD_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    if (!body.includes('"main_call_1"')) {
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "main_call_1",
+          toolName: "subagent",
+          input: { request: { action: "message", agent: "helper", message: "AGENTS_CHILD_TASK" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    return fakeGatewaySse([
+      { type: "text-delta", id: "main_done", delta: "AGENTS_MAIN_DONE" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    rejectRefreshGrant: true,
+    beforeRefreshResponse: async () => {
+      refreshArrived();
+      await released;
+    },
+    teams: [
+      { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_TRACE_SCOPES: traceScopes,
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("AGENTS_MAIN_TASK");
+  await session.waitForText("AGENTS_MAIN_DONE", TIMEOUT);
+
+  await session.sendText("AGENTS_SIGN_IN_TRIGGER");
+  await arrived;
+  await session.sendKeys("C-x");
+  await session.waitForText("esc back", TIMEOUT);
+  await session.sendLiteral("main");
+  await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ main"), TIMEOUT);
+  releaseRefresh();
+  await session.waitForText("Vercel team · Search:", TIMEOUT);
+  return tracePath;
+}
+
 // Shift+Enter on that sign-in over the agent list does what it does over
 // help: a newline would break the list's search, so it changes nothing.
 tmuxTest(
   "Shift+Enter on a sign-in that opens over the agent list keeps the picker and the list's search",
   async () => {
-    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-agents-shift-enter-"));
-    stderrPath = join(home, "stderr.log");
-    writeFileSync(stderrPath, "");
-    const tracePath = join(home, "trace.log");
-    let refreshArrived!: () => void;
-    const arrived = new Promise<void>((resolve) => {
-      refreshArrived = resolve;
-    });
-    let releaseRefresh!: () => void;
-    const released = new Promise<void>((resolve) => {
-      releaseRefresh = resolve;
-    });
-    // Main hands a task to a subagent, so the agent list has a second row.
-    // The next prompt's request is refused for its token.
-    gateway = startDynamicFakeGateway(async (body) => {
-      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
-      if (body.includes("AGENTS_SIGN_IN_TRIGGER")) {
-        return Response.json({ error: { message: "token expired" } }, { status: 401 });
-      }
-      if (!body.includes("AGENTS_MAIN_TASK")) {
-        return fakeGatewaySse([
-          { type: "text-delta", id: "child_done", delta: "AGENTS_CHILD_DONE" },
-          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-        ]);
-      }
-      if (!body.includes('"main_call_1"')) {
-        return fakeGatewaySse([
-          {
-            type: "tool-call",
-            toolCallId: "main_call_1",
-            toolName: "subagent",
-            input: { request: { action: "message", agent: "helper", message: "AGENTS_CHILD_TASK" } },
-          },
-          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-        ]);
-      }
-      return fakeGatewaySse([
-        { type: "text-delta", id: "main_done", delta: "AGENTS_MAIN_DONE" },
-        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-      ]);
-    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
-    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
-      rejectRefreshGrant: true,
-      beforeRefreshResponse: async () => {
-        refreshArrived();
-        await released;
-      },
-      teams: [
-        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
-        { id: "team_456", slug: "other-team", name: "Other Team" },
-      ],
-    });
-    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
-    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
-      AI_GATEWAY_API_KEY: undefined,
-      FX_TRACE_SCOPES: "input,auth,shutdown",
-    });
-    await session.waitForComposer(TIMEOUT);
-    await session.sendText("AGENTS_MAIN_TASK");
-    await session.waitForText("AGENTS_MAIN_DONE", TIMEOUT);
-
-    await session.sendText("AGENTS_SIGN_IN_TRIGGER");
-    await arrived;
-    await session.sendKeys("C-x");
-    await session.waitForText("esc back", TIMEOUT);
-    await session.sendLiteral("main");
-    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ main"), TIMEOUT);
-    releaseRefresh();
-    await session.waitForText("Vercel team · Search:", TIMEOUT);
-
+    const tracePath = await openSignInOverAgentList("fx-tui-signin-over-agents-shift-enter-", "input,auth,shutdown");
     const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
     await session.sendHexBytes(toHex("\x1b[13;2u"));
     await waitForTrace(tracePath, "insert_newline ignored reason=agents_menu_active");
@@ -5371,6 +5378,67 @@ tmuxTest(
     expect(pane).toContain("Vercel team · Search:");
     const composerLines = pane.split("\n").filter((line) => line.startsWith("┃"));
     expect(composerLines.at(-1)?.trim()).toBe("┃ main");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The terminal's own paste event (OSC 5522) on that sign-in's key field
+// goes where a bracketed paste goes: to the key field on top, and the agent
+// list under it stays open with its search.
+tmuxTest(
+  "a terminal paste event on a key field that opens over the agent list fills the field and keeps the list",
+  async () => {
+    const tracePath = await openSignInOverAgentList("fx-tui-signin-over-agents-paste-event-", "input,auth,clipboard");
+    // Ctrl+C ends the request that waits for the sign-in, so Esc goes back
+    // to the picker's setup step instead of ending the sign-in. From there,
+    // Connections opens the Gemini key field, still over the list.
+    await session.sendKeys("C-c");
+    await waitForTrace(tracePath, "ctrl_c_exit_hint_armed");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => pane.includes("› Vercel team") && pane.includes("Credential source"), TIMEOUT);
+    for (const row of ["› Model provider", "› Connections"]) {
+      await session.sendKeys("Up");
+      await session.waitForText(row, TIMEOUT);
+    }
+    await session.sendKeys("Enter");
+    await session.waitForText("› Vercel account", TIMEOUT);
+    for (const row of ["› Sign in with Google", "› Gemini API key"]) {
+      await session.sendKeys("Down");
+      await session.waitForText(row, TIMEOUT);
+    }
+    await session.sendKeys("Enter");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+
+    // fx asks for the text only once it read the event, so the reply goes
+    // after the trace line that says it did.
+    const toHex = (seq: string) => Array.from(Buffer.from(seq, "latin1"), (b) => b.toString(16).padStart(2, "0"));
+    const packet = (body: string) => toHex(`\x1b]5522;${body}\x1b\\`);
+    await session.sendHexBytes([
+      ...packet("type=read:status=OK:pw=c2VjcmV0MTIz"),
+      ...packet(`type=read:status=DATA:mime=Lg==;${Buffer.from("text/plain").toString("base64")}`),
+      ...packet("type=read:status=DONE"),
+    ]);
+    await waitForTrace(tracePath, "paste event outcome=paste_event");
+    const key = "vck_paste_event_key";
+    await session.sendHexBytes([
+      ...packet("type=read:status=OK"),
+      ...packet(`type=read:status=DATA:mime=${Buffer.from("text/plain").toString("base64")};${Buffer.from(key).toString("base64")}`),
+      ...packet("type=read:status=DONE"),
+    ]);
+    await waitForTrace(tracePath, `paste end owner=auth_picker bytes=${key.length}`);
+
+    // The field holds the whole key, masked, and the list's search is still
+    // the composer under it.
+    const pane = await session.waitForPane(
+      (text) => text.includes("Paste your Gemini API key") && text.includes(`┃ ${"•".repeat(key.length)}`),
+      TIMEOUT,
+    );
+    expect(pane).not.toContain(key);
+    const composerLines = pane.split("\n").filter((line) => line.startsWith("┃"));
+    expect(composerLines.at(-1)?.trim()).toBe("┃ main");
+    expect(readFileSync(tracePath, "utf8")).not.toContain("paste event dropped");
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -14892,4 +14960,57 @@ tmuxTest(
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
   90_000,
+);
+
+test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
+  "macOS TUI launch with provider google defers Keychain credential reads until after bootstrap",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-macos-google-defer-"));
+    stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({ experimental: { google: true }, provider: "google" }) + "\n",
+      { mode: 0o600 },
+    );
+    gateway = startFakeGateway([]);
+    // Isolated USER keeps Keychain lookups off the host user's real items.
+    const isolatedUser = `fx-e2e-p1-google-${process.pid}-${Date.now()}`;
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        USER: isolatedUser,
+        FX_PROVIDER: "google",
+        FX_DISABLE_KEYCHAIN: undefined,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        GEMINI_API_KEY: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+      },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+
+    await session.waitForComposer(TIMEOUT);
+    const deadline = Date.now() + TIMEOUT;
+    let trace = "";
+    while (Date.now() < deadline) {
+      trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      if (trace.includes("startup credential settled")) break;
+      await Bun.sleep(50);
+    }
+    expect(trace).toContain("startup credential settled");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
 );
