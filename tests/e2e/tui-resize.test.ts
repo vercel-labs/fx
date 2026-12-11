@@ -5174,8 +5174,10 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
       const lightReplayAndTail = stdoutAfterLightTheme.slice(lightReplayStart);
-      expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
-      expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
+      // A builtin slot can draw its color with leading zeros, so that each
+      // slot has bytes of its own.
+      expect(lightReplayAndTail).toMatch(new RegExp(`\x1b\\[38;5;0*235m${inlineMarker}`));
+      expect(lightReplayAndTail).not.toMatch(new RegExp(`\x1b\\[38;5;0*255m${inlineMarker}`));
       const resetCountAfter = countOccurrences(
         Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",

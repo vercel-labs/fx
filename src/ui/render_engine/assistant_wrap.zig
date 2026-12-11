@@ -1428,7 +1428,7 @@ fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const dim_open = "\x1b[2m";
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
-    const completed_opens = [_][]const u8{ "\x1b[38;5;252m", "\x1b[38;5;238m", shared_theme.current().task_completed_open };
+    const completed_opens = [_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open, shared_theme.current().task_completed_open };
     const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
 
@@ -2073,13 +2073,6 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         pending,
     );
 
-    const completed = try wrapAssistantText(alloc, "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m alpha beta gamma delta", 18);
-    defer alloc.free(completed);
-    try std.testing.expectEqualStrings(
-        "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m alpha beta\n  gamma delta",
-        completed,
-    );
-
     const ordered = try wrapAssistantText(alloc, "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", 20);
     defer alloc.free(ordered);
     try std.testing.expectEqualStrings(
@@ -2087,12 +2080,33 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         ordered,
     );
 
-    const nested = try wrapAssistantText(alloc, "  \x1b[38;5;252m\xe2\x9c\x93\x1b[39m abcdefghij", 10);
-    defer alloc.free(nested);
-    try std.testing.expectEqualStrings(
-        "  \x1b[38;5;252m\xe2\x9c\x93\x1b[39m abcdef\n    ghij",
-        nested,
-    );
+    // A completed marker drawn in either builtin keeps its width, also
+    // while the other builtin is active.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    for ([_]shared_theme.Theme{ shared_theme.fx_dark, shared_theme.fx_light }) |active| {
+        shared_theme.activate(active);
+        for ([_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open }) |open| {
+            const marker = try std.mem.concat(alloc, u8, &.{ open, "\xe2\x9c\x93\x1b[39m" });
+            defer alloc.free(marker);
+
+            const row = try std.mem.concat(alloc, u8, &.{ marker, " alpha beta gamma delta" });
+            defer alloc.free(row);
+            const completed = try wrapAssistantText(alloc, row, 18);
+            defer alloc.free(completed);
+            const want = try std.mem.concat(alloc, u8, &.{ marker, " alpha beta\n  gamma delta" });
+            defer alloc.free(want);
+            try std.testing.expectEqualStrings(want, completed);
+
+            const nested_row = try std.mem.concat(alloc, u8, &.{ "  ", marker, " abcdefghij" });
+            defer alloc.free(nested_row);
+            const nested = try wrapAssistantText(alloc, nested_row, 10);
+            defer alloc.free(nested);
+            const nested_want = try std.mem.concat(alloc, u8, &.{ "  ", marker, " abcdef\n    ghij" });
+            defer alloc.free(nested_want);
+            try std.testing.expectEqualStrings(nested_want, nested);
+        }
+    }
 }
 
 test "wrapAssistantText keeps narrow task list rows within terminal width" {
