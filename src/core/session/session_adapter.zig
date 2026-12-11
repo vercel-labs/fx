@@ -4847,6 +4847,10 @@ pub const Session = struct {
     fn leaveOthersTurnLocked(self: *Session) !void {
         if (!self.turn_open or self.open_owner == 0 or self.writing_for == 0) return;
         if (self.open_owner == self.writing_for) return;
+        // A store that a failed write or sync poisoned takes no more lines
+        // (D40): no write of this turn can land in the open log turn, so it
+        // stays as it is, and the write that needs the store says why.
+        if (self.handle.failedCause() != null) return;
         const closed = self.open_owner;
         debug_trace.logf("session", "event=sessions_v2_open_turn_closed session={s} host_turn={d} by_host_turn={d}", .{ self.id(), closed, self.writing_for });
         try self.supersedeOpenTurn("other_turn");
