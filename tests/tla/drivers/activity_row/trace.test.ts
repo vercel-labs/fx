@@ -32,7 +32,6 @@ import { artifacts, binary, shellQuote, targetHelpers } from "../lib/context";
 const TIMEOUT = 60_000;
 // How long the row must stay the same after a driver action before the next.
 const SETTLE_MS = 800;
-const POLL_MS = 15;
 const DESIGN = process.env.FX_TLA_ACTIVITY_DESIGN ?? "a";
 
 type Kind = "off" | "text" | "encrypted";
@@ -68,21 +67,23 @@ export function rowWord(pane: string): Word {
   return "none";
 }
 
-// Records each change of the row while it polls the pane.
+type PaneWaiter = { waitForPane(predicate: (pane: string) => boolean, timeoutMs?: number): Promise<string> };
+
+// Records each change of the row in every pane the session's waits capture.
 class RowRecorder {
   readonly events: TraceEvent[] = [];
   private last: Word = "none";
   private changedAt = Date.now();
 
-  constructor(private readonly capture: () => Promise<string>) {}
+  constructor(private readonly session: PaneWaiter) {}
 
   act(action: Action) {
     this.events.push({ act: action });
     this.changedAt = Date.now();
   }
 
-  async look(): Promise<Word> {
-    const word = rowWord(await this.capture());
+  private note(pane: string): Word {
+    const word = rowWord(pane);
     if (word !== this.last) {
       this.events.push({ row: word });
       this.last = word;
@@ -91,16 +92,20 @@ class RowRecorder {
     return word;
   }
 
-  // Polls until the row has not changed for SETTLE_MS and `done` holds, so a
-// word the event must bring cannot pass unseen.
-  async settle(done: (word: Word) => boolean = () => true): Promise<Word> {
-    const deadline = Date.now() + TIMEOUT;
-    for (;;) {
-      const word = await this.look();
-      if (done(word) && Date.now() - this.changedAt >= SETTLE_MS) return word;
-      if (Date.now() > deadline) throw new Error(`the row did not settle; trace so far: ${JSON.stringify(this.events)}`);
-      await Bun.sleep(POLL_MS);
+  // Records the row until `until` holds for a captured pane.
+  async watch(until: (word: Word) => boolean, what: string): Promise<Word> {
+    try {
+      return rowWord(await this.session.waitForPane((pane) => until(this.note(pane)), TIMEOUT));
+    } catch (error) {
+      throw new Error(`${what}; trace so far: ${JSON.stringify(this.events)}\n${error}`);
     }
+  }
+
+  // Waits until `done` holds and the row has not changed for SETTLE_MS, so a
+  // word the event must bring cannot pass unseen. No fx signal says that no
+  // later word is coming, so the quiet window is part of the condition.
+  settle(done: (word: Word) => boolean = () => true): Promise<Word> {
+    return this.watch((word) => done(word) && Date.now() - this.changedAt >= SETTLE_MS, "the row did not settle");
   }
 }
 
@@ -237,19 +242,14 @@ async function runScenario(name: string, kind: Kind, steps: (fx: {
     width: 100,
     height: 30,
   });
-  const recorder = new RowRecorder(() => session.capturePane());
+  const recorder = new RowRecorder(session);
   try {
     await session.waitForComposer(TIMEOUT);
     await session.sendLiteral(`Scenario ${name}.`);
     await session.waitForPane((pane: string) => pane.includes(`Scenario ${name}.`), TIMEOUT);
     recorder.act("Enter");
     session.sendKeysImmediate(["Enter"]);
-    const deadline = Date.now() + TIMEOUT;
-    while (controller === null) {
-      if (Date.now() > deadline) throw new Error("the prompt's request never came");
-      await recorder.look();
-      await Bun.sleep(POLL_MS);
-    }
+    await recorder.watch(() => controller !== null, "the prompt's request never came");
     await recorder.settle();
     await steps({ stream, recorder, session });
     expect(readFileSync(join(root, "stderr.log"), "utf8")).toBe("");

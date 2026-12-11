@@ -413,12 +413,17 @@ const RecordedEvents = struct {
     content: std.ArrayList(u8) = .empty,
     /// The name of each event, in order, such as `reasoning_started;content_delta;`.
     kinds: std.ArrayList(u8) = .empty,
+    failed: bool = false,
 
     fn emit(raw: *anyopaque, event: stream_provider.Event) void {
         const self: *RecordedEvents = @ptrCast(@alignCast(raw));
-        self.kinds.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {};
+        self.kinds.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         switch (event) {
-            .content_delta => |text| self.content.appendSlice(std.testing.allocator, text) catch {},
+            .content_delta => |text| self.content.appendSlice(std.testing.allocator, text) catch {
+                self.failed = true;
+            },
             else => {},
         }
     }
@@ -506,6 +511,7 @@ test "configured responses reasoning start: an encrypted reasoning item with no 
     defer recorded.deinit();
     var result = try test_consume(alloc, wire, &recorded);
     defer result.deinit(alloc);
+    try std.testing.expect(!recorded.failed);
     try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorded.kinds.items);
     try std.testing.expectEqualStrings("hello", recorded.content.items);
 }

@@ -311,7 +311,7 @@ async function holdTurn(gateway, terminal) {
   const beforePrompt = terminal.capture.text().length;
   terminal.runtime.write("FIRST_PROMPT_HELD\r");
   await waitFor(
-    () => gateway.modelBodies.length === 1 && terminal.capture.text().slice(beforePrompt).includes("Thinking"),
+    () => gateway.modelBodies.length === 1 && terminal.capture.text().slice(beforePrompt).includes("Working"),
     "the held request's turn",
     () => `requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`,
   );
