@@ -677,6 +677,30 @@ describe("fx mod add", () => {
     } finally { f.close(); }
   }, 60000);
 
+  test("git gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      // A git first on PATH that notes what it was given, then runs the real git.
+      const found = spawnSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" });
+      expect(found.status).toBe(0);
+      const realGit = found.stdout.trim();
+      const bin = join(f.home, "bin");
+      const seenPath = join(f.home, "git-seen.txt");
+      writeFile(bin, "git", `#!/bin/sh\nprintf 'socket=%s token=%s prompt=%s\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GIT_TERMINAL_PROMPT" >> '${seenPath}'\nexec '${realGit}' "$@"\n`, true);
+      // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+      const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+      const added = await runFx(["mod", "add", "--yes", `file://${repo}`], {
+        cwd: f.workspace, env: { ...f.env, ...outer, PATH: `${bin}:${process.env.PATH ?? ""}` }, timeoutMs: 20000,
+      });
+      expect(added.code, added.stderr).toBe(0);
+      const seen = readFileSync(seenPath, "utf8").trim().split("\n");
+      expect(seen.length).toBeGreaterThan(0);
+      // Each git fx ran still got the rest of what fx gives it, such as its prompts turned off.
+      for (const line of seen) expect(line).toBe("socket= token= prompt=0");
+    } finally { f.close(); }
+  }, 60000);
+
   test("a git ref after @ pins the mod at that tag", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
