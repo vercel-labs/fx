@@ -14811,7 +14811,7 @@ test "a compaction before a continuation's turn is on disk keeps the steps it ke
         try s.appendProgress(user, .{ .tool_steps = steps[0..4] }, .{});
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 3 });
         var first_calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 5 }};
-        try s.appendProgressWithRecord(user, .{ .tool_steps = steps[3..6] }, .{ .tool_steps = steps, .model_calls = &first_calls }, .{}, .keep);
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps[3..6] }, .{ .tool_steps = steps, .model_calls = &first_calls }, .{}, .keep, 0);
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         crashSession(s);
@@ -14829,7 +14829,7 @@ test "a compaction before a continuation's turn is on disk keeps the steps it ke
         // it, so it extends the stopped turn, and the compaction's request,
         // which that process counts from its own first step.
         var later_calls = [_]types.ModelCallRecord{.{ .at_ms = 2, .provider = "gateway", .model = "m", .purpose = .compaction, .after_tool_step_count = 3 }};
-        if (case == .crash_after_write) try c.appendProgressWithRecord(user, .{ .tool_steps = steps[5..6] }, .{ .tool_steps = steps[3..6], .model_calls = &later_calls }, .{}, .keep);
+        if (case == .crash_after_write) try c.appendProgressWithRecord(user, .{ .tool_steps = steps[5..6] }, .{ .tool_steps = steps[3..6], .model_calls = &later_calls }, .{}, .keep, 0);
         crashSession(c);
 
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
