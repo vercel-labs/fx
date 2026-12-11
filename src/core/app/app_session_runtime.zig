@@ -1938,7 +1938,14 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
-                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
+                // The handoff's frame keeps the terminal's background while a
+                // read of it waits to ask, as every frame does
+                // (`tests/tla/theme/ThemeReads.tla` FrameBg).
+                const keep_terminal_background = if (comptime @hasDecl(App, "keepsTerminalBackground"))
+                    app.keepsTerminalBackground()
+                else
+                    false;
+                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
             // The switch goes ahead now: a `/model <name>` still waiting for

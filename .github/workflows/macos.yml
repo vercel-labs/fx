@@ -70,7 +70,9 @@ jobs:
     needs: detect
     if: needs.detect.outputs.needed == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    # The whole suite runs in this one job, and on a busy macOS pool it now
+    # often takes 55 to 60 minutes, so 60 cancelled passing runs.
+    timeout-minutes: 90
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""

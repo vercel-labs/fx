@@ -1249,11 +1249,13 @@ pub const SecretValues = struct {
     values: std.ArrayList([]const u8) = .empty,
     seen: std.array_hash_map.String(void) = .empty,
     overflow: bool = false,
-    /// Set when a value's end may not be its own end, as when the closing
-    /// quote of a long quoted password was past the search's bound, so the
-    /// value runs on into the text after it. A wrapped row can then hold a
-    /// piece of the password that matches no edge of the value, so a caller
-    /// that masks pieces cannot trust the set and hides the text instead.
+    /// Set when a value's edges may not be the password's own, as when the
+    /// closing quote of a long quoted password was past the search's bound,
+    /// so the value runs on into the text after it, or when a value joins a
+    /// quoted part and the rest of its shell word, with the quote between
+    /// them. A wrapped row can then hold a piece of the password that matches
+    /// no edge of the value, so a caller that masks pieces cannot trust the
+    /// set and hides the text instead.
     inexact: bool = false,
 
     /// `put` for the value of `span` in `text`, which also notes an
@@ -2915,7 +2917,10 @@ const SecretSpan = struct {
     in_string: bool = false,
     /// Whether the search for a quoted value's closing quote stopped at its
     /// bound (`quotedValueEnd`), so the span covers the value but its end may
-    /// not be the value's own end.
+    /// not be the value's own end, or the value joins a quoted part and the
+    /// rest of its shell word, as `"pre"suf` does, so it holds the quote
+    /// between them. Either way a wrapped row can hold a piece of it that
+    /// matches no edge of the value.
     inexact: bool = false,
 };
 
@@ -3870,7 +3875,9 @@ fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, she
         if (shell_word and !end.inexact and quote.escapes == 0 and end.end < seg.end and seg.unitAt(end.end).byte == quote.char) {
             const after = end.end + seg.unitAt(end.end).len;
             const word_end = shellWordEnd(seg, after);
-            if (word_end.end > after) end = word_end;
+            // The joined value holds the quote between its parts, so a wrap
+            // can leave a piece that matches no edge of it (`inexact`).
+            if (word_end.end > after) end = .{ .end = word_end.end, .inexact = true };
         }
         if (end.end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .kind = kind, .quote = quote.char, .structured = true, .inexact = end.inexact };
