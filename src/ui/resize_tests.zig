@@ -1180,7 +1180,8 @@ fn findRowContaining(h: *Harness, needle: []const u8) !u16 {
     return error.TestExpectedGridText;
 }
 
-fn expectMarkerBackground(h: *Harness, marker: u21, expected: vt_emulator.Color) !void {
+/// Every cell of `marker` on the grid is plain: no color, flag, or link.
+fn expectMarkerPlain(h: *Harness, marker: u21) !void {
     var count: usize = 0;
     var row: u16 = 1;
     while (row <= h.vt.rows) : (row += 1) {
@@ -1188,7 +1189,7 @@ fn expectMarkerBackground(h: *Harness, marker: u21, expected: vt_emulator.Color)
         while (col <= h.vt.cols) : (col += 1) {
             const cell = h.vt.cellAt(row, col) orelse continue;
             if (cell.codepoint != marker) continue;
-            try std.testing.expect(cell.style.bg.eql(expected));
+            try std.testing.expect(cell.style.eql(.{}));
             count += 1;
         }
     }
@@ -2353,21 +2354,21 @@ test "streamed inline code color survives shrink and grow" {
         var code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
 
         try h.driveResize(12, 40, 4, true);
         code_row = try findRowContaining(&h, "inline");
         code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
 
         try h.driveResize(40, 40, 4, true);
         code_row = try findRowContaining(&h, "inline code spans multiple rows Q");
         code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
     }
 }
 
@@ -9649,7 +9650,7 @@ fn expectFilledPromptRows(h: *Harness) !void {
             std.debug.print("gap row {d} cp={u} bg={any}\n", .{ row, gap.codepoint, gap.style.bg });
             return error.TestExpectedEmptyGap;
         }
-        try std.testing.expect(gap.style.bg.eql(.default));
+        try std.testing.expect(gap.style.eql(.{}));
     }
     try std.testing.expect(found);
 }

@@ -4861,7 +4861,7 @@ test "SGR tracks indexed bg and applies it to written cells" {
     const c3 = g.cellAt(1, 3).?;
     try testing.expect(c1.style.bg.eql(.{ .indexed = 236 }));
     try testing.expect(c2.style.bg.eql(.{ .indexed = 236 }));
-    try testing.expect(c3.style.bg.eql(.default));
+    try testing.expect(c3.style.eql(.{}));
 }
 
 test "EL with active bg fills cleared cells with that bg" {
@@ -5907,7 +5907,7 @@ test "a grid that drops what passes its limits draws on past a long link, string
         try grid.rowTextTrimmed(1, &text);
         try testing.expect(std.mem.startsWith(u8, text.items, "abcde\u{0301}"));
         try testing.expect(std.mem.endsWith(u8, text.items, "f"));
-        for (1..7) |col| try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+        for (1..7) |col| try testing.expect(grid.cellAt(1, @intCast(col)).?.style.eql(.{}));
         const marks = grid.combiningSuffix(grid.cellAt(1, 5).?.combining_suffix_id).?;
         try testing.expect(marks.len > 0 and marks.len <= contracts.max_cell_text_bytes);
 
@@ -5967,9 +5967,11 @@ test "a string a grid drops ends where a terminal ends it, in any reads, and the
         if (case.linked.len > 0) {
             try testing.expectEqualStrings(case.linked, grid.hyperlinkUrl(first).?);
             // Its close ends it before the last character.
-            try testing.expectEqual(@as(u32, 0), grid.cellAt(1, @intCast(case.text.len)).?.style.hyperlink_id);
+            const last = grid.cellAt(1, @intCast(case.text.len)).?;
+            try testing.expect(last.codepoint == case.text[case.text.len - 1] and last.style.eql(.{}));
         } else {
-            try testing.expectEqual(@as(u32, 0), first);
+            const plain = grid.cellAt(1, 1).?;
+            try testing.expect(plain.codepoint == case.text[0] and plain.style.eql(.{}));
         }
     };
 }
@@ -6052,7 +6054,7 @@ test "a link the pool cannot hold fails a strict grid, and draws unlinked in a g
             try testing.expect(std.mem.startsWith(u8, dropping.hyperlinkUrl(cell.style.hyperlink_id).?, head));
         } else {
             // The rest draw unlinked, never with the link before them.
-            try testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+            try testing.expect(cell.style.eql(.{}));
         }
     }
 }
@@ -6072,7 +6074,10 @@ test "a checkpoint refuses a grid inside a string it drops, and takes it once th
     var restored = try Grid.restoreCheckpoint(alloc, payload);
     defer restored.deinit();
     try restored.feed("c");
-    for (1..4) |col| try testing.expectEqual(@as(u32, 0), restored.cellAt(1, @intCast(col)).?.style.hyperlink_id);
+    for (1..4) |col| {
+        const cell = restored.cellAt(1, @intCast(col)).?;
+        try testing.expect(cell.codepoint == "abc"[col - 1] and cell.style.eql(.{}));
+    }
 }
 
 test "a clone reads past the limits as its grid does" {
