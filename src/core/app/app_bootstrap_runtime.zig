@@ -77,9 +77,9 @@ fn writeSessionAssemblyBody(
         facts.effort,
     });
     if (facts.system_prompt_bytes) |bytes| {
-        try writer.print("system prompt: ready · {d} bytes\n", .{bytes});
+        try writer.print("system prompt: {d} bytes\n", .{bytes});
     }
-    try writer.print("tools: {d} advertised", .{facts.tool_names.len});
+    try writer.print("tools the model can use: {d}", .{facts.tool_names.len});
     if (facts.tool_names.len > 0) {
         try writer.writeAll(" (");
         const shown = @min(facts.tool_names.len, session_tool_name_preview_max);
@@ -94,18 +94,15 @@ fn writeSessionAssemblyBody(
     }
     try writer.writeByte('\n');
     if (facts.skill_count) |count| {
-        try writer.print("skills: {d} in catalog\n", .{count});
+        try writer.print("skills the model can open: {d}\n", .{count});
     } else {
-        try writer.writeAll("skills: loading\n");
+        try writer.writeAll("skills: still loading\n");
     }
     if (facts.mcp_servers.len == 0) {
-        try writer.writeAll("mcp: none");
+        try writer.writeAll("MCP servers: none");
         return;
     }
-    try writer.print("mcp: {d} server{s}: ", .{
-        facts.mcp_servers.len,
-        if (facts.mcp_servers.len == 1) "" else "s",
-    });
+    try writer.writeAll("MCP servers: ");
     const shown = @min(facts.mcp_servers.len, session_mcp_server_preview_max);
     for (facts.mcp_servers[0..shown], 0..) |server, index| {
         if (index > 0) try writer.writeAll(", ");
@@ -1699,10 +1696,10 @@ test "writeSessionAssemblyBody renders bounded facts" {
     });
     try std.testing.expectEqualStrings(
         "provider: gateway · model: kimi-k3 · effort: high\n" ++
-            "system prompt: ready · 12345 bytes\n" ++
-            "tools: 3 advertised (read_file, edit_file, run_command)\n" ++
-            "skills: 7 in catalog\n" ++
-            "mcp: 2 servers: linear (ready, 12 tools), slack (connecting)",
+            "system prompt: 12345 bytes\n" ++
+            "tools the model can use: 3 (read_file, edit_file, run_command)\n" ++
+            "skills the model can open: 7\n" ++
+            "MCP servers: linear (ready, 12 tools), slack (connecting)",
         body.written(),
     );
 }
@@ -1727,7 +1724,25 @@ test "writeSessionAssemblyBody caps long tool and server lists" {
     });
     try std.testing.expect(std.mem.find(u8, body.written(), "system prompt") == null);
     try std.testing.expect(std.mem.find(u8, body.written(), "+4 more") != null);
-    try std.testing.expect(std.mem.find(u8, body.written(), "mcp: none") != null);
+    try std.testing.expect(std.mem.find(u8, body.written(), "MCP servers: none") != null);
+}
+
+test "writeSessionAssemblyBody says the skills are still loading in words" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeSessionAssemblyBody(&writer, .{
+        .provider = "gateway",
+        .model = "m",
+        .effort = "auto",
+        .system_prompt_bytes = null,
+        .tool_names = &.{},
+        .skill_count = null,
+        .mcp_servers = &.{},
+    });
+    try std.testing.expectEqualStrings(
+        "provider: gateway · model: m · effort: auto\ntools the model can use: 0\nskills: still loading\nMCP servers: none",
+        writer.buffered(),
+    );
 }
 
 test "app_bootstrap_runtime records a full-only session assembly record" {

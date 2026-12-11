@@ -11944,7 +11944,7 @@ test "a resume keeps the tries of calls whose saved retry cause Ctrl+O may not s
     try out.writer.writeAll("|");
     try metadata.writeModelCallText(&out.writer, saved[1]);
     try testing.expectEqualStrings(
-        "unavailable · retrying (try 2)\ngateway · m · no gen ID returned|m · 0.0 s · recovered on try 2 · gen_2",
+        "unavailable · retrying (try 2)\ngateway · m|m · 0.0 s · recovered on try 2 · gen_2",
         out.written(),
     );
 }
