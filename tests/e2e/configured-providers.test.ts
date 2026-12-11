@@ -1233,6 +1233,33 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 20000);
 
+  test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
+    // The detail keeps its first 253 bytes, then "...". The key starts at
+    // byte 236 of it, so the cut takes all of the key but its last byte.
+    const detailPrefix = "invalid_api_key: ";
+    const keyStart = 236;
+    const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
+    const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+      const routeFailure = readFileSync(tracePath, "utf8").split("\n").find(line => line.includes("event=route_failure")) ?? "";
+      expect(result.code).toBe(1);
+      // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+      const cutKey = ` ${"*".repeat("own-provider-token".length - 1)}...`;
+      expect(notices).toContain(cutKey);
+      expect(result.stderr).toContain(cutKey);
+      expect(routeFailure).toContain("detail=invalid_api_key: x");
+      for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain("own-");
+    } finally { f.close(); }
+  }, 20000);
+
   test.each([
     ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
     ["an effort level's fields", (f: ReturnType<typeof fixture>) => { metadata(f).reasoning_efforts = { high: { model: "other" } }; }, "ReservedRequestField"],

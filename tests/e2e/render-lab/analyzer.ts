@@ -382,7 +382,7 @@ export function findLogoRows(grid: string[]): number[] {
 function assertActivitySpacing(failures: RenderLabFailure[], frame: RenderLabFrame, footer: Footer | undefined): void {
   const footerTop = footer ? footerStartRow(footer) : frame.grid.length;
   for (let rowIndex = 0; rowIndex < frame.grid.length; rowIndex += 1) {
-    if (!isThinkingRow(frame.grid[rowIndex] ?? "")) continue;
+    if (!isTurnWordRow(frame.grid[rowIndex] ?? "")) continue;
 
     let after = rowIndex + 1;
     let blankAfter = 0;
@@ -1014,8 +1014,8 @@ function assertMarkerCount(
   }
 }
 
-function isThinkingRow(line: string): boolean {
-  return /^(?:• )?thinking(?:\s+\(\d+s\))?(?:\s+\(↑\d+(?:\.\d+)?k?\s+↓\d+(?:\.\d+)?k?\))?$/i.test(
+function isTurnWordRow(line: string): boolean {
+  return /^(?:• )?(?:working|thinking)(?:\s+\(\d+s\))?(?:\s+\(↑\d+(?:\.\d+)?k?\s+↓\d+(?:\.\d+)?k?\))?$/i.test(
     semanticText(line).trim(),
   );
 }
