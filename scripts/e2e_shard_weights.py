@@ -27,6 +27,7 @@ import sys
 from datetime import datetime, timezone
 
 from scripts import child_process
+from scripts.zig_imports import show_error
 
 REPOSITORY = "vercel-labs/fx"
 WEIGHTS = pathlib.Path(__file__).resolve().parents[1] / "tests" / "e2e" / "ci-shard-weights.json"
@@ -184,7 +185,7 @@ def main(argv: list[str]) -> int:
             update(pathlib.Path(argv[2]))
             return 0
     except WeightsError as error:
-        print(f"error: {error}", file=sys.stderr)
+        show_error("error", error)
         return 1
     print(__doc__, file=sys.stderr)
     return 2
