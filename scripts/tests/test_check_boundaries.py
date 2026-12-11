@@ -1792,21 +1792,23 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
 
     def test_each_place_a_rule_allows_still_holds_what_the_rule_finds(self) -> None:
         # From #5480's ship gate (FXC-3783): an `allowed` file or folder, or an
-        # import path a rule allows, that holds nothing its rule finds lets
-        # later code there pass. Each must hold something the rule finds with
-        # only that entry left out, but the doors below, which a rule allows on
-        # purpose because they are the code it protects.
+        # import path or module name a rule allows, that holds nothing its rule
+        # finds lets later code there pass. Each must be listed once, be inside
+        # the rule's sources, and hold something the rule finds with only that
+        # entry left out, but the doors below, which a rule allows on purpose
+        # because they are the code it protects. `std` is every file's own and
+        # is not checked.
         doors = {
             # GatewayRouting's own file: the rule makes it the one place that
             # sets a request's routing.
-            ("gateway-routing", "src/core/config/model_capabilities.zig"),
+            ("gateway-routing", "Scan", "src/core/config/model_capabilities.zig"),
             # The session store below Session.writeHeld: its log writer
             # appends the lines that writeHeld lets through.
-            ("session-log-writer", "src/core/session_manager"),
+            ("session-log-writer", "DoorScan", "src/core/session_manager"),
             # The field's owner, as in the same rule's Scan of the field.
-            ("turn-settings", "src/core/agent/worker_runtime.zig"),
+            ("turn-settings", "FieldSwitchScan", "src/core/agent/worker_runtime.zig"),
             # The mod store's three files may import each other.
-            ("mods-store", "src/core/mods/store.zig"),
+            ("mods-store", "OwnImports", "src/core/mods/store.zig"),
         }
         run = {
             check_boundaries.Scan: check_boundaries.scan,
@@ -1819,18 +1821,26 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         checked = 0
         for name, rules in check_boundaries.RULES.items():
             for rule in rules:
+                kind = type(rule).__name__
                 if type(rule) in run:
+                    self.assertEqual(len(set(rule.allowed)), len(rule.allowed), f"{name}: {kind} lists an allowed place twice")
                     for index, place in enumerate(rule.allowed):
+                        self.assertTrue(in_sources(place, rule.sources), f"{name}: {kind} allows {place}, which is outside the rule's sources")
                         rest = tuple(entry for at, entry in enumerate(rule.allowed) if at != index)
                         sources = (place,) if place.endswith(".zig") else place
                         if not run[type(rule)](tree, dataclasses.replace(rule, sources=sources, allowed=rest)):
-                            idle.add((name, place))
+                            idle.add((name, kind, place))
                         checked += 1
                 elif isinstance(rule, check_boundaries.OwnImports):
+                    self.assertEqual(len(set(rule.paths)), len(rule.paths), f"{name}: {kind} lists an import path twice")
                     for index, path in enumerate(rule.paths):
                         rest = tuple(entry for at, entry in enumerate(rule.paths) if at != index)
                         if not check_boundaries.own_imports(tree, dataclasses.replace(rule, paths=rest)):
-                            idle.add((name, path))
+                            idle.add((name, kind, path))
+                        checked += 1
+                    for module in sorted(rule.names - {"std"}):
+                        if not check_boundaries.own_imports(tree, dataclasses.replace(rule, names=rule.names - {module})):
+                            idle.add((name, kind, module))
                         checked += 1
         self.assertGreater(checked, 20)
         # A door that holds code the rule finds no longer needs its place here.
