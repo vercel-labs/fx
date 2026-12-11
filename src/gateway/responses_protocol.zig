@@ -702,6 +702,7 @@ pub const StreamCallbacks = struct {
     on_content: stream_provider.StreamCallback,
     on_tool_start: ?stream_provider.ToolStartCallback = null,
     on_reasoning: ?stream_provider.StreamCallback = null,
+    on_reasoning_start: ?stream_provider.ReasoningStartCallback = null,
     on_tool_input: ?stream_provider.StreamCallback = null,
 };
 
@@ -990,6 +991,7 @@ pub const Reducer = struct {
                 }
             } else if (std.mem.eql(u8, item_type, "reasoning")) {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .identity, limits);
+                if (callbacks.on_reasoning_start) |callback| callback(callbacks.context);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 _ = try self.reconcile_message(alloc, output_index, try text_identity(item.object, "id"), try assistantMessagePhase(item.object), limits);
             } else {
@@ -1559,6 +1561,7 @@ test "Responses output kinds remain exclusive across item event stages" {
     for (items[0..3], 0..) |initial, from| {
         for (items, 0..) |replacement, to| {
             for ([_][]const u8{ "response.output_item.added", "response.output_item.done", "response.completed" }) |stage| {
+                errdefer std.debug.print("failed case: from={d} to={d} stage={s}\n", .{ from, to, stage });
                 var stream = ToolRecordTest.init(std.testing.allocator);
                 defer stream.deinit();
                 const start = try stream.alloc.print("{{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{s}}}", .{initial});
@@ -1718,6 +1721,7 @@ test "Responses message replay rejects ambiguous or invalid spans" {
 
 test "Responses message replay excludes separators and uncaptured bytes" {
     for (0..6) |capture_limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{capture_limit});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         stream.capture_limit = capture_limit;
@@ -1907,6 +1911,7 @@ test "Responses reasoning replay counts unique bytes and phase at the exact boun
     }
     const phase = "{\"type\":\"message\",\"offset\":0,\"length\":1,\"phase\":\"commentary\"}";
     for ([_]usize{ state.len + phase.len + 1, state.len + phase.len }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(event);
@@ -2061,6 +2066,7 @@ test "Responses terminal failure classification is conservative and diagnostics 
         .{ "unknown_code", true },
     };
     inline for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case[0]});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try std.json.Stringify.valueAlloc(std.testing.allocator, .{

@@ -1863,6 +1863,31 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         # A door that holds code the rule finds no longer needs its place here.
         self.assertEqual(doors, idle)
 
+    def test_each_front_door_is_imported_from_outside_its_module(self) -> None:
+        # From #5512's ship gate (FXC-3808): a front door that no file outside
+        # its module imports is stale, as an allowed place that holds nothing
+        # its rule finds is: the module moved or lost its callers, and its rule
+        # guards a door that nothing uses. Imports are read as the front-door
+        # rule reads them, as written and as the file they really are, and the
+        # test roots, which import every file with tests, do not count.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FrontDoor):
+                    module, door = rule.folder, f"{rule.folder}/{rule.door}"
+                elif isinstance(rule, check_boundaries.NameFrontDoor):
+                    module, door = rule.module, rule.module
+                else:
+                    continue
+                sources = tree.files(".", f":(exclude){module}", f":(exclude){check_boundaries.UNIT_TEST_LIST}", f":(exclude){check_boundaries.FUZZ_ROOT}")
+                tree.load(sources)
+                with self.subTest(name, door=door):
+                    imported = any(door in found.paths() for source in sources for found in tree.imports(source))
+                    self.assertTrue(imported, f"{name}: no file outside the module imports its front door {door}")
+                checked += 1
+        self.assertGreater(checked, 10)
+
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)
         repo.write(

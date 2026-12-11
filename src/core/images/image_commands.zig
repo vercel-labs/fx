@@ -14,6 +14,7 @@ const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const io_mod = @import("../shared/io.zig");
 const builtin = @import("builtin");
 const terminal_env = @import("../shared/terminal_env.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
@@ -79,7 +80,7 @@ pub fn Commands(comptime App: type) type {
                 },
             }
 
-            const line = try app.alloc.print("attached image: {s}", .{std.Io.Dir.path.basename(image.path)});
+            const line = try app.alloc.print("attached image: {f}", .{text_utils.terminalSafe(std.Io.Dir.path.basename(image.path))});
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = line }, true);
         }
@@ -101,7 +102,7 @@ pub fn Commands(comptime App: type) type {
             defer out.deinit();
             try out.writer.print("{d} pending\n", .{agent.pending_images.items.len});
             for (agent.pending_images.items) |image| {
-                try out.writer.print(" - {s} ({s})\n", .{ std.Io.Dir.path.basename(image.path), image.media_type });
+                try out.writer.print(" - {f} ({s})\n", .{ text_utils.terminalSafe(std.Io.Dir.path.basename(image.path)), image.media_type });
             }
             const text = try out.toOwnedSlice();
             defer app.alloc.free(text);
@@ -687,6 +688,30 @@ test "attachPath after a resumed session badges the next collision-free id" {
 
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
     try expectBadgeProjection(alloc, &app, "[Image 3]");
+}
+
+test "the /image and /images notices draw a file name terminal-safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "shot\x1b[31m\x07.png";
+    try writeTestImage(&tmp, name);
+    const path = try realTmpPath(alloc, &tmp, name);
+    defer alloc.free(path);
+    const root = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    try Commands(FakeApp).attachPath(&app, path);
+    try Commands(FakeApp).managePending(&app, app.agent(), "");
+
+    try expectTranscriptContains(&app, "attached image: shot\\x1b[31m\\x07.png");
+    try expectTranscriptContains(&app, " - shot\\x1b[31m\\x07.png (image/png)");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
 }
 
 test "a PNG path over 20 MiB attaches as a smaller JPEG copy, and the notice says so" {

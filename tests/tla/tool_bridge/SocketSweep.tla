@@ -23,10 +23,10 @@
 (* Folder "x" stands for one the sweep must never touch: another user's    *)
 (* folder, or a link, which can look stale from here. Folder "h" is this   *)
 (* user's real folder with a socket, but its live file is not a regular    *)
-(* file: a FIFO, which an open without a writer waits on forever, or a     *)
-(* link to a file outside. The sweep opens a live file without following   *)
-(* a link and without waiting, then sees it is not a regular file, so it   *)
-(* leaves "h" and goes on.                                                 *)
+(* file with one name: a FIFO, which an open without a writer waits on     *)
+(* forever, a link to a file outside, or a second name of one. The sweep   *)
+(* opens a live file without following a link and without waiting, then    *)
+(* sees what it is, so it leaves "h" and goes on.                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
