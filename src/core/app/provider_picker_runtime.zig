@@ -664,8 +664,16 @@ pub fn Runtime(comptime App: type) type {
         /// prompt that waited for the sign-in. True when the column closed.
         pub fn closeKeyColumnPastEntry(app: *App) bool {
             if (comptime !supported(App)) return false;
-            if (app.auth.apiKeyInlineActive()) return false;
+            if (keyFieldTakesKeys(app)) return false;
             return closeKeyColumn(app);
+        }
+
+        /// Whether the key column's masked field still takes keys, so its
+        /// line holds the composer and nothing else may write there until
+        /// the field closes.
+        pub fn keyFieldTakesKeys(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            return app.auth.apiKeyInlineActive();
         }
 
         /// Closes the key column once nothing holds it open: the field took
