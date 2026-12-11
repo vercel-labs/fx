@@ -9,6 +9,7 @@ it has no key to save.
 
 from __future__ import annotations
 
+import pathlib
 import re
 import unittest
 
@@ -115,6 +116,67 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+# The files that build or qualify a release binary. No Zig cache from an
+# earlier run may reach them, so every Zig install there turns the cache off.
+RELEASE_BUILDS = (
+    ".github/actions/setup-pgso/action.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/release-dry-run.yml",
+)
+MLUGG_SETUP_ZIG = re.compile(r"^\s*(?:- )?uses:[ \t]*mlugg/setup-zig@")
+STEP_DASH = re.compile(r"^(\s*)- ")
+
+
+def step_around(lines: list[str], at: int) -> list[str]:
+    """The lines of the step that holds line `at`: from its `- ` line to the
+    next step at the same indent or the end of its list."""
+    start = at
+    while start >= 0 and STEP_DASH.match(lines[start]) is None:
+        start -= 1
+    if start < 0:
+        raise AssertionError(f"line {at + 1} is in no step")
+    indent = len(STEP_DASH.match(lines[start]).group(1))
+    end = start + 1
+    while end < len(lines):
+        line = lines[end]
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        end += 1
+    return lines[start:end]
+
+
+def release_cache_problems(files: dict[str, str]) -> list[str]:
+    """Every way a Zig cache could reach a release binary in `files`, which
+    maps each of RELEASE_BUILDS to its text: a mlugg/setup-zig step that does
+    not set use-cache to false or that names a cache key, a step that uses the
+    shared setup-zig action, which restores main's cache, and a file with no
+    Zig install at all, which this check would pass without reading."""
+    found = []
+    for name, text in files.items():
+        lines = text.splitlines()
+        installs = 0
+        for number, line in enumerate(lines):
+            if step_key(line.strip().removeprefix("- "), "uses") == SETUP_ZIG:
+                found.append(f"{name}:{number + 1} uses {SETUP_ZIG}, which restores a Zig cache")
+            if MLUGG_SETUP_ZIG.match(line) is None:
+                continue
+            installs += 1
+            step = "\n".join(step_around(lines, number))
+            use_cache = re.search(r"(?m)^\s+use-cache:[ \t]*(.+?)[ \t]*$", step)
+            if use_cache is None or unquoted(use_cache.group(1)) != "false":
+                found.append(f"{name}:{number + 1} installs Zig without use-cache: false")
+            if re.search(r"(?m)^\s+cache-key:", step):
+                found.append(f"{name}:{number + 1} names a Zig cache key")
+        if installs == 0:
+            found.append(f"{name} installs no Zig with mlugg/setup-zig")
+    return found
+
+
+def release_files() -> dict[str, str]:
+    return {name: (REPO_ROOT / name).read_text(encoding="utf-8") for name in RELEASE_BUILDS}
+
+
 def job(steps: str, name: str = "a") -> str:
     return f"  {name}:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n{steps}"
 
@@ -206,6 +268,51 @@ class ZigCacheTests(unittest.TestCase):
             ["dev-build.yml: build restores Zig cache ci-build, which no job saves on main"],
             zig_cache_problems({"dev-build.yml": uncalled}),
         )
+
+    def test_no_zig_cache_reaches_a_release_binary(self) -> None:
+        self.assertEqual([], release_cache_problems(release_files()))
+
+    def test_a_cache_key_back_in_setup_pgso_fails(self) -> None:
+        files = release_files()
+        name = ".github/actions/setup-pgso/action.yml"
+        self.assertEqual(2, files[name].count("        use-cache: false\n"))
+        files[name] = files[name].replace("        use-cache: false\n", "        cache-key: pgso-macos-arm64\n", 1)
+        problems = release_cache_problems(files)
+        self.assertEqual(2, len(problems), problems)
+        self.assertTrue(problems[0].endswith("installs Zig without use-cache: false"), problems)
+        self.assertTrue(problems[1].endswith("names a Zig cache key"), problems)
+
+    def test_a_cache_in_either_intel_build_fails(self) -> None:
+        for name in (".github/workflows/release.yml", ".github/workflows/release-dry-run.yml"):
+            for mutation in ("          use-cache: true\n", ""):
+                with self.subTest(file=name, mutation=mutation or "line removed"):
+                    files = release_files()
+                    self.assertEqual(1, files[name].count("          use-cache: false\n"))
+                    files[name] = files[name].replace("          use-cache: false\n", mutation)
+                    problems = release_cache_problems(files)
+                    self.assertEqual(1, len(problems), problems)
+                    self.assertTrue(problems[0].startswith(f"{name}:"), problems)
+                    self.assertTrue(problems[0].endswith("installs Zig without use-cache: false"), problems)
+
+    def test_the_shared_setup_zig_in_a_release_build_fails(self) -> None:
+        files = release_files()
+        name = ".github/workflows/release.yml"
+        files[name] = files[name].replace(
+            "        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2\n",
+            "        uses: ./.github/actions/setup-zig\n",
+        )
+        line = files[name].splitlines().index("        uses: ./.github/actions/setup-zig") + 1
+        self.assertEqual(
+            [f"{name}:{line} uses ./.github/actions/setup-zig, which restores a Zig cache",
+             f"{name} installs no Zig with mlugg/setup-zig"],
+            release_cache_problems(files),
+        )
+
+    def test_a_release_file_with_no_zig_install_fails(self) -> None:
+        files = release_files()
+        name = ".github/workflows/release-dry-run.yml"
+        files[name] = "on:\n  workflow_dispatch:\njobs:\n" + job("      - run: true\n")
+        self.assertEqual([f"{name} installs no Zig with mlugg/setup-zig"], release_cache_problems(files))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")
