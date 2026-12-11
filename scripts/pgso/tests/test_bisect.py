@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import tempfile
+import unittest
+
+from scripts.pgso import bisect
+from scripts.pgso.bisect import BAD, GOOD, SKIP
+from scripts.pgso.model import PgsoError
+
+
+def shas(count: int) -> list[str]:
+    return [f"{index:040x}" for index in range(count)]
+
+
+def run_bisect(commits: list[str], verdict, width: int) -> tuple[bisect.Plan, int, int]:
+    """Runs plan rounds against `verdict(index)` until it stops. Returns the
+    last plan, the rounds, and the probes."""
+    results: dict[str, str] = {}
+    rounds = probes = 0
+    while True:
+        outcome = bisect.plan(commits, results, width)
+        if outcome.status != "probe":
+            return outcome, rounds, probes
+        assert outcome.probes and len(outcome.probes) <= width, outcome
+        assert not set(outcome.probes) & set(results), "a commit is probed twice"
+        rounds += 1
+        probes += len(outcome.probes)
+        for sha in outcome.probes:
+            results[sha] = verdict(commits.index(sha))
+
+
+class PlanTests(unittest.TestCase):
+    def test_every_first_bad_commit_is_found_within_the_round_bound(self) -> None:
+        for size in (2, 3, 4, 7, 12, 40, 129):
+            commits = shas(size)
+            for width in (1, 2, 4, 7):
+                # The first round also probes both ends; each round after it
+                # cuts the open commits into width + 1 parts.
+                bound = bisect.round_bound(size, width)
+                for first_bad in range(1, size):
+                    outcome, rounds, _ = run_bisect(commits, lambda index: BAD if index >= first_bad else GOOD, width)
+                    self.assertEqual(("found", commits[first_bad], commits[first_bad - 1]), (outcome.status, outcome.first_bad, outcome.last_good), (size, width, first_bad))
+                    self.assertLessEqual(rounds, bound, (size, width, first_bad))
+
+    def test_the_first_round_probes_both_ends_and_spreads_the_rest(self) -> None:
+        commits = shas(12)
+        first = bisect.plan(commits, {}, 4)
+        self.assertEqual(("probe", (commits[11], commits[0], commits[3], commits[7])), (first.status, first.probes))
+        # A width of one probes the bad end first, then the good end.
+        self.assertEqual((commits[11],), bisect.plan(commits, {}, 1).probes)
+        self.assertEqual((commits[0],), bisect.plan(commits, {commits[11]: BAD}, 1).probes)
+
+    def test_a_later_round_cuts_the_open_commits_into_equal_parts(self) -> None:
+        commits = shas(12)
+        results = {commits[0]: GOOD, commits[11]: BAD}
+        self.assertEqual(tuple(commits[index] for index in (2, 4, 6, 8)), bisect.plan(commits, results, 4).probes)
+        results |= {commits[4]: GOOD, commits[6]: BAD}
+        self.assertEqual((commits[5],), bisect.plan(commits, results, 4).probes)
+
+    def test_a_mode_that_does_not_see_the_failure_says_so(self) -> None:
+        commits = shas(10)
+        self.assertEqual("not-reproduced", run_bisect(commits, lambda index: GOOD, 4)[0].status)
+        self.assertEqual("good-is-bad", run_bisect(commits, lambda index: BAD, 4)[0].status)
+        self.assertEqual("endpoint-unknown", run_bisect(commits, lambda index: SKIP if index == 0 else BAD, 4)[0].status)
+        self.assertEqual("endpoint-unknown", bisect.plan(commits, {commits[0]: GOOD, commits[9]: SKIP}, 4).status)
+
+    def test_skipped_commits_are_never_probed_again_and_can_leave_suspects(self) -> None:
+        commits = shas(10)
+        # 5 is the first bad commit, and 3 and 4 cannot be probed.
+        outcome, _, _ = run_bisect(commits, lambda index: SKIP if index in (3, 4) else (BAD if index >= 5 else GOOD), 2)
+        self.assertEqual(("ambiguous", commits[2], (commits[3], commits[4], commits[5])), (outcome.status, outcome.last_good, outcome.suspects))
+        # A skip after the first bad commit does not hide it.
+        outcome, _, _ = run_bisect(commits, lambda index: SKIP if index == 7 else (BAD if index >= 5 else GOOD), 3)
+        self.assertEqual(("found", commits[5]), (outcome.status, outcome.first_bad))
+
+    def test_a_contradicting_verdict_is_ignored(self) -> None:
+        commits = shas(10)
+        # 3 fails, 6 passes again: the search follows the first bad commit.
+        outcome, _, _ = run_bisect(commits, lambda index: BAD if index in (3, 4, 5, 9) else GOOD, 4)
+        self.assertEqual(("found", commits[3]), (outcome.status, outcome.first_bad))
+
+    def test_a_range_too_long_for_the_rounds_is_refused_before_any_probe(self) -> None:
+        bisect.check_rounds(shas(2000), 4)
+        with self.assertRaisesRegex(PgsoError, "raise the width"):
+            bisect.check_rounds(shas(2000), 1)
+        with self.assertRaisesRegex(PgsoError, "width"):
+            bisect.check_rounds(shas(3), 0)
+
+    def test_bad_input_is_refused(self) -> None:
+        commits = shas(4)
+        for width in (0, bisect.MAX_WIDTH + 1):
+            with self.assertRaisesRegex(PgsoError, "width"):
+                bisect.plan(commits, {}, width)
+        with self.assertRaisesRegex(PgsoError, "good commit and a bad commit"):
+            bisect.plan(commits[:1], {}, 4)
+        with self.assertRaisesRegex(PgsoError, "twice"):
+            bisect.plan([commits[0], commits[0]], {}, 4)
+        with self.assertRaisesRegex(PgsoError, "outside the range"):
+            bisect.plan(commits, {"f" * 40: GOOD}, 4)
+        with self.assertRaisesRegex(PgsoError, "unknown verdict"):
+            bisect.plan(commits, {commits[1]: "flaky"}, 4)
+
+
+class FilesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+
+    def write(self, name: str, value: object) -> None:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    def test_results_are_read_from_every_artifact_folder(self) -> None:
+        commits = shas(3)
+        self.write("pgso-bisect-result-a/result.json", {"sha": commits[1], "verdict": GOOD})
+        self.write("pgso-bisect-result-b/result.json", {"sha": commits[2], "verdict": BAD})
+        self.assertEqual({commits[1]: GOOD, commits[2]: BAD}, bisect.read_results(self.root))
+
+    def test_two_verdicts_that_disagree_make_a_skip(self) -> None:
+        self.write("a/result.json", {"sha": "1" * 40, "verdict": GOOD})
+        self.write("b/result.json", {"sha": "1" * 40, "verdict": BAD})
+        self.assertEqual({"1" * 40: SKIP}, bisect.read_results(self.root))
+
+    def test_a_bad_verdict_file_is_refused(self) -> None:
+        self.write("a/result.json", {"sha": "1" * 40, "verdict": "maybe"})
+        with self.assertRaisesRegex(PgsoError, "not a sha and a verdict"):
+            bisect.read_results(self.root)
+
+    def test_a_planned_commit_with_no_verdict_is_skip(self) -> None:
+        commits = shas(10)
+        self.write("plans/round-1/plan.json", {"status": "probe", "probes": [commits[9], commits[0], commits[3], commits[6]]})
+        self.write("results/a/result.json", {"sha": commits[9], "verdict": BAD})
+        self.write("results/b/result.json", {"sha": commits[0], "verdict": GOOD})
+        self.write("results/c/result.json", {"sha": commits[3], "verdict": GOOD})
+        results = bisect.with_lost_probes(bisect.read_results(self.root / "results"), bisect.read_planned(self.root / "plans"))
+        self.assertEqual(SKIP, results[commits[6]])
+        # The lost probe is never planned again.
+        self.assertNotIn(commits[6], bisect.plan(commits, results, 4).probes)
+        self.assertEqual({commits[0]: GOOD}, bisect.with_lost_probes({commits[0]: GOOD}, {commits[0]}))
+
+    def test_the_range_must_be_commit_ids(self) -> None:
+        self.write("commits.json", shas(3))
+        self.assertEqual(shas(3), bisect.read_commits(self.root / "commits.json"))
+        self.write("commits.json", ["main"])
+        with self.assertRaisesRegex(PgsoError, "not a list of commit ids"):
+            bisect.read_commits(self.root / "commits.json")
+
+
+class RangeTests(unittest.TestCase):
+    def git(self, line: list[str]):
+        def run(args):
+            if args[0] == "rev-parse":
+                ref = args[2].removesuffix("^{commit}")
+                return {"good": line[-1], "bad": line[0]}.get(ref, ref) + "\n"
+            self.assertEqual(["rev-list", "--first-parent", line[0]], list(args))
+            return "\n".join(line) + "\n"
+
+        return run
+
+    def test_the_range_is_the_first_parent_line_oldest_first(self) -> None:
+        line = ["c" * 40, "b" * 40, "a" * 40, "9" * 40]
+        self.assertEqual(["a" * 40, "b" * 40, "c" * 40], bisect.first_parent_range("a" * 40, "bad", self.git(line)))
+
+    def test_a_good_commit_off_the_line_is_refused(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "not on the first-parent line"):
+            bisect.first_parent_range("e" * 40, "bad", self.git(["c" * 40, "b" * 40]))
+        with self.assertRaisesRegex(PgsoError, "the same"):
+            bisect.first_parent_range("c" * 40, "bad", self.git(["c" * 40, "b" * 40]))
+
+
+class DownloadTests(unittest.TestCase):
+    def test_plans_and_verdicts_download_only_when_the_run_has_them(self) -> None:
+        for names, expected in (
+            ("pgso-bisect-commits\n", []),
+            ("pgso-bisect-commits\npgso-bisect-result-abc\npgso-bisect-plan-round-1\npgso-bisect-evidence-abc\n", ["pgso-bisect-result-*", "pgso-bisect-plan-round-*"]),
+        ):
+            calls = []
+
+            def gh(args, stdin):
+                calls.append(list(args))
+                return names if args[0] == "api" else ""
+
+            with tempfile.TemporaryDirectory() as temp:
+                bisect.download("o/r", "7", pathlib.Path(temp), gh)
+                self.assertTrue((pathlib.Path(temp) / "results").is_dir() and (pathlib.Path(temp) / "plans").is_dir())
+            self.assertEqual(["run", "download", "7", "--repo", "o/r", "--name", "pgso-bisect-commits"], calls[0][:7])
+            self.assertEqual(expected, [call[call.index("--pattern") + 1] for call in calls if "--pattern" in call])
+
+
+WORKFLOWS = pathlib.Path(__file__).resolve().parents[3] / ".github" / "workflows"
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dispatch = (WORKFLOWS / "pgso-bisect.yml").read_text(encoding="utf-8")
+        self.round = (WORKFLOWS / "pgso-bisect-round.yml").read_text(encoding="utf-8")
+
+    def test_the_dispatch_chains_every_round_then_reports(self) -> None:
+        self.assertEqual(bisect.ROUNDS, self.dispatch.count("uses: ./.github/workflows/pgso-bisect-round.yml"))
+        self.assertIn("  round-1:\n    needs: prepare\n", self.dispatch)
+        for number in range(2, bisect.ROUNDS + 1):
+            self.assertIn(f"  round-{number}:\n    needs: [prepare, round-{number - 1}]\n", self.dispatch)
+            self.assertIn(f"      round: {number}\n", self.dispatch)
+        self.assertIn(f"    needs: [prepare, round-{bisect.ROUNDS}]\n    if: always() && needs.prepare.result == 'success'\n", self.dispatch)
+        self.assertNotIn(f"round-{bisect.ROUNDS + 1}:", self.dispatch)
+
+    def test_it_runs_only_on_request(self) -> None:
+        for text in (self.dispatch, self.round):
+            triggers = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+            self.assertEqual([], [word for word in ("schedule", "push", "pull_request") if f"  {word}:" in triggers])
+        self.assertIn("  workflow_dispatch:\n", self.dispatch)
+        self.assertIn("  workflow_call:\n", self.round)
+
+    def test_the_artifacts_have_the_names_the_planner_reads(self) -> None:
+        self.assertIn(f"name: {bisect.COMMITS_ARTIFACT}\n", self.dispatch)
+        self.assertIn(f"name: {bisect.RESULT_PREFIX}${{{{ matrix.sha }}}}\n", self.round)
+        self.assertIn(f"name: {bisect.PLAN_PREFIX}${{{{ inputs.round }}}}\n", self.round)
+        self.assertIn('--plans "$RUNNER_TEMP/bisect/plans"', self.round)
+        self.assertIn('--plans "$RUNNER_TEMP/bisect/plans"', self.dispatch)
+
+    def test_each_probe_writes_one_known_verdict(self) -> None:
+        verdicts = set(re.findall(r"verdict=(\w+) reason=", self.round))
+        self.assertEqual(set(bisect.VERDICTS), verdicts)
+        self.assertIn("    needs: plan\n    if: needs.plan.outputs.status == 'probe'\n", self.round)
+        self.assertIn("      max-parallel: ${{ inputs.width }}\n", self.round)
+
+
+class ReportTests(unittest.TestCase):
+    def gh(self, answer: str):
+        def run(args, stdin):
+            self.assertEqual(["api", f"repos/o/r/commits/{shas(4)[2]}/pulls"], list(args))
+            return answer
+
+        return run
+
+    def test_a_found_commit_names_the_pull_request_that_merged_it(self) -> None:
+        commits = shas(4)
+        results = {commits[0]: GOOD, commits[1]: GOOD, commits[2]: BAD, commits[3]: BAD}
+        pulls = json.dumps([{"number": 12, "title": "Break it", "html_url": "https://example.com/12", "merged_at": "2026-12-11T00:00:00Z"}])
+        found, text = bisect.report(commits, results, 4, "o/r", self.gh(pulls))
+        self.assertTrue(found)
+        self.assertIn(f"First bad commit: `{commits[2]}`", text)
+        self.assertIn("Merged by: #12 Break it (https://example.com/12)", text)
+        self.assertIn("Probes: 2 good, 2 bad, 0 skip.", text)
+
+    def test_an_unfinished_or_unreproduced_bisect_is_not_found(self) -> None:
+        commits = shas(4)
+        found, text = bisect.report(commits, {commits[3]: GOOD}, 4, "o/r", self.gh("[]"))
+        self.assertFalse(found)
+        self.assertIn("does not see the failure", text)
+        found, text = bisect.report(commits, {}, 4, "o/r", self.gh("[]"))
+        self.assertFalse(found)
+        self.assertIn("rounds ran out", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

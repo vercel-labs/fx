@@ -1,0 +1,240 @@
+name: PGSO bisect round
+
+# One round of .github/workflows/pgso-bisect.yml: the planner in
+# scripts/pgso/bisect.py names the commits to probe from the verdicts so far,
+# and each probe is one job that builds the commit's candidate with the
+# stale-profile path and writes its verdict. It never qualifies a release.
+on:
+  workflow_call:
+    inputs:
+      round:
+        type: number
+        required: true
+      mode:
+        type: string
+        required: true
+      scenario:
+        type: string
+        default: ""
+      target:
+        type: string
+        required: true
+      width:
+        type: number
+        required: true
+      night-run-id:
+        type: string
+        required: true
+      night-artifact:
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  AI_GATEWAY_API_KEY: ""
+  VERCEL_OIDC_TOKEN: ""
+  FX_SOUND: "0"
+
+jobs:
+  plan:
+    name: Plan round ${{ inputs.round }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      probes: ${{ steps.plan.outputs.probes }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download the range, the earlier plans, and the verdicts so far
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.pgso.bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
+
+      - name: Plan the round
+        id: plan
+        env:
+          WIDTH: ${{ inputs.width }}
+        run: |
+          python3 -m scripts.pgso.bisect plan --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
+            --plans "$RUNNER_TEMP/bisect/plans" --width "$WIDTH" > "$RUNNER_TEMP/plan.json"
+          cat "$RUNNER_TEMP/plan.json"
+          printf 'status=%s\n' "$(jq -r .status "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+          printf 'probes=%s\n' "$(jq -c .probes "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
+
+      # The next round counts a commit this plan names, but whose job wrote no
+      # verdict, as skip.
+      - name: Upload the plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-bisect-plan-round-${{ inputs.round }}
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+  probe:
+    name: Probe ${{ matrix.sha }}
+    needs: plan
+    if: needs.plan.outputs.status == 'probe'
+    runs-on: ${{ inputs.target == 'aarch64-macos' && 'macos-15' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.width }}
+      matrix:
+        sha: ${{ fromJSON(needs.plan.outputs.probes) }}
+    steps:
+      # The probe commit's own tree, tools, and PGSO scripts build its
+      # candidate, as its nightly would; the bisect's own scripts sit beside it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: .pgso-bisect-tool
+
+      - name: Check that the commit has the stale-profile path
+        id: ready
+        run: |
+          if [ -f scripts/pgso/stale.py ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pinned tools
+        id: setup
+        if: steps.ready.outputs.ready == 'true'
+        continue-on-error: true
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+          bun: ${{ inputs.mode == 'single-scenario' && 'true' || 'false' }}
+
+      - name: Install the scenario's dependencies
+        id: deps
+        if: steps.setup.outcome == 'success' && inputs.mode == 'single-scenario'
+        continue-on-error: true
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+            echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+          fi
+          cd tests/e2e && bun install --frozen-lockfile
+
+      - name: Download the night's candidate artifact
+        id: night
+        if: steps.setup.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.night-run-id }}
+          ARTIFACT: ${{ inputs.night-artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        id: build
+        if: steps.night.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 90
+        env:
+          LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -o pipefail
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "$LLVM_BIN" \
+            --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Smoke test the candidate
+        id: smoke
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Run the scenario against the candidate
+        id: scenario
+        if: steps.smoke.outcome == 'success' && inputs.mode == 'single-scenario' && steps.deps.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 30
+        working-directory: .pgso-bisect-tool
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          BUN: ${{ steps.setup.outputs.bun-bin }}
+        run: |
+          set -o pipefail
+          python3 -m scripts.pgso.bisect scenario \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --binary "$RUNNER_TEMP/fx-pgso-stale/candidate/fx" \
+            --name "$SCENARIO" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-scenario" \
+            --bun "$BUN" 2>&1 | tee "$RUNNER_TEMP/scenario.log"
+
+      - name: Write the verdict
+        if: always()
+        env:
+          SHA: ${{ matrix.sha }}
+          MODE: ${{ inputs.mode }}
+          READY: ${{ steps.ready.outputs.ready }}
+          SETUP: ${{ steps.setup.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+          NIGHT: ${{ steps.night.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
+          SCENARIO: ${{ steps.scenario.outcome }}
+        run: |
+          if [ "$READY" != true ]; then
+            verdict=skip reason="the commit predates the stale-profile path"
+          elif [ "$SETUP" != success ] || [ "$NIGHT" != success ] || { [ "$MODE" = single-scenario ] && [ "$DEPS" != success ]; }; then
+            verdict=skip reason="a tool, a dependency, or the night's profile did not install"
+          elif [ "$BUILD" != success ]; then
+            if grep -q "profiled functions no longer match the night's profile" "$RUNNER_TEMP/build.log"; then
+              verdict=skip reason="the code drifted past the stale-profile limit"
+            else
+              verdict=bad reason="the candidate build or its gates failed"
+            fi
+          elif [ "$SMOKE" != success ]; then
+            verdict=bad reason="the candidate failed its smoke test"
+          elif [ "$MODE" = single-scenario ] && [ "$SCENARIO" != success ]; then
+            if grep -q "unknown behavior scenario" "$RUNNER_TEMP/scenario.log"; then
+              verdict=skip reason="the commit's corpus has no such scenario"
+            else
+              verdict=bad reason="the scenario failed"
+            fi
+          else
+            verdict=good reason="passed"
+          fi
+          mkdir -p "$RUNNER_TEMP/verdict"
+          jq -n --arg sha "$SHA" --arg verdict "$verdict" --arg reason "$reason" '{sha: $sha, verdict: $verdict, reason: $reason}' > "$RUNNER_TEMP/verdict/result.json"
+          printf '%s is %s: %s\n' "$SHA" "$verdict" "$reason"
+          printf '%s is **%s**: %s\n' "$SHA" "$verdict" "$reason" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the verdict
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-bisect-result-${{ matrix.sha }}
+          path: ${{ runner.temp }}/verdict/result.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the probe's evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-bisect-evidence-${{ matrix.sha }}
+          path: |
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/scenario.log
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+            ${{ runner.temp }}/fx-pgso-scenario/logs
+          if-no-files-found: ignore
+          retention-days: 7

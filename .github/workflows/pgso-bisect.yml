@@ -1,0 +1,272 @@
+name: PGSO bisect
+
+# Finds the first main commit that breaks the PGSO pipeline, such as the one a
+# failed nightly qualification hides among the commits since the last night
+# that passed. It probes first-parent commits between good_sha and bad_sha in
+# rounds: scripts/pgso/bisect.py plans each round from the verdicts so far,
+# and each probe is one job (.github/workflows/pgso-bisect-round.yml). A probe
+# builds the commit's candidate with the stale-profile path and the newest
+# qualified night's profile, and in the single-scenario mode runs one behavior
+# scenario against it. The report names the first bad commit and the pull
+# request that merged it. It runs only on request and never qualifies a
+# release.
+on:
+  workflow_dispatch:
+    inputs:
+      good_sha:
+        description: A main commit that passes
+        required: true
+        type: string
+      bad_sha:
+        description: A later main commit that fails
+        required: true
+        type: string
+      mode:
+        description: stale-candidate builds and gates the candidate; single-scenario also runs one behavior scenario
+        type: choice
+        default: stale-candidate
+        options:
+          - stale-candidate
+          - single-scenario
+      scenario:
+        description: The behavior scenario's name in scripts/pgso/corpus.json, for single-scenario
+        type: string
+        default: ""
+      target:
+        description: The target to build; macOS takes scarce macOS runners
+        type: choice
+        default: aarch64-linux
+        options:
+          - aarch64-linux
+          - aarch64-macos
+      width:
+        description: Probes each round runs side by side (1 to 16)
+        type: number
+        default: 4
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  AI_GATEWAY_API_KEY: ""
+  VERCEL_OIDC_TOKEN: ""
+  FX_SOUND: "0"
+
+jobs:
+  prepare:
+    name: Find the range and the night's profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      night-run-id: ${{ steps.night.outputs.run-id }}
+      night-artifact: ${{ steps.night.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: List the first-parent commits from good to bad
+        env:
+          GOOD: ${{ inputs.good_sha }}
+          BAD: ${{ inputs.bad_sha }}
+          MODE: ${{ inputs.mode }}
+          SCENARIO: ${{ inputs.scenario }}
+          WIDTH: ${{ inputs.width }}
+        run: |
+          if [ "$MODE" = single-scenario ] && [ -z "$SCENARIO" ]; then
+            echo "::error::single-scenario needs a scenario name"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/bisect"
+          python3 -m scripts.pgso.bisect commits --good "$GOOD" --bad "$BAD" --width "$WIDTH" --output "$RUNNER_TEMP/bisect/commits.json"
+
+      - name: Find the newest qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target "$TARGET")
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the range
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-bisect-commits
+          path: ${{ runner.temp }}/bisect/commits.json
+          if-no-files-found: error
+          retention-days: 14
+
+  round-1:
+    needs: prepare
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 1
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-2:
+    needs: [prepare, round-1]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 2
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-3:
+    needs: [prepare, round-2]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 3
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-4:
+    needs: [prepare, round-3]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 4
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-5:
+    needs: [prepare, round-4]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 5
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-6:
+    needs: [prepare, round-5]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 6
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-7:
+    needs: [prepare, round-6]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 7
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-8:
+    needs: [prepare, round-7]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 8
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-9:
+    needs: [prepare, round-8]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 9
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  round-10:
+    needs: [prepare, round-9]
+    uses: ./.github/workflows/pgso-bisect-round.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      round: 10
+      mode: ${{ inputs.mode }}
+      scenario: ${{ inputs.scenario }}
+      target: ${{ inputs.target }}
+      width: ${{ inputs.width }}
+      night-run-id: ${{ needs.prepare.outputs.night-run-id }}
+      night-artifact: ${{ needs.prepare.outputs.night-artifact }}
+
+  report:
+    name: Report the first bad commit
+    needs: [prepare, round-10]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WIDTH: ${{ inputs.width }}
+        run: |
+          python3 -m scripts.pgso.bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
+          status=0
+          python3 -m scripts.pgso.bisect report --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
+            --plans "$RUNNER_TEMP/bisect/plans" --width "$WIDTH" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/report.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/report.md"
+          exit "$status"
