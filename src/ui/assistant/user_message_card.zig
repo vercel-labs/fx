@@ -1,7 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
-const link_rows = @import("../render_engine/link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");

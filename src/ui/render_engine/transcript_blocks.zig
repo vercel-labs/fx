@@ -21,7 +21,7 @@ const code_highlight = @import("../../core/agent/presentation/code_highlight.zig
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
 const table_layout = @import("table_layout.zig");
-const link_rows = @import("link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -2340,7 +2340,7 @@ fn skipTableCellBreak(text: []const u8, style: *assistant_pacer.SgrState, hyperl
 
 /// Returns whether `text` sets SGR state. Lines that do are reset before the
 /// border even when the tracker cannot restore the style they set.
-fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: *?[]const u8) bool {
+fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyperlink: ?*?[]const u8) bool {
     var styled = false;
     var index: usize = 0;
     while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
@@ -2348,7 +2348,7 @@ fn trackTableCellEscapes(text: []const u8, style: *assistant_pacer.SgrState, hyp
         const sequence = text[start..end];
         if (sequence.len > 2 and sequence[1] == '[' and sequence[sequence.len - 1] == 'm') styled = true;
         style.apply(sequence);
-        link_rows.updateLink(sequence, hyperlink);
+        if (hyperlink) |link| link_rows.updateLink(sequence, link);
         index = end;
     }
     return styled;
@@ -2502,8 +2502,7 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     // only open a link or a style for the closes below.
     const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
     var style: assistant_pacer.SgrState = .{};
-    var hyperlink: ?[]const u8 = null;
-    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    const styled = trackTableCellEscapes(prefix, &style, null);
     // The line leaves out each close that closes nothing and each opener
     // after its last cell, so it closes only a link it holds (`link_rows`).
     var held: ?[]const u8 = null;
