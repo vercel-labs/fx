@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
@@ -1413,6 +1414,8 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             const owned_event = event;
+            // push_event takes the event, so it frees it on every return.
+            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             if (event == .finish_prompt) {
                 // push_event hands the event over, so its box is ours to change.
                 const finished: *types.FinishedPrompt = @constCast(event.finish_prompt);
@@ -1428,7 +1431,6 @@ pub fn Bindings(comptime App: type) type {
                         try agent.worker.handoffActivePromptSnapshots(std.heap.c_allocator);
                 }
             }
-            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
         }
 
@@ -2009,6 +2011,7 @@ const FakeWorker = struct {
     fail_diff_push: bool = false,
     fail_semantic_push: bool = false,
     fail_command_output_push: bool = false,
+    fail_snapshot_handoff: bool = false,
     recovery_question: std.ArrayList(u8) = .empty,
     recovery_options: std.ArrayList([]u8) = .empty,
     recovery_reply: []const u8 = "",
@@ -2019,6 +2022,11 @@ const FakeWorker = struct {
         self.recovery_question.deinit(std.heap.c_allocator);
         for (self.recovery_options.items) |label| std.heap.c_allocator.free(label);
         self.recovery_options.deinit(std.heap.c_allocator);
+    }
+
+    pub fn handoffActivePromptSnapshots(self: *FakeWorker, _: std.mem.Allocator) !?types.SnapshotFileOwnership {
+        if (self.fail_snapshot_handoff) return error.OutOfMemory;
+        return null;
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(
@@ -2774,6 +2782,43 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
     const max_events_per_chunk = 2;
     const events = app.agent().worker.events.items.len;
     try std.testing.expect(events <= max_events_per_chunk * chunk_count + 2);
+}
+
+test "a finished prompt whose snapshot handoff fails is still freed" {
+    // From #5275's deep review: push_event frees the event when it fails,
+    // but a failed handoff returned before the free was set up.
+    if (comptime builtin.target.os.tag != .linux or !builtin.target.abi.isGnu()) return error.SkipZigTest;
+    const glibc = struct {
+        const Mallinfo2 = extern struct {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        };
+        extern "c" fn mallinfo2() Mallinfo2;
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.agent().worker.fail_snapshot_handoff = true;
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    // A summary past the malloc caches, so the C heap's count shows its free.
+    var summary: [4096]u8 = @splat('x');
+    const before = glibc.mallinfo2().uordblks;
+    const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{ .turn = .{
+        .compacted_summary = .{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 },
+    } });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) }),
+    );
+    try std.testing.expect(glibc.mallinfo2().uordblks < before + summary.len);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
 }
 
 test "agent deps forward app callbacks through core types" {

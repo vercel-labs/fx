@@ -548,6 +548,9 @@ pub const FakeAgentRuntimeDeps = struct {
     image_folder_rules: bool = false,
     root_permission_mode: ?PermissionMode = null,
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// The error `push_event` returns after it frees the event, as a host
+    /// whose queue is out of memory does.
+    push_event_error: ?anyerror = null,
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
@@ -2130,6 +2133,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        if (self.push_event_error) |err| return err;
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
