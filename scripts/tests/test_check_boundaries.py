@@ -1707,7 +1707,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                         found = [entry for entry in facts.decls if entry[4] == decl and not entry[2]]
                         self.assertTrue(found, f"{path} declares no {decl} at its top level")
                         self.assertFalse(any(entry[3] for entry in found), f"{path}: {decl} is pub")
-                        self.assertIn(decl, test_only_declarations(facts), f"{path}: code outside the tests uses {decl}")
+                        self.assertIn(decl, test_only_declarations(facts), f"{path}: {decl} is unused, or code outside the tests uses it")
                         checked += 1
         self.assertGreater(checked, 3)
 
@@ -1733,10 +1733,13 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                 self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
 
     def test_each_function_a_door_scan_allows_is_in_its_file(self) -> None:
-        # The deep review of #5398: a listed function that is gone or renamed
-        # leaves an entry that lets a later function of that name pass. An
-        # empty name allows the file's code that no function holds, so that
-        # entry must still allow something the rule finds there.
+        # The deep reviews of #5398 and #5442: a listed function that is gone,
+        # renamed, or no longer does what the rule guards leaves an entry that
+        # lets a later function of that name pass. So each entry must still
+        # allow something the rule finds in its file: the rule, with only that
+        # entry left out, finds code there. An empty name allows the file's
+        # code that no function holds.
+        tree = check_boundaries.Tree(ROOT)
         checked = 0
         for name, rules in check_boundaries.RULES.items():
             for rule in rules:
@@ -1748,11 +1751,27 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                         if function:
                             functions = read[path].functions or ()
                             self.assertIn(function, {named for _first, _last, named in functions}, f"{path} has no function {function}")
-                        else:
-                            unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for entry in rule.allowed_in if entry != (path, "")))
-                            self.assertTrue(check_boundaries.door_scan(check_boundaries.Tree(ROOT), unlisted), f"{path}: nothing outside its functions needs the entry")
+                        unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for entry in rule.allowed_in if entry != (path, function)))
+                        self.assertTrue(check_boundaries.door_scan(tree, unlisted), f"{path}: the rule finds nothing that the entry for {function or 'code outside its functions'} allows")
                         checked += 1
         self.assertGreater(checked, 100)
+
+    def test_each_function_the_process_door_excepts_still_starts_a_process(self) -> None:
+        # The deep review of #5442: an exception whose function is gone or no
+        # longer starts a process lets a later start in a function of that
+        # name pass, so each one must still allow a start the rule finds.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if not isinstance(rule, check_boundaries.StartDoor) or not rule.exceptions:
+                    continue
+                for path, function, _reason in rule.exceptions:
+                    with self.subTest(name, path=path, function=function):
+                        unlisted = dataclasses.replace(rule, sources=(path,), exceptions=tuple(entry for entry in rule.exceptions if entry[:2] != (path, function)))
+                        self.assertTrue(check_boundaries.start_door(tree, unlisted), f"{path}: {function} starts no process the rule finds")
+                        checked += 1
+        self.assertGreater(checked, 0)
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)

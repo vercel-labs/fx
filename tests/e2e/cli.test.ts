@@ -10662,6 +10662,33 @@ describe("cli: replay failures", () => {
   );
 
   test(
+    "fx replay refuses a tape whose terminal is larger than fx draws, in a plain sentence",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-replay-too-large-"));
+      try {
+        // 4 columns by 65,535 rows: fewer cells than fx's grids hold, but one
+        // row more, as no fx records.
+        const tapePath = join(root, "tall.fxtape");
+        writeFileSync(tapePath, stdoutTape(4, 65_535, ["drawn rows\r\n"]));
+        const text = await runFx(["replay", tapePath]);
+        expect(text.code).toBe(1);
+        expect(text.stdout).toBe("");
+        expect(text.stderr).toBe(
+          "fx replay: bad tape: its terminal is 4 columns by 65535 rows, and fx replays at most 262144 cells, " +
+            "rows times columns, and at most 65534 rows or columns.\n",
+        );
+        const json = await runFx(["replay", tapePath, "--json"]);
+        expect(json.code).toBe(1);
+        expect(json.stderr).toBe("");
+        expect(JSON.parse(json.stdout.trim())).toMatchObject({ kind: "replay", code: "TerminalTooLarge" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx replay --golden --json treats --json as the golden path value and reports text error on stderr",
     async () => {
       const res = await runFx(["replay", "--golden", "--json"]);
@@ -10695,6 +10722,28 @@ function stdoutTape(cols: number, rows: number, reads: string[]): Buffer {
 }
 
 describe("cli: replay", () => {
+  test(
+    "fx replay draws a wide character at the last column of the widest terminal fx draws",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-replay-widest-"));
+      try {
+        const tapePath = join(root, "widest.fxtape");
+        const wide = Buffer.from("\u754C").toString("binary");
+        writeFileSync(tapePath, stdoutTape(65_534, 4, [`\x1b[1;65534H${wide}`]));
+        const replay = await runFx(["replay", tapePath]);
+        expect(replay.code).toBe(0);
+        expect(replay.stderr).toBe("");
+        const rows = replay.stdout.split("\n");
+        // It does not fit in the last column, so it wraps to the next row.
+        expect(rows[0]!.slice(1, -1).trimEnd()).toBe("");
+        expect(rows[1]!.startsWith("|\u754C")).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "fx replay drops charset designations, also when a read splits one",
     async () => {

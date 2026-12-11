@@ -37,6 +37,8 @@ pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 /// The fx login's sign-outs that its issuer did not confirm, kept to revoke
 /// later (`auth/pending_revocation.zig`).
 pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
+/// Google logins' sign-outs that Google did not confirm, kept the same way.
+pub const google_pending_revocations_service_name = "FX_GOOGLE_PENDING_REVOCATIONS_V1";
 /// MCP logins' sign-outs that their server did not confirm, kept the same way.
 pub const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
 
@@ -620,6 +622,28 @@ pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     return error.UnsupportedPlatform;
 }
 
+/// Returns error.KeychainItemNotFound when no Google sign-out is kept.
+pub fn loadGooglePendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
+    try requireKeychainAllowed();
+    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
+    return error.UnsupportedPlatform;
+}
+
+pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
+    try requireKeychainAllowed();
+    if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
+        return error.KeychainWriteFailed;
+    }
+    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
+    return error.UnsupportedPlatform;
+}
+
+pub fn deleteGooglePendingRevocations(alloc: std.mem.Allocator) Error!bool {
+    try requireKeychainAllowed();
+    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
+    return error.UnsupportedPlatform;
+}
+
 /// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
 pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
@@ -1135,6 +1159,7 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, loadOAuthSession(alloc));
     try std.testing.expectError(expected, loadGoogleSession(alloc));
     try std.testing.expectError(expected, loadOAuthPendingRevocations(alloc));
+    try std.testing.expectError(expected, loadGooglePendingRevocations(alloc));
     try std.testing.expectError(expected, loadMcpPendingRevocations(alloc));
     try std.testing.expectError(expected, loadMcpHostCredentials(alloc));
     try std.testing.expectError(expected, storeInteractiveArgv(&account_buf));
@@ -1149,6 +1174,8 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, deleteGoogleSession(alloc));
     try std.testing.expectError(expected, storeOAuthPendingRevocations("fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteOAuthPendingRevocations(alloc));
+    try std.testing.expectError(expected, storeGooglePendingRevocations("fxsentinel-k1-refuse"));
+    try std.testing.expectError(expected, deleteGooglePendingRevocations(alloc));
     try std.testing.expectError(expected, storeMcpPendingRevocations("fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteMcpPendingRevocations(alloc));
     try std.testing.expectError(expected, storeMcpHostCredentials("fxsentinel-k1-refuse"));
@@ -1191,6 +1218,7 @@ test "all Keychain public operations refuse with KeychainDisabled when FX_DISABL
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_session_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_session_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_pending_revocations_service_name));
+    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_pending_revocations_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_pending_revocations_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_host_credentials_service_name));
 
@@ -1313,6 +1341,27 @@ test "MCP Keychain storage round-trips values beyond the security prompt limit" 
     try std.testing.expectError(
         error.KeychainItemNotFound,
         loadMcpValueMac(alloc, test_mcp_service),
+    );
+}
+
+test "macOS Google pending revocations round-trip through the Keychain on the test service name" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!mayUseKeychain()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const written = "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"1//fxsentinel-k8-macos-roundtrip\"}]}\n";
+
+    storeGooglePendingRevocations(written) catch return error.SkipZigTest;
+    defer _ = deleteGooglePendingRevocations(alloc) catch false;
+
+    const read_back = (try loadGooglePendingRevocations(alloc)) orelse
+        return error.KeychainItemNotFound;
+    defer secret.zeroAndFree(alloc, read_back);
+    try std.testing.expectEqualStrings(written, read_back);
+    try std.testing.expect(try deleteGooglePendingRevocations(alloc));
+    try std.testing.expectError(
+        error.KeychainItemNotFound,
+        loadGooglePendingRevocations(alloc),
     );
 }
 
