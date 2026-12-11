@@ -890,6 +890,7 @@ fn runXaiTestStream(deadline: ?std.Io.Clock.Timestamp) !stream_provider.Result {
 
 test "xAI Grok request deadline closes slow headers and stalled SSE" {
     inline for (.{ TestResponseMode.slow_head, TestResponseMode.stalled_sse }) |mode| {
+        errdefer std.debug.print("failed case: {t}\n", .{mode});
         var fixture = try TestResponseFixture.init(mode);
         defer fixture.deinit();
         try fixture.start();
@@ -974,6 +975,7 @@ test "host-managed Grok request auth omits bearer and subscription headers" {
 
 test "xAI Grok error-body reader accepts the exact bound and replaces one beyond" {
     inline for (.{ TestResponseMode.error_body_exact, TestResponseMode.error_body_excess }) |mode| {
+        errdefer std.debug.print("failed case: {t}\n", .{mode});
         var fixture = try TestResponseFixture.init(mode);
         defer fixture.deinit();
         try fixture.start();
@@ -1231,6 +1233,7 @@ fn buildProviderStateSse(alloc: Allocator, provider_state_bytes: usize) ![]u8 {
 
 test "xAI Grok SSE reader accepts the exact line bound and rejects one beyond" {
     inline for (.{ max_sse_line_bytes, max_sse_line_bytes + 1 }) |line_bytes| {
+        errdefer std.debug.print("failed case: {d}\n", .{line_bytes});
         const bytes = try std.testing.allocator.alloc(u8, line_bytes + 2);
         defer std.testing.allocator.free(bytes);
         @memcpy(bytes[0.."data: ".len], "data: ");

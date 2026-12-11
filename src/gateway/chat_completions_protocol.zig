@@ -1408,6 +1408,7 @@ test "chat completions stripped replay-only rows are omitted without changing ca
         .{ .provider = changed, .model = replay.source.model },
         .{ .provider = provider, .model = "another-model" },
     }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        errdefer std.debug.print("failed case: model={s} with_instructions={}\n", .{ target.model, with_instructions });
         var request = test_request();
         request.model = target.model;
         if (!with_instructions) request.instructions = &.{};
@@ -1499,8 +1500,8 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     try std.testing.expect(std.mem.find(u8, body, "\"number\":0.12345678901234567890,\"large\":18446744073709551616") != null);
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
-    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
-        errdefer std.debug.print("failed case: {t}\n", .{other});
+    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }, [_][]const u8{ "changed binding", "unbound local", "gateway" }) |other, name| {
+        errdefer std.debug.print("failed case: {s}\n", .{name});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
