@@ -122,6 +122,42 @@ jobs:
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
 
+  # fx and every unit test binary, compiled for each macOS target and run on
+  # none (build.zig `test-compile`), so a macOS compile error fails the pull
+  # request here even when scripts/detect-macos-need.sh skips the macOS run.
+  # Nothing links, so this does not replace the macOS arm64 check's build.
+  macos-compile:
+    name: macOS compile (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-macos-compile-${{ matrix.target }}
+
+      - name: Compile fx and its unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The list of every test file, as the unit test shards write it.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   # Checks, script tests, and model checks that need no fx binary, in four jobs
   # that run side by side. They run beside the unit tests, and Build & Test
   # requires each of them.
@@ -465,7 +501,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -474,7 +510,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 21 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 22 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
