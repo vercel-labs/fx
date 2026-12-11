@@ -1583,6 +1583,81 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     TIMEOUT,
   );
 
+  for (const command of ["/close", "/new"] as const) {
+    test(
+      `${command} stops every subagent's worker before it waits for the first one's command, so a later subagent's queued prompt is never sent`,
+      async () => {
+        // Two subagents: alpha's command ignores SIGTERM for a while, so stopping its commands waits; beta has a
+        // prompt queued behind its own command. The test lets beta's command end once alpha got SIGTERM, which is
+        // when the stop waits for alpha. A worker the stop has not reached by then starts beta's queued prompt
+        // (R3.8).
+        const markers = mkdtempSync(join(tmpdir(), "fx-host-stop-set-"));
+        const alphaStarted = join(markers, "alpha-started");
+        const alphaTerm = join(markers, "alpha-term");
+        const betaStarted = join(markers, "beta-started");
+        const betaRelease = join(markers, "beta-release");
+        let queuedSent = false;
+        const respond = (body: string) => {
+          const letter = letterOf(body);
+          if (letter === "Q") {
+            queuedSent = true;
+            return answerByLetter(body);
+          }
+          if (letter === "S") {
+            if (body.includes("hold_s")) return answerByLetter(body);
+            return shellRun("hold_s", `: > ${JSON.stringify(alphaStarted)}; trap ': > ${alphaTerm}' TERM; end=$(( $(date +%s) + 4 )); while [ $(date +%s) -lt $end ]; do sleep 0.05; done`);
+          }
+          if (letter === "T") {
+            if (body.includes("wait_t")) return answerByLetter(body);
+            return shellRun("wait_t", `: > ${JSON.stringify(betaStarted)}; while [ ! -f ${JSON.stringify(betaRelease)} ]; do sleep 0.02; done`);
+          }
+          if (letter === "B") {
+            if (body.includes("start_beta")) return answerByLetter(body);
+            if (body.includes("start_alpha")) return call("start_beta", "subagent", { request: { action: "message", agent: "beta", message: "HOST_T beta waits" } });
+            return call("start_alpha", "subagent", { request: { action: "message", agent: "alpha", message: "HOST_S alpha holds the stop" } });
+          }
+          return answerByLetter(body);
+        };
+        try {
+          await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session }) => {
+            const root = command === "/close" ? "fx 2" : "main";
+            if (command === "/close") {
+              await session.sendText("/launch");
+              await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+              await session.waitForComposer(15_000);
+            }
+            await session.sendText("HOST_B start two subagents");
+            await session.waitForText("HOST_ANSWER_B", 30_000);
+            expect(await waitForCondition(() => existsSync(alphaStarted) && existsSync(betaStarted), 30_000)).toBe(true);
+
+            await showNamedAgent(session, "beta");
+            await session.waitForComposer(15_000);
+            session.sendLiteralImmediate("HOST_Q queued on beta");
+            session.sendKeysImmediate(["Enter"]);
+            await session.waitForPane(
+              (pane) => pane.split("\n").some((line) => line.includes("HOST_Q queued on beta") && line.trimStart().startsWith("┋")),
+              15_000,
+            );
+            await showNamedAgent(session, root);
+            await session.waitForComposer(15_000);
+
+            await session.sendText(command);
+            expect(await waitForCondition(() => existsSync(alphaTerm), 30_000)).toBe(true);
+            writeFileSync(betaRelease, "go");
+            const notice = command === "/close" ? "1 queued prompt was not sent." : "1 queued subagent prompt was not sent.";
+            await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes(notice), 30_000);
+            const scrollback = await session.captureFullScrollback();
+            expect(scrollback.split(notice).length - 1).toBe(1);
+            expect(queuedSent).toBe(false);
+          });
+        } finally {
+          rmSync(markers, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "/close on an instance with a running subagent stops the instance's worker before it waits for the subagent, so its queued prompt is never sent",
     async () => {
