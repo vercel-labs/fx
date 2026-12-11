@@ -2354,11 +2354,23 @@ fn formatWebSearchAction(arena: Allocator, call: ToolCall, state: ToolActionStat
 }
 
 fn formatMissingSpecToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8, name: []const u8) ![]const u8 {
+    const shown = try arena.print("{f}", .{text_utils.terminalSafe(name)});
     return switch (state) {
-        .active => formatToolActionValue(arena, "Working", name),
-        .completed => formatToolActionValue(arena, "Completed", name),
-        .denied => formatToolActionValue(arena, denied_label.?, name),
+        .active => formatToolActionValue(arena, tool_presentation.unknown_tool_active_label, shown),
+        .completed => formatToolActionValue(arena, tool_presentation.unknown_tool_completed_label, shown),
+        .denied => formatToolActionValue(arena, denied_label.?, shown),
     };
+}
+
+test "a tool fx doesn't have says so in words, with its name terminal-safe" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try formatMissingSpecToolAction(arena, .active, null, "frob\x1b[2Jnicate");
+    try std.testing.expect(std.mem.find(u8, active, "Trying a tool fx doesn't have:") != null);
+    try std.testing.expect(std.mem.find(u8, active, "frob\\x1b[2Jnicate") != null);
+    try std.testing.expect(std.mem.find(u8, active, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, active, "Working") == null);
 }
 
 fn formatInvalidArgsToolAction(arena: Allocator, state: ToolActionState, denied_label: ?[]const u8) ![]const u8 {

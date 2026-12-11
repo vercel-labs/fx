@@ -527,6 +527,7 @@ test {
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
+    _ = @import("core/shared/error_words.zig");
     _ = @import("core/shared/fmt_rt.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_base_url.zig");

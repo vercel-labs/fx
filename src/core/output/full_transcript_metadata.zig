@@ -6,6 +6,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const local_time = @import("../shared/local_time.zig");
 const types = @import("../shared/types.zig");
+const error_words = @import("../shared/error_words.zig");
 
 /// The topic of the full-only notice that carries one model call record,
 /// live and when a saved session is replayed.
@@ -217,8 +218,10 @@ fn nextTurnCall(records: []const types.ModelCallRecord, index: usize) ?types.Mod
 }
 
 /// A failure kind's name as words: `rate_limited` reads `rate limited`.
+/// A failure's kind in words: a kind's tag, such as rate_limited, or an
+/// older record's error name, such as ReadFailed (`error_words`).
 fn writeFailureLabel(writer: *std.Io.Writer, kind: []const u8) !void {
-    for (kind) |byte| try writer.writeByte(if (byte == '_') ' ' else byte);
+    try error_words.write(writer, kind);
 }
 
 test "full transcript metadata formats clock and date in local time" {
@@ -392,7 +395,7 @@ test "a failed call fx sends again names the try, and the call that worked says 
         .recovered_on_try = 3,
     });
     try std.testing.expectEqualStrings(
-        "Connection lost · retrying (try 2)\ngateway · gemini-4-neon · ReadFailed|" ++
+        "Connection lost · retrying (try 2)\ngateway · gemini-4-neon · read failed|" ++
             "gemini-4-neon · 38.7 s · in 11,396 · out 1,650 · recovered on try 3 · gen_01M8Q9D4BJ47",
         out.written(),
     );

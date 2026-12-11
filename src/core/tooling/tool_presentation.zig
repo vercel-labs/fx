@@ -1984,6 +1984,11 @@ pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8
 }
 
 /// A tool row's status line: a bold label, then the value in tool text.
+/// The words before the name of a tool fx doesn't have, which the model
+/// called: while it runs, and after.
+pub const unknown_tool_active_label = "Trying a tool fx doesn't have:";
+pub const unknown_tool_completed_label = "Used a tool fx doesn't have:";
+
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
     return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
 }
@@ -2048,7 +2053,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     if (file_mutation_contract.isToolName(call.name)) {
         const spec = input.tool_registry.lookup(call.name) orelse
-            return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+            return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
         return alloc.print(
             "{s} {f}",
             .{ spec.action_label, text_utils.terminalSafe(input.display_target orelse spec.label_arg_default) },
@@ -2080,10 +2085,10 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
             return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
         }
         if (try mcpRunWords(scratch, call)) |words| return formatMcpPlainAction(alloc, .active, words);
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return alloc.print("Trying {f} with arguments fx can't read", .{text_utils.terminalSafe(call.name)});
     };
 
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
@@ -2472,7 +2477,7 @@ test "an MCP tool's line names it by its server and name, never its alias" {
         .{ .call = .{ .id = "unicode-run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using an MCP tool" },
         .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening an MCP tool" },
         // A name that is no alias fx gives keeps it.
-        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Working: mcp_lookup" },
+        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Trying a tool fx doesn't have: mcp_lookup" },
     };
     for (cases) |case| {
         const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.advertisement_set.registry, .call = case.call });
@@ -2490,7 +2495,7 @@ test "a name the model sent that fx does not know keeps it as typed" {
     const call: ToolCall = .{ .id = "unknown", .name = "mcp__x__y", .arguments_json = "{}" };
     const active = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
     defer alloc.free(active);
-    try std.testing.expectEqualStrings("Working: mcp__x__y", active);
+    try std.testing.expectEqualStrings("Trying a tool fx doesn't have: mcp__x__y", active);
     try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .completed) == null);
     try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .{ .ended = "Failed" }) == null);
     // A host that named it knows it runs an MCP tool.
@@ -2868,7 +2873,9 @@ test "tool presentation preserves plain action fallbacks" {
         .{ .call = .{ .id = "command", .name = "run_command", .arguments_json = "{\"command\":\"zig build\"}" }, .expected = "Running zig build" },
         .{ .call = .{ .id = "ask", .name = "ask_user_question", .arguments_json = "{}" }, .expected = "Asking " },
         .{ .call = .{ .id = "install", .name = "install_skill", .arguments_json = "{\"source\":\"vercel-labs/agent-skills\",\"skill\":\"workflow\"}" }, .expected = "Installing skill vercel-labs/agent-skills" },
-        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Working: unknown_tool" },
+        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: unknown_tool" },
+        .{ .call = .{ .id = "escaped", .name = "frob\x1b[2Jnicate", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: frob\\x1b[2Jnicate" },
+        .{ .call = .{ .id = "bad-args", .name = "read_file", .arguments_json = "[1]" }, .expected = "Trying read_file with arguments fx can't read" },
     };
 
     for (cases) |case| {

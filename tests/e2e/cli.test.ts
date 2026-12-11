@@ -4612,7 +4612,7 @@ describe("cli: status", () => {
           mcp_config_error: "McpConfigInvalidJson",
         });
         expect(doctorText.stdout).toContain(
-          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: McpConfigInvalidJson\n",
+          "MCP servers\n  \u2717 mcp_config failed to load ~/.fx/mcp.json: it is not valid JSON\n",
         );
         const doctorJson = JSON.parse(doctorJsonResult.stdout);
         expect(doctorJson.fail_count).toBe(1);
@@ -4625,7 +4625,7 @@ describe("cli: status", () => {
             name: "mcp_config",
             area: "mcp",
             status: "fail",
-            detail: "failed to load ~/.fx/mcp.json: McpConfigInvalidJson",
+            detail: "failed to load ~/.fx/mcp.json: it is not valid JSON",
             fix: "fix or remove ~/.fx/mcp.json, then run fx doctor mcp again",
           },
         ]);
@@ -6254,7 +6254,8 @@ describe("cli: status", () => {
         const startup = JSON.parse(doctor.stdout.trim()).checks.find(
           (check: { name: string }) => check.name === "startup",
         );
-        expect(startup.detail).toContain("agent_step_limit=3");
+        expect(startup.detail).toContain("and a limit of 3 steps");
+        expect(startup.detail).not.toContain("agent_step_limit=");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

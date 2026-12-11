@@ -50,6 +50,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
@@ -1609,7 +1610,7 @@ fn callBridgeToolWithin(
                 pause_ms = @min(pause_ms * 2, max_server_room_pause_ms);
                 continue;
             },
-            else => return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) },
+            else => return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {f}", .{ text_utils.terminalSafe(tool), error_words.of(err) }) },
         };
     };
     const result = answer orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
@@ -1722,6 +1723,19 @@ test "a bridge call asks for the result as the server sent it, not the model's v
     const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expectEqual(@as(?tool_mcp_runtime.ResultView, .as_sent), seen);
+}
+
+test "a bridge call that fails says why in words, never by the error's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var unused: u8 = 0;
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&unused), .mcp_call_tool = McpFixture.callFailure };
+    defer runtime.deinit(std.testing.allocator);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, outcome.status);
+    try std.testing.expectEqualStrings("The MCP call to mcp_fs_read failed: mcp fixture failure", outcome.bytes);
 }
 
 test "a bridge call its MCP server has no room for goes again once there is room, and ends busy when its wait runs out" {

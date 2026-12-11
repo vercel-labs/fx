@@ -250,7 +250,7 @@ test "a skill that fails says why in words for a person, and keeps the error's n
     defer result.deinit(alloc);
     try std.testing.expect(result == .failure);
     try std.testing.expect(std.mem.find(u8, result.failure, "FileNotFound") != null);
-    try std.testing.expectEqualStrings("fx couldn't find the file.", display orelse return error.TestExpectedDisplayOutput);
+    try std.testing.expectEqualStrings("The file was not found.", display orelse return error.TestExpectedDisplayOutput);
 }
 
 test "skill preparation binds retained aliases and canonical paths before reading" {
