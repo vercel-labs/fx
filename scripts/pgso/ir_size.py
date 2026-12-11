@@ -202,18 +202,23 @@ OVERLAY_PTR_MAX_PROBES = 64
 OVERLAY_PTR_RESERVED_NAMES = ("__zig_error_name_table",)
 INFLATE_ONCE_SYMBOL = b"__pgso_inflate_once"
 INFLATE_ONCE_RO_SYMBOL = b"__pgso_inflate_once_ro"
+PATCH_PTRS_SYMBOL = b"__pgso_patch_ptrs"
 COMPRESS_MIN_SAVINGS_BYTES = 128
-# compress-cold-rodata: chunked raw-deflate compression of cold-only strings and
-# non-relocated constants into page-aligned zero-fill `.bss` pools marked
-# read-only via `mprotect` on first use. 64 KiB max raw chunk keeps worst
-# single-chunk inflation under 0.5 ms while retaining ~93% of 1-blob savings.
+# compress-cold-rodata: chunked raw-deflate compression of cold-only strings,
+# non-relocated constants, and data-pointer tables into page-aligned zero-fill
+# `.bss` pools marked read-only via `mprotect` on first use. 64 KiB max raw
+# chunk keeps worst single-chunk inflation under 0.5 ms while retaining ~93% of
+# 1-blob savings.
 COLD_RODATA_MAX_CHUNK_BYTES = 65536
+COLD_RODATA_PTR_CHUNK_HEADROOM = 8192
 COLD_RODATA_MIN_CONST_BYTES = 16
 COLD_RODATA_MAX_ALIGN = 16
 COLD_RODATA_PAGE_ALIGN_DARWIN = 16384
 COLD_RODATA_PAGE_ALIGN_ELF = 65536
 COLD_RODATA_SECTION_DARWIN = b"__DATA,__pgso_rodata,zerofill"
 COLD_RODATA_SECTION_ELF = b".bss.pgso_rodata"
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
 VOID = 0
 # zero-fill-globals: writable globals at least this large whose nonzero
 # defined bytes fit in ZERO_FILL_MAX_STORED_BYTES move to zero-fill.
@@ -477,6 +482,11 @@ class Llvm:
         self.IsAGlobalVariable = f("LLVMIsAGlobalVariable", P, P)
         self.GetReturnType = f("LLVMGetReturnType", P, P)
         self.ConstPointerNull = f("LLVMConstPointerNull", P, P)
+        self.ConstSExt = f("LLVMConstIntGetSExtValue", C.c_int64, P)
+        self.StructElemType = f("LLVMStructGetTypeAtIndex", P, P, C.c_uint)
+        self.ConstPtrToInt = f("LLVMConstPtrToInt", P, P, P)
+        self.ConstSub = f("LLVMConstSub", P, P, P)
+        self.ConstTrunc = f("LLVMConstTrunc", P, P, P)
 
     def _fn(self, name, res, *args):
         # A library that is not libLLVM, or an LLVM without this function,
@@ -922,12 +932,21 @@ def _find_inflate_once_ro(llvm: Llvm, ctx, mod):
     return fn, fn_type
 
 
+def _find_patch_ptrs(llvm: Llvm, mod):
+    """Returns `fn` for `__pgso_patch_ptrs` if defined in `mod` with its
+    expected 3-argument `PostInflateFn` C signature, else `None`."""
+    fn, _ = _resolve_symbol_fn(llvm, mod, PATCH_PTRS_SYMBOL)
+    if not fn or llvm.CountParams(fn) != 3:
+        return None
+    return fn
+
+
 def _mark_inflate_once_cold(llvm: Llvm, ctx, mod) -> None:
-    """Marks `__pgso_inflate_once` and `__pgso_inflate_once_ro` implementations
-    `minsize`/`optsize`/`cold` while keeping their external linkage intact so
-    `public-symbols-before` and `public-symbols-after` match across the IR pass
-    pipeline."""
-    for symbol in (INFLATE_ONCE_SYMBOL, INFLATE_ONCE_RO_SYMBOL):
+    """Marks `__pgso_inflate_once`, `__pgso_inflate_once_ro`, and
+    `__pgso_patch_ptrs` implementations `minsize`/`optsize`/`cold` while
+    keeping their external linkage intact so `public-symbols-before` and
+    `public-symbols-after` match across the IR pass pipeline."""
+    for symbol in (INFLATE_ONCE_SYMBOL, INFLATE_ONCE_RO_SYMBOL, PATCH_PTRS_SYMBOL):
         fn, _ = _resolve_symbol_fn(llvm, mod, symbol)
         if not fn:
             continue
@@ -3331,14 +3350,14 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
         if _is_crash_panic_root(name):
             crash_roots.add(name)
         if (
-            name in ("__pgso_inflate_once", "__pgso_inflate_once_ro")
+            name in ("__pgso_inflate_once", "__pgso_inflate_once_ro", "__pgso_patch_ptrs")
             or "pgso_inflate." in name
             or "compress.flate." in name
         ):
             inflate_roots.add(name)
         if "Io.Threaded.processSpawn" in name or "Io.Threaded.processReplace" in name:
             fork_roots.add(name)
-    for sym in (INFLATE_ONCE_SYMBOL, INFLATE_ONCE_RO_SYMBOL):
+    for sym in (INFLATE_ONCE_SYMBOL, INFLATE_ONCE_RO_SYMBOL, PATCH_PTRS_SYMBOL):
         target, _ = _resolve_symbol_fn(llvm, mod, sym)
         if target:
             inflate_roots.add(llvm.name(target))
@@ -3595,6 +3614,176 @@ def _serialize_cold_const(llvm: Llvm, td, value, base: int, image: bytearray) ->
             image[base:base + 8] = llvm.ConstZExt(inner).to_bytes(8, "little")
             return
     raise _Skip("relocated or unsupported constant")
+
+
+def _uleb128(value: int) -> bytes:
+    if value < 0:
+        raise PassError(f"negative uleb128 value: {value}")
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _sleb128(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if (value == 0 and (byte & 0x40) == 0) or (value == -1 and (byte & 0x40) != 0):
+            out.append(byte)
+            return bytes(out)
+        out.append(byte | 0x80)
+
+
+def _parse_cold_data_ptr(llvm: Llvm, td, value):
+    """Returns `(target_global, addend)` iff `value` is a constant pointer to a
+    defined addrspace-0 non-TLS `GlobalVariable` (with optional constant GEP
+    byte addend fitting signed `i32`), `("NULL", 0)` for null, or `("INT", n)`
+    for constant `inttoptr`. Rejects functions, blockaddresses, aliases,
+    declarations, TLS globals, and non-zero address spaces."""
+    if llvm.PointerAddressSpace(llvm.TypeOf(value)) != 0:
+        return None
+    addend = 0
+    cur = value
+    for _ in range(16):
+        if llvm.IsNull(cur):
+            return ("NULL", 0)
+        if llvm.IsAGlobalVariable(cur):
+            if (
+                llvm.IsDeclaration(cur)
+                or llvm.IsThreadLocal(cur)
+                or llvm.PointerAddressSpace(llvm.TypeOf(cur)) != 0
+            ):
+                return None
+            if not (_I32_MIN <= addend <= _I32_MAX):
+                return None
+            return (cur, addend)
+        if llvm.IsAFunction(cur) or llvm.IsAGlobalAlias(cur):
+            return None
+        if llvm.IsAConstantExpr(cur):
+            op = llvm.ConstOpcode(cur)
+            if op == GET_ELEMENT_PTR:
+                base = llvm.GetOperand(cur, 0)
+                ty = llvm.GEPSourceType(cur)
+                n_ops = llvm.NumOperands(cur)
+                off = 0
+                for idx_i in range(1, n_ops):
+                    idx_v = llvm.GetOperand(cur, idx_i)
+                    if not llvm.IsAConstantInt(idx_v):
+                        return None
+                    idx = llvm.ConstSExt(idx_v)
+                    if idx_i == 1:
+                        off += idx * int(llvm.ABISize(td, ty))
+                    else:
+                        tk = llvm.TypeKind(ty)
+                        if tk == STRUCT:
+                            if idx < 0 or idx >= llvm.CountStructElems(ty):
+                                return None
+                            off += int(llvm.OffsetOfElement(td, ty, idx))
+                            ty = llvm.StructElemType(ty, idx)
+                        elif tk == ARRAY:
+                            elem = llvm.ElementType(ty)
+                            off += idx * int(llvm.ABISize(td, elem))
+                            ty = elem
+                        else:
+                            return None
+                addend += off
+                cur = base
+                continue
+            if op == 41:  # bitcast
+                cur = llvm.GetOperand(cur, 0)
+                continue
+            if op == INT_TO_PTR:
+                inner = llvm.GetOperand(cur, 0)
+                if llvm.IsAConstantInt(inner):
+                    return ("INT", llvm.ConstZExt(inner))
+                return None
+        return None
+    return None
+
+
+def _serialize_cold_const_with_ptrs(
+    llvm: Llvm,
+    td,
+    value,
+    base: int,
+    image: bytearray,
+    relocs: list[tuple[int, int, int]],
+) -> None:
+    """Serializes a constant into little-endian bytes, recording 8-byte-aligned
+    data-global pointer relocations `(slot_off, target_glob, addend)` in
+    `relocs` while leaving their 8-byte slots zeroed in `image`."""
+    if llvm.IsUndef(value) or llvm.IsNull(value):
+        return
+    ty = llvm.TypeOf(value)
+    kind = llvm.TypeKind(ty)
+    if kind == STRUCT:
+        for i in range(llvm.CountStructElems(ty)):
+            elem = llvm.AggElem(value, i)
+            if elem:
+                _serialize_cold_const_with_ptrs(
+                    llvm, td, elem, base + int(llvm.OffsetOfElement(td, ty, i)), image, relocs
+                )
+        return
+    if kind == ARRAY:
+        element = llvm.ElementType(ty)
+        if llvm.IsAConstantDataSequential(value):
+            if llvm.TypeKind(element) == INTEGER and llvm.IntWidth(element) == 8:
+                length = C.c_size_t()
+                raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
+                image[base:base + len(raw)] = raw
+                return
+            stride = int(llvm.ABISize(td, element))
+            for i in range(llvm.ArrayLen(ty)):
+                elem = llvm.AggElem(value, i)
+                if not elem:
+                    raise _Skip("unreadable cds element")
+                _serialize_cold_const_with_ptrs(llvm, td, elem, base + i * stride, image, relocs)
+            return
+        stride = int(llvm.ABISize(td, element))
+        for i in range(llvm.ArrayLen(ty)):
+            item = llvm.AggElem(value, i)
+            if not item:
+                raise _Skip("unreadable array element")
+            _serialize_cold_const_with_ptrs(llvm, td, item, base + i * stride, image, relocs)
+        return
+    if kind == INTEGER and llvm.IsAConstantInt(value):
+        bw = llvm.IntWidth(ty)
+        if bw <= 64:
+            width = (bw + 7) // 8
+            image[base:base + width] = llvm.ConstZExt(value).to_bytes(8, "little")[:width]
+            return
+        raise _Skip("integer wider than 64 bits")
+    if kind in FLOATS and llvm.IsAConstantFP(value):
+        loses = C.c_int(0)
+        val = llvm.ConstRealGetDouble(value, C.byref(loses))
+        if kind == 2:
+            image[base:base + 4] = struct.pack("<f", val)
+            return
+        if kind == 3:
+            image[base:base + 8] = struct.pack("<d", val)
+            return
+    if kind == POINTER:
+        parsed = _parse_cold_data_ptr(llvm, td, value)
+        if parsed is None:
+            raise _Skip("non-data or unsupported pointer")
+        tgt, addend = parsed
+        if tgt == "NULL":
+            return
+        if tgt == "INT":
+            image[base:base + 8] = addend.to_bytes(8, "little")
+            return
+        if base % 8 != 0:
+            raise _Skip("unaligned pointer slot")
+        relocs.append((base, tgt, addend))
+        return
+    raise _Skip("unsupported constant")
 
 
 def _trace_cold_rodata_use_sites(llvm: Llvm, glob):
@@ -3904,9 +4093,12 @@ def _emit_inflate_ro_guard(
     z_glob,
     z_len: int,
     ready_block,
+    post_fn=None,
+    post_ctx=None,
 ) -> None:
     """Emits an acquire-load fast path and cold `__pgso_inflate_once_ro` call
-    with null post-inflate hook (extensible for pointer-table rebasing)."""
+    with optional post-inflate hook (e.g. `__pgso_patch_ptrs`) before
+    `mprotect(PROT_READ)` and the release store."""
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     null_ptr = llvm.ConstPointerNull(llvm.PointerType(ctx, 0))
     inflate_block = llvm.AppendBlock(ctx, fn, b"inflate")
@@ -3924,11 +4116,66 @@ def _emit_inflate_ro_guard(
         llvm.ConstInt(i64, map_len, 0),
         z_glob,
         llvm.ConstInt(i64, z_len, 0),
-        null_ptr,
-        null_ptr,
+        post_fn if post_fn is not None else null_ptr,
+        post_ctx if post_ctx is not None else null_ptr,
     )
     llvm.BuildCall2(builder, inflate_ro_type, inflate_ro_fn, args, 8, b"")
     llvm.BuildBr(builder, ready_block)
+
+
+def _layout_cold_rodata_chunk(items: list[dict]) -> tuple[list[dict], list[int], bytes]:
+    ordered = sorted(items, key=lambda x: (-x["align"], x["mod_key"], x["gname"]))
+    buf = bytearray()
+    offsets: list[int] = []
+    for it in ordered:
+        al = it["align"]
+        if al > 1 and (len(buf) % al):
+            buf.extend(b"\x00" * (al - (len(buf) % al)))
+        offsets.append(len(buf))
+        buf.extend(it["raw"])
+    return ordered, offsets, bytes(buf)
+
+
+def _encode_chunk_relocs(
+    items: list[dict],
+    offsets: list[int],
+    glob_to_chunk_off: dict[int, tuple[int, int]],
+) -> tuple[list[tuple[str, int]], bytes, int] | None:
+    """Builds `(bases, reloc_stream, reloc_count)` for one chunk, or returns
+    `None` if any resolved addend overflows signed `i32`."""
+    resolved: list[tuple[int, tuple[str, int], int]] = []
+    for it, item_off in zip(items, offsets):
+        for slot_rel, tgt, addend in it["relocs"]:
+            slot_off = item_off + slot_rel
+            if tgt in glob_to_chunk_off:
+                tcid, toff = glob_to_chunk_off[tgt]
+                total_addend = toff + addend
+                if not (_I32_MIN <= total_addend <= _I32_MAX):
+                    return None
+                resolved.append((slot_off, ("chunk", tcid), total_addend))
+            else:
+                if not (_I32_MIN <= addend <= _I32_MAX):
+                    return None
+                resolved.append((slot_off, ("ext", tgt), addend))
+    if not resolved:
+        return [], b"", 0
+    resolved.sort(key=lambda x: x[0])
+    bases: list[tuple[str, int]] = []
+    base_idx_map: dict[tuple[str, int], int] = {}
+    for _, bkey, _ in resolved:
+        if bkey not in base_idx_map:
+            base_idx_map[bkey] = len(bases)
+            bases.append(bkey)
+    stream = bytearray()
+    stream.extend(_uleb128(len(resolved)))
+    prev_q = 0
+    for slot_off, bkey, addend in resolved:
+        q = slot_off >> 3
+        stream.extend(_uleb128(q - prev_q))
+        prev_q = q
+        stream.extend(_uleb128(base_idx_map[bkey]))
+        stream.extend(_sleb128(addend))
+    return bases, bytes(stream), len(resolved)
 
 
 def compress_cold_rodata(
@@ -3939,23 +4186,26 @@ def compress_cold_rodata(
     exclude_functions: pathlib.Path | None = None,
     max_chunk_bytes: int = COLD_RODATA_MAX_CHUNK_BYTES,
 ) -> dict:
-    """Packs cold-only strings and non-relocated constants into module-grouped
+    """Packs cold-only strings, non-relocated constants, and (when
+    `__pgso_patch_ptrs` is defined) data-pointer tables into module-grouped
     raw-deflate chunks inflated lazily once into page-aligned zero-fill `.bss`
-    pages that are `mprotect`ed read-only before publishing ready state.
+    pages that are patched and `mprotect`ed read-only before publishing ready
+    state.
 
     Excludes hot/non-`minsize` functions, `--exclude-functions` (same-build
-    startup and benchmark profiles), `naked` functions, functions with
-    `catchswitch`, and the IR-derived transitive call graph of crash/panic
-    handlers, `sigaction`/`signal`/`atexit` handlers, post-fork pre-exec paths,
-    and the inflater itself."""
+    startup, CLI probe, TUI first-frame, and benchmark profiles), `naked`
+    functions, functions with `catchswitch`, and the IR-derived transitive call
+    graph of crash/panic handlers, `sigaction`/`signal`/`atexit` handlers,
+    post-fork pre-exec paths, and the inflater/patcher itself."""
     ctx, mod = llvm.load(source)
     inflate_ro = _find_inflate_once_ro(llvm, ctx, mod)
     if inflate_ro is None:
         llvm.save(mod, output)
         return {"pass": "compress-cold-rodata", "skipped": "no __pgso_inflate_once_ro"}
 
+    patch_ptrs_fn = _find_patch_ptrs(llvm, mod)
     td = llvm.CreateTD(llvm.GetDL(mod))
-    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    i8, i32, i64 = llvm.Int8Ty(ctx), llvm.Int32Ty(ctx), llvm.Int64Ty(ctx)
     minsize_kind = llvm.kind("minsize")
     naked_kind = llvm.kind("naked")
 
@@ -4034,6 +4284,7 @@ def compress_cold_rodata(
                         effective_fn_insts = fn_insts
                         effective_sink_entries = set()
                         mod_key = _cold_rodata_module_key(gname, sorted(readers), via_g)
+                    relocs: list[tuple[int, int, int]] = []
                     if is_str_arr:
                         n = C.c_size_t()
                         raw = C.string_at(llvm.GetAsString(init, C.byref(n)), n.value)
@@ -4051,12 +4302,15 @@ def compress_cold_rodata(
                     else:
                         try:
                             img = bytearray(size)
-                            _serialize_cold_const(llvm, td, init, 0, img)
+                            if patch_ptrs_fn is not None:
+                                _serialize_cold_const_with_ptrs(llvm, td, init, 0, img, relocs)
+                            else:
+                                _serialize_cold_const(llvm, td, init, 0, img)
                             raw = bytes(img)
                         except _Skip:
                             glob = nxt
                             continue
-                        if size >= 256 and len(zlib.compress(raw, level=9, wbits=-15)) >= size - 32:
+                        if not relocs and size >= 256 and len(zlib.compress(raw, level=9, wbits=-15)) >= size - 32:
                             glob = nxt
                             continue
                     sorted_readers = sorted(readers)
@@ -4070,6 +4324,7 @@ def compress_cold_rodata(
                         "primary_reader": sorted_readers[0],
                         "mod_key": mod_key,
                         "is_str": is_str_arr,
+                        "relocs": relocs,
                     })
         glob = nxt
 
@@ -4079,46 +4334,104 @@ def compress_cold_rodata(
     page_align = COLD_RODATA_PAGE_ALIGN_DARWIN if is_darwin else COLD_RODATA_PAGE_ALIGN_ELF
     bss_section = COLD_RODATA_SECTION_DARWIN if is_darwin else COLD_RODATA_SECTION_ELF
 
-    chunks = _assign_cold_rodata_chunks(candidates, max_chunk_bytes)
+    has_any_relocs = any(c["relocs"] for c in candidates)
+    assign_limit = max_chunk_bytes
+    if has_any_relocs and max_chunk_bytes > COLD_RODATA_PTR_CHUNK_HEADROOM * 2:
+        assign_limit = max_chunk_bytes - COLD_RODATA_PTR_CHUNK_HEADROOM
+    active_chunks = _assign_cold_rodata_chunks(candidates, assign_limit)
+
+    # Fixed-point layout: split any pointer chunk whose data + tail-reloc stream
+    # exceeds max_chunk_bytes, and drop unprofitable chunks so cross-chunk
+    # pointers never reference a dropped chunk.
+    chunk_plans: list[dict] = []
+    while active_chunks:
+        provisional: list[tuple[list[dict], list[int], bytes]] = [
+            _layout_cold_rodata_chunk(items) for items in active_chunks
+        ]
+        glob_to_chunk_off: dict[int, tuple[int, int]] = {}
+        for cid, (ordered, offsets, _) in enumerate(provisional):
+            for it, off in zip(ordered, offsets):
+                glob_to_chunk_off[it["glob"]] = (cid, off)
+
+        next_chunks: list[list[dict]] = []
+        plans: list[dict] = []
+        changed = False
+        for ordered, offsets, data_bytes in provisional:
+            encoded = _encode_chunk_relocs(ordered, offsets, glob_to_chunk_off)
+            if encoded is None:
+                # An addend overflowed signed i32 after chunk offset resolution; drop pointer items in this chunk.
+                trimmed = [it for it in ordered if not it["relocs"]]
+                if trimmed:
+                    next_chunks.append(trimmed)
+                changed = True
+                continue
+            bases, reloc_stream, reloc_count = encoded
+            full_raw = data_bytes + reloc_stream
+            if max_chunk_bytes > 0 and reloc_stream and len(full_raw) > max_chunk_bytes:
+                if len(ordered) >= 2:
+                    mid = len(ordered) // 2
+                    next_chunks.append(ordered[:mid])
+                    next_chunks.append(ordered[mid:])
+                changed = True
+                continue
+            z_bytes = zlib.compress(full_raw, level=9, wbits=-15)
+            base_table_bytes = (8 + 4 * len(bases)) if bases else 0
+            if len(z_bytes) + base_table_bytes + COMPRESS_MIN_SAVINGS_BYTES >= len(data_bytes):
+                changed = True
+                continue
+            next_chunks.append(ordered)
+            plans.append({
+                "items": ordered,
+                "offsets": offsets,
+                "data_bytes": data_bytes,
+                "bases": bases,
+                "reloc_stream": reloc_stream,
+                "reloc_count": reloc_count,
+                "full_raw": full_raw,
+                "z_bytes": z_bytes,
+                "base_table_bytes": base_table_bytes,
+                "map_len": ((len(full_raw) + page_align - 1) // page_align) * page_align,
+            })
+        if not changed:
+            chunk_plans = plans
+            break
+        active_chunks = next_chunks
+
     _mark_inflate_once_cold(llvm, ctx, mod)
     builder = llvm.CreateBuilder(ctx)
     ensure_ty = llvm.FunctionType(llvm.VoidTy(ctx), None, 0, 0)
 
-    emitted_chunks = 0
+    # Create all chunk `.bss` buffers before emitting PC-relative base tables so
+    # cross-chunk pointers can reference every chunk's buffer symbol.
+    buf_globs = []
+    for cid, plan in enumerate(chunk_plans):
+        buf_ty = llvm.ArrayType2(i8, plan["map_len"])
+        buf_glob = llvm.AddGlobal(mod, buf_ty, f"pgso.cold_rodata.{cid}".encode())
+        llvm.SetInitializer(buf_glob, llvm.ConstNull(buf_ty))
+        llvm.SetLinkage(buf_glob, INTERNAL_LINKAGE)
+        llvm.SetAlignment(buf_glob, page_align)
+        llvm.SetSection(buf_glob, bss_section)
+        buf_globs.append(buf_glob)
+
+    emitted_chunks = len(chunk_plans)
     total_items = 0
     total_strings = 0
     total_constants = 0
+    total_ptr_tables = 0
+    total_relocs = 0
+    total_base_table_bytes = 0
     total_raw = 0
     total_z = 0
     total_map = 0
     total_calls = 0
     max_chunk_raw = 0
 
-    for items in chunks:
-        items.sort(key=lambda x: (-x["align"], x["mod_key"], x["gname"]))
-        buf = bytearray()
-        offsets: list[int] = []
-        for it in items:
-            al = it["align"]
-            if al > 1 and (len(buf) % al):
-                buf.extend(b"\x00" * (al - (len(buf) % al)))
-            offsets.append(len(buf))
-            buf.extend(it["raw"])
-        raw_bytes = bytes(buf)
-        z_bytes = zlib.compress(raw_bytes, level=9, wbits=-15)
-        if len(z_bytes) + COMPRESS_MIN_SAVINGS_BYTES >= len(raw_bytes):
-            continue
-
-        cid = emitted_chunks
-        emitted_chunks += 1
-        map_len = ((len(raw_bytes) + page_align - 1) // page_align) * page_align
-
-        buf_ty = llvm.ArrayType2(i8, map_len)
-        buf_glob = llvm.AddGlobal(mod, buf_ty, f"pgso.cold_rodata.{cid}".encode())
-        llvm.SetInitializer(buf_glob, llvm.ConstNull(buf_ty))
-        llvm.SetLinkage(buf_glob, INTERNAL_LINKAGE)
-        llvm.SetAlignment(buf_glob, page_align)
-        llvm.SetSection(buf_glob, bss_section)
+    for cid, plan in enumerate(chunk_plans):
+        items = plan["items"]
+        buf_glob = buf_globs[cid]
+        z_bytes = plan["z_bytes"]
+        full_raw = plan["full_raw"]
+        map_len = plan["map_len"]
 
         z_glob = llvm.AddGlobal(mod, llvm.ArrayType2(i8, len(z_bytes)), f"pgso.cold_rodata.{cid}.z".encode())
         llvm.SetInitializer(z_glob, llvm.ConstString(ctx, z_bytes, len(z_bytes), 1))
@@ -4131,6 +4444,32 @@ def compress_cold_rodata(
         llvm.SetInitializer(state_glob, llvm.ConstInt(i8, 0, 0))
         llvm.SetLinkage(state_glob, INTERNAL_LINKAGE)
         llvm.SetAlignment(state_glob, 1)
+
+        post_fn = None
+        post_ctx = None
+        if plan["bases"]:
+            n_bases = len(plan["bases"])
+            ctx_ty = llvm.ArrayType2(i32, 2 + n_bases)
+            ctx_glob = llvm.AddGlobal(mod, ctx_ty, f"pgso.cold_rodata.{cid}.bases".encode())
+            llvm.SetGlobalConstant(ctx_glob, 1)
+            llvm.SetLinkage(ctx_glob, INTERNAL_LINKAGE)
+            llvm.SetAlignment(ctx_glob, 4)
+            elems = (P * (2 + n_bases))()
+            elems[0] = llvm.ConstInt(i32, len(plan["data_bytes"]), 0)
+            elems[1] = llvm.ConstInt(i32, n_bases, 0)
+            for bi, (bkind, bval) in enumerate(plan["bases"]):
+                if bkind == "chunk":
+                    t_sym = buf_globs[bval]
+                else:
+                    t_sym = bval
+                    if llvm.GetLinkage(t_sym) == PRIVATE_LINKAGE:
+                        llvm.SetLinkage(t_sym, INTERNAL_LINKAGE)
+                entry_ptr = llvm.ConstGEP2(i32, ctx_glob, (P * 1)(llvm.ConstInt(i64, 2 + bi, 0)), 1)
+                diff = llvm.ConstSub(llvm.ConstPtrToInt(t_sym, i64), llvm.ConstPtrToInt(entry_ptr, i64))
+                elems[2 + bi] = llvm.ConstTrunc(diff, i32)
+            llvm.SetInitializer(ctx_glob, llvm.ConstArray2(i32, elems, 2 + n_bases))
+            post_fn = patch_ptrs_fn
+            post_ctx = ctx_glob
 
         ensure_fn = llvm.AddFunction(mod, f"pgso.ensure_cold_rodata.{cid}".encode(), ensure_ty)
         llvm.SetLinkage(ensure_fn, INTERNAL_LINKAGE)
@@ -4148,11 +4487,13 @@ def compress_cold_rodata(
             inflate_ro[1],
             state_glob,
             buf_glob,
-            len(raw_bytes),
+            len(full_raw),
             map_len,
             z_glob,
             len(z_bytes),
             done_bb,
+            post_fn=post_fn,
+            post_ctx=post_ctx,
         )
         llvm.PositionAtEnd(builder, done_bb)
         llvm.BuildRet(builder, None)
@@ -4182,7 +4523,23 @@ def compress_cold_rodata(
                 llvm.BuildCall2(builder, ensure_ty, ensure_fn, None, 0, b"")
                 total_calls += 1
 
-        for it, off in zip(items, offsets):
+        total_items += len(items)
+        total_strings += sum(1 for it in items if it["is_str"])
+        total_constants += sum(1 for it in items if not it["is_str"] and not it["relocs"])
+        total_ptr_tables += sum(1 for it in items if it["relocs"])
+        total_relocs += plan["reloc_count"]
+        total_base_table_bytes += plan["base_table_bytes"]
+        total_raw += len(plan["data_bytes"])
+        total_z += len(z_bytes)
+        total_map += map_len
+        if len(full_raw) > max_chunk_raw:
+            max_chunk_raw = len(full_raw)
+
+    # Replace and delete candidate globals after all chunks and PC-relative base
+    # tables have been emitted.
+    for cid, plan in enumerate(chunk_plans):
+        buf_glob = buf_globs[cid]
+        for it, off in zip(plan["items"], plan["offsets"]):
             replacement = (
                 llvm.ConstGEP2(i8, buf_glob, (P * 1)(llvm.ConstInt(i64, off, 0)), 1)
                 if off
@@ -4191,15 +4548,6 @@ def compress_cold_rodata(
             llvm.ReplaceAllUses(it["glob"], replacement)
             llvm.DeleteGlobal(it["glob"])
 
-        total_items += len(items)
-        total_strings += sum(1 for it in items if it["is_str"])
-        total_constants += sum(1 for it in items if not it["is_str"])
-        total_raw += len(raw_bytes)
-        total_z += len(z_bytes)
-        total_map += map_len
-        if len(raw_bytes) > max_chunk_raw:
-            max_chunk_raw = len(raw_bytes)
-
     llvm.save(mod, output)
     return {
         "pass": "compress-cold-rodata",
@@ -4207,9 +4555,12 @@ def compress_cold_rodata(
         "items": total_items,
         "strings": total_strings,
         "constants": total_constants,
+        "data_pointer_tables": total_ptr_tables,
+        "relocations": total_relocs,
+        "base_table_bytes": total_base_table_bytes,
         "raw_bytes": total_raw,
         "compressed_bytes": total_z,
-        "saved_bytes": total_raw - total_z,
+        "saved_bytes": total_raw - total_z - total_base_table_bytes,
         "mapped_bss_bytes": total_map,
         "max_chunk_raw_bytes": max_chunk_raw,
         "guard_calls": total_calls,

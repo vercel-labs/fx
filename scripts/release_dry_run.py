@@ -100,8 +100,8 @@ def issue_number(issue: Mapping[str, object]) -> int:
 
 
 def open_issue_numbers(repo: str, gh: GhRunner, title: str = ISSUE_TITLE) -> list[int]:
-    """The open issues titled exactly `title`, oldest first. The search
-    also matches longer titles, so each title is compared whole."""
+    """The open issues titled exactly `title`, oldest first. The search also
+    matches longer titles, so each title is compared whole."""
     listed = gh(
         [
             "issue", "list", "--repo", repo, "--state", "open",

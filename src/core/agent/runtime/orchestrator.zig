@@ -3586,13 +3586,7 @@ fn liveAuthorityUnavailable(
     return resolved.decision == .unavailable;
 }
 
-fn permissionModeForAction(
-    captured: types.PermissionMode,
-    root_live: ?types.PermissionMode,
-    child_live: ?types.PermissionMode,
-) types.PermissionMode {
-    return child_live orelse root_live orelse captured;
-}
+const permissionModeForAction = runtime_deps.permissionModeForAction;
 
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
     const snapshot = deps.snapshot_root_permission_mode orelse return null;
@@ -5487,20 +5481,6 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .gateway_team = request.gateway_team,
         .started_ms = request.started_ms,
     });
-}
-
-/// The turn's user hooks, with the permission mode the model hooks report. A copy, so the loop's own
-/// `user_hooks.mode`, which the tool steps set, stays as it was. Null when no hook is active, so a turn
-/// without hooks does no work here.
-fn modelRequestHooks(
-    user_hooks: *const runtime_user_hooks.TurnHooks,
-    permission_mode: types.PermissionMode,
-    deps: *const AgentRuntimeDeps,
-) ?runtime_user_hooks.TurnHooks {
-    if (!user_hooks.active()) return null;
-    var copy = user_hooks.*;
-    copy.mode = permissionModeForAction(permission_mode, snapshotRootPermissionMode(deps), null);
-    return copy;
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
@@ -7562,6 +7542,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         else
             runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
 
@@ -7717,9 +7698,12 @@ fn renewRejectedCredentialForJob(
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
 
+    /// The request is on its way, and its model has done nothing yet: only
+    /// the provider's own signal says that it thinks
+    /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        runtime_assistant_stream.publishTurnPhase(self.stream, .thinking);
+        runtime_assistant_stream.publishTurnPhase(self.stream, .working);
     }
 };
 
@@ -8090,7 +8074,7 @@ pub fn processAgentPrompt(
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
-                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null);
+                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null, effective_job.permission_mode);
                 interrupt_hooks.interrupt(interrupt_arena.allocator());
             }
         }
@@ -8804,8 +8788,7 @@ fn processQueuedPromptInner(
     // request. A person's prompt goes through UserPromptSubmit before the skills and the model read it.
     // Fx's own turns (subagent, mail, recovery) are not asked. No cancel flag: a cancelled run starts no
     // hook, so a block would pass unchecked, and a session start lost to a cancel would never run again.
-    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null);
-    turn_hooks.mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
+    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
@@ -9724,9 +9707,55 @@ pub const BeforeSummary = struct {
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
 
-/// The sizes compaction works with for `provider`'s `model`, including what
-/// `agent` measured of its recent requests to them: their fixed part, and how
-/// far fx's token estimate ran from the provider's count.
+/// The capabilities a `/compact` works with for `model`. It runs outside a
+/// turn, so when the ones at hand name no context window, as right after a
+/// switch to a provider that no request reached yet, it resolves them as a
+/// turn's first request does. When they cannot be resolved, it goes on with
+/// the ones at hand; a cancel stops the compaction by its own flag.
+pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) model_capabilities.Capabilities {
+    const available = deps.available_model_capabilities(deps.ctx, model);
+    if (available.context_window != null) return available;
+    compactor.traceLog(false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
+    return deps.resolve_model_capabilities(deps.ctx, arena, model) catch |err| {
+        compactor.traceLog(false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
+        return available;
+    };
+}
+
+test "a /compact resolves capabilities that name no context window, and keeps the ones at hand when that fails" {
+    const Stand = struct {
+        var resolves: usize = 0;
+        var fails = false;
+        fn available(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn known(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{ .context_window = 8192 };
+        }
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_capabilities.Capabilities {
+            resolves += 1;
+            if (fails) return error.ModelCatalogUnavailable;
+            return .{ .context_window = 65536 };
+        }
+    };
+    var unused: u8 = 0;
+    // Only the capability callbacks are read.
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &unused;
+    deps.available_model_capabilities = Stand.available;
+    deps.resolve_model_capabilities = Stand.resolve;
+    try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 1), Stand.resolves);
+
+    Stand.fails = true;
+    try std.testing.expectEqual(@as(?u32, null), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+
+    // Capabilities that name a window need no resolve.
+    deps.available_model_capabilities = Stand.known;
+    try std.testing.expectEqual(@as(?u32, 8192), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 2), Stand.resolves);
+}
+
 /// The sizes a `/compact` works with. It runs outside a turn, so first it
 /// takes the calibration `history` saved for `provider`'s `model`, as a
 /// turn's first request does: after a resume, or once the conversation came
@@ -9764,6 +9793,9 @@ test "a /compact takes the calibration its history saved for its own provider an
     try std.testing.expect(elsewhere.correction == null);
 }
 
+/// The sizes compaction works with for `provider`'s `model`, including what
+/// `agent` measured of its recent requests to them: their fixed part, and how
+/// far fx's token estimate ran from the provider's count.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
@@ -10639,7 +10671,7 @@ fn processQueuedPromptLoop(
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
     var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
-    var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
+    var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag, job.permission_mode);
     // A replacement tool output is cut to the same limit as the tool's own output.
     user_hooks.max_tool_result_bytes = job.agent_settings.max_tool_result_bytes;
     var terminal_validation_retry: runtime_tool_admission.TerminalValidationRetryState = .{};
@@ -10709,6 +10741,7 @@ fn processQueuedPromptLoop(
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
         .arena = arena,
+        .workspace_root = config.workspace_root,
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
     };
@@ -12018,8 +12051,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
-            var model_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
-            const streamed = streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
+            const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
                 runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
@@ -12278,8 +12310,7 @@ fn processQueuedPromptLoop(
                     model_request.attempt_evidence = &replay_evidence;
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
-                    var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
-                    stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
+                    stream_result = try streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                     noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
@@ -14229,12 +14260,9 @@ fn processQueuedPromptLoop(
         // One permission hint per prepared call, by its index; calls that no hook answered keep `.none`.
         const hook_permissions = try arena.alloc(runtime_user_hooks.PermissionHint, prepared_tool_calls.len);
         @memset(hook_permissions, .none);
-        // The step's hook mode; the PermissionRequest callback reads it when a prompt comes up.
-        const hook_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
-        user_hooks.mode = hook_mode;
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
-                const applied = try user_hooks.preToolUse(arena, hook_mode, prepared, subject);
+                const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
                 if (config.cancel_flag.load(.seq_cst)) break;
@@ -16869,7 +16897,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_provider_completion) {
-            const raw_final = completion.content.?;
+            // The streamed text, as on the other paths: it holds the paragraph
+            // break after a tool with no row that the provider's content lacks,
+            // and it matches the reply that keeps the provider's replay.
+            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 

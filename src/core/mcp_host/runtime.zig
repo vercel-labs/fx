@@ -3883,6 +3883,58 @@ test "only a server's first connect attempt since fx loaded its config counts, a
     try std.testing.expect(noteFirstConnect(&reloaded, .connecting));
 }
 
+/// Test only: runs the owner's steps until server `i`'s phase is `phase`, then publishes.
+fn ownerStepsUntil(r: *Runtime, i: usize, phase: engine.Phase) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while ((r.statusOf(i) orelse return error.TestUnexpectedResult).phase != phase) {
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
+    }
+    try r.publish();
+}
+
+test "a sign-in that ends after its server's connect settled keeps the first attempt over, so the next reconnect is not counted" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    try r.engine.needTools("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try testing.expect(r.snapshot[0].first_connect);
+    try ownerStepsUntil(&r, 0, .ready);
+    try testing.expect(!r.snapshot[0].first_connect);
+
+    // The server answered the sign-in's check request: the sign-in ends now, after the connect it made settled.
+    const l = try r.gpa.create(Login);
+    const listener = loopback.Listener.open(r.io, null) catch |err| {
+        r.gpa.destroy(l);
+        return err;
+    };
+    l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false, .confirming = true };
+    r.logins.append(r.gpa, l) catch |err| {
+        l.listener.close(r.io);
+        r.gpa.destroy(l);
+        return err;
+    };
+    try r.concludeSignIn(0, .accepted);
+    try testing.expect(r.flags[0].signed_in);
+    // It keeps what the attempts did too: the server was ready, so a failure after it only reconnects, and the
+    // status line never says it keeps failing.
+    try testing.expect(r.flags[0].attempts.ready);
+
+    // Then the server drops, and fx connects it again before the next publish.
+    try r.reconnectOf("fake");
+    try ownerStepsUntil(&r, 0, .connecting);
+    try testing.expect(!r.snapshot[0].first_connect);
+    try testing.expect(!r.snapshot[0].keeps_failing);
+    try ownerStepsUntil(&r, 0, .ready);
+}
+
 test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
     // As when it joined a shared owner that ran it.
     for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
