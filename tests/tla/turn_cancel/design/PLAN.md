@@ -77,3 +77,14 @@ From the #5232 review's follow-ups, also add: `worker_runtime.zig` "an approval 
 ## Open questions
 
 Q1 and Q2 in `DESIGN.md` must have answers before step 2.
+
+## As built
+
+Branch `fazxes/turn-cancel-owned-turns`. Names differ from the plan: `beginTurn(id)` is `Session.turnBegins(id)` (`Session.beginTurn` already opens a turn on disk), `requestMark` and `turnFinal` are `TurnMarks.request` and `TurnMarks.isFinal` on a record the host owns per agent (`src/core/session/turn_marks.zig`), because the worker outlives the sessions it writes. Found while building, and added to the model:
+
+- A turn's commit can land after the next turn began (the commit gate's limit, and hosts with no gate), so the app's commit names its turn (`Session.commitTurnOf`, `prepareTurnOf`).
+- That late commit closes the next turn's log turn; the next turn's next write opens a new one, and is not final any more unless it carries the mark (`TurnMarks.clearFinal`; `current-final-kept-at-reopen.cfg` breaks `CancelledNeverResumes` without it).
+- A store that a failed write poisoned (D40) takes no more lines, so another turn's log turn is not closed there.
+- The stops of turns that have not begun grow on demand instead of dropping the oldest past eight.
+
+Left for a follow-up: removing `requestTurnCancel`, `requestInteractiveCancel`, and `cancelApprovalTurn`. No production code calls them, but about 30 worker tests do, many with no active turn id, and each needs its own review.

@@ -28,22 +28,30 @@ One change of about 1,200 lines with tests. It touches `session_adapter.zig`, `w
 Decided: these replace `Session.watchCancel`, `watchCancelSynced`, `cancel_intent`, `cancel_synced`, `watched_host_turn`, `open_host_turn`, and the worker's `cancel_intent` and `cancel_mark_synced`.
 
 ```zig
-// session_adapter.zig. `turn` is the host's turn id, never 0.
+// src/core/session/turn_marks.zig: one per agent, owned by its host, which
+// outlives every session the agent writes. `turn` is a host turn id, never 0.
+pub const TurnMarks = struct {
+    /// Asks for `turn`'s cancel mark and wakes the marker. No lock, no
+    /// allocation: atomic stores and one write(2), so a signal handler may call it.
+    pub fn request(self: *TurnMarks, turn: u64) void;
+    pub fn requested(self: *const TurnMarks, turn: u64) bool;
+    /// `turn` can never resume: its end, its mark, or the close of its log
+    /// turn by another turn's write is synced. Lock-free.
+    pub fn isFinal(self: *const TurnMarks, turn: u64) bool;
+};
+pub const closed_by_another_turn_is_final = true; // Q2, the one place
 
-/// The next write of this session that opens a log turn opens it for `turn`.
-/// The owner changes only when that write lands. Under the session's lock.
-pub fn beginTurn(self: *Session, turn: u64) void;
-
-/// Asks for `turn`'s cancel mark. Takes no lock and never allocates: atomic
-/// stores and one wake of the marker, so a signal handler may call it.
-pub fn requestMark(self: *Session, turn: u64) void;
-
-/// Whether `turn` can never resume: its end, its mark, or the close of its
-/// log turn by another turn's open is synced. Takes no lock.
-pub fn turnFinal(self: *const Session, turn: u64) bool;
+// session_adapter.zig
+pub fn watchTurns(self: *Session, marks: *TurnMarks) void;
+/// The writes from now on are `turn`'s; the owner changes only when the
+/// write that opens a log turn lands.
+pub fn turnBegins(self: *Session, turn: u64) void;
+/// A commit that can land after its next turn began names its own turn.
+pub fn commitTurnOf(self: *Session, host_turn: u64, turn: types.HistoryTurn, language: types.ConversationLanguage, capture: ?CaptureTurn) !void;
+pub fn prepareTurnOf(self: *Session, host_turn: u64, turn: *types.HistoryTurn) !void;
 ```
 
-The worker's kept cancel calls `requestMark(id)` in the same locked step that cancels or records the stop (`WorkerRuntime.stopTurn`, `cancelRunningTurn`, `cancelTurnOnScreen`, `cancelApprovalWait`). Each host calls `beginTurn(id)` before the turn's first write: the app (`app_agent_runtime.zig:1677`), `fx ask` (`cli_ask.zig:1246`, `:3120`), ACP through the session sink (`acp/sessions.zig:1573`, `session_sink.zig:565`), and a plain subagent run (`agent_adapter.zig:707`, `:719`). `AgentRuntimeDeps.cancel_intent` (`deps.zig:382`), which request recovery reads to save no clean record at a close (`request_recovery.zig:377`), becomes a query of the running turn's own kept cancel, so a later turn never reads an earlier turn's cancel. The screen's notice keeps `{turn, session}` and asks `turnFinal(turn)` of that session.
+The worker's kept cancel calls `turn_marks.request(id)` in the same locked step that cancels or records the stop (`WorkerRuntime.stopTurn`, `cancelRunningTurn`, `cancelTurnOnScreen`, `cancelApprovalWait`). Each host calls `turnBegins(id)` before the turn's first write: the app (`app_agent_runtime.zig:1677`), `fx ask` (`cli_ask.zig:1246`, `:3120`), ACP through the session sink (`acp/sessions.zig:1573`, `session_sink.zig:565`), and a plain subagent run (`agent_adapter.zig:707`, `:719`). `AgentRuntimeDeps.cancel_intent` (`deps.zig:382`), which request recovery reads to save no clean record at a close (`request_recovery.zig:377`), becomes a query of the running turn's own kept cancel, so a later turn never reads an earlier turn's cancel. The screen's notice keeps its turn and asks `turn_marks.isFinal(turn)`; a session switch drops it, and an earlier turn's notice waits for its close in a second slot (Q2).
 
 ## Rules
 
@@ -89,7 +97,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 
 - Copy the id-named stop from `WorkerRuntime.stopTurn` (`worker_runtime.zig:1569`) and the take from `beginPromptTurnCancelsLocked` (`:1617`). Keep them.
 - Keep the `cancel requested processing=` trace line; four E2E tests wait for it.
-- `requestMark` must stay safe in a signal handler (`cli_ask.zig`'s Ctrl+C).
+- `TurnMarks.request` must stay safe in a signal handler (`cli_ask.zig`'s Ctrl+C).
 - No input thread waits for the disk (RULES.md R2.1).
 - Do not touch `src/core/recovery/` or the session manager.
 

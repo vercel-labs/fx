@@ -35,8 +35,7 @@ There are three owners, and each one holds only its own state.
 
 1. The worker owns the cancel requests, under its lock. A cancel names a turn id. One locked step either cancels that turn while it runs, or records the stop for that turn's take. No call cancels "whatever runs", except a close, a shutdown, or a session switch, which end every turn of the agent (`WorkerRuntime.stopTurn`, `cancelRunningTurn`, `cancelTurnOnScreen`, `cancelApprovalWait`; these are in place since #5232). When the cancel is to be kept, the same step asks the session for that turn's mark. It does not set a flag.
 2. The session owns the log turns, under its lock. Each open log turn has one owner, which is set by the write that opens it and only when that write lands. A write for another turn closes the open log turn in the same batch, and then opens its own:
-   - closed as cancelled when it carries a mark;
-   - closed as superseded otherwise.
+   - closed as superseded, which no launch resumes, marked or not. (The build closes a marked one this way too: the turn's own late commit, after its next turn began, writes it whole again, and a cancelled close would keep it twice.)
 
    A failed batch leaves the log as it was. A mark request names a turn, and costs no lock: one atomic store and one wake, safe from a signal handler. The marker writes a mark only into that turn's own log turn. A request for a turn whose log turn is not open yet goes into that turn's first write. A request for a turn whose log turn has closed already needs nothing, because its end is on disk. When a turn becomes final, the session reports it by id. A turn is final when its end is synced, its mark is synced, or its log turn was closed by another turn's open.
 3. The screen owns the notices. A notice names its turn and its session. It says "Cancelled" once the session reports that turn final, and a session switch drops the old session's notices.
