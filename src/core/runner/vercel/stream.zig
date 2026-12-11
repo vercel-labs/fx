@@ -430,6 +430,19 @@ const ConnectHook = if (builtin.is_test) struct {
     var opener: ?*const fn (*Connect) anyerror!Connected = null;
 } else struct {};
 
+/// Tests only: from `begin` to `end`, every connect waits until its connect limit ends it, as a peer
+/// that never answers does, so a test in another file can bound a call by its connect limit (V11).
+/// Product builds have neither.
+pub const connect_hold = if (builtin.is_test) struct {
+    pub fn begin() void {
+        ConnectHook.opener = &holdUntilLimit;
+    }
+
+    pub fn end() void {
+        ConnectHook.opener = null;
+    }
+} else struct {};
+
 /// Connects under the connect limit. The connection opens on an open job
 /// (`openRequestOnJob`): the job owns its client, and when this operation is
 /// cancelled at the limit, the job walks away on its own. Nothing of this
