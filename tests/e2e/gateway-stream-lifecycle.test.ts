@@ -2444,6 +2444,11 @@ describe("gateway stream lifecycle", () => {
       expect(limitedJson.output).toContain("CONTEXT_LIMIT_ASK_COMPLETE");
       expect(limited.stderr).toContain("project instruction file");
       expect(limited.stderr).toContain("skill description");
+      // A context notice ends its line once, on stderr and in the JSON notices.
+      expect(limited.stderr).not.toMatch(/skill descriptions shortened[^\n]*\n\n/);
+      for (const notice of (limitedJson as { notices?: Array<{ text: string }> }).notices ?? []) {
+        expect(notice.text).not.toMatch(/\n$/);
+      }
       expect(limited.stderr).toContain('name="skill_chunk_bytes" action="blocked"');
       expect(limited.stderr).toContain("source=workspace settings");
       expect(gateway.requestCount()).toBe(1);
@@ -4582,7 +4587,8 @@ describe("gateway stream lifecycle", () => {
       const readResult = toolResultOutput(gateway.requests[1]!.body, readCallId);
       expect(readResult).toContain("export const app = 1;");
       expect(readResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
-      expect(readResult).toContain("the permission policy does not allow reading it");
+      expect(readResult).not.toContain(`${siteDir}/AGENTS.md`);
+      expect(readResult).not.toContain("project-rules-omitted");
       for (const request of gateway.requests) expect(request.body).not.toContain(siteRule);
     } finally {
       gateway.stop();
@@ -16766,6 +16772,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // The answer is not on stderr here, so the line breaks that end open answer text show
         // nothing on it.
         expect(result.stderr, mode).not.toContain("\n\n↻ Restarted the answer");
+        // In --quiet the restarted line is stderr's first line.
+        expect(result.stderr, mode).not.toMatch(/^\n/);
         expect(result.stderr, mode).not.toContain("↻ Restarted the answer\n\n");
       } finally {
         gateway.stop();

@@ -7,7 +7,7 @@
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -38,7 +38,7 @@ const TIMEOUT = 30_000;
 const NEWER = "CONV_FIRST 2";
 const OLDER = "CONV_FIRST 1";
 const OPENING = "Opening…";
-// fx's loading marker, the `•` of `• Thinking`, blinks before the label.
+// fx's loading marker, the `•` of `• Working`, blinks before the label.
 const MARKER_ON = "• Opening…";
 
 function stripAnsi(text: string): string {
@@ -1638,6 +1638,49 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (R3.8)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const tracePath = join(fixture.root, "trace.log");
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2 --resume -- FOLDER_PWD`,
+        cwd: fixture.other,
+        env: { ...fixture.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input" },
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      // The agent list holds the composer, so the launch prompt waits; Delete twice closes the first instance.
+      await active.sendKeys("C-x");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter switch"), TIMEOUT);
+      await active.sendKeys("BSpace");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("press delete again to close this instance"), TIMEOUT);
+      await active.sendKeys("BSpace");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("the first prompt of the launch was not sent: its instance was closed"), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes("esc back") && !text.includes("enter switch") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).toContain("event=launch_prompt_dropped reason=first_instance_closed prompt_bytes=10");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a restart from a bare fx --resume sends no launch prompt and prints it with the words that the launch named no session (D112)",
   async () => {
     const fixture = await setupTwoFolders();
@@ -1712,6 +1755,299 @@ test.skipIf(!tmuxAvailable())(
       }, TIMEOUT);
       expect(pwdRequests(fixture)).toHaveLength(0);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// A plain `fx FOLDER_PWD` in the other folder that reads `keys` before its
+/// first frame: they reach the terminal before fx starts, and the shell starts
+/// fx only once the test wrote the gate file after typing them. With
+/// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
+/// typed after fx set the terminal up and before its first frame.
+async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
+  const gate = join(fixture.root, "start-fx");
+  const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
+  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
+  const active = await TmuxSession.create({
+    cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
+    cwd: fixture.other,
+    env: fixture.env,
+    stderrPath: fixture.stderrPath,
+    width: 200,
+    height: 30,
+    startupWaitMs: 0,
+  });
+  await active.sendLiteral(keys);
+  writeFileSync(gate, "");
+  return active;
+}
+
+/// A plain launch whose session picker opens before its first frame, from a
+/// Super+R typed early.
+async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> {
+  const active = await launchWithEarlyKeys(fixture, "\x1b[114;9u");
+  await active.waitForPane((pane) => {
+    const text = stripAnsi(pane);
+    return text.includes("enter resume") && text.includes("FOLDER_START") && text.includes("OTHER_START");
+  }, TIMEOUT);
+  return active;
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a plain launch prompt that waits behind a picker opened before the first frame goes to the composer of the session picked, unsent (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await launchWithEarlyPicker(fixture);
+      // The newest session, this folder's, lists first.
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("session resumed: OTHER_START") && (lastComposerLine(text) ?? "").includes("FOLDER_PWD");
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a plain launch prompt that waits behind an early picker is printed, not sent, when the restart opens another folder's session (D112, R3.8)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await launchWithEarlyPicker(fixture);
+      await active.sendKeys("Down");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes(folderQuestion(fixture.first)) && text.includes("session resumed: FOLDER_START") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toContain("fx: the first prompt of the launch was for another session, so it was not sent:\nFOLDER_PWD\n");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a plain launch prompt that waits behind an early picker is sent in the launch's own session when the picker closes without an open (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      await saveSessionIn(fixture, fixture.other, "OTHER_START");
+      active = await launchWithEarlyPicker(fixture);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a plain launch prompt waits, unsent, in the composer of the session a /new before the first frame opens (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys(fixture, "/new\r", { rawEnter: true });
+      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      // A /new that had not run would hold the composer, and the prompt would not be in it.
+      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a folder restart after an update replaced the running fx on disk starts the installed fx in the session's folder (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const installDir = join(fixture.root, "install");
+      mkdirSync(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(installedFx)} -r`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await active.sendKeys("Enter");
+      // A restart that cannot start says so on stderr, and the pane's fx ends.
+      const restarting = active;
+      await restarting.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return (!text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text)) || !restarting.isAlive();
+      }, TIMEOUT);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await active.sendText("FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.first);
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// Bytes in one `ulimit -f` block of `/bin/sh`: bash, which is `/bin/sh` on
+/// macOS, counts 1024; dash on Linux counts 512. Measured as
+/// `sessions.test.ts` measures it.
+function shLimitBlockBytes(): number {
+  const probe = join(tmpdir(), `fx-resume-ulimit-${process.pid}`);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
+  const bytes = statSync(probe).size;
+  rmSync(probe, { force: true });
+  return bytes;
+}
+
+test.skipIf(!tmuxAvailable())(
+  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (R3.8, D112)",
+  async () => {
+    // The file-size limit, in bytes on every shell: many times what fx writes
+    // before the reply, where each line repeats the workspace path, so a long
+    // temp folder still fits. The reply alone is longer, so its save cannot fit.
+    const limitBytes = 64 * 1024;
+    const bigReply = `BIG_REPLY_DONE ${"x".repeat(limitBytes)}`;
+    const fixture = await setupTwoFolders((body) =>
+      body.includes("BIG_REPLY_PLEASE") && !body.includes("AFTER_THE_SKIP") ? fakeGatewayFinalText(bigReply) : undefined,
+    );
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // The limit, with SIGXFSZ ignored, makes the save fail with
+      // `error.FileTooBig` instead of ending fx.
+      const limitBlocks = Math.floor(limitBytes / shLimitBlockBytes());
+      active = await TmuxSession.create({
+        cmd: `/bin/sh -c ${shellQuote(`trap "" XFSZ; ulimit -f ${limitBlocks}; exec ${shellQuote(FX_BIN)}`)}`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        // The picker cuts its folder question to one row, so the row holds
+        // the whole question however long the temp folder is.
+        width: Math.max(200, folderQuestion(fixture.first).length + 8),
+        height: 30,
+        remainOnExit: true,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      await active.sendText("BIG_REPLY_PLEASE");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("Couldn't save this turn: a file-size limit was reached"), TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      // The pane's wrapper records fx's exit status as fx exits; tmux can
+      // mark the pane dead many seconds later.
+      const ended = active;
+      await ended.waitForPane(() => ended.recordedExitStatus() !== null, TIMEOUT);
+      expect(ended.recordedExitStatus()).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe(
+        "fx: couldn't save the session: a file-size limit was reached\n" +
+          `fx: couldn't start again in ${fixture.first}: session not saved\nResume the session from that folder with:\nfx --resume ${fixture.id}\n`,
+      );
+      await active.kill();
+      active = null;
+
+      // No saved session is harmed: the one the restart was for stays in its
+      // folder, the one whose save failed stays in this one, and each resumes.
+      const folders = await sessionFolders(fixture);
+      expect(folders).toHaveLength(2);
+      expect(folders).toContainEqual([fixture.id, fixture.first]);
+      const unsaved = folders.find(([, folder]) => folder === fixture.other);
+      expect(unsaved).toBeDefined();
+      for (const [id, folder] of [
+        [fixture.id, fixture.first],
+        [unsaved![0], fixture.other],
+      ]) {
+        const resumed = bunSpawnFx(["ask", "--json", "--resume", id, `AFTER_THE_SKIP ${id}`], {
+          cwd: folder,
+          env: fxChildEnv(fixture.env),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [resumedOut, resumedErr] = await Promise.all([new Response(resumed.stdout).text(), new Response(resumed.stderr).text()]);
+        expect(await resumed.exited, resumedErr).toBe(0);
+        expect(JSON.parse(resumedOut).session_id).toBe(id);
+      }
+      const afterSkip = fixture.gateway.requests.find((request) => request.body.includes(`AFTER_THE_SKIP ${fixture.id}`));
+      expect(afterSkip?.body).toContain("FOLDER_START");
       passed = true;
     } finally {
       if (active) await active.kill();

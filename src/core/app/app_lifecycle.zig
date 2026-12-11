@@ -1067,13 +1067,31 @@ fn resumeTerminalAfterJobControl(
     footer_rows: u16,
     paste_events_enabled: bool,
 ) !void {
-    shell.layout = terminal.queryLayout(footer_rows) catch shell.layout;
+    adoptResumedLayout(shell, terminal.queryLayout(footer_rows));
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
     debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
     try shell.requestTerminalReset(metrics);
     shell.render_requests.request(.first_frame);
+}
+
+/// The terminal can have any size when fx continues, and no resize signal
+/// tells fx of a change made while it was stopped. A size fx draws becomes the
+/// layout. One it cannot draw keeps the last layout and holds frames until a
+/// resize brings a size that fits, as a live resize to it does
+/// (`resize_runtime.handleInvalidResize`). A terminal that hung up keeps the
+/// last layout, and the next write to it finds the hang-up.
+/// (`tests/tla/resize_runtime/ResizeLifecycle.tla` `Resume`, `NoFrameAtBad`)
+fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) void {
+    const layout = read catch |err| {
+        if (!ui_terminal.isInvalidLayoutError(err)) return;
+        shell.terminal_dimensions_invalid = true;
+        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        return;
+    };
+    shell.layout = layout;
+    shell.terminal_dimensions_invalid = false;
 }
 
 fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, paste_events_enabled: bool) !void {
@@ -2270,6 +2288,42 @@ test "a suspend gives the terminal its own colors back and the shadow forgets th
     try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
     try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
     try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
+}
+
+test "a resume holds frames in a terminal larger than fx draws, and draws at a size that fits again" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    // `native_session.resizeFd` knows the window size request on these two.
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    const footer_rows: u16 = 4;
+    const before = try ui_terminal.layoutFromSize(30, 120, footer_rows);
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = before, .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+
+    // The terminal grew past what fx draws while fx was stopped.
+    try native_session.resizeFd(pty.master, .{ .columns = 4, .rows = 65535 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(before, shell.layout);
+
+    // It fits again by the next resume, and no resize signal said so.
+    try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 40 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
 }
 
 test "exit and suspend restoration clear the program status record" {

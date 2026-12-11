@@ -333,6 +333,24 @@ pub fn SubmitRuntime(comptime App: type) type {
             }, true);
         }
 
+        /// The first instance closes while its launch prompt still waits,
+        /// because a menu held its composer or another instance was shown:
+        /// the prompt is freed, and the instance that takes over says it was
+        /// not sent (R3.8).
+        pub fn dropLaunchPromptOnFirstClose(app: *App) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            if (app.main_agent.submission.launch_prompt == null) return;
+            discardLaunchPrompt(app, "first_instance_closed");
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .warning,
+                .body = "the first prompt of the launch was not sent: its instance was closed",
+            }, true) catch |err| {
+                debug_trace.logf("input", "event=launch_prompt_notice_dropped reason=first_instance_closed err={s}", .{@errorName(err)});
+            };
+        }
+
         /// Frees a launch prompt that was never sent, such as when fx exits
         /// before its first frame.
         pub fn discardLaunchPrompt(app: *App, reason: []const u8) void {

@@ -19,7 +19,11 @@ concurrency:
   # Adding some other label starts a run that skips the check, so it gets its
   # own group instead of cancelling a check in progress.
   group: tla-mods-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-mods' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  # A newer push to main waits for the running run instead of cancelling it,
+  # as in ci.yml, so main gets a finished result; GitHub keeps only the
+  # newest waiting run, and a replaced waiting run uses no runner. A pull
+  # request's newer push still cancels its running run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

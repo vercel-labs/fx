@@ -1781,6 +1781,304 @@ describe("configured provider ACP session pairs from their own sources", () => {
   }
 });
 
+// The session pair rule, row by row (`src/acp/session_pair.zig` owns it for
+// ACP). Each row runs `fx ask` in the session's workspace, the reference,
+// and `fx acp` started in the launch workspace, and names what each runs and
+// saves, or the refusal. Settings: provider local, models local-model and
+// remote-model; the other workspace names w-local-model and w-remote-model.
+describe("ACP session pair rule, row by row against fx ask", () => {
+  type Fixture = ReturnType<typeof createConfiguredProviderFixture>;
+  // `shown`: the model ACP's client shows. `changed`: whether a refusal left a session or a settings change behind.
+  type Outcome = { sent: string; shown?: string; saved: string } | { refused: string; code?: number; changed: boolean };
+  type Row = {
+    row: string;
+    where: "launch" | "other";
+    saved?: "no-model" | "model";
+    flags?: string[];
+    env?: Record<string, string>;
+    otherProvider?: boolean;
+    // The settings after the base ones: `no-remote` names no remote model anywhere; `launch-remote-only` names one only for the launch workspace.
+    settings?: "no-remote" | "launch-remote-only";
+    cli: Outcome;
+    acp: Outcome;
+  };
+  const rows: Row[] = [
+    { row: "N1", where: "launch", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
+    { row: "N2", where: "other", cli: { sent: "w-local-model@local", saved: "local/w-local-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "N3", where: "launch", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/remote-model" } },
+    { row: "N4", where: "other", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" } },
+    { row: "N5", where: "other", flags: ["--model", "flag-model"], cli: { sent: "flag-model@local", saved: "local/flag-model" }, acp: { sent: "flag-model@local", saved: "local/flag-model" } },
+    { row: "N6", where: "other", env: { FX_PROVIDER: "remote" }, cli: { sent: "w-remote-model@remote", saved: "local/w-local-model" }, acp: { sent: "w-remote-model@remote", saved: "local/w-local-model" } },
+    { row: "N7", where: "other", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@local", saved: "local/w-local-model" }, acp: { sent: "env-model@local", saved: "local/w-local-model" } },
+    { row: "N8", where: "other", flags: ["--provider", "remote"], env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "env-model@remote", saved: "remote/w-remote-model" } },
+    // Row B, open: ACP keeps the provider initialize picked.
+    { row: "N9", where: "other", otherProvider: true, cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "L1", where: "other", saved: "model", cli: { sent: "saved-model@remote", saved: "remote/saved-model" }, acp: { sent: "saved-model@remote", saved: "remote/saved-model" } },
+    { row: "L2", where: "other", saved: "no-model", cli: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" }, acp: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" } },
+    // Row A, documented: ACP runs the flag pair on a load and saves nothing.
+    { row: "L3", where: "other", saved: "model", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/saved-model" } },
+    { row: "L4", where: "other", saved: "model", flags: ["--model", "flag-model"], cli: { sent: "flag-model@remote", saved: "remote/flag-model" }, acp: { sent: "flag-model@remote", saved: "remote/saved-model" } },
+    { row: "L5", where: "other", saved: "model", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/saved-model" }, acp: { sent: "env-model@remote", saved: "remote/saved-model" } },
+    { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "w-local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "w-local-model@local", saved: "remote/(no model selected)" } },
+    // Refusals name only what failed, before anything changes.
+    { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing", changed: false }, acp: { refused: "unknown provider missing", code: -32602, changed: false } },
+  ];
+  // A refusal's first clause, without the command's own prefix.
+  const refusal = (text: string) => text.trim().replace(/^fx ask: /, "").split(";")[0]!;
+  const ids = (f: Fixture) => { try { return savedSessionIds(f.home); } catch { return []; } };
+  const prefs = (f: Fixture, id: string) => {
+    const value = (endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+    return `${value.provider?.name ?? value.provider}/${value.model}`;
+  };
+  // The saved sessions and the settings file, to show a refusal changed neither.
+  const state = (f: Fixture) => JSON.stringify([ids(f), readFileSync(join(f.home, ".fx", "settings.json"), "utf8")]);
+  // ACP's expected outcome: a pair the client shows as the model it sends.
+  const acpExpected = (outcome: Outcome): Outcome => "sent" in outcome ? { ...outcome, shown: outcome.sent.split("@")[0]! } : outcome;
+  const sent = (f: Fixture, since: number) => f.requests.slice(since).filter((r) => r.path === "/v1/chat/completions")
+    .map((r) => `${r.body?.model}@${r.authorization ? "remote" : "local"}`).join(",");
+  function configure(f: Fixture, other: string, otherProvider: boolean, settings?: Row["settings"]) {
+    f.settings.provider = "local";
+    f.settings.models = { local: "local-model", remote: "remote-model" } as any;
+    (f.settings as any).workspaces = { [other]: { models: { local: "w-local-model", remote: "w-remote-model" }, ...(otherProvider ? { provider: "remote" } : {}) } };
+    if (settings) {
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = settings === "launch-remote-only" ? { [f.workspace]: { models: { remote: "remote-model" } } } : {};
+    }
+    f.save();
+  }
+  // A session saved in `cwd`: remote with no model, or remote/saved-model.
+  async function savedSession(f: Fixture, cwd: string, kind: "no-model" | "model", other: string, otherProvider: boolean) {
+    const before = new Set(ids(f));
+    if (kind === "no-model") {
+      f.settings.provider = "remote";
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = {};
+      f.save();
+      expect((await runFx(["ask", "--auto", "saved"], { cwd, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 })).code).toBe(0);
+    } else {
+      expect((await runFx(["ask", "--auto", "--provider", "remote", "--model", "saved-model", "saved"], { cwd, env: f.env, timeoutMs: 20_000 })).code).toBe(0);
+    }
+    configure(f, other, otherProvider);
+    return ids(f).find((id) => !before.has(id))!;
+  }
+  async function cliOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const before = new Set(ids(f));
+    const unchanged = state(f);
+    const since = f.requests.length;
+    const run = await runFx(["ask", "--auto", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
+    if (run.code !== 0) return { refused: refusal(run.stderr), changed: state(f) !== unchanged };
+    return { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+  }
+  async function acpOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const unchanged = state(f);
+    const client = await AcpClient.create({ cwd: f.workspace, args: ["acp", ...(row.flags ?? [])], env: { ...f.env, ...row.env } });
+    try {
+      const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      if (initialized.error) return { refused: refusal(initialized.error.message), code: initialized.error.code, changed: state(f) !== unchanged };
+      const before = new Set(ids(f));
+      const opened = await client.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd, mcpServers: [] }) as any;
+      if (opened.error) return { refused: refusal(opened.error.message), code: opened.error.code, changed: state(f) !== unchanged };
+      const sessionId = savedId ?? opened.result.sessionId;
+      const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+      const since = f.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+      if (prompted.error) return { refused: prompted.error.message };
+      const outcome = { sent: sent(f, since), shown, saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+      client.endStdin();
+      await client.waitForExit();
+      return outcome;
+    } finally { await client.close(); }
+  }
+
+  test("each row runs and saves the pair the rule names, for fx ask and fx acp", async () => {
+    const results: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    const expected: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    for (const row of rows) {
+      const f = createConfiguredProviderFixture();
+      try {
+        const other = join(f.home, "other");
+        mkdirSync(other);
+        configure(f, other, row.otherProvider ?? false, row.settings);
+        const cwd = row.where === "launch" ? f.workspace : other;
+        const cliSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const cli = await cliOutcome(f, row, cwd, cliSaved);
+        // A fresh saved session for ACP: the CLI resume above saved its flags.
+        const acpSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const acp = await acpOutcome(f, row, cwd, acpSaved);
+        results[row.row] = { cli, acp };
+        expected[row.row] = { cli: row.cli, acp: acpExpected(row.acp) };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
+
+  // Rows N10 to N14: the model a new AI Gateway session starts on when
+  // nothing chose one. A team with Token Pass starts on the Token Pass
+  // default, in the workspace fx acp started in and in any other that names
+  // no AI Gateway model of its own (row C); a workspace's own model wins.
+  // The profile turns fast mode on, and a session on the Token Pass default
+  // runs at standard speed. When the credits check fails, the catalog's marks
+  // answer for the team.
+  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default and speed the CLI starts on", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    // fx's own AI Gateway default, for a team without Token Pass.
+    const builtinDefault = "google/gemini-4-neon";
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    type Case = { hasPass: boolean; launchModel: string | null; otherModel: string | null; credits: "answer" | "503" };
+    const cases: Case[] = [];
+    for (const hasPass of [true, false]) for (const launchModel of [null, "zai/glm-5.3"]) for (const otherModel of [null, "moonshotai/kimi-k3"]) {
+      cases.push({ hasPass, launchModel, otherModel, credits: "answer" });
+    }
+    for (const hasPass of [true, false]) cases.push({ hasPass, launchModel: null, otherModel: null, credits: "503" });
+    // Every model takes fast mode, so only the Token Pass rule turns it off.
+    const fastCatalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
+      .map((model) => ({ ...model, fast_options: [{ type: "toggle" }], pricing: { fast: { input: "0.1", output: "0.2" } } }));
+    const speed = (request: { body: string }) => JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard";
+    for (const { hasPass, launchModel, otherModel, credits } of cases) {
+      const root = createIsolatedRoot("fx-acp-pair-token-pass-");
+      const gateway = startDynamicFakeGateway(() => finalText("PAIR_ROW_OK"), {
+        models: fastCatalog(hasPass),
+        usage: credits === "answer" ? tokenPassCreditsReply(hasPass) : (url: URL) => url.pathname === "/coding-agent/v1/credits" ? new Response("unavailable", { status: 503 }) : null,
+        titleResponses: Array.from({ length: 8 }, () => finalText("Pair Row Title")),
+      } as any);
+      try {
+        const workspaces: Record<string, unknown> = {};
+        if (launchModel) workspaces[root.workspace] = { models: { gateway: launchModel } };
+        if (otherModel) workspaces[root.external] = { models: { gateway: otherModel } };
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true, workspaces }));
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}${credits === "503" ? " credits=503" : ""}`;
+        for (const [where, cwd, own] of [["launch", root.workspace, launchModel], ["other", root.external, otherModel]] as const) {
+          const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+          const expectedSpeed = !own && hasPass ? "standard" : "fast";
+          const cliSince = gateway.requests.length;
+          const ask = await runFx(["ask", "--no-save", "row"], { cwd, env, timeoutMs: 20_000 });
+          expect(ask.code).toBe(0);
+          const cliSent = gateway.requests.slice(cliSince).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
+          const acp = await AcpClient.create({ cwd: root.workspace, env });
+          try {
+            await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+            const created = await acp.request("session/new", { cwd, mcpServers: [] }) as any;
+            if (created.error) throw new Error(JSON.stringify(created));
+            const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+            const since = gateway.requests.length;
+            const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+            if (prompted.error) throw new Error(JSON.stringify(prompted));
+            const acpSent = gateway.requests.slice(since).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
+            results[`${key} ${where}`] = { cli: cliSent, acpShown: shown, acp: acpSent };
+            expected[`${key} ${where}`] = { cli: [`${model} ${expectedSpeed}`], acpShown: model, acp: [`${model} ${expectedSpeed}`] };
+            acp.endStdin();
+            await acp.waitForExit();
+          } finally { await acp.close(); }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
+
+  // Rows S1 to S24: a speed flag of `fx acp` sets the speed of every new
+  // session, as it does for `fx ask`, also over the Token Pass start model,
+  // which turns off only the speeds no flag set. Each flag runs over the
+  // profile speed it changes. Only an `openai/` model takes ultrafast mode:
+  // `fx ask` refuses `--ultrafast` for any other, and `fx acp` refuses it at
+  // initialize for the launch workspace's model, as it refuses `--fast`. A
+  // new session in another workspace is not checked again, so there a model
+  // without the tier fails at its first prompt (U, as before #5445).
+  // FX_ULTRAFAST counts as a setting, not a flag: a Token Pass start model
+  // turns it off.
+  test("a speed flag sets a new session's speed as it does for fx ask, with or without Token Pass, on a start model or a chosen one", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    const builtinDefault = "google/gemini-4-neon";
+    const chosenModel = FAKE_GATEWAY_MODEL;
+    const flags: Array<{ flag: string | null; env?: Record<string, string>; profile: object }> = [
+      { flag: "--no-fast", profile: { fast_mode: true } },
+      { flag: "--fast", profile: { fast_mode: false } },
+      { flag: "--ultrafast", profile: { fast_mode: true } },
+      { flag: "--no-ultrafast", profile: { ultrafast_mode: true } },
+      { flag: null, env: { FX_ULTRAFAST: "1" }, profile: { fast_mode: true } },
+    ];
+    // `start`: nothing chose the session's model. `own`: its workspace names one.
+    const places = [
+      { where: "launch start", launchModel: null, otherModel: null, session: "launch" },
+      { where: "other own", launchModel: null, otherModel: chosenModel, session: "other" },
+      { where: "other start", launchModel: chosenModel, otherModel: null, session: "other" },
+    ] as const;
+    const catalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
+      .map((model) => ({
+        ...model,
+        ...(model.id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+        fast_options: [{ type: "toggle" }],
+        pricing: { fast: { input: "0.1", output: "0.2" }, service_tiers: { ultrafast: { input: "0.1", output: "0.2" } } },
+      }));
+    const speed = (request: { body: string }) => {
+      const options = JSON.parse(request.body).providerOptions;
+      return options?.openai?.serviceTier ?? options?.gateway?.speed ?? "standard";
+    };
+    const sent = (requests: Array<{ body: string; headers: Headers }>) => requests.map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`).join(",");
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const { flag, env: flagEnv, profile } of flags) for (const hasPass of [true, false]) for (const place of places) {
+      const root = createIsolatedRoot("fx-acp-pair-speed-");
+      const gateway = startDynamicFakeGateway(() => finalText("PAIR_SPEED_OK"), {
+        models: catalog(hasPass),
+        usage: tokenPassCreditsReply(hasPass),
+        titleResponses: Array.from({ length: 4 }, () => finalText("Pair Speed Title")),
+      } as any);
+      try {
+        const workspaces: Record<string, unknown> = {};
+        if (place.launchModel) workspaces[root.workspace] = { models: { gateway: place.launchModel } };
+        if (place.otherModel) workspaces[root.external] = { models: { gateway: place.otherModel } };
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...profile, workspaces }));
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...flagEnv };
+        const args = flag ? [flag] : [];
+        const cwd = place.session === "launch" ? root.workspace : root.external;
+        const key = `${flag ?? "FX_ULTRAFAST=1"} pass=${hasPass} ${place.where}`;
+        const own = place.session === "launch" ? place.launchModel : place.otherModel;
+        const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+        // Whether a session runs ultrafast: the flag always, FX_ULTRAFAST
+        // unless the session is on the Token Pass start model.
+        const ultrafastOn = (startsOnPass: boolean) => flag === "--ultrafast" || (flag === null && !startsOnPass);
+        const runSpeed = flag === "--fast" ? "fast" : ultrafastOn(!own && hasPass) ? "ultrafast" : "standard";
+        const cliRun = runSpeed === "ultrafast" && !model.startsWith("openai/") ? "refused: fx: ultrafast unavailable" : `${model} ${runSpeed}`;
+        const launchModel = place.launchModel ?? (hasPass ? tokenPassDefault : builtinDefault);
+        const acpRun = ultrafastOn(!place.launchModel && hasPass) && !launchModel.startsWith("openai/") ? `refused: Ultrafast mode is not available for model "${launchModel}"`
+          : runSpeed === "ultrafast" && !model.startsWith("openai/") ? "prompt failed: Ultrafast mode requires a verified compatible Gateway model"
+          : cliRun;
+        const cliSince = gateway.requests.length;
+        const ask = await runFx(["ask", "--no-save", ...args, "row"], { cwd, env, timeoutMs: 20_000 });
+        const cli = ask.code === 0 ? sent(gateway.requests.slice(cliSince)) : `refused: ${ask.stderr.trim().split("\n")[0]!.replace(/^fx ask: /, "")}`;
+        let acpSent: string;
+        const acp = await AcpClient.create({ cwd: root.workspace, args: ["acp", ...args], env });
+        try {
+          const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          const created = initialized.error ? initialized : await acp.request("session/new", { cwd, mcpServers: [] }) as any;
+          if (created.error) {
+            acpSent = `refused: ${created.error.message}`;
+          } else {
+            const since = gateway.requests.length;
+            const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+            acpSent = prompted.error ? `prompt failed: ${prompted.error.message}` : sent(gateway.requests.slice(since));
+          }
+          acp.endStdin();
+          await acp.waitForExit();
+        } finally { await acp.close(); }
+        results[key] = { cli, acp: acpSent };
+        expected[key] = { cli: cliRun, acp: acpRun };
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 300_000);
+});
+
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
@@ -6552,6 +6850,37 @@ describe("acp: model-independent", () => {
         expect(next).not.toContain("compacted_conversation");
         expect(next).not.toContain("\"/compact\"");
         expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP SessionEnd after session/set_mode reports the mode the session ends in",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-session-end-mode-");
+      const endPayload = join(root.root, "session-end.json");
+      await trustCompactHooks(root, {
+        SessionEnd: [{ hooks: [{ type: "command", command: `cat > '${endPayload}.part' && mv '${endPayload}.part' '${endPayload}'` }] }],
+      });
+      const gateway = startFakeGateway([finalText("ACP_MODE_TURN_DONE")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        // SessionEnd covers a session that had a turn in this process.
+        expect((await noticeTurn(client, "One turn first.")).stopReason).toBe("end_turn");
+        const switched = await client.request("session/set_mode", { modeId: "full-access" }, 90) as { error?: unknown };
+        expect(switched.error).toBeUndefined();
+        // End of input ends the server, which runs SessionEnd under its exit budget before it exits.
+        (client as any).proc.stdin!.end();
+        expect(await client.waitForExit(15_000)).toBe(0);
+
+        const end = JSON.parse(readFileSync(endPayload, "utf8"));
+        expect(`${end.hook_event_name} ${end.permission_mode}`).toBe("SessionEnd full-access");
       } finally {
         await client?.close();
         gateway.stop();
@@ -25687,7 +26016,7 @@ test.skipIf(!tmuxAvailable())(
       // The success line arrives as a queued notice just after the row clears.
       await tui.waitForPane((pane) =>
         hasEmptyComposer(pane) &&
-        !/Compacting|Thinking/.test(pane) &&
+        !/Compacting|Working|Thinking/.test(pane) &&
         /Context compacted \((?:\d+h)?(?:\d+m)?\d+s\)/.test(pane), TIMEOUT);
       expect(checkpointFrames()).toHaveLength(1);
       expect(savedText(root.home, ids[0]!)).toContain("ACP_INTERNAL_HANDOFF");
