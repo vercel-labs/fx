@@ -290,7 +290,12 @@ const Source = struct {
                 .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
                     if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
                     // The file's imports were all decoded before any call is read.
-                    break (importPath(source, node) catch return .other) orelse return .other;
+                    const import_path = importPath(source, node) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        // writeFacts gave the file an error for these before any name is read.
+                        error.NotOneString, error.BadEscape => return .other,
+                    };
+                    break import_path orelse return .other;
                 },
                 .string_literal => {
                     if (fields.items.len > 0) return .other;
