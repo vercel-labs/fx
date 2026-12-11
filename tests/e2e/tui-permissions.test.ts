@@ -226,6 +226,10 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   expect(syncEnd).toBeGreaterThan(leaveAt);
   // The update is still open at the leave.
   expect(stdout.indexOf("\x1b[?2026l", syncStart)).toBe(syncEnd);
+  // A reset after the update's end, before the next update, is outside it.
+  const nextBegin = stdout.indexOf("\x1b[?2026h", syncEnd);
+  const lateReset = stdout.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H", syncEnd);
+  expect(lateReset < 0 || (nextBegin >= 0 && lateReset > nextBegin)).toBe(true);
   const payload = stdout.slice(syncStart, syncEnd + "\x1b[?2026l".length);
   const restoreIndex = payload.indexOf(restore);
   const cursorHide = payload.indexOf("\x1b[?25l");
@@ -3211,5 +3215,17 @@ describe("expectAtomicApprovalExit over the joined writes", () => {
     const paint = "\x1b[?2026h\x1b[?25lrows\x1b[?2026l";
     await expect(expectAtomicApprovalExit(tapeOf([paint, restore, paint]), 0)).rejects.toThrow();
     await expect(expectAtomicApprovalExit(tapeOf([restore, paint]), 0)).rejects.toThrow();
+  });
+
+  test("a screen reset after the update ends fails, in the same write or a later one", async () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    const update = `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026l`;
+    const late = `${update}${reset}\x1b[?25h`;
+    await expect(expectAtomicApprovalExit(tapeOf([late]), 0)).rejects.toThrow();
+    for (let cut = 1; cut < late.length; cut += 1) {
+      await expect(expectAtomicApprovalExit(tapeOf([late.slice(0, cut), late.slice(cut)]), 0)).rejects.toThrow();
+    }
+    // A reset in a later update is that update's own.
+    await expectAtomicApprovalExit(tapeOf([update, `\x1b[?2026h${reset}more\x1b[?2026l`]), 0);
   });
 });
