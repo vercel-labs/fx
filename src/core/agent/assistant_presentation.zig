@@ -175,15 +175,17 @@ pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocat
     }
     var left = words;
     for (events) |event| {
+        // Room first, so the list always takes what was just built.
+        try out.ensureUnusedCapacity(alloc, 1);
         const event_words = eventWordCount(event);
         if (event_words <= left) {
-            try out.append(alloc, try event.clone(alloc));
+            out.appendAssumeCapacity(try event.clone(alloc));
             left -= event_words;
             continue;
         }
         if (left > 0) switch (event) {
-            .text => |text| try out.append(alloc, .{ .text = try cutText(alloc, text, left) }),
-            .attempt_restart => |text| try out.append(alloc, .{ .attempt_restart = try cutText(alloc, text, left) }),
+            .text => |text| out.appendAssumeCapacity(.{ .text = try cutText(alloc, text, left) }),
+            .attempt_restart => |text| out.appendAssumeCapacity(.{ .attempt_restart = try cutText(alloc, text, left) }),
             else => {},
         };
         break;
@@ -235,6 +237,23 @@ fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
         index = end;
     }
     return open;
+}
+
+fn checkTailCutAllocationFailures(alloc: Allocator) !void {
+    const events = [_]Event{
+        .{ .text = @constCast("one \x1b[1mtwo\x1b[22m ") },
+        .thematic_rule,
+        .{ .text = @constCast("\x1b]8;;https://example.com\x1b\\three four\x1b]8;;\x1b\\ five") },
+    };
+    const cut = try cutToWords(alloc, &events, 4);
+    defer freeEventSlice(alloc, cut);
+    try std.testing.expectEqual(@as(usize, 3), cut.len);
+}
+
+test "a tail cut frees what it built when an allocation fails" {
+    // From #5423's deep review: a clone or cut that its list then failed to
+    // take was never freed.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkTailCutAllocationFailures, .{});
 }
 
 test "a tail cut keeps whole word pieces and closes the style and link it leaves open" {

@@ -369,6 +369,7 @@ class DetectMacosNeedTests(unittest.TestCase):
 
         for path in (
             "scripts/detect-macos-need.sh",
+            "scripts/zig_platform_code.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
             "tests/e2e/ci-run-files.sh",
@@ -549,6 +550,396 @@ class DetectMacosNeedTests(unittest.TestCase):
         self.assertEqual({}, outputs)
         self.assertIn("git diff", text)
         self.assertIn("failed", text)
+
+
+# A Zig file with one real macOS branch, an OS choice that picks a function,
+# a caller of the branch, and code that only names an OS as data, in comments,
+# or in strings. Each test changes one line and checks the verdict.
+PLATFORM_ZIG = """const std = @import("std");
+const builtin = @import("builtin");
+
+const supported = switch (builtin.target.os.tag) {
+    .linux, .macos => true,
+    else => false,
+};
+
+pub const spawn = switch (builtin.os.tag) {
+    .macos => spawnAppleStyle,
+    else => spawnPosix,
+};
+
+fn spawnAppleStyle() u8 {
+    return 1;
+}
+
+fn spawnPosix() u8 {
+    return 2;
+}
+
+fn configDir() []const u8 {
+    if (builtin.os.tag == .macos) {
+        return "Library";
+    }
+    return ".config";
+}
+
+fn profilePath() []const u8 {
+    return configDir();
+}
+
+fn holdsMarker() bool {
+    if (comptime !supported) return false;
+    return true;
+}
+
+fn keychainNeeded(os: std.Target.Os.Tag) bool {
+    return os == .macos;
+}
+
+fn targetForCommand() std.Target.Os.Tag {
+    return builtin.target.os.tag;
+}
+
+// darwin and .macos in a comment are not code.
+fn plainHelper() u8 {
+    return 3;
+}
+
+fn unameOutput() []const u8 {
+    return "{\\"output_delta\\":\\"Darwin\\\\n\\"}";
+}
+
+test "keychain choice is data" {
+    try std.testing.expect(keychainNeeded(.macos));
+    try std.testing.expect(!keychainNeeded(.linux));
+}
+
+test "windows and wasi skip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    try std.testing.expect(plainHelper() == 3);
+}
+"""
+
+# Structs that an OS branch is or picks: each method runs only on that OS.
+OS_STRUCTS_ZIG = """const builtin = @import("builtin");
+
+pub const Backend = switch (builtin.os.tag) {
+    .macos => struct {
+        pub fn start() u32 {
+            return 5;
+        }
+    },
+    .linux => struct {
+        pub fn start() u32 {
+            return 6;
+        }
+    },
+    else => struct {
+        pub fn start() u32 {
+            return 7;
+        }
+    },
+};
+
+const Inline = if (builtin.os.tag == .linux) struct {
+    pub fn close() u32 {
+        return 3;
+    }
+} else struct {
+    pub fn close() u32 {
+        return 4;
+    }
+};
+
+const Selected = if (builtin.os.tag == .macos) MacOnly else Other;
+
+const MacOnly = struct {
+    pub fn go() u32 {
+        return 9;
+    }
+};
+
+const Other = struct {
+    pub fn go() u32 {
+        return 10;
+    }
+};
+
+const Plain = struct {
+    pub fn stay() u32 {
+        return 11;
+    }
+
+    pub fn other() u32 {
+        return 12;
+    }
+};
+
+test "runs on linux and macos" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    _ = Plain.stay();
+}
+"""
+
+UNIT_TEST_FILES_ZIG = """test {
+    _ = @import("core/a.zig");
+    _ = @import("core/execution/darwin_pidinfo.zig");
+    _ = @import("core/z.zig");
+}
+"""
+
+
+class ZigPlatformChangeTests(unittest.TestCase):
+    """The detector counts a Zig change only when it touches macOS, BSD, or
+    Linux code (scripts/zig_platform_code.py)."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name)
+        self.env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        self.git("init", "-q")
+        self.write(PLATFORM_LIST, "[]\n")
+        self.write("src/platform.zig", PLATFORM_ZIG)
+        self.write("src/unit_test_files.zig", UNIT_TEST_FILES_ZIG)
+        self.write("src/os_structs.zig", OS_STRUCTS_ZIG)
+        self.base = self.commit("base")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def write(self, path: str, content: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def detect(self, **env: str) -> tuple[int, str, str]:
+        output = self.root.parent / f"{self.root.name}-output"
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            ["bash", str(SCRIPT_PATH), self.base, "HEAD"],
+            cwd=self.root, env={**self.env, "GITHUB_OUTPUT": str(output), **env}, capture_output=True, text=True,
+        )
+        needed = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()).get("needed", "")
+        output.unlink()
+        return result.returncode, needed, result.stdout + result.stderr
+
+    def replace(self, path: str, old: str, new: str) -> None:
+        text = (self.root / path).read_text(encoding="utf-8")
+        self.assertEqual(1, text.count(old), old)
+        self.write(path, text.replace(old, new))
+
+    def verdict(self, path: str, old: str, new: str) -> tuple[str, str]:
+        self.replace(path, old, new)
+        self.commit("change")
+        code, needed, text = self.detect()
+        self.assertEqual(0, code, text)
+        return needed, text
+
+    def assert_counts(self, old: str, new: str, path: str = "src/platform.zig") -> str:
+        needed, text = self.verdict(path, old, new)
+        self.assertEqual("true", needed, text)
+        self.assertIn(f"{path}: changes macOS or Linux code", text)
+        return text
+
+    def assert_skips(self, old: str, new: str, path: str = "src/platform.zig") -> None:
+        needed, text = self.verdict(path, old, new)
+        self.assertEqual("false", needed, text)
+
+    # Changes that touch macOS or Linux code.
+
+    def test_a_change_inside_a_macos_branch_counts(self) -> None:
+        self.assertIn("configDir, an OS branch", self.assert_counts('return "Library";', 'return "Library/Application Support";'))
+
+    def test_a_change_to_the_os_condition_itself_counts(self) -> None:
+        self.assert_counts("if (builtin.os.tag == .macos) {", "if (builtin.os.tag == .macos or builtin.os.tag == .ios) {")
+
+    def test_a_function_an_os_switch_picks_counts(self) -> None:
+        text = self.assert_counts("    return 1;\n}\n\nfn spawnPosix", "    return 4;\n}\n\nfn spawnPosix")
+        self.assertIn("spawnAppleStyle", text)
+
+    def test_the_other_function_an_os_switch_picks_counts(self) -> None:
+        self.assertIn("spawnPosix", self.assert_counts("    return 2;", "    return 5;"))
+
+    def test_a_caller_of_an_os_branch_counts(self) -> None:
+        self.assertIn("profilePath", self.assert_counts("    return configDir();", "    const dir = configDir();\n    return dir;"))
+
+    def test_a_name_set_from_an_os_choice_counts_where_it_is_used(self) -> None:
+        self.assertIn("holdsMarker", self.assert_counts("    return true;\n}\n\nfn keychainNeeded", "    return !false;\n}\n\nfn keychainNeeded"))
+
+    def test_changing_the_arms_of_an_os_switch_counts(self) -> None:
+        self.assert_counts("    .linux, .macos => true,", "    .linux, .macos, .freebsd => true,")
+
+    def test_removing_a_macos_branch_counts(self) -> None:
+        self.assert_counts('    if (builtin.os.tag == .macos) {\n        return "Library";\n    }\n', "")
+
+    def test_a_line_next_to_os_code_counts(self) -> None:
+        text = self.assert_counts("\nconst supported = switch", "\nconst extra = 1;\nconst supported = switch")
+        self.assertIn("next to OS code", text)
+
+    def test_direct_os_code_counts(self) -> None:
+        for line in (
+            "const pid = std.os.linux.getpid();",
+            "const apple = builtin.os.tag.isDarwin();",
+            "const bsd = builtin.target.os.tag.isBSD();",
+            "const at_least = builtin.os.version_range.semver.min.major >= 13;",
+            "const store: Backend = .macos_keychain;",
+        ):
+            with self.subTest(line=line):
+                self.assert_counts("fn plainHelper() u8 {\n    return 3;", f"fn plainHelper() u8 {{\n    {line}\n    return 3;")
+                self.base = self.git("rev-parse", "HEAD")
+                self.replace("src/platform.zig", f"    {line}\n", "")
+                self.base = self.commit("restore")
+
+    def test_a_builtin_alias_counts(self) -> None:
+        self.assert_counts(
+            "fn plainHelper() u8 {\n    return 3;",
+            "fn plainHelper() u8 {\n    const os = @import(\"builtin\").os.tag;\n    return if (os == .linux) 3 else 4;",
+        )
+
+    def test_adding_or_removing_a_darwin_import_counts(self) -> None:
+        self.assert_counts(
+            '    _ = @import("core/z.zig");', '    _ = @import("core/z.zig");\n    _ = @import("core/shared/darwin_process_spawn.zig");',
+            path="src/unit_test_files.zig",
+        )
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts('    _ = @import("core/execution/darwin_pidinfo.zig");\n', "", path="src/unit_test_files.zig")
+
+    def test_a_macos_only_file_counts_whole(self) -> None:
+        self.write("src/core/execution/darwin_pidinfo.zig", "pub fn pid() u8 {\n    return 1;\n}\n")
+        self.base = self.commit("darwin file")
+        self.assertIn("a macOS-only file", self.assert_counts("    return 1;", "    return 2;", path="src/core/execution/darwin_pidinfo.zig"))
+
+    def test_a_file_it_cannot_split_counts_whole(self) -> None:
+        self.write("src/broken.zig", "fn broken() void {\n    return;\n")
+        self.base = self.commit("broken")
+        self.assertIn("every change counts", self.assert_counts("    return;", "    return; // edit", path="src/broken.zig"))
+
+    def test_a_method_of_a_struct_an_os_switch_picks_counts(self) -> None:
+        text = self.assert_counts("            return 5;", "            return 55;", path="src/os_structs.zig")
+        self.assertIn("inside Backend, an OS branch", text)
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("            return 6;", "            return 66;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_an_os_if_is_counts(self) -> None:
+        self.assertIn("inside Inline, an OS branch", self.assert_counts("        return 3;", "        return 33;", path="src/os_structs.zig"))
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("        return 4;", "        return 44;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_an_os_if_picks_by_name_counts_without_a_caller(self) -> None:
+        text = self.assert_counts("        return 9;", "        return 99;", path="src/os_structs.zig")
+        self.assertIn("inside MacOnly, a unit that an OS branch picks", text)
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_counts("        return 10;", "        return 100;", path="src/os_structs.zig")
+
+    def test_a_method_of_a_struct_that_only_an_os_test_uses_skips(self) -> None:
+        # The test runs on Linux and macOS and calls Plain.stay, so stay counts,
+        # but a test that uses a struct does not pick the struct by OS.
+        self.assert_counts("        return 11;", "        return 111;", path="src/os_structs.zig")
+        self.base = self.git("rev-parse", "HEAD")
+        self.assert_skips("        return 12;", "        return 13;", path="src/os_structs.zig")
+
+    def test_a_file_whose_brackets_do_not_balance_counts_whole(self) -> None:
+        self.write("src/plain.zig", "pub fn plain() u8 {\n    return 1;\n}\n")
+        self.base = self.commit("plain")
+        text = self.assert_counts("}\n", "}\n}\n", path="src/plain.zig")
+        self.assertIn("every change counts", text)
+
+    def test_a_file_that_is_not_utf8_counts_whole(self) -> None:
+        (self.root / "src/bytes.zig").write_bytes(b"const a = 1;\n")
+        self.base = self.commit("bytes")
+        (self.root / "src/bytes.zig").write_bytes(b"const a = 1;\nconst b = \"\xff\";\n")
+        self.commit("not utf-8")
+        code, needed, text = self.detect()
+        self.assertEqual(0, code, text)
+        self.assertEqual("true", needed, text)
+        self.assertIn("not UTF-8 text", text)
+
+    def test_a_scripts_folder_in_the_checked_repository_is_not_the_helper(self) -> None:
+        self.write("scripts/__init__.py", "")
+        self.write("scripts/zig_platform_code.py", "import sys\nsys.exit(0)\n")
+        self.base = self.commit("decoy helper")
+        self.assert_counts('return "Library";', 'return "Library/Preferences";')
+
+    def test_a_helper_that_fails_fails_the_check(self) -> None:
+        self.replace("src/platform.zig", "    return 3;", "    return 6;")
+        self.commit("change")
+        bin_dir = self.root.parent / f"{self.root.name}-bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").write_text("#!/bin/sh\nexit 3\n")
+        (bin_dir / "python3").chmod(0o755)
+        code, needed, text = self.detect(PATH=f"{bin_dir}:{os.environ['PATH']}")
+        self.assertNotEqual(0, code, text)
+        self.assertEqual("", needed)
+        self.assertIn("cannot decide", text)
+
+    # Changes that only name an OS as data, in a comment, or in a string.
+
+    def test_a_darwin_string_in_a_test_fixture_skips(self) -> None:
+        self.assert_skips("Darwin", "Linux")
+
+    def test_a_comment_that_names_darwin_skips(self) -> None:
+        self.assert_skips("// darwin and .macos in a comment are not code.", "// darwin, .macos, and isDarwin in a comment are not code.")
+
+    def test_macos_as_test_data_skips(self) -> None:
+        self.assert_skips("    try std.testing.expect(keychainNeeded(.macos));", "    try std.testing.expect(keychainNeeded(.macos) == true);")
+
+    def test_a_function_that_takes_the_os_as_data_skips(self) -> None:
+        self.assert_skips("    return os == .macos;", "    return os == .macos or os == .ios;")
+
+    def test_passing_the_build_os_along_as_data_skips(self) -> None:
+        self.assert_skips("    return builtin.target.os.tag;", "    const tag = builtin.target.os.tag;\n    return tag;")
+
+    def test_a_windows_or_wasi_only_check_skips(self) -> None:
+        self.assert_skips("    try std.testing.expect(plainHelper() == 3);", "    try std.testing.expect(plainHelper() != 4);")
+
+    def test_a_windows_version_check_skips(self) -> None:
+        self.assert_skips(
+            "fn plainHelper() u8 {\n    return 3;",
+            "fn plainHelper() u8 {\n    if (comptime builtin.os.tag == .windows and builtin.os.isAtLeast(.windows, .win10) == true) return 0;\n    return 3;",
+        )
+
+    def test_a_change_far_from_the_os_code_skips(self) -> None:
+        self.assert_skips("    return 3;", "    return 7;")
+
+    def test_an_unchanged_darwin_import_does_not_make_other_imports_count(self) -> None:
+        self.assert_skips('    _ = @import("core/z.zig");', '    _ = @import("core/y.zig");\n    _ = @import("core/z.zig");', path="src/unit_test_files.zig")
+
+
+class ZigStripTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from scripts import zig_platform_code
+
+        self.module = zig_platform_code
+
+    def test_strings_comments_and_char_literals_are_not_code(self) -> None:
+        strip = self.module.strip_line
+        self.assertEqual('const s = "";', strip('const s = "builtin.os.tag == .macos";').code)
+        self.assertEqual('const s = ""; ', strip('const s = "a \\" isDarwin"; // isBSD').code)
+        self.assertEqual("const q = '';", strip("const q = '\"';").code)
+        self.assertEqual("", strip("    \\\\ if (builtin.os.tag == .macos) {}").code)
+        self.assertEqual("const os = builtin.os.tag;", strip('const os = @import("builtin").os.tag;').code)
+        self.assertEqual(["darwin_pidinfo.zig"], strip('_ = @import("darwin_pidinfo.zig");').imports)
+
+    def test_known_false_matches_have_no_os_code(self) -> None:
+        names = self.module.OsNames([], [])
+        self.assertFalse(names.selects(self.module.strip_line('.result = "{\\"output_delta\\":\\"Darwin\\\\n\\"}",').code))
+        self.assertFalse(names.selects(self.module.strip_line("try std.testing.expect(selectUsesKeychain(.macos, null));").code))
 
 
 class MacosWorkflowConcurrencyTests(unittest.TestCase):
