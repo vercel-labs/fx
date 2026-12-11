@@ -12018,8 +12018,8 @@ test "an idle agent's waiting row counts a subagent until its finished turn is a
 }
 
 /// The screen's rows as the shell last drew them, one line each. The activity
-/// row's bullet blinks with the clock, so it reads as `*`, and the thinking
-/// row's clock is left out.
+/// row's bullet blinks with the clock, so it reads as `*`, and the turn row's
+/// clock is left out.
 fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     const grid = app.shell.shadow_vt.?;
     var out: std.ArrayList(u8) = .empty;
@@ -12031,9 +12031,11 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
         try grid.rowTextTrimmed(@intCast(row), &row_text);
         if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
         if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "  Thinking")) row_text.items[0] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "• Thinking")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "* Thinking")) row_text.shrinkRetainingCapacity("* Thinking".len);
+        for ([_][]const u8{ "Working", "Thinking" }) |word| {
+            if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
+            if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
+            if (std.mem.startsWith(u8, row_text.items, "* ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.shrinkRetainingCapacity("* ".len + word.len);
+        }
         try out.appendSlice(alloc, row_text.items);
         try out.append(alloc, '\n');
     }
@@ -12130,7 +12132,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const started = try screenRowsForTest(alloc, &app);
     defer alloc.free(started);
     try std.testing.expectEqualStrings(
-        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Thinking\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
+        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Working\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         started,
     );
 }

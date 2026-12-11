@@ -5327,7 +5327,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
         // waits once the model streams a tool call's arguments.
         .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
             server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .thinking, .generating => .reply,
+                .working, .thinking, .generating => .reply,
                 .running, .waiting_for_subagent => .tools,
             });
         },
@@ -6305,6 +6305,32 @@ test "a native resume keeps a saved record that sends at once and drops one that
 
 /// Keeps a test's frames off stdout, which the test runner reads as its protocol.
 fn discardFrameForTest(_: ?*anyopaque, _: []const u8) anyerror!void {}
+
+test "a libfx steer cuts short a step that is Working, Thinking, or Generating, and waits for one that runs tools" {
+    const cases = [_]struct { types.TurnPhase, bool }{
+        .{ .working, true },
+        .{ .thinking, true },
+        .{ .generating, true },
+        .{ .running, false },
+        .{ .waiting_for_subagent, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed phase: {s}\n", .{@tagName(case[0])});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        try session.steering.enqueue(alloc, "use tabs");
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
+        try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
+    }
+}
 
 test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;

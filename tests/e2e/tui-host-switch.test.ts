@@ -3225,7 +3225,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     async () => {
       // A failed refresh of the saved login parks the prompt until the person
       // retries or signs in. Main's screen already told the person once; the
-      // subagent's screen must say so too, or it shows only "Thinking".
+      // subagent's screen must say so too, or it shows only "Working".
       const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
       const subagentAsked: string[] = [];
       let mainCalls = 0;
@@ -4221,7 +4221,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             }, 10_000);
             roundReply = held();
             await session.sendText(`GRACE_PROMPT_${round} hello`);
-            await session.waitForPane((pane) => /^\s*\u2022? ?Thinking\b/m.test(pane), 15_000);
+            await session.waitForPane((pane) => /^\s*\u2022? ?Working\b/m.test(pane), 15_000);
             roundReply.release();
             await session.waitForReplyAndTurnEnd(`GRACE_REPLY_${round}`, 30_000);
             sent.push(round);
@@ -4235,7 +4235,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(await session.waitForSessionEnd(30_000)).toBe(true);
 
           // Every frame from each prompt's send to its reply shows the
-          // activity row: the lit bullet of the grace, then the turn's row.
+          // activity row: the grace's lit Working row, then the turn's row.
           const framesDir = join(folder, "frames");
           const replay = bunSpawnFxSync(["replay", tape, "--frames-dir", framesDir], { stdout: "pipe", stderr: "pipe" });
           expect(replay.exitCode).toBe(0);
@@ -4244,8 +4244,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             .sort()
             .map((name) => readFileSync(join(framesDir, "frames", name), "utf8")
               .split("\n").map((line) => line.replace(/^\|(.*)\|$/, "$1").trimEnd()).join("\n"));
-          // A bullet in its off half leaves a space, never an empty row.
-          const activityRow = /^\s*\u2022$|^\s*\u2022? ?(?:Thinking|Starting|Generating)\b/m;
+          // A bullet in its off half leaves a space, never an empty row, and
+          // every frame has a word, the grace's too.
+          const activityRow = /^\s*\u2022? ?(?:Working|Thinking|Generating)\b/m;
           let checked = 0;
           for (const round of sent) {
             for (const grid of grids) {
@@ -5166,9 +5167,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   // How many times the trace log shows `event`.
   const eventCount = (trace: string, event: string) => trace.split("\n").filter((line) => line.includes(`event=${event} `)).length;
 
-  // The previewed worker is mid-turn, and its "Thinking (Ns)" line blinks its
+  // The previewed worker is mid-turn, and its "Working (Ns)" line blinks its
   // bullet and counts seconds, so two captures never match with it in.
-  const withoutThinkingTimer = (pane: string) => pane.replace(/^[ •]*Thinking \(\d+s\)$/gm, "Thinking");
+  const withoutThinkingTimer = (pane: string) => pane.replace(/^[ •]*(Working|Thinking) \(\d+s\)$/gm, "$1");
 
   // The pane once it has held still for 300 ms, so every key sent before is
   // handled.
@@ -10033,7 +10034,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
 
           // Start a prompt that will retry and fail, and type a draft before the card takes the keys.
           await session.sendText("first question");
-          await session.waitForText("Thinking", 10_000);
+          await session.waitForText("Working", 10_000);
           await session.sendLiteral("keep draft");
           await session.waitForPane((pane) => composerContains(pane, "keep draft"), 10_000);
 
@@ -10117,7 +10118,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           await session.waitForText("WAIT_B1881_EMPTY_DONE", 30_000);
 
           await session.sendText("first question");
-          await session.waitForText("Thinking", 10_000);
+          await session.waitForText("Working", 10_000);
 
           emptyChildWaits.release();
           const card = await session.waitForPane(

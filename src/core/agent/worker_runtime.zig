@@ -3827,7 +3827,7 @@ pub const WorkerRuntime = struct {
                 switch (update.phase) {
                     .running => self.tool_phase_step_id = update.step_id,
                     .waiting_for_subagent => {},
-                    .thinking, .generating => if (self.tool_phase_step_id != update.step_id) {
+                    .working, .thinking, .generating => if (self.tool_phase_step_id != update.step_id) {
                         self.tool_phase_step_id = null;
                     },
                 }
@@ -8269,10 +8269,11 @@ test "tool handoff phase holds steering only through its model step" {
     }
     try std.testing.expectEqualStrings("wait for pending tools", guidance[0].text);
 
+    // The next step's request says Working from its admission on.
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{
         .turn_id = 41,
         .step_id = 8,
-        .phase = .thinking,
+        .phase = .working,
     } });
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "interrupt next model step", "model"));
     try std.testing.expect(runtime.isCancelRequested());

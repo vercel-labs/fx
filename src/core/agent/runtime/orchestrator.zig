@@ -7542,6 +7542,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         else
             runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
 
@@ -7697,9 +7698,12 @@ fn renewRejectedCredentialForJob(
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
 
+    /// The request is on its way, and its model has done nothing yet: only
+    /// the provider's own signal says that it thinks
+    /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        runtime_assistant_stream.publishTurnPhase(self.stream, .thinking);
+        runtime_assistant_stream.publishTurnPhase(self.stream, .working);
     }
 };
 
