@@ -3,7 +3,8 @@
 // session picker: it starts a fresh session, and the prompt waits in its
 // composer, unsent, as it does when a picker closes without opening one (D112).
 // So does a resume this host cannot open: a missing id, an empty `last`, or a
-// saved session it cannot read.
+// saved session it cannot read; and a plain launch's prompt when a /new from
+// keys the host passed on early replaced the launch's session.
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,9 +70,11 @@ async function waitFor(terminal, predicate, label) {
   }
 }
 
-/// Starts fx-term with `args`, waits for `ready`, and checks that the launch
-/// prompt `prompt` waits in the composer, unsent, and goes on Enter alone.
-async function launch(label, args, prompt, ready, sessionStore = createSessionStore()) {
+/// Starts fx-term with `args`, writes `early` before its first frame, as a host
+/// that passes on keys typed while fx-term loads does, waits for `ready`, and
+/// checks that the launch prompt `prompt` waits in the composer, unsent, and
+/// goes on Enter alone.
+async function launch(label, args, prompt, ready, sessionStore = createSessionStore(), early = "") {
   requests.length = 0;
   const terminal = new Terminal({ cols: 100, rows: 24, allowProposedApi: true, scrollback: 1000 });
   const runtime = await createFxTerminal({
@@ -83,6 +86,7 @@ async function launch(label, args, prompt, ready, sessionStore = createSessionSt
     fetch,
     sessionStore,
   });
+  if (early) runtime.write(early);
   await waitFor(terminal, () => grid(terminal).includes(ready), `${label}: ${ready}`);
   // The prompt waits in the composer, so a typed key goes after it.
   runtime.write("X");
@@ -109,4 +113,7 @@ await launch("--resume of a missing id", ["--resume", "no-such-session", "--", "
 await launch("--resume last with nothing saved", ["--resume", "last", "--", "TERM_LAST_PROMPT"], "TERM_LAST_PROMPT", "Run /help for commands");
 const unreadable = new Map([["broken-session", { bytes: new TextEncoder().encode("not a session"), revision: "1", updatedAtMs: 1 }]]);
 await launch("--resume of a session that cannot be read", ["--resume", "broken-session", "--", "TERM_BROKEN_PROMPT"], "TERM_BROKEN_PROMPT", "Run /help for commands", createSessionStore(unreadable));
-console.log("fx-term: a launch prompt waits in the composer, unsent, when a resume opens a fresh session");
+// A /new that runs before the first frame replaces the plain launch's new
+// session, so its prompt waits in the composer of the session /new opened.
+await launch("a /new before the first frame", ["TERM_NEW_PROMPT"], "TERM_NEW_PROMPT", "Run /help for commands", createSessionStore(), "/new\r");
+console.log("fx-term: a launch prompt waits in the composer, unsent, when a resume or a /new opens a fresh session");

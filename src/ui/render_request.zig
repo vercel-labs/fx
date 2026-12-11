@@ -126,6 +126,10 @@ pub const RenderRequestState = struct {
     pending_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     attempt_active: bool = false,
     attempt_has_invalidations: bool = false,
+    /// The repaints the active attempt took from `pending_invalidations`.
+    /// They stay owed until the attempt ends, so the frame can still tell
+    /// where the shadow does not follow the terminal (`shadowStaleFrom`).
+    attempt_invalidations: paint_plan.FrameInvalidationSet = paint_plan.FrameInvalidationSet.empty(),
     attempt_affects_approval: bool = false,
     frame_admission_block_depth: usize = 0,
     resize_dirty: bool = false,
@@ -182,6 +186,23 @@ pub const RenderRequestState = struct {
 
     pub fn clearReason(self: *RenderRequestState, reason: Reason) void {
         self.pending_reasons.remove(reason);
+    }
+
+    /// The first screen row from which the shadow is known not to follow the
+    /// terminal: the top of an owed repaint for a shadow that failed to feed,
+    /// for an external clear, or for a resize, whose reflow the terminal
+    /// makes and the shadow does not, pending or taken by the active attempt. No
+    /// row from there down is proven (`src/ui/transcript/screen_proof.zig`;
+    /// `tests/tla/screen_proof/ScreenProof.tla` ShadowDiverges). Max when
+    /// none is owed.
+    pub fn shadowStaleFrom(self: RenderRequestState) u16 {
+        var first: u16 = std.math.maxInt(u16);
+        const sets = [_]paint_plan.FrameInvalidationSet{ self.pending_invalidations, if (self.attempt_active) self.attempt_invalidations else paint_plan.FrameInvalidationSet.empty() };
+        for (&sets) |*set| for (set.ranges()) |range| switch (range.reason) {
+            .shadow_feed_failure, .external_clear, .resize => first = @min(first, range.top),
+            else => {},
+        };
+        return first;
     }
 
     pub fn attemptHasInvalidations(self: RenderRequestState) bool {
@@ -358,6 +379,7 @@ pub const RenderRequestState = struct {
             .invalidations = self.pending_invalidations,
         };
         self.attempt_has_invalidations = !snapshot.invalidations.isEmpty();
+        self.attempt_invalidations = snapshot.invalidations;
         self.attempt_affects_approval =
             reasonsAffectApproval(snapshot.reasons) or
             self.attempt_has_invalidations;
@@ -397,6 +419,7 @@ pub const RenderRequestState = struct {
 
         self.animation_candidate_in_flight = false;
         self.attempt_has_invalidations = false;
+        self.attempt_invalidations = paint_plan.FrameInvalidationSet.empty();
         self.attempt_affects_approval = false;
         self.attempt_active = false;
         self.resetInputPendingAbortStreak();
@@ -425,6 +448,7 @@ pub const RenderRequestState = struct {
 
         self.animation_candidate_in_flight = false;
         self.attempt_has_invalidations = false;
+        self.attempt_invalidations = paint_plan.FrameInvalidationSet.empty();
         self.attempt_affects_approval = false;
         self.attempt_active = false;
     }
@@ -835,4 +859,31 @@ test "the wait row asks for a frame only when its wait changes or its look next 
     state.clearReason(.footer);
     try std.testing.expect(!state.requestWaitRowDue(&.{ null, null }, 10_700));
     try std.testing.expectEqual(@as(?i32, null), state.waitRowWakeMs(10_700));
+}
+
+test "a stale shadow's rows stay unproven while the attempt that repaints them runs" {
+    var state = RenderRequestState{};
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+    state.requestInvalidation(.{ .reason = .partial_write, .top = 1, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+    state.requestInvalidation(.{ .reason = .shadow_feed_failure, .top = 3, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+    var attempt = (try state.beginAttempt()).?;
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+    attempt.restore();
+    try std.testing.expectEqual(@as(u16, 3), state.shadowStaleFrom());
+
+    var repaint = (try state.beginAttempt()).?;
+    repaint.commit(1_000, 50, false);
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), state.shadowStaleFrom());
+
+    state.requestInvalidation(.{ .reason = .external_clear, .top = 1, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 1), state.shadowStaleFrom());
+    var clear_repaint = (try state.beginAttempt()).?;
+    clear_repaint.commit(2_000, 50, false);
+
+    // A resize reflows the terminal's rows, which the shadow does not do.
+    state.requestInvalidation(.{ .reason = .resize, .top = 5, .bottom = 12 });
+    try std.testing.expectEqual(@as(u16, 5), state.shadowStaleFrom());
 }

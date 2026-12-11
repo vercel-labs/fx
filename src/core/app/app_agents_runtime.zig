@@ -3304,8 +3304,10 @@ pub fn Runtime(comptime App: type) type {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
             }
+            // Each worker stops, its cancel and its stop in one step, before any thread is joined below, so none
+            // starts a queued prompt that `dropSet` then misses (`tests/tla/submit_gate/SubmitGate.tla`
+            // NoSilentDrop, `mutant-join-before-stop`, `mutant-cancel-then-stop`).
             for (set) |entry| {
-                entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
@@ -3492,8 +3494,12 @@ pub fn Runtime(comptime App: type) type {
             // A hidden instance is never polled, so its picker closes and its
             // open is dropped before it leaves the screen, or that open would
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
-            // SwitchAway, OpenFromCard, ThemeNotWedged).
-            if (comptime @hasDecl(App, "closeComposerMenusOf")) app.closeComposerMenusOf(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // SwitchAway, OpenFromCard, ThemeNotWedged). Help, `/effort`, and
+            // `/usage` close too, with no key, so each gives its draft back to
+            // the agent leaving and never shows over the next one's (R3.8),
+            // and so do `/status`, `/permissions`, `/statusline`, and
+            // `/workspace`, which showed the screen that leaves.
+            if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
             if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();
@@ -3890,7 +3896,6 @@ pub fn Runtime(comptime App: type) type {
             attach(app, null);
             closeHandoffs(app);
             for (app.child_agents.items) |child| {
-                child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -4424,6 +4429,9 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
+            // The close resets the first instance, so a launch prompt it still
+            // held goes now, before that reset loses it (R3.8, R3.9).
+            input_submit_runtime.SubmitRuntime(App).dropLaunchPromptOnFirstClose(app);
             first.worker.requestShutdown();
             dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
@@ -4518,12 +4526,15 @@ pub fn Runtime(comptime App: type) type {
             // The instance's own host stops first, so no work the close ends
             // owes a report into the tree.
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
-            stopSet(app, tree.items, root_host);
-            // A stop, not only a cancel: a cancelled worker goes on to its next
-            // queued prompt, which would start before the close counts it
-            // (`dropPrompts`, `tests/tla/submit_gate/SubmitGate.tla`
-            // NoSilentDrop, `mutant-close-cancels-only`).
+            if (root_host) |host| host.closeTree();
+            // A stop, not only a cancel, and before `stopSet` joins the
+            // subagents' threads, which can take seconds: a worker that is
+            // not stopped goes on to its next queued prompt, which would
+            // start before the close counts it (`dropPrompts`,
+            // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
+            // `mutant-close-cancels-only`, `mutant-join-before-stop`).
             root.worker.requestShutdown();
+            stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
             return dropSet(app, tree.items);
         }

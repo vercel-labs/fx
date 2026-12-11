@@ -193,19 +193,12 @@ pub const LaunchSession = struct {
     pub fn is(self: *const LaunchSession, id: []const u8) bool {
         return self.len > 0 and std.mem.eql(u8, self.buf[0..self.len], id);
     }
-
-    /// Whether the launch named a session; a bare `fx --resume` names none.
-    pub fn named(self: *const LaunchSession) bool {
-        return self.len > 0;
-    }
 };
 
 test "a launch prompt is only for the session the launch named (D112)" {
     var session: LaunchSession = .{};
     try std.testing.expect(!session.is("abc"));
-    try std.testing.expect(!session.named());
     try std.testing.expect(session.set("abc"));
-    try std.testing.expect(session.named());
     try std.testing.expect(session.is("abc"));
     try std.testing.expect(!session.is("abd"));
     try std.testing.expect(!session.is(""));
@@ -278,12 +271,16 @@ pub const State = struct {
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
-    /// The launch's session works in another folder, so its prompt waits
-    /// for the picker (D112).
+    /// The prompt waits (D112): for the picker while it shows, then in the
+    /// composer, unsent, of a session the launch did not name.
     launch_prompt_waits: bool = false,
     /// The session the waiting launch prompt is for. Only that session
     /// gets it; another the person opens gets it in its composer, unsent.
     launch_prompt_session: LaunchSession = .{},
+    /// Whether the launch prompt has a session of its own: the new one a
+    /// plain launch opens, or the one the launch names. A bare `fx --resume`
+    /// names none (D112). Set once at launch; a picker never changes it.
+    launch_prompt_has_session: bool = true,
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.

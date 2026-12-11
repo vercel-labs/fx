@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
+import { runTrace, type TraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
@@ -570,11 +570,8 @@ function traceTmpDir(root: FixtureRoot): string {
 }
 
 async function captureTraceReport(tui: TmuxSession, root: FixtureRoot): Promise<TraceReport> {
-  const before = new Set(traceReportNames(traceTmpDir(root)));
-  await tui.sendText("/trace");
-  // The file name shows before its content is written, so this waits for
-  // the report's end record.
-  return waitForNewTraceReport(traceTmpDir(root), before);
+  // The whole file, and the notice that lets the next /trace start.
+  return runTrace(tui, traceTmpDir(root));
 }
 
 test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", async () => {

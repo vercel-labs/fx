@@ -81,9 +81,11 @@
 //! length, nested either way, is read whole. Each node of one argument's
 //! branches is read once, and each `++` once in a file, so constants that
 //! name each other end the walk, and each `++` gives the same names
-//! whichever call reads it first. A `++` keeps at most `max_joined`
-//! distinct joined names, none longer than `max_name_bytes`, and a file
-//! whose joins build more than `max_joined_bytes` has an error.
+//! whichever call reads it first. A joined name longer than
+//! `max_name_bytes` is no name. A file with a `++` that can give more than
+//! `max_joined` distinct names, or whose joins build more than
+//! `max_joined_bytes`, has an error: a name past a limit is never dropped
+//! from a result that reads as whole.
 //!
 //! `code` is the file with every comment, doc comment, string, char literal,
 //! and multiline string line blanked to spaces, and its line breaks kept.
@@ -476,7 +478,8 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
 
     const fields = fieldFacts(&source) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.TooManyNames => return writeError(out, path, try gpa.print("its @field names join to more than {d} bytes", .{max_joined_bytes})),
+        error.TooManyNames => return writeError(out, path, try gpa.print("a ++ in its @field names can give more than {d} names", .{max_joined})),
+        error.TooManyBytes => return writeError(out, path, try gpa.print("its @field names join to more than {d} bytes", .{max_joined_bytes})),
     };
 
     try out.writeAll("{\"path\":");
@@ -826,12 +829,15 @@ fn writeSwitches(gpa: Allocator, out: *Writer, source: *const Source) !void {
     try out.writeByte(']');
 }
 
-/// The most distinct joined names one `++` keeps: each part can give several
-/// names, so the joined names of a long `++` could grow without end.
+/// The most distinct joined names one `++` can give. Each part can give
+/// several names, so the joined names of a long `++` could grow without end.
+/// A file with a `++` that can give more has an error, since the names it
+/// would drop could hold the one a rule looks for.
 const max_joined = 256;
 
 /// The longest joined name a `++` keeps. A join only makes a name longer,
-/// and no field is this long, so a longer name can never become one.
+/// and no field is this long, so a longer name can never become one. The
+/// boundary tests check that every field name a rule looks for is shorter.
 const max_name_bytes = 1024;
 
 /// The most bytes the `++` joins of one file build: each name a join tries
@@ -841,7 +847,7 @@ const max_name_bytes = 1024;
 /// nor misses a name in it.
 const max_joined_bytes = 16 << 20;
 
-const FieldError = Allocator.Error || error{TooManyNames};
+const FieldError = Allocator.Error || error{ TooManyNames, TooManyBytes };
 
 /// What `fieldNames` keeps for one file: the names of each `++` it read, so
 /// a `++` that many constants share is read once, and the bytes its joins
@@ -1021,8 +1027,9 @@ fn startVisit(
 /// Each starts with no names; each pass, in the order of the nodes in the
 /// file, adds to each the names its parts give from what the others have,
 /// until a pass adds none. So every `++` of the cycle has the same names
-/// whichever one a `@field` call named. A `++` keeps at most `max_joined`
-/// names, so the passes end, and `max_joined_bytes` bounds their work.
+/// whichever one a `@field` call named. A `++` that would get more than
+/// `max_joined` names is an error, never a result, so the passes end, and
+/// `max_joined_bytes` bounds their work.
 fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
     const gpa = walk.source.gpa;
     std.mem.sort(Ast.Node.Index, members, {}, struct {
@@ -1036,15 +1043,14 @@ fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
         grew = false;
         for (members) |member| {
             const had = walk.joins.get(member).?;
-            if (had.len == max_joined) continue;
             const found = try joinOnce(walk, member);
             var names: std.ArrayList([]const u8) = .empty;
             try names.appendSlice(gpa, had);
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (had) |name| try seen.put(gpa, name, {});
             for (found) |name| {
-                if (names.items.len == max_joined) break;
                 if ((try seen.getOrPut(gpa, name)).found_existing) continue;
+                if (names.items.len == max_joined) return error.TooManyNames;
                 try names.append(gpa, name);
             }
             if (names.items.len == had.len) continue;
@@ -1054,8 +1060,8 @@ fn readCycle(walk: *FieldWalk, members: []Ast.Node.Index) FieldError!void {
     }
 }
 
-/// The names of `join` once each `++` its parts name is read: at most
-/// `max_joined` distinct ones.
+/// The names of `join` once each `++` its parts name is read. More than
+/// `max_joined` distinct ones is an error.
 fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u8 {
     const gpa = walk.source.gpa;
     var joined: std.ArrayList([]const u8) = .empty;
@@ -1065,20 +1071,20 @@ fn joinOnce(walk: *FieldWalk, join: Ast.Node.Index) FieldError![]const []const u
         const values = try partNames(walk, part);
         var longer: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
-        each: for (joined.items) |first| for (values) |last| {
+        for (joined.items) |first| for (values) |last| {
             const length = first.len + last.len;
             const kept = length <= max_name_bytes;
             walk.built += if (kept) length + 1 else 1;
-            if (walk.built > max_joined_bytes) return error.TooManyNames;
+            if (walk.built > max_joined_bytes) return error.TooManyBytes;
             if (!kept) continue;
             text.clearRetainingCapacity();
             try text.appendSlice(gpa, first);
             try text.appendSlice(gpa, last);
             const found = try seen.getOrPut(gpa, text.items);
             if (found.found_existing) continue;
+            if (longer.items.len == max_joined) return error.TooManyNames;
             found.key_ptr.* = try gpa.dupe(u8, text.items);
             try longer.append(gpa, found.key_ptr.*);
-            if (longer.items.len == max_joined) break :each;
         };
         joined = longer;
         if (joined.items.len == 0) break;
