@@ -607,6 +607,63 @@ test "file picker keeps its highlighted path through frames without rows, only w
     try std.testing.expectEqual(@as(?usize, 0), state.view(index, window).receipt.?.selected);
 }
 
+test "file picker keeps its highlighted path through an empty folder" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    const rows = [_]file_index.SearchResult{
+        .{ .path = "./a.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./b.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./c.txt", .kind = .file, .matched_spans = &.{} },
+    };
+    var index: usize = 0;
+    var window: usize = 0;
+    _ = state.reconcile(file_picker_path.query_at("@./", 3), 0, false);
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    state.navigate(&index, &window, 2);
+    state.stage(alloc, .{}, .empty, null);
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    try std.testing.expect(state.selected(index) == null);
+    // The folder has its files again.
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    const view = state.view(index, window);
+    try std.testing.expectEqual(Status.ready, view.status);
+    try std.testing.expectEqual(@as(?usize, 2), view.receipt.?.selected);
+    state.acknowledge(alloc, view.receipt.?, &index, &window);
+    try std.testing.expectEqualStrings("./c.txt", state.selected(index).?.path);
+}
+
+test "file picker shows rows without its highlighted path as stale until an arrow moves the highlight" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    const rows = [_]file_index.SearchResult{
+        .{ .path = "./a.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./b.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./c.txt", .kind = .file, .matched_spans = &.{} },
+    };
+    var index: usize = 0;
+    var window: usize = 0;
+    _ = state.reconcile(file_picker_path.query_at("@./", 3), 0, false);
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    state.navigate(&index, &window, 2);
+    state.stage(alloc, .{}, .loading, null);
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    // The folder lists again without ./c.txt.
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, rows[0..2]));
+    const view = state.view(index, window);
+    try std.testing.expectEqual(Status.stale, view.status);
+    try std.testing.expect(view.receipt.?.selected == null);
+    state.acknowledge(alloc, view.receipt.?, &index, &window);
+    try std.testing.expect(state.selected(index) == null);
+    try std.testing.expectEqual(Status.stale, state.view(index, window).status);
+    state.navigate(&index, &window, 1);
+    try std.testing.expectEqualStrings("./a.txt", state.selected(index).?.path);
+    try std.testing.expectEqual(Status.ready, state.view(index, window).status);
+}
+
 test "file picker occurrence scope and cursor changes invalidate identical query authority" {
     const alloc = std.testing.allocator;
     var state: State = .{};

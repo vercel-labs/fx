@@ -10461,7 +10461,7 @@ test "a Ctrl+V image for a hidden agent goes into its own draft at its cursor an
 
 test "a hidden agent's draft lists take a Ctrl+V image as the same edit on screen does" {
     const alloc = std.testing.allocator;
-    const Kind = enum { slash, copy, model };
+    const Kind = enum { slash, copy, model, provider };
     // What the draft's text and lists hold after the image lands.
     const Seen = struct {
         text: [64]u8 = undefined,
@@ -10474,6 +10474,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
         model_highlight_len: usize = 0,
         model_window_start: usize,
         effort_highlight: ?types.ReasoningEffort,
+        provider_index: usize,
+        team_index: usize,
 
         fn of(app: *App) @This() {
             const lists = &app.input_runtime.picker.draft;
@@ -10484,6 +10486,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
                 .copy_snapshot_count = lists.copy_snapshot_count,
                 .model_window_start = lists.model_completion_window_start,
                 .effort_highlight = lists.effort_highlight,
+                .provider_index = lists.provider_column_index,
+                .team_index = lists.team_column_index,
             };
             const text = app.input_runtime.edit_state.input.items;
             seen.text_len = text.len;
@@ -10502,6 +10506,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
             try std.testing.expectEqual(want.copy_snapshot_count, got.copy_snapshot_count);
             try std.testing.expectEqual(want.model_window_start, got.model_window_start);
             try std.testing.expectEqual(want.effort_highlight, got.effort_highlight);
+            try std.testing.expectEqual(want.provider_index, got.provider_index);
+            try std.testing.expectEqual(want.team_index, got.team_index);
         }
     };
     const Run = struct {
@@ -10537,6 +10543,11 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
                     picker.draft.effort_highlight = .auto;
                     picker.draft.model_completion_window_start = 3;
                 },
+                .provider => {
+                    try sendTerminalBytes(&app, "/provider ");
+                    picker.draft.provider_column_index = 2;
+                    picker.draft.team_column_index = 1;
+                },
             }
             if (hidden) {
                 try App.AgentsAppRuntime.show(&app, child);
@@ -10562,6 +10573,12 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
         const on_screen = try Run.paste(kind, false);
         const hidden = try Run.paste(kind, true);
         try Seen.expectSame(&on_screen, &hidden);
+        if (kind == .provider) {
+            // The image changed the text, so every /provider column starts
+            // on its first row again.
+            try std.testing.expectEqual(@as(usize, 0), on_screen.provider_index);
+            try std.testing.expectEqual(@as(usize, 0), on_screen.team_index);
+        }
     }
 }
 

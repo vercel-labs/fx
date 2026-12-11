@@ -3178,6 +3178,47 @@ fn presentFilePickerForTest(app: anytype) !void {
     if (rt.filePickerView(app).receipt) |receipt| rt.acknowledgeFilePicker(app, agents.screenAgentOf(app), receipt);
 }
 
+test "a folder list without its highlighted path takes no row on Enter or Tab until an arrow moves the highlight" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    const listed = [_]file_index.Candidate{
+        .{ .path = "./a.txt", .kind = .file },
+        .{ .path = "./b.txt", .kind = .file },
+        .{ .path = "./c.txt", .kind = .file },
+    };
+    var app = FilePickerTestApp{ .alloc = alloc, .file_completion_values = &listed };
+    defer app.deinit();
+    const state = &app.input_runtime.picker.draft.file_completion;
+    try app.input_runtime.textReplacementState().replace(alloc, "@./");
+    try presentFilePickerForTest(&app);
+    try std.testing.expect(!state.searchesIndex());
+    rt.navigateFilePicker(&app, (&app).agent(), 2);
+    // The folder lists again, and a frame shows it still listing.
+    state.stage(alloc, .{ .state = .ready }, .loading, null);
+    try presentFilePickerForTest(&app);
+    app.file_completion_values = listed[0..2];
+    state.retry();
+    rt.prepareFilePicker(&app, (&app).agent());
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.stale, view.status);
+    try std.testing.expect(view.receipt.?.selected == null);
+    rt.acknowledgeFilePicker(&app, (&app).agent(), view.receipt.?);
+
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteFilePickerSelection(&app, (&app).agent(), 4096));
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    // Tab lists the folder again, and its rows still lack the path.
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(file_completion_state.Status.stale, rt.filePickerView(&app).status);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+
+    rt.navigateFilePicker(&app, (&app).agent(), 1);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./a.txt ", app.input_runtime.edit_state.input.items);
+}
+
 test "streaming file selection commits the selected path" {
     const alloc = std.testing.allocator;
     const rt = CompletionRuntime(FilePickerTestApp);
