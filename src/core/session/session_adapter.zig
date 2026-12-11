@@ -23086,7 +23086,7 @@ test "the listing's pages go on by their cursor text through v1 roots at either 
     defer t.deinit();
     const workspace = "/workspace";
     for ([_][]const u8{ "v2-new", "v2-old" }, [_]u64{ 5000, 1000 }) |id, at| {
-        const s = try t.store.manager.openImport(.{ .id = id, .workspace = workspace, .host = .ask, .created_ms = 1000 });
+        const s = try t.store.manager.openImport(.{ .id = id, .workspace = workspace, .host = .ask, .created_ms = at });
         defer s.release();
         _ = try s.appendAt(&.{ .turn_started, .turn_committed }, at);
         try s.publishImport();
