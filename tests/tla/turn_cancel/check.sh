@@ -23,8 +23,11 @@
 #   #5232  continue-marked         a turn continues a marked log turn         UncancelledResumes
 #          mark-before-own-write   the mark lands in the turn before's log    SyncedMarkNamesItsTurn
 #          adopt-before-write      the name changes before the write lands    SyncedMarkNamesItsTurn
+#   build  final-kept-at-reopen    a reopened turn stays final after a close  CancelledNeverResumes
 #
-# The #5232 rows build on design b, which they are bugs of.
+# The #5232 rows build on design b, which they are bugs of. The build row is
+# a case the build of design a found: a late commit of an earlier turn closes
+# the next turn's log turn, which then writes a new one.
 
 set -eu
 
@@ -51,4 +54,5 @@ TurnCancel current-stale-label SyncedMarkNamesItsTurn
 TurnCancel current-continue-marked UncancelledResumes
 TurnCancel current-mark-before-own-write SyncedMarkNamesItsTurn
 TurnCancel current-adopt-before-write SyncedMarkNamesItsTurn
+TurnCancel current-final-kept-at-reopen CancelledNeverResumes
 VERDICTS

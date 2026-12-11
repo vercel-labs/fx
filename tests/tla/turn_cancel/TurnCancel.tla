@@ -55,7 +55,9 @@ Bugs == {"none",
   \* #5232's review
   "continue_marked",         \* a later turn continues a log turn that carries a mark
   "mark_before_own_write",   \* the marker marks the open log turn for a turn that has not written yet
-  "adopt_before_write"}      \* the open log turn takes the later turn's name before its write landed
+  "adopt_before_write",      \* the open log turn takes the later turn's name before its write landed
+  \* found while building design a
+  "final_kept_at_reopen"}    \* a turn whose log turn a late commit closed stays final as it opens a new one
 
 ASSUME Design \in {"a", "b"} /\ Faults \in BOOLEAN /\ Bug \in Bugs
 
@@ -80,6 +82,7 @@ VARIABLES
   final,                        \* the turns that can never resume: their end, mark, or close is on disk
   marked, ack, flagAck,         \* turns a synced mark keeps; turns the screen was told were marked
   ended, saved,                 \* the turns that ended, and those whose end was reported saved
+  owed,                         \* design a: ended turns whose end the loop saves later
   notice, shownOn, scr,         \* the screen's notices, where each showed "Cancelled", the session on screen
   crashed, resumed
 
@@ -87,7 +90,7 @@ vars == <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
           running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
           sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
           logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-          saved, notice, shownOn, scr, crashed, resumed>>
+          saved, notice, shownOn, scr, crashed, resumed, owed>>
 
 TypeOK ==
   /\ next \in 1..(MaxTurns + 1)
@@ -111,7 +114,7 @@ Init ==
   /\ final = {} /\ marked = {} /\ ack = {} /\ flagAck = FALSE
   /\ ended = {} /\ saved = {}
   /\ notice = [t \in Ids |-> "none"] /\ shownOn = [t \in Ids |-> 0] /\ scr = 0
-  /\ crashed = FALSE /\ resumed = {}
+  /\ crashed = FALSE /\ resumed = {} /\ owed = {}
 
 Fresh == next <= MaxTurns
 
@@ -140,7 +143,7 @@ Begin(w) ==
                  flag, begun, latch, retake, set, hit, stoppedAtEnd, sent, wantStop,
                  wantKept, markReq, intent, intentFor, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The start names the work's turn before the worker can take it; a stop
 \* that came while it built stops that turn at its take.
@@ -157,7 +160,7 @@ Name(w) ==
   /\ UNCHANGED <<stopped, closed, pending, queue, running, flag, begun, latch, since,
                  retake, hit, stoppedAtEnd, sent, markReq, intent, intentFor, wrote,
                  logOpen, logOwner, logHolds, logMarked, final, marked, ack, flagAck,
-                 ended, saved, notice, shownOn, scr, crashed, resumed>>
+                 ended, saved, notice, shownOn, scr, crashed, resumed, owed>>
 
 Enqueue(w) ==
   /\ phase[w] = "named" /\ ~closed
@@ -167,7 +170,7 @@ Enqueue(w) ==
                  begun, latch, since, retake, set, hit, stoppedAtEnd, sent, wantStop,
                  wantKept, markReq, intent, intentFor, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The start fails before the queue; the slot forgets the stop of its turn.
 Fail(w) ==
@@ -178,7 +181,7 @@ Fail(w) ==
                  flag, begun, latch, since, retake, hit, stoppedAtEnd, sent, wantStop,
                  wantKept, markReq, intent, intentFor, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The person's own turn, or a report.
 Other ==
@@ -190,7 +193,7 @@ Other ==
                  latch, since, retake, set, hit, stoppedAtEnd, sent, wantStop,
                  wantKept, markReq, intent, intentFor, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 (***************************************************************************)
 (* The worker                                                              *)
@@ -222,7 +225,7 @@ Take ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, since,
                  stoppedAtEnd, sent, wantStop, wantKept, logOpen, logOwner, logHolds,
                  logMarked, final, marked, ack, ended, saved, notice, shownOn, scr,
-                 crashed, resumed>>
+                 crashed, resumed, owed>>
 
 \* retake_after_begin: the stop reaches the turn that began without it.
 Reapply ==
@@ -233,7 +236,7 @@ Reapply ==
                  running, begun, latch, since, set, stoppedAtEnd, sent, wantStop,
                  wantKept, wrote, logOpen, logOwner, logHolds, logMarked, final,
                  marked, ack, flagAck, ended, saved, notice, shownOn, scr, crashed,
-                 resumed>>
+                 resumed, owed>>
 
 \* The running turn sends a model request unless its cancel flag is set.
 Send ==
@@ -243,7 +246,7 @@ Send ==
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-                 saved, notice, shownOn, scr, crashed, resumed>>
+                 saved, notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The running turn's first write reaches the session, and lands (ok) or
 \* fails. Design a: a log turn another turn owns is closed in the same write,
@@ -277,7 +280,7 @@ FirstWrite(ok, continues) ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, flagAck, ended,
-                 saved, notice, shownOn, scr, crashed, resumed>>
+                 saved, notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The running turn ends, and the loop saves its end (ok) or fails to. A
 \* saved end closes the turn's own log turn, or writes the turn whole and
@@ -296,7 +299,63 @@ Finish(ok) ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  begun, latch, since, retake, set, hit, sent, wantStop, wantKept,
                  markReq, intent, intentFor, wrote, logOwner, logHolds, logMarked,
-                 marked, ack, flagAck, notice, shownOn, scr, crashed, resumed>>
+                 marked, ack, flagAck, notice, shownOn, scr, crashed, resumed, owed>>
+
+\* Design a: the running turn ends, and the loop saves its end later, as a
+\* commit gate that timed out lets the next turn begin first
+\* (`WorkerRuntime.commit_gate_limit_ms`).
+End ==
+  /\ Design = "a" /\ running /= 0 /\ wrote
+  /\ LET t == running IN
+     /\ ended' = ended \cup {t}
+     /\ owed' = owed \cup {t}
+     /\ stoppedAtEnd' = IF owner[t] /= None /\ stopped[owner[t]] THEN stoppedAtEnd \cup {t} ELSE stoppedAtEnd
+     /\ running' = 0
+     /\ flag' = FALSE
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 begun, latch, since, retake, set, hit, sent, wantStop, wantKept,
+                 markReq, intent, intentFor, wrote, logOpen, logOwner, logHolds,
+                 logMarked, final, marked, ack, flagAck, saved, notice, shownOn, scr,
+                 crashed, resumed>>
+
+\* Design a: the loop saves turn t's owed end, which names t. It closes the
+\* open log turn, whoever owns it, and writes t whole and closed; a failed
+\* save leaves the log as it was.
+Save(t, ok) ==
+  /\ t \in owed
+  /\ owed' = owed \ {t}
+  /\ saved' = IF ok THEN saved \cup {t} ELSE saved
+  /\ final' = IF ok THEN final \cup {t} \cup (IF logOpen THEN logHolds ELSE {}) ELSE final
+  /\ logOpen' = IF ok THEN FALSE ELSE logOpen
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote,
+                 logOwner, logHolds, logMarked, marked, ack, flagAck, ended, notice,
+                 shownOn, scr, crashed, resumed>>
+
+\* Design a: the running turn writes again after another turn's write closed
+\* its log turn, and opens a new one, with its mark when one was asked for.
+\* Unmarked, a launch can resume it again, so it is not final any more,
+\* unless final_kept_at_reopen.
+Rewrite(ok) ==
+  /\ Design = "a" /\ running /= 0 /\ wrote /\ ~logOpen
+  /\ LET t == running
+         m == t \in markReq
+     IN IF ~ok
+        THEN UNCHANGED <<logOpen, logOwner, logHolds, logMarked, final, marked, ack>>
+        ELSE /\ logOpen' = TRUE
+             /\ logOwner' = t
+             /\ logHolds' = {t}
+             /\ logMarked' = m
+             /\ marked' = IF m THEN marked \cup {t} ELSE marked
+             /\ ack' = IF m THEN ack \cup {t} ELSE ack
+             /\ final' = IF m THEN final \cup {t}
+                          ELSE IF Bug = "final_kept_at_reopen" THEN final
+                          ELSE final \ {t}
+  /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
+                 running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
+                 sent, wantStop, wantKept, markReq, intent, intentFor, wrote, ended,
+                 saved, flagAck, notice, shownOn, scr, crashed, resumed, owed>>
 
 (***************************************************************************)
 (* Cancels                                                                 *)
@@ -335,7 +394,7 @@ Stop(w) ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, closed, queue, running, begun,
                  since, retake, stoppedAtEnd, sent, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 \* split_stop: the stop that saw its turn run cancels the turn that runs now.
 StopAct(w) ==
@@ -346,7 +405,7 @@ StopAct(w) ==
                  begun, latch, since, retake, set, stoppedAtEnd, sent, wantStop,
                  wantKept, wrote, logOpen, logOwner, logHolds, logMarked, final,
                  marked, ack, flagAck, ended, saved, notice, shownOn, scr, crashed,
-                 resumed>>
+                 resumed, owed>>
 
 \* untargeted_poll: the slot's wait cancels whatever turn runs.
 Poll(w) ==
@@ -358,7 +417,7 @@ Poll(w) ==
                  running, begun, latch, since, retake, set, stoppedAtEnd, sent,
                  wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-                 saved, notice, shownOn, scr, crashed, resumed>>
+                 saved, notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The parent closes the agent: every turn ends, what waits is dropped.
 Close ==
@@ -372,7 +431,7 @@ Close ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, pending, running, begun, latch,
                  since, retake, stoppedAtEnd, sent, wrote, logOpen, logOwner,
                  logHolds, logMarked, final, marked, ack, flagAck, ended, saved,
-                 notice, shownOn, scr, crashed, resumed>>
+                 notice, shownOn, scr, crashed, resumed, owed>>
 
 \* The person's Esc names the running turn on the screen: "Cancelling".
 Esc ==
@@ -385,7 +444,7 @@ Esc ==
   /\ UNCHANGED <<next, owner, sessOf, phase, prompt, stopped, closed, pending, queue,
                  running, begun, latch, since, retake, set, hit, stoppedAtEnd, sent,
                  wrote, logOpen, logOwner, logHolds, logMarked, final, marked, ack,
-                 flagAck, ended, saved, shownOn, scr, crashed, resumed>>
+                 flagAck, ended, saved, shownOn, scr, crashed, resumed, owed>>
 
 \* The person switches the screen to another session while no turn runs.
 \* The old session's notices go with it, unless notice_survives_switch.
@@ -398,7 +457,7 @@ Switch ==
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-                 saved, shownOn, crashed, resumed>>
+                 saved, shownOn, crashed, resumed, owed>>
 
 (***************************************************************************)
 (* The session's marker, the screen, and a crash                           *)
@@ -425,7 +484,7 @@ MarkSync(ok) ==
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, ended, saved, notice, shownOn, scr, crashed,
-                 resumed>>
+                 resumed, owed>>
 
 \* The screen says "Cancelled". Design: once the turn can never resume.
 \* The old designs settled on what stood in for that.
@@ -442,7 +501,7 @@ Settle(t) ==
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-                 saved, scr, crashed, resumed>>
+                 saved, scr, crashed, resumed, owed>>
 
 \* fx dies; the next launch resumes the open log turn unless it is marked.
 Crash ==
@@ -452,7 +511,7 @@ Crash ==
                  running, flag, begun, latch, since, retake, set, hit, stoppedAtEnd,
                  sent, wantStop, wantKept, markReq, intent, intentFor, wrote, logOpen,
                  logOwner, logHolds, logMarked, final, marked, ack, flagAck, ended,
-                 saved, notice, shownOn, scr>>
+                 saved, notice, shownOn, scr, owed>>
 
 Next ==
   /\ ~crashed
@@ -462,7 +521,9 @@ Next ==
                                \/ Stop(w) \/ StopAct(w) \/ Poll(w)
            \/ Other \/ Take \/ Reapply \/ Send \/ Close \/ Esc \/ Switch
            \/ \E ok \in Outcomes, continues \in BOOLEAN : FirstWrite(ok, continues)
-           \/ \E ok \in Outcomes : Finish(ok) \/ MarkSync(ok)
+           \/ \E ok \in Outcomes : Finish(ok) \/ MarkSync(ok) \/ Rewrite(ok)
+           \/ End
+           \/ \E t \in Ids, ok \in Outcomes : Save(t, ok)
            \/ \E t \in Ids : Settle(t)
 
 Spec == Init /\ [][Next]_vars
