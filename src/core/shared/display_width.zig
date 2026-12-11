@@ -320,13 +320,84 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
 
 /// Where the zero-width marks at `text[start..]` end: the ones that go with
 /// the character before them when a row draws it as `?` because it is wider
-/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
-/// line break, a tab or a sequence ends them.
+/// than the row (`transcript_blocks.unitOnRow`). Such a row has one column
+/// for text, where a tab moves no column, so the terminal joins a mark after
+/// a tab to the character's cell, and the tabs before a mark go with the
+/// marks too (FXC-3789). A mark is never ASCII, so a line break, a sequence,
+/// or a tab that no mark follows ends them.
 pub fn marksRunEnd(text: []const u8, start: usize) usize {
-    const marks_end = zeroWidthMarksEnd(text, start);
     var end = start;
-    while (end < marks_end and text[end] >= 0x80) end += 1;
+    while (true) {
+        var marks_start = end;
+        while (marks_start < text.len and text[marks_start] == '\t') marks_start += 1;
+        const marks_end = nonAsciiMarksEnd(text, marks_start);
+        if (marks_end == marks_start) return end;
+        end = marks_end;
+    }
+}
+
+/// Whether the marks that `marksRunEnd` ended at `end` can go on in the text
+/// that comes after `text`: only tabs follow them, so a mark that starts the
+/// next piece still goes with the character. A writer that takes a text in
+/// pieces carries this to the next piece.
+pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
+    for (text[end..]) |byte| if (byte != '\t') return false;
+    return true;
+}
+
+/// The end of the zero-width units at `text[start..]` that are not ASCII. It
+/// stops at the first ASCII byte, such as a tab, without reading past it, so
+/// `marksRunEnd` reads each unit of a run once (vercel-labs/fx/89).
+fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len and text[end] >= 0x80) {
+        const unit = displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
     return end;
+}
+
+// Vercel security finding vercel-labs/fx/89: each tab-separated mark group
+// scanned the whole run after it, so command output of a wide character and
+// many tab and mark pairs took quadratic time at one column.
+test "the marks that go with a character drawn as ? read each unit of a long tab-separated run once" {
+    const alloc = std.testing.allocator;
+    const pairs = 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..pairs) |_| try text.appendSlice(alloc, "\t\u{301}");
+    const reads_before = unitReadsForTest();
+    try std.testing.expectEqual(text.items.len, marksRunEnd(text.items, 0));
+    try std.testing.expect(unitReadsForTest() - reads_before <= 2 * pairs + 2);
+}
+
+// FXC-3789: at one column a tab moves no column, so the terminal joins a mark
+// after it to the cell before: tmux 3.6 draws `?\t\u{301}` as one `?` with
+// the accent.
+test "the marks that go with a character drawn as ? go on past a tab that a mark follows" {
+    const Case = struct { text: []const u8, end: usize, goes_on: bool };
+    const cases = [_]Case{
+        .{ .text = "\u{301}\u{302}x", .end = 4, .goes_on = false },
+        .{ .text = "\t\u{301}x", .end = 3, .goes_on = false },
+        .{ .text = "\t\t\u{301}\t\u{302}x", .end = 7, .goes_on = false },
+        .{ .text = "\u{301}\t\t", .end = 2, .goes_on = true },
+        .{ .text = "\t", .end = 0, .goes_on = true },
+        .{ .text = "", .end = 0, .goes_on = true },
+        // A tab that no mark follows, a line break, a space, and a sequence
+        // end the marks.
+        .{ .text = "\tx", .end = 0, .goes_on = false },
+        .{ .text = "\u{301}\tx", .end = 2, .goes_on = false },
+        .{ .text = "\u{301}\n\u{302}", .end = 2, .goes_on = false },
+        .{ .text = "\t \u{301}", .end = 0, .goes_on = false },
+        .{ .text = "\t\x1b[1m\u{301}", .end = 0, .goes_on = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const end = marksRunEnd(case.text, 0);
+        try std.testing.expectEqual(case.end, end);
+        try std.testing.expectEqual(case.goes_on, marksRunGoesOn(case.text, end));
+    }
 }
 
 /// The end of `text` that fits `max_width` columns. A cut leaves out the

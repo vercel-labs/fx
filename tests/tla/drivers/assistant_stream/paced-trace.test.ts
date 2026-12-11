@@ -21,7 +21,10 @@ const TIMEOUT_MS = 30_000;
 // The pane is read only to see the reply end; the tape counts the frames.
 const PANE_POLL_MS = 20;
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
-// pacer.zig: reveal_drain_window_ns = 100 ms, reveal_frame_ns = 16 ms -> ceil(100 / 16) = 7.
+// pacer.zig's reveal_window_frames: ceil(reveal_drain_window_ns / reveal_frame_ns) = ceil(100 / 16) = 7.
+// A step that waited W - 1 reveals shows on the next one; the pacer shows it
+// once it waited (W - 1) frames, 96 ms (reveal_age_cap_ns), which a tick that
+// reveals at most once a frame reaches by then.
 const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 
 type PacerEvent =
