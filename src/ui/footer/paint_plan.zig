@@ -77,6 +77,9 @@ pub const FooterPlannerInput = struct {
     place_mid_line_active: bool,
     input_extra: u16,
     input_visible: bool = true,
+    /// The composer column draws the sign-in flow's key field, which takes
+    /// the keys (`surface_frame`).
+    key_field_shows: bool = false,
     composer_top_chrome_rows: u16 = 1,
     picker_rows: u16,
     footer_gap_active: bool = false,
@@ -654,12 +657,7 @@ fn pushSteeringRows(
 /// (`composer_menu.Surface`), and the key field with the composer. A prompt
 /// over either hides it here as it takes its keys (`modalPromptShows`).
 fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
-    const view = input.ctx.auth_picker;
-    const key_in_composer = view.stage == .api_key and view.api_key_inline;
-    const shown = if (key_in_composer)
-        input.input_visible
-    else
-        input.show_picker and input.picker_kind == .auth;
+    const shown = input.key_field_shows or (input.show_picker and input.picker_kind == .auth);
     return if (shown) .shown else .hidden;
 }
 
