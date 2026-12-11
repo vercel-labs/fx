@@ -10779,6 +10779,50 @@ describe("cli: replay", () => {
     },
     TIMEOUT,
   );
+  test(
+    "fx replay draws at a resize frame's size, which the golden file shows",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-replay-resize-probe-"));
+      try {
+        const tapePath = join(root, "resize.fxtape");
+        const header = Buffer.alloc(18);
+        header.write("FXTP\x01", 0, "binary");
+        header.writeUInt16LE(80, 5);
+        header.writeUInt16LE(24, 7);
+        header.writeUInt8(4, 17);
+        const frame = (kind: number, payload: Buffer): Buffer => {
+          const head = Buffer.alloc(9);
+          head.writeInt32LE(0, 0);
+          head.writeUInt8(kind, 4);
+          head.writeUInt32LE(payload.length, 5);
+          return Buffer.concat([head, payload]);
+        };
+        const size = Buffer.alloc(4);
+        size.writeUInt16LE(100, 0);
+        size.writeUInt16LE(40, 2);
+        writeFileSync(
+          tapePath,
+          Buffer.concat([
+            header,
+            Buffer.from("test"),
+            frame(1, Buffer.from("top\r\n")),
+            frame(3, size),
+            frame(1, Buffer.from("\x1b[40;1Hlast")),
+          ]),
+        );
+        const goldenPath = join(root, "golden.txt");
+        const replay = await runFx(["replay", tapePath, "--golden", goldenPath]);
+        expect(replay.code).toBe(0);
+        expect(replay.stderr).toBe("");
+        const rows = readFileSync(goldenPath, "utf8").split("\n");
+        expect(rows[39]).toBeDefined();
+        expect(rows[39]!.slice(1, -1).trimEnd()).toBe("last");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe("cli: ask input validation", () => {

@@ -1177,9 +1177,10 @@ fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
 
 /// A tape is bytes from outside (R3.2). What parses writes back the same.
 /// A replay of it, on the grid and through the frame step `runWithOutput`
-/// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits and
-/// stops at the first size that does not; the round trip still reads every
-/// frame after it.
+/// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits,
+/// stops at the first size that does not, and ends on the screen of a grid
+/// that the target feeds each frame itself; the round trip still reads every
+/// frame after a refused size.
 fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
     const alloc = testing.allocator;
     var buffer: [replay_fuzz_buffer_bytes]u8 = undefined;
@@ -1208,6 +1209,10 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
         try testing.expectEqual(header.cols, live.cols);
         try testing.expectEqual(header.rows, live.rows);
     }
+    // A grid the target feeds itself, not through `applyFrame`, so a step
+    // that reports a frame it never applied ends on another screen.
+    var reference: ?vt_emulator.Grid = if (grid != null) try replayGrid(alloc, header.cols, header.rows) else null;
+    defer if (reference) |*ref| ref.deinit();
 
     while (true) {
         const frame = (parser.next() catch |err| switch (err) {
@@ -1218,6 +1223,19 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
         try again.writer.writeInt(u32, @intCast(frame.payload.len), .little);
         try again.writer.writeAll(frame.payload);
 
+        if (reference) |*ref| switch (frame.kind) {
+            .stdout => try ref.feed(frame.payload),
+            .resize => if (frame.payload.len >= 4) {
+                ref.resize(std.mem.readInt(u16, frame.payload[0..2], .little), std.mem.readInt(u16, frame.payload[2..4], .little)) catch |err| switch (err) {
+                    error.InvalidGridSize => {
+                        ref.deinit();
+                        reference = null;
+                    },
+                    else => return err,
+                };
+            },
+            else => {},
+        };
         const live = if (grid) |*kept| kept else continue;
         // The size a resize frame asks for, read here rather than from the
         // step, so a step that skips or misreads it fails.
@@ -1240,6 +1258,8 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
                 try testing.expect(!replaySizeFits(refused.cols, refused.rows));
                 live.deinit();
                 grid = null;
+                if (reference) |*ref| ref.deinit();
+                reference = null;
             },
             .none => {
                 try testing.expect(frame.kind != .stdout);
@@ -1249,11 +1269,16 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
     }
     // The bytes up to a cut final frame are the header and the whole frames.
     try testing.expectEqualSlices(u8, bytes[0..parser.pos], again.written());
-    if (grid) |*live| {
+    try testing.expectEqual(grid != null, reference != null);
+    if (grid) |*live| if (reference) |*ref| {
         var snapshot: std.ArrayList(u8) = .empty;
         defer snapshot.deinit(alloc);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
         try live.snapshot(&snapshot);
-    }
+        try ref.snapshot(&expected);
+        try testing.expectEqualSlices(u8, expected.items, snapshot.items);
+    };
 }
 
 test "a replayed tape parses or is refused on fuzzed bytes, what parses writes back the same, and its grid keeps each size that fits" {
