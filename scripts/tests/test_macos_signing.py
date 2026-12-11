@@ -14,6 +14,7 @@ import unittest
 from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
     has_line,
+    read_workflow,
     top_level_block,
     workflow_job,
     workflow_job_span,
@@ -1354,6 +1355,62 @@ def step_code(step: str) -> list[str]:
 
 def step_script(step: str) -> str:
     return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+class ReleaseWorkflowStructureTests(unittest.TestCase):
+    """release.yml read as YAML, so a file GitHub cannot load, or a key that
+    the text checks above read from the wrong place, fails here."""
+
+    # sign-macos runs when the arm64 build failed, so the Intel archive is
+    # signed for the recovery path. Only release's implicit success() over
+    # every job it needs stops a publish then: no status function belongs in
+    # its condition.
+    RELEASE_IF = (
+        "needs.check-version.outputs.publish == 'true'"
+        " && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)"
+    )
+    RELEASE_NEEDS = ["check-version", "package-linux", "build-macos-arm64", "sign-macos", "verify-macos-x86_64"]
+
+    def setUp(self) -> None:
+        self.workflow = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+    def test_release_yml_is_a_workflow_github_can_load(self) -> None:
+        self.assertIsInstance(self.workflow, dict)
+        for key in ("name", "on", "jobs"):
+            self.assertIn(key, self.workflow)
+        jobs = self.workflow["jobs"]
+        self.assertIsInstance(jobs, dict)
+        self.assertIn("release", jobs)
+        for name, job in jobs.items():
+            with self.subTest(name):
+                self.assertIsInstance(job, dict)
+                needs = job.get("needs", [])
+                needs = [needs] if isinstance(needs, str) else needs
+                self.assertIsInstance(needs, list)
+                for need in needs:
+                    self.assertIn(need, jobs)
+                    self.assertNotEqual(need, name)
+                if "uses" in job:
+                    # A job that calls a reusable workflow has no runner or steps.
+                    self.assertIsInstance(job["uses"], str)
+                    self.assertNotIn("runs-on", job)
+                    self.assertNotIn("steps", job)
+                    continue
+                self.assertIsInstance(job.get("runs-on"), str)
+                steps = job.get("steps")
+                self.assertIsInstance(steps, list)
+                self.assertTrue(steps)
+                for step in steps:
+                    self.assertIsInstance(step, dict)
+                    self.assertEqual(1, ("uses" in step) + ("run" in step), step)
+
+    def test_release_publishes_only_when_every_job_it_needs_passed(self) -> None:
+        release = self.workflow["jobs"]["release"]
+        self.assertEqual(release.get("if"), self.RELEASE_IF)
+        self.assertIsNone(re.search(r"\b(?:always|cancelled|failure|success)\s*\(", release["if"]))
+        self.assertEqual(release.get("needs"), self.RELEASE_NEEDS)
+        self.assertEqual(release.get("environment"), "release")
+        self.assertNotIn("continue-on-error", release)
 
 
 class SignFromRunWorkflowTests(unittest.TestCase):
