@@ -16,7 +16,9 @@ const io_mod = @import("../shared/io.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
 const permissions = @import("../permissions/permissions.zig");
+const session_permission_state = @import("../permissions/session_permission_state.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+const tool_admission = @import("../tooling/tool_admission.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -529,6 +531,32 @@ pub fn Runtime(comptime App: type) type {
                             .command_cwd,
                         ) catch .none;
                         if (decision == .deny) return "permission rule now denies this monitor";
+                    }
+                    if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
+                        if (agent.session.snapshotPermissionState(app.alloc) catch null) |state_val| {
+                            var state = state_val;
+                            defer state.deinit(app.alloc);
+                            if (state.rules.items.len > 0) {
+                                var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                                defer key_arena_state.deinit();
+                                const key_arena = key_arena_state.allocator();
+                                const key = tool_admission.commandStateKeyForContext(key_arena, .{
+                                    .command = fp.command,
+                                    .resolved_cwd = fp.resolved_cwd,
+                                    .target_os = fp.target_os,
+                                    .environment = fp.environment,
+                                    .execution_mode = fp.execution_mode,
+                                    .placement = fp.placement,
+                                    .placement_profile = fp.placement_profile,
+                                    .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
+                                }) catch null;
+                                if (key) |resolved| {
+                                    if (session_permission_state.decide(state, resolved) == .deny) {
+                                        return "permission rule now denies this monitor";
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

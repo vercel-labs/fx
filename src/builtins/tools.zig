@@ -575,7 +575,7 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. Never poll with shell or a subagent; start the monitor first. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
+    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
@@ -990,9 +990,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "5f9377122d83b40df4d7e5595de4cfd4ca9f402f5ea4ae0d4c736b5de5765033"
+            "f1bc270758a5643e532a74f9f9564e4f368a9711660c1611c2ba8a96c7d4ccbe"
         else
-            "d5fe557b517e592907653a9c2d5eabc69e039118a1c896b7f57b3d9ec58dfea5",
+            "976c2862ccd234c5d72be7f8fa39ce31d7ff34f2b1a4be5d6fc5b09fd51abd57",
         &actual_hex,
     );
 }

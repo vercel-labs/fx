@@ -3468,6 +3468,23 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
     return .{ .project = built_in.project_id };
 }
 
+pub fn commandStateKeyForContext(
+    arena: Allocator,
+    command: command_admission.CommandContext,
+) !session_permission_state.RuleKey {
+    const command_identity = try commandStateIdentity(arena, command);
+    return session_permission_state.commandKeyV2(
+        arena,
+        command_identity,
+        command.resolved_cwd,
+        switch (command.execution_mode) {
+            .captured => "foreground",
+            .tty => "tty",
+        },
+        @tagName(command.target_os),
+    );
+}
+
 pub fn permissionStateKeyForCall(
     input: Input,
     arena: Allocator,
@@ -3478,17 +3495,7 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        const command_identity = try commandStateIdentity(arena, command);
-        return session_permission_state.commandKeyV2(
-            arena,
-            command_identity,
-            command.resolved_cwd,
-            switch (command.execution_mode) {
-                .captured => "foreground",
-                .tty => "tty",
-            },
-            @tagName(command.target_os),
-        );
+        return commandStateKeyForContext(arena, command);
     }
 
     var canonical: std.Io.Writer.Allocating = .init(arena);

@@ -903,7 +903,7 @@ pub const Registry = struct {
         if (timed_out) {
             const composed = try event_mod.compose(alloc, output);
             defer composed.deinit(alloc);
-            const raw_body = try event_mod.timeoutBody(alloc, composed.text);
+            const raw_body = try event_mod.timeoutBody(alloc, composed.text, runTimeoutMs());
             errdefer alloc.free(raw_body);
             if (item.events_emitted + 1 >= max_events) {
                 defer alloc.free(raw_body);

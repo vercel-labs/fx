@@ -933,14 +933,14 @@ scenario("a slow scheduled command times out once with one event", async (profil
     () => fakeGatewayToolCall("t1", "monitor", { action: "start", every: "5m", command: "sleep 30", label: "slow" }),
     () => fakeGatewayFinalText("SLOW_STARTED"),
   ]);
-  profile.answer("timed out after 60s", "SAW_TIMEOUT");
+  profile.answer("timed out after 400ms", "SAW_TIMEOUT");
   const shell = await profile.launch({
     env: { ...TRACED, FX_TEST_MONITOR_EVERY_MS: "5000", FX_TEST_MONITOR_RUN_TIMEOUT_MS: "400" },
   });
   await shell.session.sendText("Watch the slow job.");
   await shell.session.waitForText("SLOW_STARTED", 30_000);
   await shell.session.waitForReplyAndTurnEnd("SAW_TIMEOUT", 30_000);
-  const timeoutReqs = monitorRequests(profile).filter((b) => b.includes("timed out after 60s"));
+  const timeoutReqs = monitorRequests(profile).filter((b) => b.includes("timed out after 400ms"));
   expect(timeoutReqs).toHaveLength(1);
   expect(timeoutReqs[0]).toContain("Monitor event (untrusted monitor message");
   await shell.quit();
@@ -1068,3 +1068,57 @@ scenario("quit and resume keeps scheduled command and reminder details in the re
   expect(resumedBody).toContain("next_run_ms");
   await second.quit();
 });
+
+scenario("a saved-session /permissions remember deny stops a running scheduled command on its next tick", async (profile) => {
+  const cmd = "echo tick_ok";
+  profile.script("Watch tick every minute.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: cmd, label: "ticker" }),
+    () => fakeGatewayFinalText("TICKER_STARTED"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_DENIED_STOP");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "auto", FX_TEST_MONITOR_EVERY_MS: "1500" },
+  });
+  await shell.session.sendText("Watch tick every minute.");
+  await shell.session.waitForReplyAndTurnEnd("TICKER_STARTED", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  // Remember an exact saved-session deny rule for this command and confirm it.
+  await shell.session.sendText(`/permissions remember deny shell {"action":"run","command":"${cmd}"}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("SAW_DENIED_STOP", 30_000);
+
+  const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(deniedReqs).toHaveLength(1);
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured deny rule on a running scheduled command", async () => {
+  const profile = new Profile("sched-mode-deny", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: "deny" } });
+    profile.script("Watch ping every minute.", [
+      () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: "echo ping", label: "ping" }),
+      () => fakeGatewayFinalText("PING_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_MODE_DENIED");
+    const shell = await profile.launch({
+      env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1500" },
+    });
+    await shell.session.sendText("Watch ping every minute.");
+    await shell.session.waitForReplyAndTurnEnd("PING_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+
+    // Leave full-access so configured deny rules now apply on the next scheduled tick.
+    await shell.session.sendText("/permissions auto");
+    await shell.session.waitForText("SAW_MODE_DENIED", 30_000);
+    const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+    expect(deniedReqs).toHaveLength(1);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);

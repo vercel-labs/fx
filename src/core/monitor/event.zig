@@ -155,13 +155,18 @@ pub fn scheduledRunBody(alloc: Allocator, composed_text: []const u8, exit_code: 
     return fmt_rt.allocPrint(alloc, "Command exited with code {d}:\n{s}", .{ exit_code, composed_text });
 }
 
-/// Formats the message body for a scheduled command run that exceeded the 60s
+/// Formats the message body for a scheduled command run that exceeded its
 /// run timeout. Caller owns the returned slice.
-pub fn timeoutBody(alloc: Allocator, partial_text: []const u8) Allocator.Error![]u8 {
+pub fn timeoutBody(alloc: Allocator, partial_text: []const u8, timeout_ms: usize) Allocator.Error![]u8 {
+    var dur_buf: [32]u8 = undefined;
+    const dur = if (timeout_ms >= 1000 and timeout_ms % 1000 == 0)
+        std.mem.print(&dur_buf, "{d}s", .{timeout_ms / 1000}) catch unreachable
+    else
+        std.mem.print(&dur_buf, "{d}ms", .{timeout_ms}) catch unreachable;
     if (partial_text.len == 0) {
-        return alloc.dupe(u8, "Scheduled run timed out after 60s and was stopped.");
+        return fmt_rt.allocPrint(alloc, "Scheduled run timed out after {s} and was stopped.", .{dur});
     }
-    return fmt_rt.allocPrint(alloc, "Scheduled run timed out after 60s and was stopped.\n{s}", .{partial_text});
+    return fmt_rt.allocPrint(alloc, "Scheduled run timed out after {s} and was stopped.\n{s}", .{ dur, partial_text });
 }
 
 /// The message the agent receives: a frame of its own (`agent_frame`), drawn
@@ -309,4 +314,19 @@ test "endedText formats until, event limit, and command end reasons" {
 test "equal text hashes equal and different text differs" {
     try std.testing.expectEqual(textHash("a"), textHash("a"));
     try std.testing.expect(textHash("a") != textHash("b"));
+}
+
+test "timeoutBody names the effective timeout and keeps 60s for the default" {
+    const alloc = std.testing.allocator;
+    const def = try timeoutBody(alloc, "", 60_000);
+    defer alloc.free(def);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 60s and was stopped.", def);
+
+    const ms = try timeoutBody(alloc, "", 400);
+    defer alloc.free(ms);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 400ms and was stopped.", ms);
+
+    const sec_partial = try timeoutBody(alloc, "line 1", 2_000);
+    defer alloc.free(sec_partial);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 2s and was stopped.\nline 1", sec_partial);
 }
