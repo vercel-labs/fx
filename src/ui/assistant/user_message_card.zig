@@ -708,25 +708,22 @@ const TabExpandedRow = struct {
     }
 };
 
-fn hyperlinkStateAfter(fragment: []const u8, initial: ?[]const u8) ?[]const u8 {
-    var active = initial;
-    var offset: usize = 0;
-    while (std.mem.findPos(u8, fragment, offset, osc8_prefix)) |start| {
-        const target_start = start + osc8_prefix.len;
-        const target_end = std.mem.findPos(
-            u8,
-            fragment,
-            target_start,
-            osc8_terminator,
-        ) orelse break;
-        const sequence_end = target_end + osc8_terminator.len;
-        active = if (target_end == target_start)
-            null
-        else
-            fragment[start..sequence_end];
-        offset = sequence_end;
+/// Sets `active` to the link open after `fragment` (`link_rows.updateLink`).
+/// A link the fragment opens is kept as a copy in `copy`: the fragment can
+/// be the tab expansion's text, which the next row's expansion writes over.
+fn followLink(alloc: std.mem.Allocator, fragment: []const u8, active: *?[]const u8, copy: *std.ArrayList(u8)) !void {
+    var after = active.*;
+    link_rows.updateLink(fragment, &after);
+    const opener = after orelse {
+        active.* = null;
+        return;
+    };
+    // An opener the fragment did not change is the copy already.
+    if (opener.ptr != copy.items.ptr) {
+        copy.clearRetainingCapacity();
+        try copy.appendSlice(alloc, opener);
     }
-    return active;
+    active.* = copy.items;
 }
 
 // Wraps `text` onto rows and repeats the rail so adjacent rows stay connected.
@@ -775,14 +772,15 @@ fn collectLogicalLinesWithFirstPrefix(
             // row, draw nothing, so they make no row of their own; a link
             // they close or open still counts.
             if (line_rows > 0 and display_width.visibleWidthIgnoringAnsi(fragment) == 0) {
-                active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
+                try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             // The row takes the link back only when its first cell is in
-            // it, and leaves out each close that then closes nothing.
+            // it, and leaves out each close that then closes nothing and
+            // each opener after its last cell.
             var held: ?[]const u8 = null;
             if (active_hyperlink) |opener| {
                 const first = link_rows.rowFirstCell(fragment, 0, fragment.len);
@@ -791,15 +789,8 @@ fn collectLogicalLinesWithFirstPrefix(
                     held = opener;
                 }
             }
-            try link_rows.writeWithoutLoneLinkCloses(&row_buf.writer, fragment, &held);
-            active_hyperlink = if (hyperlinkStateAfter(fragment, active_hyperlink)) |opener| copied: {
-                // An opener the fragment did not change is the copy already.
-                if (opener.ptr != opener_copy.items.ptr) {
-                    opener_copy.clearRetainingCapacity();
-                    try opener_copy.appendSlice(alloc, opener);
-                }
-                break :copied opener_copy.items;
-            } else null;
+            try link_rows.writeRowText(&row_buf.writer, fragment, &held);
+            try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
             if (held != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
             line_rows += 1;

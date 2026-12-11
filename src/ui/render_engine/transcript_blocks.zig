@@ -1059,7 +1059,13 @@ fn reflowDiffRow(
     prefix: DiffPrefix,
     cols: u16,
 ) !void {
-    try out.appendSlice(alloc, line[0..prefix.text_start]);
+    // The link the terminal holds on the row being written. The prefix ends
+    // with the text's leading sequences (`diffPrefix`), so a close there
+    // with no link open closes nothing and is left out (FXC-3739). A row
+    // that takes no link back holds none, so a close among its sequences is
+    // left out too, as is a close the text has with no link open.
+    var held: ?[]const u8 = null;
+    try link_rows.appendWithoutLoneLinkCloses(alloc, out, line[0..prefix.text_start], &held);
 
     // Each continuation row draws its bar in the gutter's own styles, as the
     // first row does, and takes the text's styles and link back after its
@@ -1070,12 +1076,8 @@ fn reflowDiffRow(
     var sgr_transitions: std.ArrayList(u8) = .empty;
     defer sgr_transitions.deinit(alloc);
     try appendSgrTransitions(alloc, &sgr_transitions, line[0..prefix.text_start]);
-    var link: ?[]const u8 = null;
-    link_rows.updateLink(line[0..prefix.text_start], &link);
-    // The link the terminal holds on the row being written. A row that takes
-    // no link back holds none, so a close among its sequences closes nothing
-    // and is left out, as is a close the text has with no link open.
-    var held = link;
+    // The text's link, which the prefix leaves open as it leaves `held`.
+    var link = held;
 
     // The next column a character draws in, as a u32, so it can count past
     // the last column of even the widest terminal with no overflow.
@@ -1383,32 +1385,44 @@ pub fn formatCompactCommandStatus(
     const line = text[0..line_end];
     const preserve_trailing_newline = text.len > 0 and
         (text[text.len - 1] == '\n' or text[text.len - 1] == '\r');
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    // The row leaves out a close that closes nothing and an opener after its
+    // last cell (`link_rows.appendRowText`, #5352's deep review).
+    var held: ?[]const u8 = null;
     if (next == text.len and display_width.visibleWidthIgnoringAnsi(line) <= cols) {
-        return if (preserve_trailing_newline)
-            alloc.print("{s}\n", .{line})
-        else
-            alloc.dupe(u8, line);
+        try link_rows.appendRowText(alloc, &out, line, &held);
+        if (preserve_trailing_newline) try out.append(alloc, '\n');
+        return out.toOwnedSlice(alloc);
     }
 
     // When the first line fits, the marker stands for the lines after it, so
     // the sequences at the line's end, which are for those lines, stay out,
     // but the ones that end a style stay.
     const prefix = display_width.withoutTrailingSequences(display_width.cutPrefixIgnoringAnsi(line, cols - 1));
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, prefix);
+    try link_rows.appendRowText(alloc, &out, prefix, &held);
     try appendStyleEnds(alloc, &out, prefix, line[prefix.len..]);
     // A link that the cut leaves open would take in the marker and whatever
     // the terminal draws after it, so it closes first.
-    var link: ?[]const u8 = null;
-    link_rows.updateLink(prefix, &link);
-    if (link != null) try out.appendSlice(alloc, notice_osc8_close);
+    if (held != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.appendSlice(alloc, "…");
     if (std.mem.findScalar(u8, prefix, 0x1b) != null) {
         try out.appendSlice(alloc, "\x1b[0m");
     }
     if (preserve_trailing_newline) try out.append(alloc, '\n');
     return out.toOwnedSlice(alloc);
+}
+
+test "a compact command status row closes only a link it holds, at every width" {
+    // From #5352's deep review: the row wrote a close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts) |case| for (1..33) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const row = try formatCompactCommandStatus(alloc, case.text, cols);
+        defer alloc.free(row);
+        errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
+        try link_rows.expectRowsLinkTheirOwnText(row);
+    };
 }
 
 fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
@@ -2327,7 +2341,8 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
         try out.appendSlice(alloc, reopen[0..len]);
     }
     // The line takes the cell's link back only when its first cell is in it,
-    // and leaves out each close that closes nothing (`link_rows`).
+    // and leaves out each close that closes nothing and each opener after
+    // its last cell (`link_rows`).
     var held: ?[]const u8 = null;
     if (line.hyperlink) |open| {
         const first = link_rows.rowFirstCell(line.text, 0, line.text.len);
@@ -2339,7 +2354,7 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
     var kept: std.ArrayList(u8) = .empty;
     defer kept.deinit(alloc);
     const text = if (std.mem.find(u8, line.text, notice_osc8_prefix) == null) line.text else text: {
-        try link_rows.appendWithoutLoneLinkCloses(alloc, &kept, line.text, &held);
+        try link_rows.appendRowText(alloc, &kept, line.text, &held);
         break :text kept.items;
     };
     if (header) {
@@ -2482,15 +2497,6 @@ const notice_osc8_close = link_rows.link_close;
 /// marker and what the terminal draws after it stay out of the link.
 pub fn linkOpenAfter(text: []const u8) bool {
     return openLinkAfter(text) != null;
-}
-
-/// `linkOpenAfter` for a text written in parts, read in order: a sequence in
-/// a later part that is no link changes nothing, so a link an earlier part
-/// opened stays open.
-pub fn linkOpenAfterParts(parts: []const []const u8) bool {
-    var link: ?[]const u8 = null;
-    for (parts) |part| link_rows.updateLink(part, &link);
-    return link != null;
 }
 
 /// The OSC 8 sequence that opened the link still open after `text`, or null.
