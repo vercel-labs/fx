@@ -10290,6 +10290,8 @@ test "processQueuedPrompt puts a paragraph break in the reply's text after a too
         .{ .name = "text that ends its line", .before = &.{"Let me compute.\n"}, .after = &.{"The answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
         .{ .name = "a break that the text brings", .before = &.{"Let me compute."}, .after = &.{"\n\nThe answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
         .{ .name = "a line break in a chunk of its own", .before = &.{"Let me compute."}, .after = &.{ "\n", "\nThe answer is 2." }, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a CRLF split over two chunks", .before = &.{"Let me compute."}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\r\n\nThe answer is 2." },
+        .{ .name = "text that ends its line, then a CRLF split over two chunks", .before = &.{"Let me compute.\n"}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\n\r\nThe answer is 2." },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -10324,7 +10326,12 @@ test "processQueuedPrompt puts a paragraph break in the reply's text after a too
         try std.testing.expectEqualStrings(case.expected, source);
         const rendered = try std.mem.join(alloc, "", hooks.texts.items);
         defer alloc.free(rendered);
-        try std.testing.expect(std.mem.find(u8, rendered, case.expected) != null);
+        // The rendered text drops a carriage return and keeps its line break.
+        const shown = try std.mem.replaceOwned(u8, alloc, case.expected, "\r", "");
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, rendered, shown) != null);
+        // No flush cuts a `\r\n` apart, or a terminal shows the `\r`.
+        for (hooks.texts.items) |text| try std.testing.expect(!std.mem.endsWith(u8, text, "\r"));
         // The saved reply, which `fx ask --json` gives as `final_output`.
         try std.testing.expectEqualStrings(case.expected, hooks.finish_assistant_text.?);
     }

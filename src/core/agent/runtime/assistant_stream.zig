@@ -176,6 +176,9 @@ pub const StreamChunkContext = struct {
     /// started after text. That text stays buffered as it was; the next text
     /// starts a new paragraph after it (`streamAssistantChunk`).
     answer_after_tool_pending: bool = false,
+    /// The text after such a tool has started, with line breaks only so far;
+    /// the first text after them decides the paragraph break it still needs.
+    paragraph_break_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
@@ -327,6 +330,7 @@ pub const StreamChunkContext = struct {
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
         self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.tool_starts.clear();
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
@@ -384,6 +388,7 @@ pub const StreamChunkContext = struct {
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
         self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
         self.response_language_next_probe_bytes = 5;
@@ -600,11 +605,17 @@ fn paragraphBreakAfterTool(text_before: []const u8, chunk: []const u8) []const u
 
 fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     if (chunk.len == 0) return;
-    // Line breaks alone count for the text after them, so the break waits.
-    if (stream_ctx.answer_after_tool_pending and std.mem.trimStart(u8, chunk, "\r\n").len > 0) {
+    if (stream_ctx.answer_after_tool_pending) {
         stream_ctx.answer_after_tool_pending = false;
         try flushAssistantStream(stream_ctx);
         startAnswerAfterTool(stream_ctx);
+        stream_ctx.paragraph_break_pending = true;
+    }
+    // Line breaks alone count for the text after them, so the break waits,
+    // with no flush between them and that text: a `\r\n` split over two
+    // chunks stays one line break.
+    if (stream_ctx.paragraph_break_pending and std.mem.trimStart(u8, chunk, "\r\n").len > 0) {
+        stream_ctx.paragraph_break_pending = false;
         // The break goes into the reply's own text, so every host shows it
         // and the saved reply keeps it.
         try streamAssistantChunk(stream_ctx, paragraphBreakAfterTool(stream_ctx.raw_text.items, chunk));
