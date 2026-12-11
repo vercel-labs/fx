@@ -1065,6 +1065,8 @@ fn reflowDiffRow(
     // that takes no link back holds none, so a close among its sequences is
     // left out too, as is a close the text has with no link open.
     var held: ?[]const u8 = null;
+    // Where the row being written starts in `out`.
+    var row_start = out.items.len;
     try link_rows.appendWithoutLoneLinkCloses(alloc, out, line[0..prefix.text_start], &held);
 
     // Each continuation row draws its bar in the gutter's own styles, as the
@@ -1127,6 +1129,7 @@ fn reflowDiffRow(
             if (col > text_start_col and col + cell_width - 1 > cols) {
                 const run = if (sequences_start) |start| line[start..index] else "";
                 try appendDiffContinuation(alloc, out, gutter_sgr.items, prefix.width, sgr_transitions.items, link, run, &held);
+                row_start = std.mem.findScalarLast(u8, out.items, '\n').? + 1;
                 col = text_start_col;
             }
             col += cell_width;
@@ -1142,6 +1145,20 @@ fn reflowDiffRow(
         index += unit.byte_len;
     }
     if (sequences_start) |start| try link_rows.appendWithoutLoneLinkCloses(alloc, out, line[start..], &held);
+    try leaveOutOpenersAfterLastCell(alloc, out, row_start);
+}
+
+/// Writes the row at `out.items[row_start..]`, a line's last row, again
+/// without each link opener after its last cell, and the close of such a
+/// link (`link_rows.appendRowText`): the sequences at the line's end, and the
+/// zero-width characters after them, draw no cell.
+fn leaveOutOpenersAfterLastCell(alloc: Allocator, out: *std.ArrayList(u8), row_start: usize) !void {
+    if (!link_rows.rowTextLeavesOut(out.items[row_start..])) return;
+    const row = try alloc.dupe(u8, out.items[row_start..]);
+    defer alloc.free(row);
+    out.shrinkRetainingCapacity(row_start);
+    var held: ?[]const u8 = null;
+    try link_rows.appendRowText(alloc, out, row, &held);
 }
 
 /// Ends a diff row inside its text and starts the next: the link the row
@@ -1276,9 +1293,10 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
         } else {
             // A line the writer cannot fit goes out as it came, with no link
             // open at its start, as `reflowDiffRow` starts a line, but
-            // without a close that closes nothing.
+            // without a close that closes nothing or an opener after its
+            // last cell.
             var held: ?[]const u8 = null;
-            try link_rows.appendWithoutLoneLinkCloses(alloc, &out, line, &held);
+            try link_rows.appendRowText(alloc, &out, line, &held);
         }
         if (newline) |_| {
             try out.append(alloc, '\n');
@@ -2409,7 +2427,9 @@ fn appendCardField(
     if (label_width + separator.len + value_width <= width) inline_field: {
         try wrapTableCell(alloc, value, @max(value_width, 1), lines);
         if (lines.items.len != 1) break :inline_field;
-        try assistant_presentation.writeTableHeaderCell(alloc, out, label);
+        // The label is one line of its cell, as in the wrapped field below,
+        // so it keeps the link-row rule and closes its link before the `:`.
+        try appendTableCellLine(alloc, out, .{ .text = label, .width = label_width }, true);
         try out.append(alloc, ':');
         if (value_width > 0) {
             try out.append(alloc, ' ');
@@ -2464,7 +2484,11 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
     defer field.deinit(alloc);
     for (table.rows[1..]) |row| for (0..table.column_count) |col| {
         field.clearRetainingCapacity();
-        try field.appendSlice(alloc, cellAt(header, col));
+        // The label keeps the link-row rule and closes its link before the
+        // `:`, as the cards' inline field does (`appendCardField`).
+        var held: ?[]const u8 = null;
+        try link_rows.appendRowText(alloc, &field, cellAt(header, col), &held);
+        if (held != null) try field.appendSlice(alloc, notice_osc8_close);
         try field.appendSlice(alloc, ": ");
         try field.appendSlice(alloc, cellAt(row, col));
         try appendCutLine(alloc, out, field.items, width);
@@ -2482,9 +2506,12 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     var style: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
     const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
-    try out.appendSlice(alloc, prefix);
+    // The line leaves out each close that closes nothing and each opener
+    // after its last cell, so it closes only a link it holds (`link_rows`).
+    var held: ?[]const u8 = null;
+    try link_rows.appendRowText(alloc, out, prefix, &held);
     if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
-    if (hyperlink != null) try out.appendSlice(alloc, notice_osc8_close);
+    if (held != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.append(alloc, '\n');
 }
 
@@ -5913,8 +5940,11 @@ test "a blank command output row leaves no style or link on the next row's rail"
     };
 }
 
-/// The writers that draw a link's text over more than one row.
-const LinkRowWriter = enum { full, wrapped, preview, notice_plain, notice_styled, diff, table, assistant, literal_command, literal_tool };
+/// The writers that draw a link's text over more than one row. `table`
+/// draws the text as a body cell; `table_header` and `table_header_only`
+/// draw it as a header cell, with a body row and without one, so it also
+/// reaches the cards' inline field and the narrow cut (FXC-3834).
+const LinkRowWriter = enum { full, wrapped, preview, notice_plain, notice_styled, diff, table, table_header, table_header_only, assistant, literal_command, literal_tool };
 
 /// `text` drawn at `cols` by `writer`, or null when the writer takes no such
 /// text: a diff row and a table cell hold one line. The caller owns the
@@ -5948,6 +5978,21 @@ fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, col
             var alignments = [_]assistant_presentation.TableColumnAlign{.left};
             break :blk try renderTableForTranscript(alloc, .{ .rows = &rows, .alignments = &alignments, .column_count = 1 }, cols);
         },
+        .table_header, .table_header_only => blk: {
+            if (std.mem.findAny(u8, text, "\r\n\t") != null) break :blk null;
+            // Three columns, so the cards draw the header from a few
+            // columns up, and a body row that fits beside its label.
+            const header = try alloc.dupe(u8, text);
+            defer alloc.free(header);
+            var other_header = "oo".*;
+            var body = "o".*;
+            var header_cells = [_][]u8{ header, &other_header, &other_header };
+            var body_cells = [_][]u8{ &body, &body, &body };
+            var rows = [_]assistant_presentation.TableRow{ .{ .cells = &header_cells }, .{ .cells = &body_cells } };
+            var alignments: [3]assistant_presentation.TableColumnAlign = @splat(.left);
+            const row_count: usize = if (writer == .table_header) 2 else 1;
+            break :blk try renderTableForTranscript(alloc, .{ .rows = rows[0..row_count], .alignments = &alignments, .column_count = 3 }, cols);
+        },
         .assistant => try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null),
         .literal_command => try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols),
         .literal_tool => try assistant_wrap.wrapLiteralToolOutput(alloc, text, cols),
@@ -5968,6 +6013,30 @@ test "every writer links each cell as its text does, and opens no link it draws 
             .underlined = writer == .notice_plain or writer == .notice_styled,
             .linked_spaces = case.linked_spaces,
         });
+    };
+}
+
+// From #5491's deep review (FXC-3834): a diff line's last row kept an opener
+// after its last cell, and the cards' inline field and the narrow cut wrote a
+// header cell's text as it came, so a text that ends in a link opener wrote
+// it with no cell after it.
+test "a diff row and a table write no link opener after their last cell, at every width" {
+    const alloc = std.testing.allocator;
+    const texts = [_][]const u8{
+        "ooo" ++ link_rows.test_link_a,
+        "ooo " ++ link_rows.test_link_a,
+        "ooo" ++ link_rows.test_link_a ++ "\x1b[1m",
+        "ooo" ++ link_rows.test_link_a ++ "\u{200b}",
+        link_rows.test_link_a ++ "aaa" ++ link_rows.link_close ++ link_rows.test_link_b,
+        link_rows.test_link_a,
+    };
+    for ([_]LinkRowWriter{ .diff, .table, .table_header, .table_header_only }) |writer| for (texts) |text| for (1..33) |cols_usize| {
+        const cols: u16 = @intCast(cols_usize);
+        const rendered = (try renderLinkRows(alloc, writer, text, cols)).?;
+        defer alloc.free(rendered);
+        errdefer std.debug.print("{s} at {d} columns: text {any}\nrows: {any}\n", .{ @tagName(writer), cols, text, rendered });
+        try link_rows.expectRowsLinkTheirOwnText(rendered);
+        try link_rows.expectCellsLinkedAsTheirText(alloc, rendered, cols, .{});
     };
 }
 

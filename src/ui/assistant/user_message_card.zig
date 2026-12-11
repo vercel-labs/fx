@@ -311,7 +311,11 @@ fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
         index += display_width.displayUnitAt(text, index).byte_len;
     }
     var end = sequences_start orelse return prefix_len;
-    while (std.mem.startsWith(u8, text[end..prefix_len], osc8_close)) end += osc8_close.len;
+    while (end < prefix_len) {
+        const sequence_end = display_width.ansiSequenceEnd(text, end);
+        if (sequence_end <= end or sequence_end > prefix_len or !link_rows.isLinkClose(text[end..sequence_end])) break;
+        end = sequence_end;
+    }
     return end;
 }
 
@@ -763,6 +767,9 @@ fn collectLogicalLinesWithFirstPrefix(
             const used = if (line_has_tab) tabs.lineBytesFor(c.skip_bytes) else c.skip_bytes;
             try build_checkpoint.consume(checkpoint, @max(c.keep_bytes, used));
             if (c.keep_bytes == 0) {
+                // An indentation wider than the row draws no row, but a link
+                // it opens or closes still counts.
+                try followLink(alloc, row_text[0..c.skip_bytes], &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
@@ -1702,6 +1709,12 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
     // opens no link only to close it.
     const linked = opener ++ "abcd" ++ osc8_close;
     try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
+    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
+    // or has parameters, which the cut left to the next row.
+    inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
+        const closed = opener ++ "abcd" ++ close;
+        try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
+    }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on the row.
     const marked = "abcd\x1b[1m\u{0301}";
