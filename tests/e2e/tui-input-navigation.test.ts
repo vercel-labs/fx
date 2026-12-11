@@ -1071,8 +1071,9 @@ tmuxTest(
     const active = await startFx(80, 24, true, false, 1);
     await active.sendText("hello");
     await active.waitForReplyAndTurnEnd("history prompt complete", READY_TIMEOUT);
-    // A model call's line: its time, the model, then tokens and the gen ID.
-    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5 · /m;
+    // A model call's line: its time, the model, then tokens, and the gen ID
+    // only when the Gateway returns one, which the fake Gateway does not.
+    const callLine = /^  \d{2}:\d{2}:\d{2} · gpt-5 · .*in 3 · out 5$/m;
 
     // The records never appear in the inline transcript.
     const inline = await active.capturePane();
@@ -1104,6 +1105,7 @@ tmuxTest(
     const call = rows.findIndex((row) => callLine.test(row));
     expect(response, view).toBeGreaterThanOrEqual(0);
     expect(call, view).toBe(response + 1);
+    expect(view).not.toContain("gen ID");
     await active.sendKeys("C-o");
     await active.waitForComposer(READY_TIMEOUT);
     expectCleanStderr();
