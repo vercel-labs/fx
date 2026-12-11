@@ -116,7 +116,7 @@ class LlvmLibraryErrorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             functions = pathlib.Path(tmp) / "functions.txt"
             functions.write_bytes(b"main\n\xff\n")
-            for name, run in (("no-outline", ir_size.no_outline), ("opt-size", ir_size.opt_size), ("mark-cold", ir_size.mark_cold)):
+            for name, run in (("no-outline", ir_size.no_outline), ("opt-size", ir_size.opt_size)):
                 with self.subTest(name), self.assertRaises(ir_size.PassError) as raised:
                     run(object(), pathlib.Path(tmp) / "in.bc", pathlib.Path(tmp) / "out.bc", functions)
                 self.assertIn("is not UTF-8", str(raised.exception))
@@ -1503,50 +1503,6 @@ class OptSizeTests(LlvmCase):
         self.assertEqual(1, result.returncode)
         self.assertIn("is defined", result.stderr)
         self.assertFalse(output.exists())
-
-@unittest.skipUnless(AVAILABLE, "pinned LLVM with libLLVM is not installed")
-class MarkColdTests(LlvmCase):
-    IR = (
-        "define void @renamed() { ret void }\n"
-        "define void @kept() { ret void }\n"
-        "declare void @external()\n"
-    )
-
-    def mark_cold(self, source: pathlib.Path, names: str) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
-        functions = self.root / "cold_functions.txt"
-        functions.write_text(names)
-        output = self.root / "marked.bc"
-        result = subprocess.run(
-            [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", str(LIBLLVM), "--functions", str(functions),
-             "mark-cold", str(source), str(output)],
-            capture_output=True,
-            text=True,
-        )
-        return result, output
-
-    def test_marks_only_listed_defined_functions_cold_and_minsize(self) -> None:
-        result, output = self.mark_cold(self.assemble("functions", self.IR), "renamed\nexternal\nmissing\n")
-
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual({"pass": "mark-cold", "listed_functions": 3, "marked_functions": 1}, json.loads(result.stdout))
-        text = subprocess.run(
-            [str(LLVM_BIN / "llvm-dis"), str(output), "-o", "-"], check=True, capture_output=True, text=True
-        ).stdout
-        renamed = next(line for line in text.splitlines() if line.startswith("define void @renamed"))
-        kept = next(line for line in text.splitlines() if line.startswith("define void @kept"))
-        group = renamed.split("#")[1].split()[0]
-        attrs = next(line for line in text.splitlines() if line.startswith(f"attributes #{group} "))
-        self.assertIn(" cold ", attrs)
-        self.assertIn(" minsize ", attrs)
-        self.assertNotIn("#", kept)
-
-    def test_fails_when_no_listed_function_is_defined(self) -> None:
-        result, output = self.mark_cold(self.assemble("functions", self.IR), "external\nmissing\n")
-
-        self.assertEqual(1, result.returncode)
-        self.assertIn("is defined", result.stderr)
-        self.assertFalse(output.exists())
-
 
 ZERO_FILL_STATE = (
     "@target = internal global i32 7, align 4\n"

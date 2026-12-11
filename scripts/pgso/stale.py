@@ -25,12 +25,17 @@ or a Zig generic whose `__func_N` number moved, has no record at all. LLVM
 compiles both as unprofiled, at -O2, where the nightly, whose profile has a
 record for every function, compiles a function that never ran as `cold` and
 `minsize`. So before profile use, a probe run of the same profile use, with
-`-pgo-warn-missing-function`, names every such function, and `ir_size.py
-mark-cold` gives each the nightly's cold treatment, but for the night's
-startup-exempt functions, whose records the nightly removes on purpose. The
-mode refuses a profile when such functions pass MAX_STALE_MISMATCH_SHARE of
-its functions. Every other line profile use writes to stderr is judged by the
-nightly's own rule (`check_profile_use_stderr`). `fidelity` compares a stale
+`-pgo-warn-missing-function`, names every such function, and each gets a
+record of zero counts with its own control-flow hash and counter count, from
+an instrumentation of this commit's bitcode, merged into the night's profile.
+Profile use then gives it the nightly's own cold treatment. Marking the
+functions in the IR instead changes the inliner's choices for their callers
+before profile use, and with them the callers' hashes. The night's
+startup-exempt functions get no record: the nightly removes theirs on
+purpose. The mode refuses a profile when functions without a usable record
+pass MAX_STALE_MISMATCH_SHARE of its functions. Every other line profile use
+writes to stderr is judged by the nightly's own rule
+(`check_profile_use_stderr`). `fidelity` compares a stale
 candidate of a night's own source commit with the candidate that night built.
 
 `report` opens or comments on the issue STALE_ISSUE_TITLE when a run on main
@@ -47,15 +52,16 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from scripts import release_dry_run
-from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, write_text
+from scripts.pgso.model import PgsoError, copy_file, move_file, read_sha256, read_text, remove_file, text_lines, write_text
 from scripts.pgso.pipeline import (
     ArtifactSpec,
     PipelinePaths,
@@ -63,7 +69,8 @@ from scripts.pgso.pipeline import (
     build_control,
     check_profile_use_stderr,
     emit_bitcode,
-    ir_size_argv,
+    GENERATION_FLAGS,
+    instrumentation_argv,
     link_candidate,
     profile_use_argv,
     verify_candidate,
@@ -201,30 +208,118 @@ def probe_profile_use(toolchain: Toolchain, paths: PipelinePaths, exempt: frozen
     return StaleRecords.from_probe(result.stderr, exempt)
 
 
-def mark_unusable_cold(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> int:
-    """Gives every function without a usable record `cold` and `minsize`, what
-    profile use with `-pgo-cold-func-opt=minsize` gives the nightly's functions
-    whose records have zero counts, so the candidate's size tracks what the
-    nightly would build. Returns how many functions it marked."""
+# The instrumented module's counters and data for one function, as llvm-dis
+# prints them. A name with spaces or other marks is quoted.
+_COUNTERS = re.compile(r'^@(?:"__profc_(.+)"|__profc_(\S+)) = private global \[(\d+) x i64\]')
+_DATA = re.compile(r'^@(?:"__profd_(.+)"|__profd_(\S+)) = private global \{[^}]*\} \{ i64 (-?\d+), i64 (-?\d+),')
+_SOURCE_FILENAME = re.compile(r'^source_filename = "(.*)"$')
+
+# --pgo-temporal-instrumentation adds a timestamp to each function's counters
+# that its profile record does not hold.
+TEMPORAL_COUNTERS = 1 if "--pgo-temporal-instrumentation" in GENERATION_FLAGS else 0
+
+
+def name_hash(name: str) -> int:
+    """LLVM's hash of a function's profile name: the first 8 bytes of its
+    MD5, little-endian, as the signed number the IR prints."""
+    return int.from_bytes(hashlib.md5(name.encode()).digest()[:8], "little", signed=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class InstrumentedFunctions:
+    """Each instrumented function's record shape, by the hash of its profile
+    name: its control-flow hash and its number of counters."""
+
+    source_filename: str
+    by_name_hash: Mapping[int, tuple[int, int]]
+
+    @classmethod
+    def from_ir(cls, lines: Iterable[str]) -> InstrumentedFunctions:
+        source_filename = ""
+        counters: dict[str, int] = {}
+        data: dict[str, tuple[int, int]] = {}
+        for line in lines:
+            if found := _COUNTERS.match(line):
+                counters[found.group(1) or found.group(2)] = int(found.group(3)) - TEMPORAL_COUNTERS
+            elif found := _DATA.match(line):
+                data[found.group(1) or found.group(2)] = (int(found.group(3)), int(found.group(4)) % 2**64)
+            elif found := _SOURCE_FILENAME.match(line.rstrip("\n")):
+                source_filename = found.group(1)
+        by_name_hash = {name: (function_hash, counters[symbol]) for symbol, (name, function_hash) in data.items() if symbol in counters}
+        return cls(source_filename, by_name_hash)
+
+    def record_name(self, function: str) -> tuple[str, int, int] | None:
+        """The profile name, control-flow hash, and counter count of the IR
+        function `function`: its name with the module's file before it, as a
+        local function's profile name has, or its own name."""
+        for name in (f"{self.source_filename};{function}", function):
+            if (shape := self.by_name_hash.get(name_hash(name))) is not None:
+                return name, *shape
+        return None
+
+
+def zero_records(functions: Sequence[str], instrumented: InstrumentedFunctions) -> tuple[str, list[str]]:
+    """A text profile with a record of zero counts for each of `functions`,
+    and the functions the instrumented module has no data for."""
+    lines = ["# IR level Instrumentation Flag", ":ir", ""]
+    unknown = []
+    for function in functions:
+        found = instrumented.record_name(function)
+        if found is None:
+            unknown.append(function)
+            continue
+        name, function_hash, count = found
+        lines += [name, "# Func Hash:", str(function_hash), "# Num Counters:", str(count), "# Counter Values:", *(["0"] * count), ""]
+    return "\n".join(lines) + "\n", unknown
+
+
+def add_zero_records(toolchain: Toolchain, paths: PipelinePaths, records: StaleRecords) -> tuple[int, list[str]]:
+    """Gives every function without a usable record a record of zero counts,
+    merged into the night's profile, so profile use gives it what it gives the
+    nightly's functions that never ran: `cold`, `minsize`
+    (`-pgo-cold-func-opt=minsize`), and an entry count of zero. The record
+    holds the function's control-flow hash and counter count from an
+    instrumentation of this commit's bitcode, as the nightly instruments it.
+    Returns how many records it added, and the functions it found no data for."""
     names = records.unusable
     if not names:
-        return 0
-    listing = paths.logs / "stale-cold-functions.txt"
-    write_text(listing, "\n".join(names) + "\n", "stale cold function list")
-    marked = paths.bitcode.with_name(paths.bitcode.name + ".cold")
-    result = run_checked(
-        ir_size_argv(toolchain, "mark-cold", paths.bitcode, marked, ("--functions", str(listing))),
+        return 0, []
+    run_checked(
+        instrumentation_argv(toolchain, paths),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
-        log_path=paths.logs / "stale-mark-cold.json",
+        log_path=paths.logs / "stale-instrument.json",
         require_empty_stderr=True,
     )
-    move_file(marked, paths.bitcode, "stale candidate bitcode")
+    listing = paths.instrumented_bitcode.with_suffix(".ll")
     try:
-        return int(json.loads(result.stdout)["marked_functions"])
-    except (ValueError, KeyError, TypeError):
-        raise PgsoError("ir_size.py mark-cold did not report how many functions it marked") from None
+        run_checked(
+            (str(toolchain.llvm_bin / "llvm-dis"), str(paths.instrumented_bitcode), "-o", str(listing)),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "stale-instrument-dis.json",
+            require_empty_stderr=True,
+        )
+        instrumented = InstrumentedFunctions.from_ir(text_lines(listing, "instrumented IR"))
+    finally:
+        remove_file(listing, "instrumented IR text", missing_ok=True)
+        remove_file(paths.instrumented_bitcode, "instrumented bitcode", missing_ok=True)
+    text, unknown = zero_records(names, instrumented)
+    zero = paths.logs / "stale-zero-records.proftext"
+    write_text(zero, text, "stale zero-count records")
+    merged = paths.merged_profile.with_name("stale-merged.profdata")
+    run_checked(
+        (str(toolchain.llvm_profdata), "merge", str(paths.merged_profile), str(zero), "-o", str(merged)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=300,
+        log_path=paths.logs / "stale-merge-zero-records.json",
+        require_empty_stderr=True,
+    )
+    move_file(merged, paths.merged_profile, "stale candidate profile")
+    return len(names) - len(unknown), unknown
 
 
 def profiled_function_count(toolchain: Toolchain, profile: pathlib.Path, log_dir: pathlib.Path) -> int:
@@ -310,9 +405,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     exempt = frozenset(line.strip() for line in read_text(paths.startup_exempt, "night's startup-exempt.txt").splitlines() if line.strip())
     records = probe_profile_use(toolchain, paths, exempt)
     share = records.check_share(profiled_functions)
-    marked = mark_unusable_cold(toolchain, paths, records)
-    if marked:
-        bitcode_sha256 = read_sha256(paths.bitcode, "stale candidate bitcode")
+    added, unknown = add_zero_records(toolchain, paths, records)
     apply_profile(
         toolchain,
         paths,
@@ -343,7 +436,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
                 "mismatched_functions": len(records.mismatched - records.exempt),
                 "missing_functions": len(records.missing - records.exempt),
                 "unusable_functions": len(records.unusable),
-                "cold_marked_functions": marked,
+                "zero_records": added,
+                "functions_without_instrumentation": unknown,
                 "share": share,
                 "limit_share": MAX_STALE_MISMATCH_SHARE,
                 "mismatched": sorted(records.mismatched - records.exempt),

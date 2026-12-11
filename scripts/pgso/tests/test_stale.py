@@ -33,6 +33,20 @@ def records(mismatched=(), missing_names=(), exempt=()) -> stale.StaleRecords:
     return stale.StaleRecords(frozenset(mismatched), frozenset(missing_names), frozenset(exempt))
 
 
+INSTRUMENTED_IR = (
+    'source_filename = "fx"\n'
+    '@"__profc_fx_Store(.{ .a = 1 }).load" = private global [3 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@"__profd_fx_Store(.{ .a = 1 }).load" = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 6074018186061122157, i64 382993475055910911, i64 sub (i64 ptrtoint (ptr @"__profc_fx_Store(.{ .a = 1 }).load" to i64)\n'
+    '@__profc_fx_norec = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_fx_norec = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -545198268052717695, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_fx_norec to i64)\n'
+    '@__profc_main = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_main = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -2624081020897602054, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_main to i64)\n'
+)
+
+
 class StaleWarningTests(unittest.TestCase):
     def test_both_lines_llvm_writes_are_read_by_name(self) -> None:
         # The lines LLVM 22 writes, the second only with -pgo-warn-missing-function.
@@ -108,11 +122,10 @@ class TreatmentTests(unittest.TestCase):
         calls = []
 
         def run(argv, **options):
-            calls.append((list(map(str, argv)), options))
             argv = list(map(str, argv))
-            for output in (argv[argv.index("-o") + 1] if "-o" in argv else None, argv[argv.index("mark-cold") + 2] if "mark-cold" in argv else None):
-                if output:
-                    pathlib.Path(output).write_bytes(b"BC\xc0\xde")
+            calls.append((argv, options))
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"BC\xc0\xde")
             return types.SimpleNamespace(stdout=stdout, stderr=stderr)
 
         return run, calls
@@ -127,27 +140,63 @@ class TreatmentTests(unittest.TestCase):
 
     def toolchain(self):
         return types.SimpleNamespace(
-            opt=pathlib.Path("/llvm/bin/opt"), libllvm=pathlib.Path("/llvm/lib/libLLVM.so"), target="aarch64-linux"
+            opt=pathlib.Path("/llvm/bin/opt"), llvm_bin=pathlib.Path("/llvm/bin"), llvm_profdata=pathlib.Path("/llvm/bin/llvm-profdata"),
+            libllvm=pathlib.Path("/llvm/lib/libLLVM.so"), target="aarch64-linux",
         )
 
-    def test_the_treated_functions_get_mark_cold_before_profile_use(self) -> None:
-        paths = self.paths()
-        run, calls = self.fake_runs(stdout=json.dumps({"pass": "mark-cold", "listed_functions": 2, "marked_functions": 2}))
-        with mock.patch.object(stale, "run_checked", run), mock.patch.object(stale, "ir_size_argv", lambda toolchain, command, source, output, options=(): ("python3", "ir_size.py", "--libllvm", "lib", command, str(source), str(output), *options)):
-            marked = stale.mark_unusable_cold(self.toolchain(), paths, records(mismatched=("core.b",), missing_names=("core.a",)))
-        self.assertEqual(2, marked)
-        argv = calls[0][0]
-        self.assertEqual("mark-cold", argv[4])
-        self.assertEqual("core.a\ncore.b\n", pathlib.Path(argv[argv.index("--functions") + 1]).read_text())
-        self.assertEqual(b"BC\xc0\xde", paths.bitcode.read_bytes())
+    def test_the_instrumented_module_gives_each_function_its_record_shape(self) -> None:
+        # Lines llvm-dis 22 printed for a module instrumented with the
+        # nightly's GENERATION_FLAGS.
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        self.assertEqual("fx", instrumented.source_filename)
+        self.assertEqual(("fx;norec", 742261418966908927, 1), instrumented.record_name("norec"))
+        self.assertEqual(("fx;Store(.{ .a = 1 }).load", 382993475055910911, 2), instrumented.record_name("Store(.{ .a = 1 }).load"))
+        self.assertEqual(("main", 742261418966908927, 1), instrumented.record_name("main"))
+        self.assertIsNone(instrumented.record_name("gone"))
 
-    def test_nothing_is_marked_when_every_record_fits(self) -> None:
+    def test_each_treated_function_gets_a_record_of_zero_counts(self) -> None:
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        text, unknown = stale.zero_records(("Store(.{ .a = 1 }).load", "gone", "norec"), instrumented)
+        self.assertEqual(["gone"], unknown)
+        self.assertEqual(
+            "# IR level Instrumentation Flag\n:ir\n\n"
+            "fx;Store(.{ .a = 1 }).load\n# Func Hash:\n382993475055910911\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n"
+            "fx;norec\n# Func Hash:\n742261418966908927\n# Num Counters:\n1\n# Counter Values:\n0\n\n",
+            text,
+        )
+
+    def test_the_records_are_merged_into_the_nights_profile_and_the_bitcode_is_untouched(self) -> None:
+        paths = self.paths()
+        paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        paths.merged_profile.write_bytes(b"night")
+        run, calls = self.fake_runs()
+
+        def run_with_listing(argv, **options):
+            result = run(argv, **options)
+            if str(argv[0]).endswith("llvm-dis"):
+                pathlib.Path(list(map(str, argv))[-1]).write_text(INSTRUMENTED_IR)
+            if "merge" in list(map(str, argv)):
+                pathlib.Path(list(map(str, argv))[-1]).write_bytes(b"merged")
+            return result
+
+        with mock.patch.object(stale, "run_checked", run_with_listing), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", "-pgo-kind=pgo-instr-gen-pipeline", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))):
+            paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
+            added, unknown = stale.add_zero_records(self.toolchain(), paths, records(mismatched=("norec",), missing_names=("gone",)))
+        self.assertEqual((1, ["gone"]), (added, unknown))
+        merge = next(argv for argv, _ in calls if "merge" in argv)
+        self.assertEqual(["/llvm/bin/llvm-profdata", "merge"], merge[:2])
+        self.assertIn("fx;norec\n", (paths.logs / "stale-zero-records.proftext").read_text())
+        self.assertEqual(b"merged", paths.merged_profile.read_bytes())
+        self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
+        self.assertFalse(paths.instrumented_bitcode.exists())
+        self.assertFalse(paths.instrumented_bitcode.with_suffix(".ll").exists())
+
+    def test_nothing_is_added_when_every_record_fits(self) -> None:
         paths = self.paths()
         run, calls = self.fake_runs()
         with mock.patch.object(stale, "run_checked", run):
-            self.assertEqual(0, stale.mark_unusable_cold(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
+            self.assertEqual((0, []), stale.add_zero_records(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
         self.assertEqual([], calls)
-        self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
 
     def test_the_probe_runs_profile_use_naming_missing_records_and_keeps_no_bitcode(self) -> None:
         paths = self.paths()
@@ -187,15 +236,6 @@ class NightlyPathTests(unittest.TestCase):
         # None means the strict rule, looked up when profile use ends.
         self.assertIsNone(inspect.signature(pipeline.apply_profile).parameters["stderr_check"].default)
         self.assertIn("(stderr_check or check_profile_use_stderr)(profile_use.stderr)", inspect.getsource(pipeline.apply_profile))
-
-    def test_only_the_stale_mode_marks_functions_cold(self) -> None:
-        scripts = PGSO.parent
-        callers = sorted(
-            str(path.relative_to(scripts))
-            for path in scripts.glob("**/*.py")
-            if '"mark-cold"' in path.read_text(encoding="utf-8") and "tests" not in path.parts
-        )
-        self.assertEqual(["pgso/ir_size.py", "pgso/stale.py"], callers)
 
     def test_only_the_stale_mode_passes_another_stderr_rule(self) -> None:
         scripts = PGSO.parent

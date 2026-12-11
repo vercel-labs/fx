@@ -13,7 +13,6 @@
     ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
     ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> opt-size <in.bc> <out.bc> --functions <names.txt>
-    ir_size.py --libllvm <libLLVM.dylib> mark-cold <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> tail-merge-strings <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
@@ -138,13 +137,6 @@ per line in the --functions file. Linux uses it before profile use on the cold
 startup functions whose profile records were removed, so they compile for size
 at -Os without minsize codegen or cold-memops rewriting. It fails when no
 listed function is defined.
-
-mark-cold adds `cold` and `minsize` to the defined functions listed one per
-line in the --functions file: what profile use with `-pgo-cold-func-opt=minsize`
-gives a function whose record has zero counts. scripts/pgso/stale.py uses it
-before profile use on the functions an older night's profile has no usable
-record for, so they compile as the nightly compiles a function it never saw
-run. The nightly never uses it. It fails when no listed function is defined.
 
 cold-arm64-scheduling updates `target-features` on defined `minsize` functions
 to set `-use-postra-scheduler` and `+disable-latency-sched-heuristic`. On Linux
@@ -2825,24 +2817,6 @@ def opt_size(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: 
     return {"pass": "opt-size", "listed_functions": len(names), "marked_functions": marked}
 
 
-def mark_cold(llvm: Llvm, source: pathlib.Path, output: pathlib.Path, functions: pathlib.Path) -> dict:
-    names = _function_names(functions)
-    ctx, mod = llvm.load(source)
-    kinds = (llvm.kind("cold"), llvm.kind("minsize"))
-    marked = 0
-    fn = llvm.FirstFunction(mod)
-    while fn:
-        if not llvm.IsDeclaration(fn) and llvm.name(fn) in names:
-            for kind in kinds:
-                llvm.AddAttr(fn, FUNCTION_INDEX, llvm.CreateEnumAttr(ctx, kind, 0))
-            marked += 1
-        fn = llvm.NextFunction(fn)
-    if marked == 0:
-        raise PassError(f"no function listed in {functions} is defined")
-    llvm.save(mod, output)
-    return {"pass": "mark-cold", "listed_functions": len(names), "marked_functions": marked}
-
-
 def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     named = 0
@@ -4645,7 +4619,6 @@ def main(argv: list[str] | None = None) -> int:
             "minsize-functions",
             "no-outline",
             "opt-size",
-            "mark-cold",
             "name-functions",
             "tail-merge-strings",
             "cold-memops",
@@ -4662,8 +4635,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
-    if (args.functions is None) == (args.command in ("no-outline", "opt-size", "mark-cold")):
-        parser.error("--functions goes with no-outline, opt-size, and mark-cold, and only with them")
+    if (args.functions is None) == (args.command in ("no-outline", "opt-size")):
+        parser.error("--functions goes with no-outline and opt-size, and only with them")
     if args.exclude_functions is not None and args.command not in (
         "cold-arm64-scheduling",
         "compress-cold-rodata",
@@ -4683,8 +4656,6 @@ def main(argv: list[str] | None = None) -> int:
             summary = no_outline(llvm, args.source, args.output, args.functions)
         elif args.command == "opt-size":
             summary = opt_size(llvm, args.source, args.output, args.functions)
-        elif args.command == "mark-cold":
-            summary = mark_cold(llvm, args.source, args.output, args.functions)
         elif args.command == "cold-memops":
             min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
             summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
