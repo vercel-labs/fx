@@ -678,7 +678,7 @@ test.skipIf(!tmuxAvailable())(
     expect(scrollback).not.toContain("set to block on failure");
     expect(scrollback).not.toContain("Ran 1 hook");
 
-    // The run log is written before the job ends, so it is on disk once the notice shows; the watch still waits for it.
+    // The run log is written before the job ends, so it is on disk once the notice shows; the wait still checks for it.
     const logs = join(fixture.home, ".fx", "logs");
     const logPath = join(logs, "hooks.jsonl");
     await untilChange(logs, () => runLogWritten(logPath));
