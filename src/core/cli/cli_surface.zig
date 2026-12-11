@@ -4246,7 +4246,13 @@ fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
         if (std.mem.eql(u8, sub, "run") or
             std.mem.eql(u8, sub, "push") or
             std.mem.eql(u8, sub, "diff") or
-            std.mem.eql(u8, sub, "pull"))
+            std.mem.eql(u8, sub, "pull") or
+            std.mem.eql(u8, sub, "list") or
+            std.mem.eql(u8, sub, "ls") or
+            std.mem.eql(u8, sub, "status") or
+            std.mem.eql(u8, sub, "remove") or
+            std.mem.eql(u8, sub, "rm") or
+            std.mem.eql(u8, sub, "shell"))
         {
             return true;
         }

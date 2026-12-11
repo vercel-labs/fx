@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -1891,4 +1892,549 @@ describe("fx sandbox run (PR 3)", () => {
       expect(allArgv).not.toContain(secretToken);
     }
   }, 60_000);
+});
+
+describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
+  function seedFakeBox(
+    env: SandboxEnv,
+    name: string,
+    status: "running" | "stopped" | "failed" = "running",
+  ): void {
+    const dir = join(env.fakeState, "boxes", name);
+    mkdirSync(join(dir, "fs", "tmp", "fx-sandbox"), { recursive: true });
+    mkdirSync(join(dir, "runs"), { recursive: true });
+    mkdirSync(join(dir, "home"), { recursive: true });
+    writeFileSync(
+      join(dir, "meta.json"),
+      JSON.stringify({
+        name,
+        status,
+        hasSnapshot: true,
+        nonPersistent: true,
+        timeout: "30m",
+        orgId: "team_example_1",
+        projectId: "prj_example_1",
+        createdMs: Date.now() - 60_000,
+      }),
+    );
+  }
+
+  function readRemoved(env: SandboxEnv): Array<Record<string, unknown>> {
+    const p = join(env.fakeState, "removed.jsonl");
+    if (!existsSync(p)) return [];
+    return readFileSync(p, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+  }
+
+  test("PR6 A1-A5: bare fx sandbox, list/ls, --json shape, multi-page cursor pagination, and client-side prefix isolation", () => {
+    const env = createSandboxEnv({ withEnvLocal: true });
+    // Create one sandbox via `fx sandbox run` so host-id and local box.json exist.
+    const cold = spawnFxSync(["sandbox", "run", "--", "echo ready"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(cold.status).toBe(0);
+
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    const ownPrefix = `fxs-${hostId.slice(0, 8)}-`;
+
+    // Recreate .env.local to verify `list` deletes it too.
+    const envLocal = join(env.fxHome, "sandbox", "vercel", ".env.local");
+    writeFileSync(envLocal, "VERCEL_OIDC_TOKEN=stale\n");
+
+    // Seed foreign sandboxes (fxa-*, fxc-base-*, another host's fxs-*) AND extra own sandboxes.
+    seedFakeBox(env, "fxa-111122223333", "running");
+    seedFakeBox(env, "fxc-base-20261210", "stopped");
+    seedFakeBox(env, "fxs-deadbeef-aaaabbbbcccc", "running");
+    seedFakeBox(env, "fxs-deadbeef-ddddeeeeffff", "stopped");
+    for (let i = 0; i < 6; i++) {
+      seedFakeBox(env, `${ownPrefix}00000000000${i}`, i % 2 === 0 ? "running" : "stopped");
+    }
+
+    // 1. Single-page `fx sandbox` (bare) and `fx sandbox ls` use exactly 1 CLI list call.
+    const callsBefore = readCalls(env).length;
+    const bareRes = spawnFxSync(["sandbox"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(bareRes.status).toBe(0);
+    expect(bareRes.stdout).toContain(ownPrefix);
+    expect(bareRes.stdout).not.toContain("fxa-111122223333");
+    expect(bareRes.stdout).not.toContain("fxc-base-20261210");
+    expect(bareRes.stdout).not.toContain("fxs-deadbeef-");
+    expect(existsSync(envLocal)).toBe(false);
+    const bareListCalls = readCalls(env)
+      .slice(callsBefore)
+      .filter((c) => c.subcommand === "sandbox:list");
+    expect(bareListCalls.length).toBe(1);
+
+    const lsRes = spawnFxSync(["sandbox", "ls", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(lsRes.status).toBe(0);
+    const lsJson = JSON.parse(lsRes.stdout) as {
+      prefix: string;
+      sandboxes: Array<Record<string, unknown>>;
+    };
+    expect(lsJson.prefix).toBe(ownPrefix);
+    expect(lsJson.sandboxes.length).toBe(1);
+    expect(String(lsJson.sandboxes[0]!.name).startsWith(ownPrefix)).toBe(true);
+    expect(lsJson.sandboxes[0]!.state).toBe("running");
+    expect(lsJson.sandboxes[0]!.owner).toBe("shell");
+    expect(lsJson.sandboxes[0]!.owner_alive).toBe(true);
+    expect(lsJson.sandboxes[0]!.worktree_exists).toBe(true);
+    expect(lsJson.sandboxes[0]!.busy).toBe(false);
+    expect(lsJson.sandboxes[0]!.known_locally).toBe(true);
+
+    // 2. Multi-page pagination AND CLI ignoring `--name-prefix` (client-side prefix filter must hold).
+    writeFileSync(
+      env.faultFile,
+      JSON.stringify({ list_page_size: 3, ignore_name_prefix: true }),
+    );
+    const callsBeforePaged = readCalls(env).length;
+    const allRes = spawnFxSync(["sandbox", "list", "--all", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(allRes.status).toBe(0);
+    const allJson = JSON.parse(allRes.stdout) as {
+      prefix: string;
+      sandboxes: Array<{ name: string; known_locally: boolean }>;
+    };
+    // 1 local + 6 extra own = 7 own sandboxes; 4 foreign sandboxes filtered out client-side.
+    expect(allJson.sandboxes.length).toBe(7);
+    for (const sb of allJson.sandboxes) {
+      expect(sb.name.startsWith(ownPrefix)).toBe(true);
+    }
+    const pagedCalls = readCalls(env)
+      .slice(callsBeforePaged)
+      .filter((c) => c.subcommand === "sandbox:list");
+    // 11 total fake boxes / page size 3 -> 4 pages -> 4 CLI calls (1 per page).
+    expect(pagedCalls.length).toBe(4);
+  }, TIMEOUT);
+
+  test("PR6 A6: fx sandbox status and status --json work unlinked and linked and read base.json", () => {
+    // Unlinked + signed-out
+    const unlinkedEnv = createSandboxEnv({ linked: false, copyConfig: ["/Users/example/code"] });
+    writeFileSync(unlinkedEnv.faultFile, JSON.stringify({ whoami_fail: true }));
+    const st1 = spawnFxSync(["sandbox", "status", "--json"], {
+      cwd: unlinkedEnv.workspace,
+      env: buildEnv(unlinkedEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(st1.status).toBe(0);
+    const j1 = JSON.parse(st1.stdout) as Record<string, unknown>;
+    expect(j1.cli_installed).toBe(true);
+    expect(String(j1.cli_version)).toContain("68.2.0");
+    expect(j1.signed_in).toBe(false);
+    expect(j1.linked).toBe(false);
+    expect(j1.base_snapshot).toBeNull();
+    expect(j1.local_sandbox_count).toBe(0);
+
+    // Linked + signed-in + base.json present + .env.local present
+    const linkedEnv = createSandboxEnv({ linked: true, withEnvLocal: true });
+    writeFileSync(
+      join(linkedEnv.fxHome, "sandbox", "base.json"),
+      JSON.stringify({ version: 1, snapshot: "snap_example_123", created_ms: 1700000000000 }),
+    );
+    const st2Json = spawnFxSync(["sandbox", "status", "--json"], {
+      cwd: linkedEnv.workspace,
+      env: buildEnv(linkedEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(st2Json.status).toBe(0);
+    const j2 = JSON.parse(st2Json.stdout) as Record<string, unknown>;
+    expect(j2.signed_in).toBe(true);
+    expect(j2.user).toBe("example-user");
+    expect(j2.linked).toBe(true);
+    expect(j2.project_name).toBe("fx-sandbox");
+    expect(j2.base_snapshot).toBe("snap_example_123");
+    expect(existsSync(join(linkedEnv.fxHome, "sandbox", "vercel", ".env.local"))).toBe(false);
+
+    const st2Text = spawnFxSync(["sandbox", "status"], {
+      cwd: linkedEnv.workspace,
+      env: buildEnv(linkedEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(st2Text.status).toBe(0);
+    expect(st2Text.stdout).toContain("fx-sandbox");
+    expect(st2Text.stdout).toContain("snap_example_123");
+  }, TIMEOUT);
+
+  test("PR6 A7-A11: remove/rm current, by name (refuses other prefixes), --gone, --all with --delete-orphan-snapshots", () => {
+    const env = createSandboxEnv();
+    const ws2 = join(env.root, "workspace-gone");
+    mkdirSync(ws2, { recursive: true });
+    initGitWorktree(ws2);
+
+    // Create sandboxes for workspace (live) and ws2 (will be deleted).
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo ws1"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo ws2"], {
+        cwd: ws2,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    const ownPrefix = `fxs-${hostId.slice(0, 8)}-`;
+
+    // Seed foreign boxes + an unknown stopped own box + an unknown running own box.
+    seedFakeBox(env, "fxa-keep-000001", "stopped");
+    seedFakeBox(env, "fxc-base-keep", "stopped");
+    seedFakeBox(env, "fxs-other999-111122223333", "stopped");
+    seedFakeBox(env, `${ownPrefix}aaaaaaaaaaaa`, "stopped");
+    seedFakeBox(env, `${ownPrefix}bbbbbbbbbbbb`, "running");
+
+    // 1. Refuses removing foreign prefixes with 0 Vercel calls.
+    for (const foreign of ["fxa-keep-000001", "fxc-base-keep", "fxs-other999-111122223333"]) {
+      const before = readCalls(env).length;
+      const bad = spawnFxSync(["sandbox", "rm", foreign], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(bad.status).toBe(1);
+      expect(bad.stderr).toContain("refusing to remove");
+      expect(readCalls(env).length).toBe(before);
+    }
+
+    // 2. Delete ws2 worktree, then run `fx sandbox remove --gone` (with CLI ignoring --name-prefix!).
+    rmSync(ws2, { recursive: true, force: true });
+    writeFileSync(env.faultFile, JSON.stringify({ ignore_name_prefix: true }));
+    const goneRes = spawnFxSync(["sandbox", "remove", "--gone"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(goneRes.status).toBe(0);
+
+    // ws2 sandbox and unknown stopped own box removed; ws1 live box, unknown running own box, and all foreign boxes survive!
+    expect(existsSync(join(env.fakeState, "boxes", `${ownPrefix}aaaaaaaaaaaa`))).toBe(false);
+    expect(existsSync(join(env.fakeState, "boxes", `${ownPrefix}bbbbbbbbbbbb`))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxa-keep-000001"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxc-base-keep"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxs-other999-111122223333"))).toBe(true);
+
+    // ws1 sandbox is still listed as running!
+    const afterGone = JSON.parse(
+      spawnFxSync(["sandbox", "list", "--json"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).stdout,
+    ) as { sandboxes: Array<{ name: string; state: string }> };
+    expect(afterGone.sandboxes.length).toBe(1);
+    expect(afterGone.sandboxes[0]!.state).toBe("running");
+
+    // 3. `fx sandbox remove --all` removes all remaining own sandboxes, never touches foreign ones.
+    const allRm = spawnFxSync(["sandbox", "remove", "--all"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(allRm.status).toBe(0);
+    expect(existsSync(join(env.fakeState, "boxes", `${ownPrefix}bbbbbbbbbbbb`))).toBe(false);
+    expect(existsSync(join(env.fakeState, "boxes", "fxa-keep-000001"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxc-base-keep"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxs-other999-111122223333"))).toBe(true);
+
+    // Every removal passed `--delete-orphan-snapshots` and left zero orphan snapshots!
+    const removed = readRemoved(env);
+    expect(removed.length).toBeGreaterThanOrEqual(4);
+    for (const r of removed) {
+      expect(r.deleteOrphanSnapshots).toBe(true);
+      expect(r.orphanSnapshotLeft).toBe(false);
+      expect(String(r.name).startsWith(ownPrefix)).toBe(true);
+    }
+
+    // 4. `fx sandbox remove` (no args) on workspace with no sandbox exits 0 cleanly.
+    const emptyRm = spawnFxSync(["sandbox", "remove"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(emptyRm.status).toBe(0);
+  }, TIMEOUT);
+
+  test("PR6 A12: sandbox running a command is marked busy and protected from remove and --gone", async () => {
+    const env = createSandboxEnv();
+    // Cold run first so box exists.
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo init"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+
+    // Start a long-running command in the background and wait for its marker on stdout.
+    const running = spawnFx(["sandbox", "run", "--", "echo BUSY_STARTED; sleep 15"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise<void>((resolveReady, rejectReady) => {
+        let buf = "";
+        const timer = setTimeout(() => rejectReady(new Error("timed out waiting for BUSY_STARTED")), 10_000);
+        running.stdout?.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes("BUSY_STARTED")) {
+            clearTimeout(timer);
+            resolveReady();
+          }
+        });
+        running.on("exit", (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`command exited early with ${code}`));
+        });
+      });
+
+      // `list --json` reports busy: true.
+      const listRes = spawnFxSync(["sandbox", "list", "--json"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(listRes.status).toBe(0);
+      const listJson = JSON.parse(listRes.stdout) as {
+        sandboxes: Array<{ name: string; busy: boolean }>;
+      };
+      expect(listJson.sandboxes.length).toBe(1);
+      expect(listJson.sandboxes[0]!.busy).toBe(true);
+      const boxName = listJson.sandboxes[0]!.name;
+
+      // `remove` and `remove --all` refuse to delete the busy sandbox.
+      const rmCurrent = spawnFxSync(["sandbox", "remove"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(rmCurrent.status).toBe(1);
+      expect(rmCurrent.stderr).toContain("running a command");
+      expect(existsSync(join(env.fakeState, "boxes", boxName))).toBe(true);
+
+      const rmAll = spawnFxSync(["sandbox", "remove", "--all"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(rmAll.status).toBe(1);
+      expect(existsSync(join(env.fakeState, "boxes", boxName))).toBe(true);
+    } finally {
+      running.kill("SIGTERM");
+      await new Promise<void>((r) => running.on("close", () => r()));
+    }
+
+    // Once stopped, `fx sandbox remove` succeeds cleanly.
+    const rmAfter = spawnFxSync(["sandbox", "remove"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmAfter.status).toBe(0);
+  }, TIMEOUT);
+
+  test("PR6 A13: automatic pre-create sweep cleans gone/stopped own boxes, protects live/foreign boxes, and skips warm runs", () => {
+    const env = createSandboxEnv();
+    const wsLive = env.workspace;
+    const wsGone = join(env.root, "ws-gone");
+    const wsNew = join(env.root, "ws-new");
+    mkdirSync(wsGone, { recursive: true });
+    mkdirSync(wsNew, { recursive: true });
+    initGitWorktree(wsGone);
+    initGitWorktree(wsNew);
+
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo live"], {
+        cwd: wsLive,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo gone"], {
+        cwd: wsGone,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    const ownPrefix = `fxs-${hostId.slice(0, 8)}-`;
+    seedFakeBox(env, "fxa-sweep-keep", "stopped");
+    seedFakeBox(env, "fxc-base-sweep-keep", "stopped");
+    seedFakeBox(env, "fxs-other123-000011112222", "stopped");
+
+    // Delete wsGone and remove sweep.stamp so the next create triggers a sweep.
+    rmSync(wsGone, { recursive: true, force: true });
+    rmSync(join(env.fxHome, "sandbox", "sweep.stamp"), { force: true });
+
+    // Cold create in wsNew triggers pre-create sweep!
+    const newRun = spawnFxSync(["sandbox", "run", "--", "echo fresh"], {
+      cwd: wsNew,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(newRun.status).toBe(0);
+    expect(newRun.stdout).toContain("fresh");
+
+    // wsGone sandbox was swept; wsLive, wsNew, and all foreign sandboxes remain!
+    expect(existsSync(join(env.fakeState, "boxes", "fxa-sweep-keep"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxc-base-sweep-keep"))).toBe(true);
+    expect(existsSync(join(env.fakeState, "boxes", "fxs-other123-000011112222"))).toBe(true);
+    const remainingOwn = readdirSync(join(env.fakeState, "boxes")).filter((n) => n.startsWith(ownPrefix));
+    expect(remainingOwn.length).toBe(2);
+
+    // Warm run makes at most 1 CLI call (no sweep on warm path!).
+    const beforeWarm = readCalls(env).length;
+    const warm = spawnFxSync(["sandbox", "run", "--", "echo warm"], {
+      cwd: wsNew,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(warm.status).toBe(0);
+    const warmSandboxCalls = readCalls(env)
+      .slice(beforeWarm)
+      .filter((c) => String(c.subcommand).startsWith("sandbox:"));
+    expect(warmSandboxCalls.length).toBe(1);
+    expect(warmSandboxCalls[0]!.subcommand).toBe("sandbox:exec");
+  }, TIMEOUT);
+
+  test("PR6 A14: fx sandbox shell opens at current workdir and opens even when sandbox copy is dirty", () => {
+    const env = createSandboxEnv();
+    // Create sandbox and modify tracked.txt inside the sandbox (making it dirty!).
+    expect(
+      spawnFxSync(["sandbox", "run", "--", "echo dirty-in-sandbox > tracked.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+
+    // Also modify tracked.txt on the Mac so `run` / `push` would be blocked with exit 125!
+    writeFileSync(join(env.workspace, "tracked.txt"), "mac-local-edit\n");
+    const blockedPush = spawnFxSync(["sandbox", "push"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(blockedPush.status).toBe(125);
+
+    // `fx sandbox shell` MUST still open AND preserve the sandbox's dirty file!
+    const shRes = spawnFxSync(["sandbox", "shell"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      input: "cat tracked.txt; exit 0\n",
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(shRes.status).toBe(0);
+    expect(shRes.stdout).toBe("dirty-in-sandbox\n");
+
+    // Non-zero exit code from shell propagates cleanly.
+    const shExit = spawnFxSync(["sandbox", "shell"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      input: "exit 9\n",
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(shExit.status).toBe(9);
+  }, TIMEOUT);
+
+  test("PR6 A15-A16: usage errors exit 2, --help works on every subcommand, and experimental gate exits 125", () => {
+    const env = createSandboxEnv();
+    const badInvocations: string[][] = [
+      ["sandbox", "nope"],
+      ["sandbox", "list", "--bogus"],
+      ["sandbox", "list", "extra-arg"],
+      ["sandbox", "status", "--all"],
+      ["sandbox", "status", "extra-arg"],
+      ["sandbox", "remove", "--gone", "--all"],
+      ["sandbox", "remove", "--gone", "fxs-12345678-aabbccddeeff"],
+      ["sandbox", "remove", "--all", "fxs-12345678-aabbccddeeff"],
+      ["sandbox", "remove", "--json"],
+      ["sandbox", "shell", "--gone"],
+      ["sandbox", "shell", "extra-arg"],
+      ["sandbox", "run", "--json", "--", "true"],
+      ["sandbox", "push", "--all"],
+    ];
+    for (const args of badInvocations) {
+      const before = readCalls(env).length;
+      const res = spawnFxSync(args, {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(2);
+      expect(readCalls(env).length).toBe(before);
+    }
+
+    for (const sub of ["list", "ls", "status", "remove", "rm", "shell"]) {
+      const h = spawnFxSync(["sandbox", sub, "--help"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(h.status).toBe(0);
+      expect(h.stdout).toContain("sandbox");
+    }
+
+    // Gate off -> exit 125 with 0 Vercel calls for every PR 6 subcommand (and bare `fx sandbox`).
+    const offEnv = createSandboxEnv({ sandboxExecution: false });
+    for (const args of [["sandbox"], ["sandbox", "list"], ["sandbox", "status"], ["sandbox", "remove"], ["sandbox", "shell"]]) {
+      const res = spawnFxSync(args, {
+        cwd: offEnv.workspace,
+        env: buildEnv(offEnv),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("experimental.sandbox_execution");
+      expect(readCalls(offEnv).length).toBe(0);
+    }
+  }, TIMEOUT);
 });

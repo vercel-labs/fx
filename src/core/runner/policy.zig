@@ -276,6 +276,14 @@ pub const Policy = struct {
         };
     }
 
+    /// Configured `copy` consent scope (`"all"` or folder list) for `fx sandbox status`.
+    pub fn copyConfig(self: *const Policy) copy_scope.Copy {
+        return switch (self.loaded) {
+            .valid => |cfg| cfg.copy,
+            .missing, .invalid => .{},
+        };
+    }
+
     /// The `include` paths configured for `workspace_root` (matching either the
     /// configured path or its symlink-resolved real path).
     pub fn includeFor(self: *const Policy, arena: Allocator, workspace_root: []const u8) Allocator.Error![]const []const u8 {

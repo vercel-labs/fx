@@ -11,10 +11,13 @@ const self_exe = @import("../shared/self_exe.zig");
 const archive_mod = @import("archive.zig");
 const git_ops_mod = @import("git_ops.zig");
 const link_mod = @import("link.zig");
+const list_parse_mod = @import("list_parse.zig");
+const manage_mod = @import("manage.zig");
 const markers_mod = @import("markers.zig");
 const plain_mod = @import("plain.zig");
 const run_mod = @import("run.zig");
 const state_mod = @import("state.zig");
+const sweep_mod = @import("sweep.zig");
 const sync_mod = @import("sync.zig");
 const vercel_mod = @import("vercel.zig");
 
@@ -69,10 +72,14 @@ fn resolveFxExecutable() []const u8 {
 }
 
 const usage_text =
-    "usage: fx sandbox run [--force] [--no-copy] -- <command>\n" ++
+    "usage: fx sandbox [list|ls] [--all] [--json]\n" ++
+    "       fx sandbox status [--json]\n" ++
+    "       fx sandbox run [--force] [--no-copy] -- <command>\n" ++
     "       fx sandbox push [--force]\n" ++
     "       fx sandbox diff\n" ++
-    "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n";
+    "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n" ++
+    "       fx sandbox shell\n" ++
+    "       fx sandbox remove|rm [<name>...] [--gone] [--all]\n";
 
 /// Dispatches `fx sandbox <subcommand> ...`. Returns exit code `0..255`.
 pub fn runCli(
@@ -84,18 +91,26 @@ pub fn runCli(
     cb: IoCallbacks,
 ) !u8 {
     // Every `fx sandbox` command deletes `.env.local` if found.
-    link_mod.deleteEnvLocal(fx_home);
+    const env_local_deleted = link_mod.deleteEnvLocalReported(fx_home);
 
+    // Bare `fx sandbox` runs `fx sandbox list` (`fx-cli-shape`).
     if (rest.len == 0) {
-        // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
-        cb.write_stderr(
-            cb.ctx,
-            "fx sandbox: missing subcommand (available: run, push, diff, pull)\n" ++ usage_text,
-        ) catch {};
-        return 2;
+        return manage_mod.executeList(alloc, fx_home, home, sandbox_execution_enabled, &.{}, cb);
     }
 
     const sub: []const u8 = rest[0];
+    if (std.mem.eql(u8, sub, "list") or std.mem.eql(u8, sub, "ls")) {
+        return manage_mod.executeList(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, sub, "status")) {
+        return manage_mod.executeStatus(alloc, fx_home, home, sandbox_execution_enabled, env_local_deleted, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, sub, "remove") or std.mem.eql(u8, sub, "rm")) {
+        return manage_mod.executeRemove(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, sub, "shell")) {
+        return manage_mod.executeShell(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, sub, "run")) {
         return run_mod.execute(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
@@ -109,10 +124,10 @@ pub fn runCli(
         return sync_mod.executePull(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
 
-    var buf: [512]u8 = undefined;
+    var buf: [640]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox: unknown subcommand '{s}' (available: run, push, diff, pull)\n" ++ usage_text,
+        "fx sandbox: unknown subcommand '{s}' (available: list, status, run, push, diff, pull, shell, remove)\n" ++ usage_text,
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
@@ -139,10 +154,13 @@ test {
     _ = archive_mod;
     _ = git_ops_mod;
     _ = link_mod;
+    _ = list_parse_mod;
+    _ = manage_mod;
     _ = markers_mod;
     _ = plain_mod;
     _ = run_mod;
     _ = state_mod;
+    _ = sweep_mod;
     _ = sync_mod;
     _ = vercel_mod;
 }

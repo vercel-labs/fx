@@ -505,13 +505,17 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sandbox,
         .token = "sandbox",
-        .usage = "sandbox <run|push|diff|pull> ...",
-        .summary = "Run commands in a Vercel Sandbox and sync files (experimental)",
+        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove] ...",
+        .summary = "Run commands in a Vercel Sandbox and manage sandboxes (experimental)",
         .subcommands = &.{
+            .{ .usage = "list [--all] [--json]", .description = "List this machine's sandboxes (alias: ls, or bare `fx sandbox`)" },
+            .{ .usage = "status [--json]", .description = "Show Vercel CLI, sign-in, linked team/project, copy config, and base snapshot" },
             .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
             .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
             .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
+            .{ .usage = "shell", .description = "Open an interactive shell in this worktree's sandbox (opens even when the sandbox copy has changes)" },
+            .{ .usage = "remove [<name>...] [--gone] [--all]", .description = "Remove this worktree's sandbox, named own sandboxes, gone/stopped ones, or all own ones (alias: rm)" },
         },
         .options = &sandbox_option_docs,
         .details = &.{
@@ -519,6 +523,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
             "In a git worktree, a changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
             "In a plain folder, sandbox changes stay unless a Mac edit or delete conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
+            "fx finds its own sandboxes only by their host-keyed name prefix (fxs-<host>-) and never touches other prefixes or users.",
         },
     },
     .{
@@ -906,6 +911,9 @@ const sandbox_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
     .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },
     .{ .flag = "--to <dir>", .description = "Destination folder for pulled files" },
+    .{ .flag = "--all", .description = "Include all own-prefix sandboxes on Vercel" },
+    .{ .flag = "--gone", .description = "Remove own sandboxes whose owner or worktree is gone, or that stopped" },
+    .{ .flag = "--json", .description = "Output machine-readable JSON" },
 };
 
 const top_level_packed = command_specs.packCatalog(.{

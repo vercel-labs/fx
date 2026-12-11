@@ -16,6 +16,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -127,7 +128,11 @@ function requireLinkForSandbox(): { orgId: string; projectId: string; projectNam
 }
 
 if (cmd === "whoami") {
+  const faults = readFaults();
   logCall({ subcommand: "whoami", argv: rawArgs });
+  if (faults.whoami_fail) {
+    fail("Error: No existing credentials found. Please run `vercel login`");
+  }
   process.stdout.write("example-user\n");
   process.exit(0);
 }
@@ -255,6 +260,8 @@ if (sub === "create") {
     join(dir, "meta.json"),
     JSON.stringify({
       name,
+      status: "running",
+      hasSnapshot: true,
       nonPersistent,
       timeout,
       vcpus,
@@ -315,12 +322,163 @@ if (sub === "extend") {
   process.exit(0);
 }
 
-if (sub === "remove" || sub === "rm") {
-  for (const arg of subArgs) {
-    if (arg.startsWith("-")) continue;
-    rmSync(boxDir(arg), { recursive: true, force: true });
+if (sub === "list" || sub === "ls") {
+  const faults = readFaults();
+  if (faults.list_fail) {
+    fail("Error: Status code 500 is not ok: simulated list failure");
+  }
+  let showAll = false;
+  let namePrefix = "";
+  let limit = 50;
+  let cursor = "";
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i]!;
+    if (a === "--all" || a === "-a") showAll = true;
+    else if (a === "--name-prefix") namePrefix = subArgs[++i] ?? "";
+    else if (a.startsWith("--name-prefix=")) namePrefix = a.slice("--name-prefix=".length);
+    else if (a === "--limit") limit = Math.max(1, Number(subArgs[++i] ?? "50") || 50);
+    else if (a.startsWith("--limit=")) limit = Math.max(1, Number(a.slice("--limit=".length)) || 50);
+    else if (a === "--cursor") cursor = subArgs[++i] ?? "";
+    else if (a.startsWith("--cursor=")) cursor = a.slice("--cursor=".length);
+  }
+  if (typeof faults.list_page_size === "number" && faults.list_page_size > 0) {
+    limit = Math.min(limit, faults.list_page_size);
+  }
+  const boxesRoot = join(stateRoot, "boxes");
+  const items: Array<{ name: string; status: string; createdMs: number }> = [];
+  if (existsSync(boxesRoot)) {
+    for (const entry of readdirSync(boxesRoot)) {
+      const metaPath = join(boxesRoot, entry, "meta.json");
+      if (!existsSync(metaPath)) continue;
+      try {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        const bname = String(meta.name ?? entry);
+        const status = String(meta.status ?? "running");
+        const createdMs = Number(meta.createdMs ?? 0);
+        if (!showAll && status !== "running") continue;
+        if (!faults.ignore_name_prefix && namePrefix && !bname.startsWith(namePrefix)) continue;
+        items.push({ name: bname, status, createdMs });
+      } catch {
+        // ignore corrupt meta
+      }
+    }
+  }
+  items.sort((a, b) => a.name.localeCompare(b.name));
+  let offset = 0;
+  if (cursor) {
+    const m = /^page_(\d+)$/.exec(cursor);
+    if (m) offset = Number(m[1]);
+  }
+  const page = items.slice(offset, offset + limit);
+  const nextOffset = offset + page.length;
+  process.stderr.write("- Fetching sandboxes...\n");
+  process.stdout.write(
+    "NAME               STATUS    CREATED          REGION   MEMORY      VCPUS   IMAGE   TIMEOUT         SNAPSHOT   MOUNTS   TAGS           CPU   NETWORK (OUT/IN)\n",
+  );
+  for (const it of page) {
+    process.stdout.write(
+      `${it.name}   ${it.status}   1 minute ago   iad1     4,096 MB   2       vercel/sandbox/universal   in 29 minutes   snap_${it.name}   -   fx-sandbox:1   -   - / -\n`,
+    );
+  }
+  if (nextOffset < items.length) {
+    process.stdout.write(`\nMore results: sandbox list --all --limit ${limit} --cursor page_${nextOffset}\n`);
   }
   process.exit(0);
+}
+
+if (sub === "remove" || sub === "rm") {
+  const faults = readFaults();
+  let deleteOrphanSnapshots = false;
+  const names: string[] = [];
+  for (const arg of subArgs) {
+    if (arg === "--delete-orphan-snapshots") {
+      deleteOrphanSnapshots = true;
+    } else if (!arg.startsWith("-")) {
+      names.push(arg);
+    }
+  }
+  logCall({
+    subcommand: "sandbox:remove_detail",
+    names,
+    deleteOrphanSnapshots,
+  });
+  if (faults.remove_fail) {
+    fail("Error: Status code 500 is not ok: simulated remove failure");
+  }
+  const missing: string[] = [];
+  for (const n of names) {
+    const dir = boxDir(n);
+    if (!existsSync(dir)) {
+      missing.push(n);
+      continue;
+    }
+    let hadSnapshot = true;
+    const metaPath = join(dir, "meta.json");
+    if (existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        hadSnapshot = meta.hasSnapshot !== false;
+      } catch {
+        // ignore
+      }
+    }
+    appendFileSync(
+      join(stateRoot, "removed.jsonl"),
+      `${JSON.stringify({ name: n, deleteOrphanSnapshots, hadSnapshot, orphanSnapshotLeft: hadSnapshot && !deleteOrphanSnapshots })}\n`,
+    );
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (missing.length > 0) {
+    fail(`Error: Named sandbox '${missing[0]}' not found for this project.\nstatus code: 404 Not Found`);
+  }
+  process.exit(0);
+}
+
+if (sub === "connect" || sub === "shell" || sub === "ssh") {
+  let workdir = "";
+  let boxName = "";
+  for (let i = 0; i < subArgs.length; i++) {
+    const a = subArgs[i]!;
+    if (a === "--workdir" || a === "-w") workdir = subArgs[++i] ?? "";
+    else if (a.startsWith("--workdir=")) workdir = a.slice("--workdir=".length);
+    else if (a === "--env" || a === "-e") i += 1;
+    else if (!a.startsWith("-") && !boxName) boxName = a;
+  }
+  if (!boxName) fail("Error: connect requires <name>");
+  const dir = boxDir(boxName);
+  if (!existsSync(dir)) {
+    fail(`Error: Named sandbox '${boxName}' not found for this project.\nstatus code: 404 Not Found`);
+  }
+  const metaPath = join(dir, "meta.json");
+  if (existsSync(metaPath)) {
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    if (meta.status && meta.status !== "running") {
+      fail(`Error: Cannot resume sandbox '${boxName}' because it is ${String(meta.status)}`);
+    }
+  }
+  const targetCwd = workdir ? mapSandboxPath(boxName, workdir) : join(dir, "home");
+  const effectiveCwd = existsSync(targetCwd) ? targetCwd : join(dir, "home");
+  logCall({ subcommand: "sandbox:connect_detail", boxName, workdir, effectiveCwd });
+  const child = spawn("/bin/sh", [], {
+    cwd: effectiveCwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: join(dir, "home"),
+      FX_SANDBOX_FAKE_BOX_DIR: dir,
+      FX_SANDBOX_FS_ROOT: join(dir, "fs"),
+    },
+    stdio: ["inherit", "inherit", "inherit"],
+  });
+  const exitCode: number = await new Promise((resolveExit) => {
+    child.on("close", (code, signal) => {
+      if (code !== null) resolveExit(code);
+      else if (signal === "SIGTERM") resolveExit(143);
+      else if (signal === "SIGINT") resolveExit(130);
+      else resolveExit(1);
+    });
+    child.on("error", () => resolveExit(1));
+  });
+  process.exit(exitCode);
 }
 
 if (sub === "exec") {

@@ -147,6 +147,7 @@ test {
     _ = @import("core/runner/config.zig");
     _ = @import("core/sandbox/archive.zig");
     _ = @import("core/sandbox/link.zig");
+    _ = @import("core/sandbox/list_parse.zig");
     _ = @import("core/sandbox/markers.zig");
     _ = @import("core/sandbox/plain.zig");
     _ = @import("core/input/paste_framing.zig");

@@ -18,7 +18,9 @@ pub const apply_timeout_ms: i64 = 120_000;
 pub const patch_timeout_ms: i64 = 120_000;
 pub const tar_timeout_ms: i64 = 300_000;
 pub const extend_timeout_ms: i64 = 30_000;
+pub const list_timeout_ms: i64 = 30_000;
 pub const remove_timeout_ms: i64 = 30_000;
+pub const status_cli_timeout_ms: i64 = 10_000;
 pub const max_patch_stdout_bytes: usize = 64 * 1024 * 1024;
 
 const forbidden_env_names = [_][]const u8{
@@ -445,15 +447,81 @@ pub fn removeArgv(
     vercel_dir: []const u8,
     box_name: []const u8,
 ) Allocator.Error![]const []const u8 {
-    return arena.dupe([]const u8, &.{
+    return removeManyArgv(arena, vercel_dir, &.{box_name});
+}
+
+/// Builds `vercel --cwd <vercel_dir> sandbox remove --delete-orphan-snapshots <name1> [<name2>...]`.
+pub fn removeManyArgv(
+    arena: Allocator,
+    vercel_dir: []const u8,
+    names: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
         vercel_bin,
         "--cwd",
         vercel_dir,
         "sandbox",
         "remove",
         "--delete-orphan-snapshots",
+    });
+    try argv.appendSlice(arena, names);
+    return argv.toOwnedSlice(arena);
+}
+
+/// Builds `vercel --cwd <vercel_dir> sandbox list --all --name-prefix <prefix> --limit 50 [--cursor <cursor>]`.
+pub fn listArgv(
+    arena: Allocator,
+    vercel_dir: []const u8,
+    name_prefix: []const u8,
+    cursor: ?[]const u8,
+) Allocator.Error![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        vercel_bin,
+        "--cwd",
+        vercel_dir,
+        "sandbox",
+        "list",
+        "--all",
+        "--name-prefix",
+        name_prefix,
+        "--limit",
+        "50",
+    });
+    if (cursor) |c| {
+        try argv.appendSlice(arena, &.{ "--cursor", c });
+    }
+    return argv.toOwnedSlice(arena);
+}
+
+/// Builds `vercel --cwd <vercel_dir> sandbox connect --workdir <workdir> <box_name>`.
+pub fn connectArgv(
+    arena: Allocator,
+    vercel_dir: []const u8,
+    workdir: []const u8,
+    box_name: []const u8,
+) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{
+        vercel_bin,
+        "--cwd",
+        vercel_dir,
+        "sandbox",
+        "connect",
+        "--workdir",
+        workdir,
         box_name,
     });
+}
+
+/// Builds `vercel --version`.
+pub fn versionArgv(arena: Allocator) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ vercel_bin, "--version" });
+}
+
+/// Builds `vercel whoami`.
+pub fn whoamiArgv(arena: Allocator) Allocator.Error![]const []const u8 {
+    return arena.dupe([]const u8, &.{ vercel_bin, "whoami" });
 }
 
 pub fn runCaptured(alloc: Allocator, argv: []const []const u8, timeout_ms: i64) !std.process.RunResult {
@@ -499,10 +567,14 @@ test "all Vercel CLI argvs use --cwd and never include --scope, --project, or en
     const exec_mark = try execMarkArgv(arena, vercel_dir, "fxs-0123456789ab", "/tmp/fx-sandbox/helper-abc.sh", "n1", "/repo", "tree");
     const exec_tar = try execTarArgv(arena, vercel_dir, "fxs-0123456789ab", "/tmp/fx-sandbox/helper-abc.sh", "n1", "/repo", "/tmp/fx-sandbox/out/n1.tgz", false, &.{"zig-out/bin"});
     const exec_kill = try execKillArgv(arena, vercel_dir, "fxs-0123456789ab", "/tmp/fx-sandbox/helper-abc.sh", "nonce1");
-    const extend = try extendArgv(arena, vercel_dir, "fxs-0123456789ab");
-    const remove = try removeArgv(arena, vercel_dir, "fxs-0123456789ab");
+    const extend = try extendArgv(arena, vercel_dir, "fxs-a1b2c3d4-0123456789ab");
+    const remove = try removeArgv(arena, vercel_dir, "fxs-a1b2c3d4-0123456789ab");
+    const remove_many = try removeManyArgv(arena, vercel_dir, &.{ "fxs-a1b2c3d4-0123456789ab", "fxs-a1b2c3d4-fedcba987654" });
+    const list_p1 = try listArgv(arena, vercel_dir, "fxs-a1b2c3d4-", null);
+    const list_p2 = try listArgv(arena, vercel_dir, "fxs-a1b2c3d4-", "cursor_tok");
+    const connect = try connectArgv(arena, vercel_dir, "/repo", "fxs-a1b2c3d4-0123456789ab");
 
-    const all = [_][]const []const u8{ create, copy, copy_down, exec_run, exec_apply, exec_patch, exec_mark, exec_tar, exec_kill, extend, remove };
+    const all = [_][]const []const u8{ create, copy, copy_down, exec_run, exec_apply, exec_patch, exec_mark, exec_tar, exec_kill, extend, remove, remove_many, list_p1, list_p2, connect };
     for (all) |argv| {
         try std.testing.expect(argv.len >= 5);
         try std.testing.expectEqualStrings("vercel", argv[0]);

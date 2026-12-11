@@ -1,0 +1,6 @@
+- Fetching sandboxes...
+NAME STATUS
+fxs-a1b2c3d4-000011112222 failed
+fxs-a1b2c3d4-INVALID running
+fxs-a1b2c3d4- running
+--cursor='abc_123-XYZ.=='

@@ -1,0 +1,8 @@
+NAME                         STATUS    CREATED          REGION   MEMORY      VCPUS   IMAGE   TIMEOUT         SNAPSHOT
+fxa-ef39cf5e02e6             running   32 seconds ago   iad1     16,384 MB   8       img     in 29 minutes   snap_1
+fxc-base-20261210            stopped   2 days ago       iad1     16,384 MB   8       img     -               snap_2
+fxs-deadbeef-111122223333    running   1 minute ago     iad1     4,096 MB    2       img     in 29 minutes   snap_3
+fxs-a1b2c3d4-0123456789ab    running   2 minutes ago    iad1     4,096 MB    2       img     in 28 minutes   snap_4
+fxs-a1b2c3d4-fedcba987654    stopped   40 minutes ago   iad1     4,096 MB    2       img     -               snap_5
+
+More results: sandbox list --all --limit 50 --cursor eyJQSyI6IiRzYW5kYm94ZXMifQ==

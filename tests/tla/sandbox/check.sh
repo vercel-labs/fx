@@ -45,4 +45,9 @@ ProviderRun provider-run-plain -
 ProviderRun provider-run-mutant-plain-overwrite-sandbox NoSandboxWorkLost
 ProviderRun provider-run-mutant-plain-pull-not-refused NoPlainPullWithoutPath
 ProviderRun provider-run-simulate simulate -simulate num=20000 -depth 20 -seed 1
+SandboxSweep sandbox-sweep-design -
+SandboxSweep sandbox-sweep-mutant-live-worktree LiveWorktreeProtected
+SandboxSweep sandbox-sweep-mutant-other-prefix OnlyOwnPrefixRemoved
+SandboxSweep sandbox-sweep-mutant-leaves-snapshots NoOrphanSnapshots
+SandboxSweep sandbox-sweep-mutant-removes-busy BusyProtected
 VERDICTS

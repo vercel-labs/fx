@@ -722,3 +722,178 @@ describe("ProviderRun TLA+ driver (PR 3)", () => {
     await checkObservationsWithTlc(observations);
   }, 60_000);
 });
+
+describe("SandboxSweep TLA+ driver (PR 6)", () => {
+  type SweepObs = {
+    name: string;
+    removedOtherPrefix: boolean;
+    removedLiveBySweep: boolean;
+    removedBusy: boolean;
+    orphanSnapshotLeft: boolean;
+  };
+
+  async function checkSweepWithTlc(observations: SweepObs[]): Promise<void> {
+    const dir = outDir("sandbox-sweep-driver");
+    cleanupDirs.push(dir);
+    const items = observations
+      .map(
+        (o) =>
+          `[name |-> "${o.name}", ` +
+          `removedOtherPrefix |-> ${o.removedOtherPrefix ? "TRUE" : "FALSE"}, ` +
+          `removedLiveBySweep |-> ${o.removedLiveBySweep ? "TRUE" : "FALSE"}, ` +
+          `removedBusy |-> ${o.removedBusy ? "TRUE" : "FALSE"}, ` +
+          `orphanSnapshotLeft |-> ${o.orphanSnapshotLeft ? "TRUE" : "FALSE"}]`,
+      )
+      .join(",\n    ");
+
+    const tla = `---- MODULE ObservedSweepCheck ----
+EXTENDS Integers, Sequences
+Observations == <<
+    ${items}
+>>
+VARIABLE i
+Init == i = 1
+Next == IF i < Len(Observations) THEN i' = i + 1 ELSE UNCHANGED i
+Obs == Observations[i]
+OnlyOwnPrefixRemoved == ~Obs.removedOtherPrefix
+LiveWorktreeProtected == ~Obs.removedLiveBySweep
+BusyProtected == ~Obs.removedBusy
+NoOrphanSnapshots == ~Obs.orphanSnapshotLeft
+====
+`;
+    const cfg = `INIT Init
+NEXT Next
+INVARIANTS
+    OnlyOwnPrefixRemoved
+    LiveWorktreeProtected
+    BusyProtected
+    NoOrphanSnapshots
+`;
+    writeFileSync(join(dir, "ObservedSweepCheck.tla"), tla);
+    writeFileSync(join(dir, "ObservedSweepCheck.cfg"), cfg);
+    const run = await runTlc(dir, "ObservedSweepCheck", "ObservedSweepCheck.cfg", [], SPEC_DIR);
+    expect(run.exitCode).toBe(0);
+    expect(run.violated).toBeNull();
+  }
+
+  function seedBox(env: DriverEnv, name: string, status: "running" | "stopped"): void {
+    const dir = join(env.fakeState, "boxes", name);
+    mkdirSync(join(dir, "fs", "tmp", "fx-sandbox"), { recursive: true });
+    mkdirSync(join(dir, "runs"), { recursive: true });
+    mkdirSync(join(dir, "home"), { recursive: true });
+    writeFileSync(
+      join(dir, "meta.json"),
+      JSON.stringify({
+        name,
+        status,
+        hasSnapshot: true,
+        nonPersistent: true,
+        timeout: "30m",
+        orgId: "team_example_1",
+        projectId: "prj_example_1",
+        createdMs: Date.now() - 60_000,
+      }),
+    );
+  }
+
+  function readRemoved(env: DriverEnv): Array<{ name: string; orphanSnapshotLeft: boolean }> {
+    const p = join(env.fakeState, "removed.jsonl");
+    if (!existsSync(p)) return [];
+    return readFileSync(p, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { name: string; orphanSnapshotLeft: boolean });
+  }
+
+  test("walks built fx through sweep, remove --gone, busy protection, foreign-prefix refusal, and --all and verifies with TLC", async () => {
+    const bin = fxBin();
+    const env = makeEnv(true, true);
+    const wsGone = join(env.root, "ws-gone");
+    const wsNew = join(env.root, "ws-new");
+    mkdirSync(wsGone, { recursive: true });
+    mkdirSync(wsNew, { recursive: true });
+    initGit(wsGone);
+    initGit(wsNew);
+
+    const sweepObs: SweepObs[] = [];
+
+    // Create sandboxes for live workspace and wsGone.
+    expect(spawnSync(bin, ["sandbox", "run", "--", "true"], { cwd: env.workspace, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT }).status).toBe(0);
+    expect(spawnSync(bin, ["sandbox", "run", "--", "true"], { cwd: wsGone, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT }).status).toBe(0);
+
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    const ownPrefix = `fxs-${hostId.slice(0, 8)}-`;
+    const foreign = ["fxa-driver-keep", "fxc-base-driver-keep", "fxs-deadbeef-111122223333"];
+    for (const f of foreign) seedBox(env, f, "stopped");
+    seedBox(env, `${ownPrefix}aaaaaaaaaaaa`, "stopped");
+
+    // Get live box name.
+    const list1 = JSON.parse(
+      spawnSync(bin, ["sandbox", "list", "--json"], { cwd: env.workspace, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT }).stdout,
+    ) as { sandboxes: Array<{ name: string; root: string }> };
+    const liveBox = list1.sandboxes.find((s) => s.root === env.workspace)!.name;
+
+    // Delete wsGone, force CLI to ignore --name-prefix, clear sweep.stamp, and trigger pre-create sweep.
+    rmSync(wsGone, { recursive: true, force: true });
+    rmSync(join(env.fxHome, "sandbox", "sweep.stamp"), { force: true });
+    writeFileSync(env.faultFile, JSON.stringify({ ignore_name_prefix: true }));
+
+    expect(spawnSync(bin, ["sandbox", "run", "--", "true"], { cwd: wsNew, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT }).status).toBe(0);
+
+    const removedAfterSweep = readRemoved(env);
+    sweepObs.push({
+      name: "pre_create_sweep",
+      removedOtherPrefix: foreign.some((f) => !existsSync(join(env.fakeState, "boxes", f))),
+      removedLiveBySweep: !existsSync(join(env.fakeState, "boxes", liveBox)),
+      removedBusy: false,
+      orphanSnapshotLeft: removedAfterSweep.some((r) => r.orphanSnapshotLeft),
+    });
+
+    // Explicit remove on foreign prefix must refuse without removing.
+    const badRm = spawnSync(bin, ["sandbox", "remove", "fxa-driver-keep"], { cwd: env.workspace, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT });
+    expect(badRm.status).toBe(1);
+    sweepObs.push({
+      name: "refuse_foreign_remove",
+      removedOtherPrefix: foreign.some((f) => !existsSync(join(env.fakeState, "boxes", f))),
+      removedLiveBySweep: false,
+      removedBusy: false,
+      orphanSnapshotLeft: readRemoved(env).some((r) => r.orphanSnapshotLeft),
+    });
+
+    // Busy protection: hold sandbox lock via running command while `remove --all` runs.
+    const busyMarker = join(env.root, "busy-ready");
+    const child = spawn(bin, ["sandbox", "run", "--", `echo ok > "${busyMarker}"; sleep 10`], {
+      cwd: env.workspace,
+      env: childEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await waitForFile(busyMarker);
+      const rmAllBusy = spawnSync(bin, ["sandbox", "remove", "--all"], { cwd: env.workspace, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT });
+      expect(rmAllBusy.status).toBe(1);
+      sweepObs.push({
+        name: "busy_protected_during_remove_all",
+        removedOtherPrefix: foreign.some((f) => !existsSync(join(env.fakeState, "boxes", f))),
+        removedLiveBySweep: false,
+        removedBusy: !existsSync(join(env.fakeState, "boxes", liveBox)),
+        orphanSnapshotLeft: readRemoved(env).some((r) => r.orphanSnapshotLeft),
+      });
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise<void>((r) => child.on("close", () => r()));
+    }
+
+    // Final remove --all cleans remaining own sandboxes with snapshots and keeps foreign prefixes.
+    const rmAllFinal = spawnSync(bin, ["sandbox", "remove", "--all"], { cwd: env.workspace, env: childEnv(env), encoding: "utf8", timeout: TIMEOUT });
+    expect(rmAllFinal.status).toBe(0);
+    sweepObs.push({
+      name: "remove_all_clean",
+      removedOtherPrefix: foreign.some((f) => !existsSync(join(env.fakeState, "boxes", f))),
+      removedLiveBySweep: false,
+      removedBusy: false,
+      orphanSnapshotLeft: readRemoved(env).some((r) => r.orphanSnapshotLeft),
+    });
+
+    await checkSweepWithTlc(sweepObs);
+  }, 60_000);
+});
