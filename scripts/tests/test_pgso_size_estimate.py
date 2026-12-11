@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 from scripts import pgso_size_estimate as estimator
@@ -137,6 +138,24 @@ class EstimateTests(unittest.TestCase):
         self.assertIn(f"`{NIGHT_SHA[:10]}`", line)
 
 
+class WordingTests(unittest.TestCase):
+    def test_an_estimate_over_the_ceiling_says_over(self) -> None:
+        target = TARGETS_BY_NAME["aarch64-macos"]
+        ratio = NIGHT["aarch64-macos"][0] / NIGHT["aarch64-linux"][1]
+        finding = estimate(target, int((target.ceiling_mib + 0.066) * MIB / ratio), night_evidence())
+        self.assertEqual(finding.state, "ceiling")
+        annotation = estimator.annotation(finding)
+        self.assertIn("0.066 MiB over its 8.750 MiB ceiling", annotation)
+        self.assertNotIn("-0.", annotation)
+        line = estimator.summary_line(finding)
+        self.assertIn("0.066 MiB over the 8.750 MiB ceiling", line)
+        self.assertNotIn("-0.", line)
+
+    def test_an_estimate_under_the_ceiling_says_under(self) -> None:
+        finding = estimate(TARGETS_BY_NAME["aarch64-linux"], NIGHT["aarch64-linux"][1], night_evidence())
+        self.assertIn("1.308 MiB under the 9.000 MiB ceiling", estimator.summary_line(finding))
+
+
 class ManifestTests(unittest.TestCase):
     def test_reads_a_qualified_manifest(self) -> None:
         self.assertEqual(
@@ -155,6 +174,10 @@ class ManifestTests(unittest.TestCase):
             "a size as a boolean": manifest("aarch64-macos", evidence__artifacts__control={"size_bytes": True}),
             "no artifacts": manifest("aarch64-macos", evidence__artifacts=None),
             "a candidate that is a list": manifest("aarch64-macos", evidence__artifacts__candidate={"size": []}),
+            "a candidate size of 10**400": manifest(
+                "aarch64-macos", evidence__artifacts__candidate={"size": {"size_bytes": 10**400, "preferred_headroom_met": True}}
+            ),
+            "a control size past any binary": manifest("aarch64-macos", evidence__artifacts__control={"size_bytes": (1 << 40) + 1}),
             "nothing": {},
         }
         for name, record in cases.items():
@@ -223,6 +246,16 @@ class LookupTests(unittest.TestCase):
             "a zip that is not a zip": nightly_answers(x86_64_linux=b"not a zip"),
             "a manifest that is not JSON": nightly_answers(x86_64_linux=zipped(b"{")),
             "a manifest that did not qualify": nightly_answers(x86_64_linux=zipped(manifest("x86_64-linux", met=False))),
+            "a manifest with a 5000-digit number": nightly_answers(
+                x86_64_linux=zipped(json.dumps(manifest("x86_64-linux")).replace("18115008", "9" * 5000).encode())
+            ),
+            "an artifact list that is not a list": {
+                **nightly_answers(),
+                f"repos/{REPO}/actions/runs/{RUN_ID}/artifacts?name=pgso-linux-x86_64-{RUN_SHA}-attempt-1": {"artifacts": 5},
+            },
+            "a run list answer with a 5000-digit id": {
+                f"repos/{REPO}/actions/workflows/release-dry-run.yml/runs?branch=main&status=success&per_page=1": b'{"workflow_runs": [{"id": ' + b"9" * 5000 + b"}]}"
+            },
             "a failed gh": {},
         }
         for name, answers in cases.items():
@@ -253,6 +286,61 @@ else:
 '''
 
 
+class FaultTests(unittest.TestCase):
+    def test_any_fault_in_the_estimate_ends_in_its_own_message(self) -> None:
+        for fault in (TypeError("bad type"), ValueError("bad value"), OverflowError("too big"), KeyError("k"), RuntimeError("bug")):
+            with self.subTest(type(fault).__name__):
+                def gh(args, fault=fault):
+                    raise fault
+                with tempfile.NamedTemporaryFile() as binary:
+                    binary.write(b"\0")
+                    binary.flush()
+                    out = io.StringIO()
+                    with unittest.mock.patch("sys.stdout", out):
+                        lines, annotations = estimator.estimate_report(REPO, "x86_64-linux", pathlib.Path(binary.name), gh)
+                self.assertEqual(annotations, [])
+                self.assertTrue(lines[-1].startswith("Skipped: the estimate stopped on " + type(fault).__name__), lines)
+                self.assertIn("::notice title=PGSO size estimate::skipped: the estimate stopped on", out.getvalue())
+
+
+class DeadlineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = 1000.0
+        self.deadline = estimator.Deadline(estimator.TOTAL_SECONDS, clock=lambda: self.now)
+        self.timeouts: list[float] = []
+
+        def fake_run(argv, *, timeout_s, check):
+            self.timeouts.append(timeout_s)
+            return subprocess.CompletedProcess(argv, 0, b"{}", b"")
+
+        patcher = unittest.mock.patch.object(estimator.child_process, "run", fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_every_call_gets_only_what_is_left_of_one_budget(self) -> None:
+        gh = estimator.gh_runner(self.deadline)
+        gh(["api", "a"])
+        self.now += 70
+        gh(["api", "b"])
+        self.now += 100
+        gh(["api", "c"])
+        self.assertEqual(self.timeouts, [estimator.TOTAL_SECONDS, estimator.TOTAL_SECONDS - 70, estimator.TOTAL_SECONDS - 170])
+
+    def test_no_call_starts_after_the_budget_ends(self) -> None:
+        gh = estimator.gh_runner(self.deadline)
+        self.now += estimator.TOTAL_SECONDS
+        with self.assertRaises(EstimateError) as raised:
+            gh(["api", "late"])
+        self.assertIn("ran out of its 240 s", str(raised.exception))
+        self.assertEqual(self.timeouts, [])
+
+    def test_the_budget_ends_before_the_step_timeout(self) -> None:
+        step = (WORKFLOWS / "binary-size.yml").read_text(encoding="utf-8").split("- name: Estimate the PGSO size\n", 1)[1]
+        minutes = int(re.search(r"(?m)^        timeout-minutes: (\d+)$", step).group(1))
+        # The rest of the step (Python start, the summary) needs well under a minute.
+        self.assertLessEqual(estimator.TOTAL_SECONDS, minutes * 60 - 60)
+
+
 class CommandTests(unittest.TestCase):
     """The command as Binary Size runs it, with gh answered by a fake."""
 
@@ -265,7 +353,7 @@ class CommandTests(unittest.TestCase):
         self.summary = self.root / "summary.md"
         self.binary = self.root / "head-fx"
 
-    def run_command(self, answers: dict[str, object], size: int) -> subprocess.CompletedProcess[str]:
+    def run_command(self, answers: dict[str, object], size: int, summary: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
         stored: dict[str, object] = {}
         for path, answer in answers.items():
             if isinstance(answer, bytes):
@@ -281,7 +369,7 @@ class CommandTests(unittest.TestCase):
              "--measured-target", "aarch64-linux", "--release-safe-binary", str(self.binary)],
             cwd=REPO_ROOT,
             env={**os.environ, "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
-                 "FAKE_GH_ANSWERS": str(self.root / "answers.json"), "GITHUB_STEP_SUMMARY": str(self.summary)},
+                 "FAKE_GH_ANSWERS": str(self.root / "answers.json"), "GITHUB_STEP_SUMMARY": str(summary or self.summary)},
             capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
         )
 
@@ -301,6 +389,23 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("::warning", result.stdout)
         self.assertIn("within the preferred headroom", self.summary.read_text(encoding="utf-8"))
+
+    def test_an_artifact_list_that_is_not_a_list_skips_and_passes(self) -> None:
+        answers = {
+            **nightly_answers(),
+            f"repos/{REPO}/actions/runs/{RUN_ID}/artifacts?name=pgso-linux-arm64-{RUN_SHA}-attempt-1": {"artifacts": 5},
+        }
+        result = self.run_command(answers, 15_216_696)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("::notice title=PGSO size estimate::skipped: the artifact list of run", result.stdout)
+
+    def test_an_unwritable_summary_gives_a_notice_and_passes(self) -> None:
+        result = self.run_command(nightly_answers(), 15_216_696, summary=self.root / "missing" / "summary.md")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("::notice title=PGSO size estimate::could not write the step summary", result.stdout)
+        self.assertIn("- macOS arm64: about", result.stdout)
 
     def test_unreadable_evidence_skips_with_a_notice_and_passes(self) -> None:
         result = self.run_command({}, 15_216_696)

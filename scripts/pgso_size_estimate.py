@@ -27,6 +27,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import time
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 
@@ -35,7 +36,12 @@ from scripts.pgso import linux, macos
 from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
 from scripts.zig_imports import display
 
-GH_SECONDS = 2 * 60
+# Every gh call of one estimate shares this budget, which ends well before
+# the Binary Size step's 5-minute timeout, so the step always writes its
+# summary.
+TOTAL_SECONDS = 4 * 60
+# No fx binary or manifest is near this size; a larger number is not a size.
+MAX_SIZE_BYTES = 1 << 40
 # The evidence zip holds the candidate binary too; the manifest is far smaller.
 MANIFEST_MAX_BYTES = 16 * MIB
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -96,7 +102,7 @@ class Finding:
 
 
 def positive_int(value: object) -> bool:
-    return type(value) is int and value > 0
+    return type(value) is int and 0 < value <= MAX_SIZE_BYTES
 
 
 def parse_manifest(manifest: Mapping[str, object], target: Target) -> Evidence:
@@ -136,6 +142,11 @@ def estimate(target: Target, release_safe_bytes: int, evidence: Mapping[str, Evi
     return Finding(target, release_safe_bytes, estimate_bytes, candidate.source_sha)
 
 
+def margin(finding: Finding) -> str:
+    side = "under" if finding.headroom_mib >= 0 else "over"
+    return f"{abs(finding.headroom_mib):.3f} MiB {side}"
+
+
 def summary_line(finding: Finding) -> str:
     target = finding.target
     verdict = {
@@ -145,7 +156,7 @@ def summary_line(finding: Finding) -> str:
     }[finding.state]
     return (
         f"- {target.display_name}: about {finding.estimate_bytes / MIB:.3f} MiB after PGSO, "
-        f"{finding.headroom_mib:+.3f} MiB under the {target.ceiling_mib:.3f} MiB ceiling: {verdict}. "
+        f"{margin(finding)} the {target.ceiling_mib:.3f} MiB ceiling: {verdict}. "
         f"From this pull request's {target.measured} ReleaseSafe size, {finding.release_safe_bytes:,} bytes, "
         f"and the nightly of `{finding.nightly_sha[:10]}`."
     )
@@ -157,7 +168,7 @@ def annotation(finding: Finding) -> str | None:
     target = finding.target
     return (
         f"::warning title=PGSO size estimate::{target.display_name} would be about "
-        f"{finding.estimate_bytes / MIB:.3f} MiB after PGSO, {finding.headroom_mib:.3f} MiB under its "
+        f"{finding.estimate_bytes / MIB:.3f} MiB after PGSO, {margin(finding)} its "
         f"{target.ceiling_mib:.3f} MiB ceiling; PGSO needs {PREFERRED_HEADROOM_MIB:.3f} MiB. "
         "This estimate is informational; the PGSO qualification decides."
     )
@@ -166,12 +177,36 @@ def annotation(finding: Finding) -> str | None:
 Gh = Callable[[Sequence[str]], bytes]
 
 
-def run_gh(args: Sequence[str]) -> bytes:
+class Deadline:
+    """The end of the estimate's time budget, by the monotonic clock."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.seconds = seconds
+        self.end = clock() + seconds
+
+    def remaining(self) -> float:
+        return self.end - self.clock()
+
+
+def gh_runner(deadline: Deadline) -> Gh:
+    """Runs gh, each call with what is left of `deadline`."""
+
+    def run(args: Sequence[str]) -> bytes:
+        return run_gh(args, deadline)
+
+    return run
+
+
+def run_gh(args: Sequence[str], deadline: Deadline) -> bytes:
     command = " ".join(args[:2]).split("?")[0]
+    remaining = deadline.remaining()
+    if remaining <= 0:
+        raise EstimateError(f"the estimate ran out of its {deadline.seconds:.0f} s before gh {command}")
     try:
-        completed = child_process.run(["gh", *args], timeout_s=GH_SECONDS, check=True)
+        completed = child_process.run(["gh", *args], timeout_s=remaining, check=True)
     except subprocess.TimeoutExpired:
-        raise EstimateError(f"gh {command} did not finish in {GH_SECONDS} s") from None
+        raise EstimateError(f"gh {command} did not finish within the estimate's {deadline.seconds:.0f} s") from None
     except OSError as error:
         raise EstimateError(f"cannot run gh {command}: {error.strerror or error}") from None
     except subprocess.CalledProcessError as error:
@@ -181,9 +216,10 @@ def run_gh(args: Sequence[str]) -> bytes:
 
 
 def gh_json(gh: Gh, path: str) -> Mapping[str, object]:
+    text = gh(["api", path])
     try:
-        answer = json.loads(gh(["api", path]))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        answer = json.loads(text)
+    except ValueError:
         raise EstimateError(f"gh api {path.split('?')[0]} did not return JSON") from None
     if not isinstance(answer, dict):
         raise EstimateError(f"gh api {path.split('?')[0]} did not return an object")
@@ -214,7 +250,10 @@ def read_evidence(repo: str, run: tuple[int, str, int], target: Target, gh: Gh) 
     for number in range(attempt, 0, -1):
         name = f"{target.evidence_prefix}{head_sha}-attempt-{number}"
         listed = gh_json(gh, f"repos/{repo}/actions/runs/{run_id}/artifacts?name={name}")
-        artifacts = [item for item in listed.get("artifacts") or [] if isinstance(item, dict) and not item.get("expired")]
+        found = listed.get("artifacts")
+        if not isinstance(found, list):
+            raise EstimateError(f"the artifact list of run {run_id} is not a list")
+        artifacts = [item for item in found if isinstance(item, dict) and not item.get("expired")]
         if artifacts:
             break
     else:
@@ -229,14 +268,14 @@ def read_evidence(repo: str, run: tuple[int, str, int], target: Target, gh: Gh) 
             if info.file_size > MANIFEST_MAX_BYTES:
                 raise EstimateError(f"the {target.display_name} manifest is over {MANIFEST_MAX_BYTES // MIB} MiB")
             manifest = json.loads(opened.read(info))
-    except (zipfile.BadZipFile, KeyError, json.JSONDecodeError, UnicodeDecodeError):
+    except (zipfile.BadZipFile, KeyError, ValueError):
         raise EstimateError(f"the {target.display_name} evidence of run {run_id} holds no readable manifest.json") from None
     if not isinstance(manifest, dict):
         raise EstimateError(f"the {target.display_name} manifest is not an object")
     return parse_manifest(manifest, target)
 
 
-def findings(repo: str, measured: str, release_safe_bytes: int, gh: Gh = run_gh) -> list[Finding]:
+def findings(repo: str, measured: str, release_safe_bytes: int, gh: Gh) -> list[Finding]:
     targets = [target for target in TARGETS if target.measured == measured]
     if not targets:
         raise EstimateError(f"no PGSO target is estimated from {display(measured)}")
@@ -253,28 +292,44 @@ def report(found: Sequence[Finding]) -> tuple[list[str], list[str]]:
     return lines, [text for text in (annotation(finding) for finding in found) if text]
 
 
+def skipped(why: str) -> tuple[list[str], list[str]]:
+    print(f"::notice title=PGSO size estimate::skipped: {why}")
+    return ["", "## PGSO size estimate", "", f"Skipped: {why}."], []
+
+
+def estimate_report(repo: str, measured: str, binary: pathlib.Path, gh: Gh) -> tuple[list[str], list[str]]:
+    """The summary lines and annotations, or a skip with its reason. It never
+    raises: the estimate is informational, so a fault in it, even a bug,
+    ends in its own message and never fails the Binary Size job."""
+    try:
+        size = binary.stat().st_size
+        if size <= 0:
+            raise EstimateError("the ReleaseSafe binary is empty")
+        return report(findings(repo, measured, size, gh))
+    except (EstimateError, OSError) as error:
+        return skipped(display(str(error)))
+    except Exception as error:  # noqa: BLE001: see the docstring; the message names the fault.
+        return skipped(display(f"the estimate stopped on {type(error).__name__}: {error}"))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso_size_estimate")
     parser.add_argument("--repo", required=True)
     parser.add_argument("--measured-target", required=True)
     parser.add_argument("--release-safe-binary", type=pathlib.Path, required=True)
     args = parser.parse_args(argv)
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    try:
-        size = args.release_safe_binary.stat().st_size
-        if size <= 0:
-            raise EstimateError("the ReleaseSafe binary is empty")
-        lines, annotations = report(findings(args.repo, args.measured_target, size))
-    except (EstimateError, OSError) as error:
-        why = display(str(error))
-        lines, annotations = ["", "## PGSO size estimate", "", f"Skipped: {why}."], []
-        print(f"::notice title=PGSO size estimate::skipped: {why}")
+    deadline = Deadline(TOTAL_SECONDS)
+    lines, annotations = estimate_report(args.repo, args.measured_target, args.release_safe_binary, gh_runner(deadline))
     for text in annotations:
         print(text)
     print("\n".join(lines))
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        with open(summary_path, "a", encoding="utf-8") as summary:
-            summary.write("\n".join(lines) + "\n")
+        try:
+            with open(summary_path, "a", encoding="utf-8") as summary:
+                summary.write("\n".join(lines) + "\n")
+        except OSError as error:
+            print(f"::notice title=PGSO size estimate::could not write the step summary: {display(str(error))}")
     return 0
 
 
