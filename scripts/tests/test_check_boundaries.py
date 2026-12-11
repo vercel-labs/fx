@@ -2574,5 +2574,37 @@ class CappedJoinTests(unittest.TestCase):
             self.assertLess(len(name.encode()), limit, name)
 
 
+class ResolveWalkTests(unittest.TestCase):
+    """zig_facts reads a name through the constants in scope in a loop, each
+    node once (#5169's review, follow-up 1): a chain of any length is read
+    whole, `comptime` is read through, and a name that names itself ends."""
+
+    def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
+        text = (
+            'const std = comptime @import("std");\n'
+            "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 70))
+            + "const loop = loop.spawn;\n"
+            + "fn start(io: std.Io) !void {\n"
+            + '    _ = try p69.spawn(io, .{ .argv = &.{"x"} });\n'
+            + '    _ = try std.process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+            + "    _ = try loop(io);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        first = text.splitlines().index("fn start(io: std.Io) !void {") + 2
+        self.assertIn(f'src/tools/run.zig:{first}: _ = try p69.spawn(io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertIn(f'src/tools/run.zig:{first + 1}: _ = try std.process.run(gpa, io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
