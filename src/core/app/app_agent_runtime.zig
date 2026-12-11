@@ -1793,13 +1793,14 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // A hosted child's hooks report its own live mode, as its turns' do.
+            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
             if (comptime !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
-            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
-            user_hooks.mode = if (childRun(agent)) |run| childLiveToolAuthority(run).livePermissionMode(arena) orelse root_mode else root_mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
