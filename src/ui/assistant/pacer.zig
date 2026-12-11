@@ -845,7 +845,13 @@ const RestoreLog = struct {
     /// share it, the outer span's close is still to come, and a flip that
     /// gives the outer open bold keeps that bold until then. A line end
     /// ends the retint's spans but not the style a flip gave them, so it
-    /// does not close a span here.
+    /// does not close a span here. The rule also needs each slot's open in
+    /// the theme a later flip brings to set only what its close
+    /// (`shared_theme.closingFor`) ends: a new open that set an underline
+    /// would keep it past its close in the transcript's retint, and a
+    /// cleared log would not draw it. Every theme fx loads keeps that
+    /// ("every theme fx loads ends what each slot's open sets with the
+    /// slot's close, as the restore log's clear rule needs").
     fn spent(self: *const RestoreLog, state: SgrState) bool {
         if (state.isActive() or state.untracked) return false;
         const logged = self.bytes[0..self.len];
@@ -3535,6 +3541,40 @@ test "a live flip after many closed code spans retints the next heading exactly,
         const drawn = try pacedAcrossFlips(alloc, texts[0], &themes, &[_]usize{at});
         defer alloc.free(drawn);
         try expectSameCells(alloc, texts[1], drawn);
+    }
+}
+
+test "every theme fx loads ends what each slot's open sets with the slot's close, as the restore log's clear rule needs" {
+    // From #5511's ship gate (FXC-3759): a theme whose link open set an
+    // underline kept it past the link's close after a live flip, and a
+    // restore log cleared before the flip did not draw it. A theme file
+    // sets only a foreground, a background, bold, and italic
+    // (`shared_theme.parse`), which `closingFor` ends; this pins that for
+    // every theme fx ships too. The off theme's approval button sets
+    // reverse, but no reply draws it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var themes: std.ArrayList(shared_theme.Theme) = .empty;
+    for ([_]bool{ false, true }) |light| {
+        try themes.append(arena, shared_theme.builtin(light));
+        try themes.append(arena, shared_theme.off(light));
+        for (shared_theme.named_themes) |named| {
+            for ([_]bool{ false, true }) |truecolor| {
+                try themes.append(arena, try shared_theme.parse(arena, named.bytes(light), .{ .truecolor = truecolor }));
+            }
+        }
+    }
+    const plain = try cellStyleOf(arena, "y", 'y');
+    for (themes.items, 0..) |theme, theme_index| {
+        for (0..shared_theme.style_slot_count) |index| {
+            const open = shared_theme.styleSlot(theme, index);
+            if (open.len == 0 or shared_theme.isPlainClose(open)) continue;
+            if (std.mem.eql(u8, open, shared_theme.off(false).approval_button_inactive_style)) continue;
+            errdefer std.debug.print("theme {d} ({s}) slot {d}: {f}\n", .{ theme_index, theme.name, index, std.ascii.hexEscape(open, .lower) });
+            const drawn = try std.mem.concat(arena, u8, &.{ open, "x", shared_theme.closingFor(open), "y" });
+            try std.testing.expect((try cellStyleOf(arena, drawn, 'y')).eql(plain));
+        }
     }
 }
 
