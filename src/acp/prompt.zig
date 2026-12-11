@@ -2067,7 +2067,7 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
+    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
     // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
@@ -5354,7 +5354,9 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        // A notice already starts a new message for the reply after it.
+        // Every reply ends with an answer break. A client reads each reply
+        // as its own message, which `.assistant_started` begins, so the break
+        // adds nothing here.
         .assistant_rendered, .answer_break => return,
         // A notice still takes the operational message, so the reply after
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).

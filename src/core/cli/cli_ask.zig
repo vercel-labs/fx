@@ -709,6 +709,9 @@ const RunOptions = struct {
     ultrafast_override: ?bool = null,
     provider_order_override: ?[]const []const u8 = null,
     provider_strict_override: ?bool = null,
+    /// Set to the index in `images` of the image that capture refused as
+    /// too large, so the caller can name it.
+    refused_image: ?*?usize = null,
     deps: RunDeps,
 };
 
@@ -1142,15 +1145,27 @@ const AskContext = struct {
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshot(self.alloc, attachment);
     }
 
-    fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment) !void {
+    /// Captures each attachment. When one is refused as too large, sets
+    /// `refused` to its index before returning the error.
+    fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
         defer self.alloc.free(snapshot_dir);
-        try image_attachments.captureImageSnapshots(
-            self.alloc,
-            attachments,
-            snapshot_dir,
-            .{ .cancel_flag = self.cancelFlag() },
-        );
+        var captured: usize = 0;
+        errdefer for (attachments[0..captured]) |*attachment| image_attachments.discardImageSnapshot(self.alloc, attachment);
+        for (attachments, 0..) |*attachment, index| {
+            image_attachments.captureImageSnapshotWithBudget(
+                self.alloc,
+                attachment,
+                snapshot_dir,
+                .{ .cancel_flag = self.cancelFlag() },
+            ) catch |err| {
+                if (err == error.ImageTooLarge) if (refused) |slot| {
+                    slot.* = index;
+                };
+                return err;
+            };
+            captured += 1;
+        }
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshots(self.alloc, attachments);
     }
 
@@ -1883,6 +1898,7 @@ fn runWithParsedOptions(
         .stdout_is_tty = deps.stdout_is_tty(deps.stdout_ctx),
         .no_color = no_color,
     });
+    var refused_image: ?usize = null;
     const result = runPromptInternal(alloc, options.prompt, options.agent.permission, effective_cfg, .{
         .output_mode = output_mode,
         .prompt_permissions = options.prompt_permissions,
@@ -1899,9 +1915,17 @@ fn runWithParsedOptions(
         .provider_order_override = options.agent.provider_order,
         .provider_strict_override = options.agent.provider_strict,
         .settings_overrides = options.settings_overrides.items,
+        .refused_image = &refused_image,
         .deps = deps,
     }) catch |err| {
         if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
+        if (err == error.ImageTooLarge) if (refused_image) |index| {
+            // The preflight passes a PNG that fx may fail to read only when it makes the copy.
+            const reason = try image_attachments.tooLargeNotice(alloc, .ofPath(null, options.images.items[index].path));
+            defer alloc.free(reason);
+            try reportAskImageRefusal(alloc, options, deps, options.image_paths.items[index], err, reason);
+            return 1;
+        };
         if (err == error.OutOfMemory or
             err == error.TerminalHungUp or
             err == error.TerminalInputClosed or
@@ -2624,7 +2648,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             current_images.len - 1,
         ) catch return failPromptRunResult(error.ImageIdOverflow);
         for (current_images, 0..) |*image, index| image.id = restored_image_bounds.next_id + index;
-        try ctx.captureImageAttachments(current_images);
+        try ctx.captureImageAttachments(current_images, options.refused_image);
         try ctx.checkCancellation();
     }
 
@@ -4383,13 +4407,14 @@ fn discard_restarted_json_preview(ctx: *AskContext) void {
 fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
     if (text.len == 0) return;
     if (ctx.raw_boundary_pending and ctx.raw_has_output) {
-        const separator = if (ctx.raw_trailing_newlines >= 2)
-            ""
-        else if (ctx.raw_trailing_newlines == 1)
-            "\n"
-        else
-            "\n\n";
-        try writeRawAssistantBytes(ctx, separator);
+        // A blank line between the two answers, counting the line breaks the
+        // last text ended with and the ones the new text starts with. Line
+        // breaks alone go out as they are and count for the text after them.
+        const content = std.mem.trimStart(u8, text, "\r\n");
+        if (content.len == 0) return writeRawAssistantBytes(ctx, text);
+        const leading = std.mem.count(u8, text[0 .. text.len - content.len], "\n");
+        const breaks = @min(2, @as(usize, ctx.raw_trailing_newlines) + leading);
+        try writeRawAssistantBytes(ctx, "\n\n"[breaks..]);
     }
     ctx.raw_boundary_pending = false;
     try writeRawAssistantBytes(ctx, text);
@@ -11660,12 +11685,20 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
     const alloc = std.testing.allocator;
     // `answer` is stdout for piped output and the `output` field for --json,
     // which gets the same separator as after a tool start.
-    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, answer: []const u8 };
+    // A new answer that brings its own line breaks, as the text of a reply's
+    // later message does, still gets one blank line.
+    const Case = struct { name: []const u8, mode: OutputMode, answer_break: bool, first: []const u8 = "", next: []const u8, answer: []const u8 };
     const cases = [_]Case{
-        .{ .name = "new answer", .mode = .raw, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
-        .{ .name = "continued text", .mode = .raw, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
-        .{ .name = "new answer, --json", .mode = .json, .answer_break = true, .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
-        .{ .name = "continued text, --json", .mode = .json, .answer_break = false, .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer", .mode = .raw, .answer_break = true, .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text", .mode = .raw, .answer_break = false, .next = " And the rest.", .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer, --json", .mode = .json, .answer_break = true, .next = "Wrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "continued text, --json", .mode = .json, .answer_break = false, .next = " And the rest.", .answer = "Writing numbers.txt now. And the rest." },
+        .{ .name = "new answer that brings its blank line", .mode = .raw, .answer_break = true, .next = "\n\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer that brings its blank line, --json", .mode = .json, .answer_break = true, .next = "\n\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer that brings a line break", .mode = .raw, .answer_break = true, .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer whose line breaks come first on their own", .mode = .raw, .answer_break = true, .first = "\n", .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer whose line breaks come first on their own, --json", .mode = .json, .answer_break = true, .first = "\n", .next = "\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\n\nWrote it in smaller steps." },
+        .{ .name = "new answer that brings a CRLF blank line", .mode = .raw, .answer_break = true, .next = "\r\n\r\nWrote it in smaller steps.", .answer = "Writing numbers.txt now.\r\n\r\nWrote it in smaller steps." },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -11689,7 +11722,8 @@ test "fx ask starts a new paragraph only when a cut reply's next answer is new" 
         try deps.push_text(deps.ctx, .{ .operational = "\n" });
         if (case.answer_break) try deps.push_text(deps.ctx, .answer_break);
         try deps.push_text(deps.ctx, .assistant_started);
-        try deps.push_text(deps.ctx, .{ .assistant_source = if (case.answer_break) "Wrote it in smaller steps." else " And the rest." });
+        if (case.first.len > 0) try deps.push_text(deps.ctx, .{ .assistant_source = case.first });
+        try deps.push_text(deps.ctx, .{ .assistant_source = case.next });
 
         const answer = if (case.mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
         try std.testing.expectEqualStrings(case.answer, answer);

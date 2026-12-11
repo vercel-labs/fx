@@ -846,10 +846,14 @@ fn sgrParameterValue(part: []const u8) ?u16 {
 
 /// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
 /// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
-/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
-/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
+/// many are there and none of them holds a colon, and none otherwise. The
+/// mode is read by value, so the `05` of `38;05;0` is a 5, as
+/// `vt_emulator.Grid.extendedColorAt` reads it. A group with a colon is no
+/// semicolon mode or operand, so the 0 of `38;5:1;0` and of `38;2;1:2;0;0`
+/// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, and the
+/// pacer's SGR tracker read colors with this one rule. It reads at most 4
+/// parameters, however long `rest` is.
+pub fn semicolonColorOperands(rest: []const u8) usize {
     var parts = std.mem.splitScalar(u8, rest, ';');
     const mode = parts.next() orelse return 0;
     if (std.mem.findScalar(u8, mode, ':') != null) return 0;
@@ -859,8 +863,11 @@ fn semicolonColorOperands(rest: []const u8) usize {
         else => return 0,
     };
     var present: usize = 1;
-    while (present < operands and parts.next() != null) present += 1;
-    return if (present == operands) operands else 0;
+    while (present < operands) : (present += 1) {
+        const operand = parts.next() orelse return 0;
+        if (std.mem.findScalar(u8, operand, ':') != null) return 0;
+    }
+    return operands;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the

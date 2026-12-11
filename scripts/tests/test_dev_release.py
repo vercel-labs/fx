@@ -405,6 +405,23 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertTrue(has_line(download.group(1), "pattern: ${{ needs.gate.result == 'success' && 'dev-head' || 'dev-green' }}-*"))
         self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
 
+    def test_the_fx_web_deploy_is_its_own_job_after_a_publish_that_moved_the_channel(self) -> None:
+        # A timed-out deploy hook once failed the publish job after dev.json
+        # was live (run 48418082917). The deploy fails on its own now, and the
+        # run still fails with it.
+        publish, deploy = self.jobs["publish"], self.jobs["deploy-web"]
+        self.assertNotIn("FX_WEB_DEPLOY_HOOK_URL", publish)
+        self.assertTrue(has_line(job_key(publish, "outputs"), "updated: ${{ steps.point-dev.outputs.updated }}"))
+        self.assertEqual(needs(deploy), {"publish"})
+        condition = job_key(deploy, "if")
+        self.assertIn("needs.publish.outputs.updated == 'true'", condition)
+        self.assertNotIn("always()", condition)
+        self.assertNotIn("continue-on-error", deploy)
+        self.assertNotIn("|| true", deploy)
+        self.assertNotIn("concurrency", deploy)
+        self.assertIn("curl --fail --silent --show-error", deploy)
+        self.assertIn('-X POST "$FX_WEB_DEPLOY_HOOK_URL"', deploy)
+
     def test_the_gate_and_the_pick_skip_when_the_plan_says_no(self) -> None:
         for name in ("gate", "select", "build"):
             self.assertIn("plan", needs(self.jobs[name]), name)

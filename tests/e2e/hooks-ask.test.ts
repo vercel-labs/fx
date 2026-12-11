@@ -1235,7 +1235,8 @@ describe("fx ask with hooks in a subagent", () => {
       for (const body of bodies.filter((body) => !isChildRequest(body))) {
         expect(body).not.toContain(CHILD_START_MARK);
       }
-      expect(askJson(result.stdout).output).toContain("PARENT_DONE_1");
+      // The report's turn starts a new answer after the first turn's, which ended at the closed Stop gate.
+      expect(askJson(result.stdout).output).toContain("PARENT_SENT_1\n\nPARENT_DONE_1");
 
       // The hook's input names the subagent once, as a string, and its surface.
       const input = readFileSync(startStdin, "utf8");
