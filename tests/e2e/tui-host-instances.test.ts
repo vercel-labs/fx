@@ -967,7 +967,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         const resumeBodies = await withHost(resumeAnswer, {
           reuse,
           args: `--resume ${shellQuote(closedId)}`,
-          settings: { experimental: { monitor: true } },
+          // The first run saved the full-access acknowledgement and did not end cleanly, so a settings file written
+          // without it would be a change fx could not attribute, which it asks about before the resume goes on.
+          settings: { experimental: { monitor: true }, yolo_acknowledged: true },
           env: { FX_PERMISSION_MODE: "full-access" },
         }, async ({ home, session }) => {
           await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
