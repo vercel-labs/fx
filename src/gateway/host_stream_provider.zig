@@ -237,6 +237,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         stream_provider.EventSink.onContentChunk,
         stream_provider.EventSink.onToolStart,
         stream_provider.EventSink.onReasoningChunk,
+        stream_provider.EventSink.onReasoningStart,
         stream_provider.EventSink.onProviderToolResult,
         request.cancel_flag,
         request.content_capture_limit,
@@ -664,7 +665,7 @@ test "host provider signals logical consumption only after valid uncancelled com
             .read_error = case.read_error,
             .cancel_on_content = case.cancel_on_content,
         };
-        errdefer std.debug.print("host consumption case={d} consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
+        errdefer std.debug.print("failed case: {d}, consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
             .open_fn = FakeTransport.open,
@@ -706,6 +707,80 @@ test "host provider signals logical consumption only after valid uncancelled com
             try std.testing.expectEqual(@as(usize, 0), fake.eof_calls);
         }
     }
+}
+
+test "AI Gateway reasoning start: an encrypted or redacted reasoning-start with no text says so before the answer" {
+    const FakeTransport = struct {
+        body: []const u8,
+        offset: usize = 0,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        kinds: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 7;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, self.body.len - self.offset);
+            @memcpy(out[0..len], self.body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.kinds.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+        fn admit(_: *anyopaque) !void {}
+    };
+    const body =
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"openai\":{\"itemId\":\"rs_1\",\"reasoningEncryptedContent\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r1\"}\n\n" ++
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r2\",\"providerMetadata\":{\"anthropic\":{\"redactedData\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r2\"}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+    var fake: FakeTransport = .{ .body = body };
+    defer fake.kinds.deinit(std.testing.allocator);
+    var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+        .context = &fake,
+        .open_fn = FakeTransport.open,
+        .status_fn = FakeTransport.status,
+        .next_fn = FakeTransport.next,
+        .close_fn = FakeTransport.close,
+        .consumed_fn = null,
+    });
+    var delivery: stream_provider.DeliveryCertainty = .init();
+    var attempt: stream_provider.AttemptEvidence = .{};
+    var result = try stream(&context, std.testing.allocator, .{
+        .credential = .host_managed,
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &attempt,
+        .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+        .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+        .cancel_flag = &fake.cancel_flag,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!fake.failed);
+    try std.testing.expectEqualStrings("reasoning_started;reasoning_started;content_delta;", fake.kinds.items);
 }
 
 fn buildRequest(

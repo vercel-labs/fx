@@ -4323,7 +4323,7 @@ tmuxTest(
         if (Date.now() >= refreshDueAt) throw new Error("the first turn did not start before the refresh came due");
         await Bun.sleep(25);
       }
-      await session.waitForPane((pane) => pane.includes("Thinking"), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("Working"), TIMEOUT);
       await Bun.sleep(Math.max(0, refreshDueAt - Date.now()) + 250);
 
       const queued = "QUEUED_WHILE_REFRESH_DUE";
@@ -5384,6 +5384,114 @@ tmuxTest(
   60_000,
 );
 
+// `/fork`'s question shows over a sign-in that opens under it, so a control
+// key the question drops, such as Ctrl+U, closes no sign-in behind it.
+tmuxTest(
+  "Ctrl+U on /fork's question keeps the sign-in that opened under it",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-under-fork-question-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => {
+      releaseChild = resolve;
+    });
+    // Main hands a task to a subagent, whose reply waits for the test, and
+    // the subagent's report opens a turn of main's that is refused for its
+    // token.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("FORK_SIGN_IN_CHILD_DONE")) {
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      if (!body.includes("FORK_SIGN_IN_MAIN_TASK")) {
+        await childReleased;
+        return fakeGatewaySse([
+          { type: "text-delta", id: "child_done", delta: "FORK_SIGN_IN_CHILD_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (body.includes("FORK_SIGN_IN_SECOND")) {
+        return fakeGatewaySse([
+          { type: "text-delta", id: "second_done", delta: "FORK_SIGN_IN_SECOND_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "FORK_SIGN_IN_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "FORK_SIGN_IN_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("FORK_SIGN_IN_MAIN_TASK");
+    await session.waitForText("FORK_SIGN_IN_MAIN_DONE", TIMEOUT);
+    await session.sendText("FORK_SIGN_IN_SECOND");
+    await session.waitForText("FORK_SIGN_IN_SECOND_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/fork");
+    await session.waitForText("enter fork", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+
+    releaseChild();
+    await arrived;
+    releaseRefresh();
+    // The notice comes in the step that opens the team picker, which the
+    // question covers.
+    const covered = await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    expect(covered).toContain("Bring 1 subagent into the fork?");
+    expect(covered).not.toContain("Vercel team · Search:");
+
+    await session.sendKeys("C-u");
+    await waitForTrace(tracePath, "fork question ignored shortcut reason=not_an_answer");
+    await session.sendKeys("n");
+    const forked = await session.waitForPane(
+      (pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"),
+      TIMEOUT,
+    );
+    expect(forked).toContain("› Vercel Labs");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 // The terminal's own paste event (OSC 5522) on that sign-in's key field
 // goes where a bracketed paste goes: to the key field on top, and the agent
 // list under it stays open with its search.
@@ -5439,6 +5547,99 @@ tmuxTest(
     const composerLines = pane.split("\n").filter((line) => line.startsWith("┃"));
     expect(composerLines.at(-1)?.trim()).toBe("┃ main");
     expect(readFileSync(tracePath, "utf8")).not.toContain("paste event dropped");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// A subagent's wait card covers the team picker and takes its keys, so the
+// hint row under the card names none of the picker's keys. Esc answers the
+// card, and the picker comes back with its hint.
+tmuxTest(
+  "a wait card over the team picker hides the picker's hint until the card goes",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-card-over-team-picker-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let releaseRefusal!: () => void;
+    const refusalHeld = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+    // Main hands a task to a subagent, whose request is refused once the
+    // test lets it. Main's next prompt is refused for its token.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("CARD_HINT_SIGN_IN_TRIGGER")) {
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      if (!body.includes("CARD_HINT_MAIN_TASK")) {
+        await refusalHeld;
+        return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "CARD_HINT_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "CARD_HINT_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("CARD_HINT_MAIN_TASK");
+    await session.waitForText("CARD_HINT_MAIN_DONE", TIMEOUT);
+
+    const pickerHint = "type to search     ↑↓ navigate     enter use     esc back";
+    await session.sendText("CARD_HINT_SIGN_IN_TRIGGER");
+    await arrived;
+    releaseRefresh();
+    await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes(pickerHint), TIMEOUT);
+
+    releaseRefusal();
+    const card = await session.waitForPane((pane) => pane.includes(cardOf("helper")) && pane.includes("Change model"), TIMEOUT);
+    expect(card).not.toContain("Vercel team · Search:");
+    expect(card).not.toContain("type to search");
+    expect(card).not.toContain("enter use");
+
+    await session.sendKeys("Escape");
+    const back = await session.waitForPane(
+      (pane) => !pane.includes(cardOf("helper")) && pane.includes("Vercel team · Search:"),
+      TIMEOUT,
+    );
+    expect(back).toContain(pickerHint);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -6923,6 +7124,72 @@ tmuxTest(
     } finally {
       fixture.stop();
     }
+  },
+  60_000,
+);
+
+/** The last row of the composer, without the padding after its text. */
+function lastComposerRow(pane: string): string | undefined {
+  return pane.split("\n").filter((line) => line.startsWith("┃")).at(-1)?.trimEnd();
+}
+
+// Ctrl+U took the key line while the key saved, which closes the key column,
+// so a `/provider` or `/login` command typed after it is the person's and the
+// save's end keeps it (R3.8).
+for (const typed of ["/provider vercel", "/login vercel"] as const) {
+  tmuxTest(
+    `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
+    async () => {
+      home = mkdtempSync(join(tmpdir(), "fx-tui-key-line-edit-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const fixture = await startStaleKeySave(home, "gateway");
+      try {
+        await session!.sendLiteralText(typed);
+        await session!.waitForPane((pane) => lastComposerRow(pane) === `┃ ${typed}`, TIMEOUT);
+
+        fixture.saveCheck.release();
+        // The tick that writes the save's notice is the one that ends the
+        // key column, so the composer below is what that end left.
+        const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+        expect(lastComposerRow(saved)).toBe(`┃ ${typed}`);
+        expect(saved).not.toContain("saving the key");
+        expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(STALE_SAVE_KEY);
+        const output = await session!.captureFullScrollback();
+        expect(output).not.toContain(STALE_SAVE_KEY);
+        expect(readFileSync(stderrPath!, "utf8")).toBe("");
+      } finally {
+        fixture.stop();
+      }
+    },
+    60_000,
+  );
+}
+
+// Ctrl+C and text typed after it reach fx in one read: the key field closes
+// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+tmuxTest(
+  "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-key-ctrl-c-text-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    gateway = startFakeGateway([]);
+    session = await startFx(home, stderrPath, gateway, undefined, undefined, { FX_DISABLE_KEYCHAIN: "1" });
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText("sk-half");
+    await session.sendHexBytes(["03", "58", "59", "5a"]);
+    const after = await session.waitForPane(
+      (pane) => !pane.includes("Paste or type a key") && (lastComposerRow(pane) ?? "").includes("XYZ"),
+      TIMEOUT,
+    );
+    expect(lastComposerRow(after)).toBe("┃ XYZ");
+    expect(existsSync(join(home, ".fx", "api-key"))).toBe(false);
+    expect(await session.captureFullScrollback()).not.toContain("sk-half");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
 );

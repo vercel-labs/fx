@@ -109,6 +109,17 @@ pub const LiveToolAuthorityProvider = struct {
         []const u8,
         tool_dispatch.PermissionTargetKind,
     ) anyerror!ResolvedLiveToolAuthority,
+    /// The child's permission mode as its tool calls resolve it now, for what
+    /// its hooks report. Null leaves the host's root mode in its place.
+    permission_mode_fn: ?*const fn (*anyopaque, Allocator) anyerror!PermissionMode = null,
+
+    /// The child's live permission mode, or null when the provider cannot say.
+    /// Only hooks read it, so a lookup that fails reports like a host without
+    /// one instead of failing the turn.
+    pub fn livePermissionMode(self: LiveToolAuthorityProvider, alloc: Allocator) ?PermissionMode {
+        const permission_mode = self.permission_mode_fn orelse return null;
+        return permission_mode(self.context, alloc) catch null;
+    }
 
     pub fn resolve(
         self: LiveToolAuthorityProvider,
@@ -194,9 +205,11 @@ pub const TextEmission = union(enum) {
     assistant_restarted: []const u8,
     /// The next assistant text starts a new answer, as after a tool row,
     /// though no row may show: a reply ended and another may follow, from
-    /// steering, a Stop hook, a later turn, or a cut reply that fx answered
-    /// with new work rather than the rest of its text. A host that draws a
-    /// separator or a tool row has already ended the answer and can ignore it.
+    /// steering, a Stop hook, a later turn, a failed turn, or a cut reply that
+    /// fx answered with new work rather than the rest of its text. It also
+    /// comes after a provider-run tool in the middle of a reply; there the
+    /// text after the tool brings its own paragraph break. A host that draws
+    /// a separator or a tool row has already ended the answer and can ignore it.
     answer_break,
     /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
