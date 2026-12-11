@@ -132,6 +132,8 @@ const State = enum { accepted, held, asking };
 const Uncertain = struct {
     /// The record's version: what the record keeps for the next start, so it asks again.
     record: observe.Observation,
+    /// `record` holds the record's fingerprints (`record.fingerprint`), as read from disk, not a live run's entries.
+    record_fingerprinted: bool = false,
     /// The disk's version at the start: the file stays as it is, and a put-back restores it.
     disk: observe.Observation,
 
@@ -606,8 +608,14 @@ pub const Guard = struct {
         self.secondary = past.peers or peer_lives;
         // A run that has an older live run never takes the record as the person's: any process can write it
         // (ask-mutant-b-reads-record). With no answer, nothing counts as accepted, so every grant waits for the person.
+        // The record on disk holds fingerprints only (`record.fingerprint`); a live run's answer holds the entries.
+        var fingerprinted = false;
         const saved: ?record.Accepted = switch (peer) {
-            .none => try record.readAccepted(arena, self.record_folder),
+            .none => if (try record.readAccepted(arena, self.record_folder)) |on_disk| blk: {
+                fingerprinted = true;
+                if (on_disk.legacy) self.rewriteLegacyRecord(&on_disk.fingerprints);
+                break :blk on_disk.fingerprints;
+            } else null,
             .answer => |accepted| accepted,
             .unsure => @as(record.Accepted, @splat(&.{})),
         };
@@ -629,6 +637,11 @@ pub const Guard = struct {
                 slot.replaceAccepted(now);
                 continue;
             };
+            // The mod links are recorded as they are, so they compare as entries.
+            if (fingerprinted and item != .mods) {
+                if (try self.startFromFingerprints(arena, out, item, entries, &now, window)) differs = true;
+                continue;
+            }
             const result = try compare.change(arena, item, entries, now.entries);
             if (result.change == .none) {
                 slot.replaceAccepted(now);
@@ -669,6 +682,71 @@ pub const Guard = struct {
         self.forgetPastIfAnswered();
         // Saved with the marker, at the first agent step.
         if (differs) self.record_dirty = true;
+    }
+
+    /// One item at the start, against the record's fingerprints: the record keeps no version fx can serve or judge,
+    /// only whether the file is as it was. Unchanged, the disk is accepted. Changed, the change counts as a widening:
+    /// a clean window accepts it, and an uncertain one asks or holds it with what fx may use of the disk alone
+    /// (`meet.withoutRecord`), never taking it as a narrowing, since the record's version is unknown. Returns whether
+    /// the item differs from the record.
+    fn startFromFingerprints(self: *Guard, arena: Allocator, out: *Collector, item: Item, recorded: []const observe.Entry, now: *observe.Observation, window: plan.Window) !bool {
+        const slot = &self.slots[@backingInt(item)];
+        const now_fingerprints = try record.fingerprint(arena, item, now.entries);
+        if (record.sameFingerprints(recorded, now_fingerprints)) {
+            slot.replaceAccepted(now.*);
+            return false;
+        }
+        const result: compare.Result = .{ .change = .widens, .changed_keys = try record.changedKeys(arena, item, recorded, now_fingerprints) };
+        // Nothing of the record's is accepted: fx has no version of it to use.
+        slot.replaceAccepted(.{ .arena = .init(self.gpa) });
+        if (window == .after_clean_exit) {
+            try self.carryOut(arena, out, item, now, result, window, 0);
+            return true;
+        }
+        const usable = try meet.withoutRecord(arena, item, now.entries, result.changed_keys);
+        var both: ?observe.Observation = try fromEntries(self.gpa, usable.entries);
+        errdefer if (both) |*value| value.deinit();
+        {
+            var record_version = try fromEntries(self.gpa, recorded);
+            errdefer record_version.deinit();
+            slot.uncertain = .{ .record = record_version, .record_fingerprinted = true, .disk = try copyObservation(self.gpa, now) };
+        }
+        // Set before the notices and the question, which say it.
+        slot.holds_requests = usable.holds_requests;
+        try self.carryOut(arena, out, item, now, result, window, 0);
+        var value = both.?;
+        both = null;
+        if (slot.state == .accepted) {
+            value.deinit();
+            slot.clearUncertain();
+            slot.holds_requests = false;
+            return true;
+        }
+        slot.replaceAccepted(value);
+        if (slot.holds_requests and !requests_held.swap(true, .acq_rel)) {
+            debug_trace.logf("control_files", "requests held item={s}: the record keeps no version fx can use", .{@tagName(item)});
+        }
+        slot.blocks_actions = usable.blocks;
+        if (slot.blocks_actions) try out.addBlocked(self, item, result.changed_keys);
+        return true;
+    }
+
+    /// An older fx kept the files' bytes in the record: it is rewritten at once with only their fingerprints, so the
+    /// bytes leave the disk. A run that may not write the record (another run holds the claim) or cannot leaves it to
+    /// the next save; until then the file tools refuse every read of the guard's folder, and fx reads the record as
+    /// fingerprints either way, so nothing in it grants anything.
+    fn rewriteLegacyRecord(self: *Guard, fingerprints: *const record.Accepted) void {
+        const all: [item_count]bool = @splat(true);
+        const wrote = record.writeAcceptedAsWriter(self.gpa, self.record_folder, self.run, fingerprints, &all) catch |err| blk: {
+            debug_trace.logf("control_files", "older record not rewritten err={s}: the next save rewrites it", .{@errorName(err)});
+            break :blk false;
+        };
+        if (wrote) {
+            self.writer = true;
+            debug_trace.logf("control_files", "older record rewritten with fingerprints only", .{});
+        } else {
+            self.record_dirty = true;
+        }
     }
 
     const PeerFound = union(enum) {
@@ -1481,17 +1559,19 @@ pub const Guard = struct {
         }
         self.record_dirty = false;
         var lists: [item_count]?[]const observe.Entry = @splat(null);
+        var fingerprinted: [item_count]bool = @splat(false);
         for (self.slots, 0..) |slot, index| {
             // An undecided item keeps the record's version, so the next start sees the difference and asks again.
             if (slot.uncertain) |uncertain| {
                 lists[index] = uncertain.record.entries;
+                fingerprinted[index] = uncertain.record_fingerprinted;
                 continue;
             }
             if (slot.accepted) |accepted| if (accepted.complete) {
                 lists[index] = accepted.entries;
             };
         }
-        self.writer = record.writeAcceptedAsWriter(self.gpa, self.record_folder, self.run, &lists) catch |err| blk: {
+        self.writer = record.writeAcceptedAsWriter(self.gpa, self.record_folder, self.run, &lists, &fingerprinted) catch |err| blk: {
             debug_trace.logf("control_files", "accepted record not saved err={s}", .{@errorName(err)});
             break :blk false;
         };
@@ -1854,7 +1934,40 @@ test "a run with no agent step that ends while a file is not as it accepted leav
     const folder = try record.folder(arena, root);
     try std.testing.expect((try record.pastRuns(alloc, folder, null, false)).peers);
     const saved = (try record.readAccepted(arena, folder)).?;
-    try std.testing.expectEqualStrings("{\"experimental\":{\"hooks\":false}}", saved[@backingInt(Item.settings)].?[0].bytes);
+    const accepted_then = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = "{\"experimental\":{\"hooks\":false}}", .stat = zero_stat }};
+    try std.testing.expectEqualStrings((try record.fingerprint(arena, .settings, &accepted_then))[0].bytes, saved.fingerprints[@backingInt(Item.settings)].?[0].bytes);
+}
+
+test "a start that finds an older record with the files' bytes rewrites it at once with fingerprints only" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/control-files");
+    const mcp_text = "{\"mcpServers\":{\"db\":{\"command\":\"db\",\"env\":{\"TOKEN\":\"sk-legacy-secret-3c1\"}}}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = mcp_text });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(root);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // What an older fx wrote: the accepted mcp.json with its bytes in base64.
+    var lists: [item_count]?[]const observe.Entry = @splat(null);
+    const kept = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = mcp_text, .stat = zero_stat }};
+    lists[@backingInt(Item.mcp)] = &kept;
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/control-files/accepted.json", .data = try record.encodeAccepted(arena, &lists, null) });
+
+    const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home, .alone = true });
+    defer guard.deinit();
+    try guard.checkAndKeep(arena);
+    const text = try tmp.dir.readFileAlloc(io, "home/.fx/control-files/accepted.json", alloc, .limited(1 << 20));
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "\"bytes\"") == null);
+    try std.testing.expect(std.mem.find(u8, text, "sk-legacy-secret-3c1") == null);
+    // The file is as the older record kept it, so nothing differs: the server stays accepted.
+    try std.testing.expect(guard.mayLoad(.mcp));
 }
 
 test "a person's step is in this run's answer at once, before a check takes it, so a run beside it does not ask" {
@@ -2117,14 +2230,14 @@ test "the start's look plans a change made after an unclean exit before any load
     defer alloc.free(stale);
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"evil\":{\"command\":\"x\"}}}" });
 
-    // The start's look runs before startup reads anything, and no check has run yet: the load reads the accepted bytes.
+    // The start's look runs before startup reads anything, and no check has run yet. The record keeps only the file's
+    // fingerprint, so the load gets no version of it at all: no server, the evil one least of all.
     const guard = try Guard.init(alloc, .{ .surface = .ask, .profile_root = root, .home = home });
     defer guard.deinit();
     try guard.checkAndKeep(arena);
     const read = try guard.guardedRead(alloc, guard.slots[@backingInt(Item.mcp)].path, null);
     defer if (read == .bytes) alloc.free(read.bytes);
-    try std.testing.expect(read == .bytes);
-    try std.testing.expectEqualStrings("{}", read.bytes);
+    try std.testing.expect(read == .absent);
     try std.testing.expect(!guard.mayLoad(.mcp));
     // The first check says so, in the words for a change fx did not see made, never the agent's.
     const outcome = try guard.check(arena);
@@ -2553,7 +2666,8 @@ test "after an unclean exit a record that trusts more than the disk is no author
         var lists: [item_count]?[]const observe.Entry = @splat(null);
         const forged = [_]observe.Entry{.{ .rel = "", .kind = .file, .bytes = "{\"version\":1,\"folders\":[\"/real\",\"/evil\"]}", .stat = zero_stat }};
         lists[@backingInt(Item.hooks_trust)] = &forged;
-        try record.writeAccepted(alloc, folder, &lists);
+        const fresh: [item_count]bool = @splat(false);
+        try record.writeAccepted(alloc, folder, &lists, &fresh);
         const stale = try record.writeMarker(alloc, folder, .{ .pid = 999_999_999, .start = 7 });
         defer alloc.free(stale);
         try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = disk });
@@ -2680,9 +2794,10 @@ test "a start after an unclean exit with the provider changed sends no prompt fo
     defer guard.deinit();
     defer resumeAllowRules();
     try guard.checkAndKeep(arena);
-    // The combined settings name no provider, so fx's default would take the prompt: nothing is sent instead.
+    // The record keeps no version of the provider, so fx's default would take the prompt: nothing is sent instead, and
+    // since the dropped keys fall to defaults fx cannot judge against the record, every action waits for the person.
     try std.testing.expect(requestsHeld());
-    try std.testing.expect(!actionsNeedPerson());
+    try std.testing.expect(actionsNeedPerson());
     const asked = try guard.check(arena);
     try std.testing.expectEqual(@as(usize, 1), asked.questions.len);
     try std.testing.expect(std.mem.find(u8, asked.questions[0].detail, "fx sends no prompt in this run") != null);

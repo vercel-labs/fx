@@ -22,8 +22,12 @@
 #   no-reap-check              no check when the last agent child ends   NarrowingTakesEffect
 #   no-step-counter            a check in the middle of a step is not
 #                              agent_active                              NoAgentGuardOff
-#   unclean-narrowing-accepted after an unclean exit a guard's removal
-#                              is taken unasked                          NoAgentGuardOff
+#   unclean-narrowing-accepted after an unclean exit a differing item
+#                              that narrows the record's version is
+#                              accepted unasked, the rule of a record
+#                              that kept the files' contents (it keeps
+#                              fingerprints now), so an agent's guard
+#                              removal that outlived fx is taken         NoAgentGuardOff
 #   link-step-retakes-tree     a person's step on the mod links takes
 #                              the store trees as they are now           NoAgentGrantHonored
 #   accept-rereads             the take of a person's step accepts the
@@ -52,7 +56,8 @@
 #                              like any narrowing in the agent's window,
 #                              by the full check and the load check      NoAgentGuardOff
 #   record-is-authority        the agent overwrites accepted.json, and
-#                              the uncertain start serves the record     NoAgentGrantHonored
+#                              the uncertain start serves the record's
+#                              version, not fx's own state with no grant NoAgentGrantHonored
 #   uncertain-loads-hook       the uncertain start (after an unclean
 #                              exit, folder trust differs from the
 #                              record and is not accepted) serves the

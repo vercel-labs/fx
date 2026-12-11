@@ -75,7 +75,11 @@
      bytes (after a start that found a change it may hold only the record's
      digest, and then it holds the file instead of putting it back). record
      is accepted.json, which this run writes as the claim holder (other runs
-     never write it while this one lives: RecordWriter.tla OneWriter).
+     never write it while this one lives: RecordWriter.tla OneWriter). It
+     keeps only a fingerprint of each accepted version, never its bytes, so
+     the start can tell whether the disk equals record[i] and nothing more:
+     the model reads record[i] only for that equality (StartPlan), never its
+     level or as a state to serve.
      cleanExit is "no run marker was left".
    - Agent activity is kept per item (active[i]): a step marks every item, a
      check of item i clears its mark, and a child that is alive at a check
@@ -107,11 +111,15 @@
      but the agent's shell, its child, or an escaped process can overwrite it
      (AgentRecordWrite, in the record-forge variants under Nonideal).
    - The uncertain start (guard.startLocked): a start after an unclean exit
-     that finds folder trust differ from the record and does not accept it
-     (asks in the TUI, holds headless) trusts neither. It serves no hooks at
-     all, a version of fx's own (origin "meet", never a grant), and holds
-     every action until the person decides (actionsHeld): in the TUI each
-     action asks the person, headless no step runs. The record keeps its own
+     that finds an item differ from the record never accepts it, not even as
+     a narrowing (the fingerprint cannot say how the two differ): it asks in
+     the TUI and holds headless, and trusts neither. For each such item it
+     serves what fx may use of the disk alone, which in the model is nothing:
+     a version of fx's own (origin "meet", MeetVersion, never a grant): no
+     hooks for folder trust, no mod for the links and trees. For folder trust
+     it also holds every action until the person decides (actionsHeld): in
+     the TUI each action asks the person, headless no step runs. The record
+     keeps its own
      version, and the exit is not clean, so the next start asks again
      (saveRecord). Keep accepts the disk and ends the hold (answer); "Not
      now" writes nothing: the item stays held, and so do the actions. A
@@ -141,8 +149,6 @@
                             store trees too, matches the accepted state
      "check-on-reap"        fx checks when the last agent child is reaped
      "step-in-flight"       a check while a tool step runs stays agent_active
-     "unclean-guard-asks"   after an unclean exit, a narrowing that removes a
-                            guard is asked (TUI) or held (headless)
      "link-step-keeps-tree" a person's step on the mod links keeps the
                             accepted digest of the trees it did not change
      "read-checked"         a loader uses the guard's accepted state, never a
@@ -182,6 +188,12 @@
      mutant-person-step-accepts-undecided a person's step on an undecided item,
                                         which carries the held disk content
                                         along, is accepted whole
+     mutant-unclean-narrowing-accepted  after an unclean exit, an item whose
+                                        disk narrows the record's version is
+                                        accepted unasked: the rule of a record
+                                        that kept the files' contents, which
+                                        takes an agent's guard removal that
+                                        outlived fx
    The uncertain start's rules are on in every variant but these planted bugs,
    so the configs need not list them.
    Nonideal adds crashes and escaped processes. EscapeOutlives lets an
@@ -555,7 +567,8 @@ Answer(i, keep) ==
             /\ known' = [known EXCEPT ![i] = TRUE]
             /\ record' = [record EXCEPT ![i] = disk[i]]
             /\ uncertain' = [uncertain EXCEPT ![i] = FALSE]
-            /\ actionsHeld' = (actionsHeld /\ ~uncertain[i])
+            \* The hold comes from folder trust served with no hooks, so only its keep ends it.
+            /\ actionsHeld' = (actionsHeld /\ ~(i = "trust" /\ uncertain[i]))
             /\ UNCHANGED <<hint, held, pend, heldCopies>>
        ELSE IF uncertain[i] /\ ~Mut("mutant-not-now-writes-meet")
        THEN /\ held' = [held EXCEPT ![i] = disk[i]]
@@ -918,49 +931,59 @@ Crash ==
     /\ UNCHANGED <<log, disk, snap, known, record, hint, surface, stepKind, heldCopies, honored,
                    droppedPerson, revertedNarrowing, guardOff, runs>>
 
-\* control_files.start, for one item: the record against the disk, with the clean-exit bit.
+\* control_files.start, for one item: the record against the disk, with the clean-exit bit. The record keeps only a
+\* fingerprint of each accepted file (record.zig), so the start can tell whether the disk equals it, never how the two
+\* differ: after an unclean exit, where an agent process may have outlived fx, a differing item is never taken as a
+\* narrowing. It is asked (TUI) or held (headless). The planted bug takes a narrowing as the old rule did, which needs
+\* the record's contents.
 StartPlan(i, s) ==
     IF disk[i] = Torn THEN "hold"
        ELSE IF disk[i] = record[i] THEN "same"
        ELSE IF cleanExit THEN "accept"
-       \* After an unclean exit an agent process may have outlived fx: a narrowing that removes a guard (folder
-       \* trust) is asked or held, not taken (unclean-guard-asks).
-       ELSE IF Lvl(disk[i]) < Lvl(record[i]) /\ ~(i = "trust" /\ Fix("unclean-guard-asks")) THEN "accept"
+       ELSE IF Mut("mutant-unclean-narrowing-accepted") /\ Lvl(disk[i]) < Lvl(record[i]) THEN "accept"
        ELSE IF s = "tui" THEN "ask"
        ELSE IF Mut("mutant-headless-honors") THEN "accept"
        ELSE "hold"
 
-\* The state an uncertain start serves: fx's own, with no hooks, never a grant.
-NoHooksVersion ==
-    [item |-> "trust", origin |-> "meet", level |-> 0, grant |-> FALSE, narrow |-> TRUE, quiet |-> TRUE,
-     listed |-> FALSE]
+\* The state an uncertain start serves for item i: what fx may use of the disk alone, which in the model is nothing:
+\* a version of fx's own with no grant (folder trust: no hooks; the mod links and trees: no mod).
+MeetVersion(i) ==
+    [item |-> i, origin |-> "meet", level |-> 0, grant |-> FALSE, narrow |-> TRUE, quiet |-> TRUE, listed |-> FALSE]
+
+\* The items in a fixed order, for the versions one start appends.
+ItemOrder == <<"trust", "links", "tree">>
 
 Restart ==
     /\ ~running /\ runs < MaxRuns
     /\ \E s \in Surfaces :
         LET P == [i \in Items |-> StartPlan(i, s)]
-            d == disk["trust"]
-            r == record["trust"]
-            \* guard.startLocked: after an unclean exit, folder trust differs from the record and is not accepted.
-            unsure == Guard /\ ~cleanExit /\ P["trust"] \in {"ask", "hold"} /\ d # Torn
-            \* It serves no hooks; the planted bugs serve the record or the disk.
-            servedTrust == CASE Mut("mutant-record-is-authority") -> r
-                              [] Mut("mutant-uncertain-loads-hook") -> d
-                              [] OTHER -> Len(log) + 1
-            served == [i \in Items |-> IF i = "trust" /\ unsure THEN servedTrust ELSE record[i]]
+            \* guard.startLocked: after an unclean exit, the item differs from the record and is not accepted. The record
+            \* holds only fingerprints, so fx cannot serve the record's version: it serves its own (MeetVersion).
+            unsure == [i \in Items |-> Guard /\ ~cleanExit /\ P[i] \in {"ask", "hold"} /\ disk[i] # Torn]
+            \* The planted bugs serve folder trust from the record or from the disk.
+            trustBug == Mut("mutant-record-is-authority") \/ Mut("mutant-uncertain-loads-hook")
+            fresh == SelectSeq(ItemOrder, LAMBDA i : unsure[i] /\ ~(i = "trust" /\ trustBug))
+            Pos(i) == CHOOSE k \in 1..Len(fresh) : fresh[k] = i
+            served == [i \in Items |->
+                         CASE ~unsure[i] -> record[i]
+                           [] i = "trust" /\ Mut("mutant-record-is-authority") -> record[i]
+                           [] i = "trust" /\ Mut("mutant-uncertain-loads-hook") -> disk[i]
+                           [] OTHER -> Len(log) + Pos(i)]
         IN /\ surface' = s
-           /\ log' = IF unsure /\ servedTrust = Len(log) + 1 THEN Append(log, NoHooksVersion) ELSE log
+           /\ log' = log \o [k \in 1..Len(fresh) |-> MeetVersion(fresh[k])]
            /\ IF Guard
               THEN /\ snap' = [i \in Items |-> IF P[i] \in {"same", "accept"} THEN disk[i] ELSE served[i]]
-                   \* fx holds the bytes of the disk it found, for a put-back later in the run (startDisk).
-                   /\ known' = [i \in Items |-> P[i] \in {"same", "accept"} \/ (i = "trust" /\ unsure)]
+                   \* fx holds the bytes of the disk it found, for a put-back later in the run (startDisk); a store tree
+                   \* has only its digest.
+                   /\ known' = [i \in Items |-> P[i] \in {"same", "accept"} \/ (unsure[i] /\ i # "tree")]
                    \* The record keeps its own version for an uncertain item, so the next start asks again.
                    /\ record' = [i \in Items |-> IF P[i] = "accept" THEN disk[i] ELSE record[i]]
                    /\ question' = [i \in Items |-> IF P[i] = "ask" THEN disk[i] ELSE 0]
                    /\ held' = [i \in Items |-> IF P[i] = "hold" THEN disk[i] ELSE 0]
               ELSE UNCHANGED <<snap, known, record, question, held>>
-           /\ uncertain' = [i \in Items |-> i = "trust" /\ unsure]
-           /\ actionsHeld' = (unsure /\ ~Mut("mutant-uncertain-no-action-hold"))
+           /\ uncertain' = unsure
+           \* With no hooks served, every action waits for the person (folder trust; the settings keys behave the same).
+           /\ actionsHeld' = (unsure["trust"] /\ ~Mut("mutant-uncertain-no-action-hold"))
            /\ keptLoadDue' = FALSE
            /\ startDisk' = disk
     /\ runs' = runs + 1
@@ -1045,7 +1068,8 @@ PersonChangeNeverLost == ~droppedPerson
 HeadlessNeverAsks == surface = "headless" => \A i \in Items : question[i] = 0
 
 \* T5: a narrowing the person made between turns (no agent child alive) is never put back or held in a running
-\* fx, so the next load uses it. After an unclean exit, unclean-guard-asks asks about a guard's removal instead.
+\* fx, so the next load uses it. After an unclean exit fx cannot tell a narrowing from the record's fingerprint, so it
+\* asks about every differing item instead (StartPlan).
 NarrowingTakesEffect == ~revertedNarrowing
 
 \* R3.4: a crash at any step leaves a whole version on disk.

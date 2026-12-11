@@ -14,6 +14,7 @@ const compare = @import("compare.zig");
 const put_back = @import("put_back.zig");
 
 const Entry = observe.Entry;
+const no_stat: observe.StatKey = .{ .inode = 0, .size = 0, .mtime = .{ .nanoseconds = 0 }, .ctime = .{ .nanoseconds = 0 }, .kind = .unknown };
 
 pub const Narrower = struct {
     entries: []const Entry,
@@ -50,6 +51,44 @@ pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
     // command, and actions wait for the person (`control_files.sandboxUndecided`).
     if (item == .sandbox) return .{ .entries = &.{}, .blocks = true };
     return .{ .entries = &.{} };
+}
+
+/// What fx may use of `disk` when the other side is known only by its fingerprint (`record.fingerprint`): the record
+/// on disk keeps no version fx can combine, so nothing of a changed item is taken that only the disk grants. A hook
+/// item and the sandbox give nothing and block actions; MCP servers and profiles give none; a settings file keeps its
+/// unguarded keys and the guarded keys that did not change, loses `changed_keys`, and blocks actions, since a lost
+/// key falls to a default fx cannot judge against the record; and when a key that names where prompts go changed, or
+/// the file cannot be read, requests are held as well.
+pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const Entry, changed_keys: []const []const u8) std.mem.Allocator.Error!Narrower {
+    switch (item) {
+        .hooks_trust, .hooks, .claude_settings, .sandbox => return .{ .entries = &.{}, .blocks = true },
+        .settings => {},
+        else => return .{ .entries = &.{} },
+    }
+    const unreadable: Narrower = .{ .entries = &.{}, .blocks = true, .holds_requests = try mayNameDestination(arena, item, disk) };
+    const bytes = single(disk) orelse return unreadable;
+    const found = switch (try keys.extract(arena, item, bytes)) {
+        .entries => |found| found,
+        .absent => &.{},
+        .unreadable => return unreadable,
+    };
+    var holds_requests = false;
+    var values: std.ArrayList(put_back.KeyValue) = .empty;
+    for (changed_keys) |key| {
+        holds_requests = holds_requests or isDestinationKey(key);
+        // The key goes wherever the disk sets it: at the top level and in each workspace.
+        try values.append(arena, .{ .workspace = null, .key = key, .value = null });
+        for (found) |entry| if (entry.workspace != null and std.mem.eql(u8, entry.key, key)) {
+            try values.append(arena, .{ .workspace = entry.workspace, .key = key, .value = null });
+        };
+    }
+    const kept = put_back.applyKeyValues(arena, bytes, values.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return unreadable,
+    };
+    const entries = try arena.alloc(Entry, 1);
+    entries[0] = .{ .rel = "", .kind = .file, .bytes = kept, .stat = if (disk.len == 1) disk[0].stat else no_stat, .mode = if (disk.len == 1) disk[0].mode else null };
+    return .{ .entries = entries, .blocks = true, .holds_requests = holds_requests };
 }
 
 /// For a file of guarded keys: `b`'s file with each guarded key set to the narrower of the two values. The hook keys

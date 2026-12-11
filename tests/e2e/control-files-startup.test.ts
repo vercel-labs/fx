@@ -184,13 +184,14 @@ describe("control files at startup: fx ask", () => {
     // Each change is ignored for the run, in the between-runs words, never put back as the agent's. The hook trust
     // file's change also blocks actions until a person decides: fx cannot tell who changed it.
     expect(o.notices.length).toBeGreaterThan(0);
-    const blocked = "~/.fx/hooks-trust.json changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.";
+    // The record keeps only fingerprints, so a changed settings file is held the same way: fx has no version to combine.
+    const blocked = " changed while fx could not tell who changed it. Until you decide, fx runs none of its hooks and asks you before every action; where no one can answer, actions do not run. The file stays as it is. Run fx in a terminal to decide.";
     for (const notice of o.notices as Array<{ action: string; text: string }>) {
-      if (notice.action === "held") expect(notice.text).toBe(blocked);
+      if (notice.action === "held") expect(notice.text.endsWith(blocked), notice.text).toBe(true);
       else expect(notice.action).toBe("ignored");
       expect(notice.text).not.toContain("while the agent was working");
     }
-    expect((o.notices as Array<{ action: string; text: string }>).some((notice) => notice.action === "held")).toBe(true);
+    expect((o.notices as Array<{ action: string; text: string }>).some((notice) => notice.action === "held" && notice.text === `~/.fx/hooks-trust.json${blocked}`)).toBe(true);
   }, TIMEOUT * 3);
 
   test("fx ask after a clean exit with nothing changed: no notice", async () => {
