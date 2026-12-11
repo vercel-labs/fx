@@ -8976,17 +8976,24 @@ test "a table keeps a link whose address holds UTF-8 text, with either terminato
 // there too, from the markdown parser or from a cell built by hand.
 test "a table draws a link whose address holds a character that draws nothing or turns text around as text" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}" }) |hidden| {
+    // From U+00AD on, format characters that the escapes' list lacks
+    // (#5443's gate).
+    const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
+    for (hidden_characters) |hidden| {
         errdefer std.debug.print("hidden {f}\n", .{std.zig.fmtString(hidden)});
-        const source = try std.mem.replaceOwned(u8, alloc, "| Link |\n|---|\n| [x](https://a.example/{s}y) |\n| [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) |\n", "{s}", hidden);
+        const source = try std.mem.replaceOwned(u8, alloc, "| Link |\n|---|\n| [x](https://a.example/{s}y) |\n| <https://b.example/{s}y> |\n| https://c.example/{s}y |\n| [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) |\n", "{s}", hidden);
         defer alloc.free(source);
         var parsed = try assistant_presentation.parseTablePayload(alloc, source);
         defer parsed.deinit(alloc);
         const out = try renderTableForTranscript(alloc, parsed, 80);
         defer alloc.free(out);
         try expectOnlyTableEscapes(out);
-        try std.testing.expect(std.mem.find(u8, out, "a.example/") != null);
-        try std.testing.expect(std.mem.find(u8, out, ";https://a.example/") == null);
+        for ([_][]const u8{ "a.example/", "b.example/", "c.example/" }) |host| {
+            try std.testing.expect(std.mem.find(u8, out, host) != null);
+        }
+        for ([_][]const u8{ ";https://a.example/", ";https://b.example/", ";https://c.example/" }) |target| {
+            try std.testing.expect(std.mem.find(u8, out, target) == null);
+        }
         // The good link beside it stays one, with its text's emoji sequence.
         try std.testing.expect(std.mem.find(u8, out, ";https://example.com/dev\x1b\\") != null);
         try std.testing.expect(std.mem.find(u8, out, "\u{1f469}\u{200d}\u{1f4bb} dev") != null);
