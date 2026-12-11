@@ -2344,10 +2344,12 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
 }
 
 // A refresh answered with a redirect is a failed request: fx does not follow
-// it or read its invalid_grant, and keeps the login. The same body from the
-// token endpoint itself retires the login.
+// it or read its invalid_grant, and keeps the login. So is one answered with
+// a 429 or a 5xx, often a proxy's or a CDN's page: fx keeps the login and
+// says the refresh failed for now. The same body in a 400 from the token
+// endpoint itself retires the login.
 const refreshRefusals = [
-  ...([301, 302, 303, 307, 308] as const).flatMap((status) => [
+  ...([301, 302, 303, 307, 308, 429, 502] as const).flatMap((status) => [
     { provider: "codex", status, keeps: true } as const,
     { provider: "grok", status, keeps: true } as const,
   ]),
@@ -2401,8 +2403,10 @@ for (const { provider, status, keeps } of refreshRefusals) {
         const trace = readFileSync(tracePath, "utf8");
         if (keeps) {
           expect(readFileSync(authPath, "utf8")).toBe(seeded);
-          expect(trace).toContain(`refresh request redirected status=${status}`);
+          const answer = status < 400 ? "redirected" : "rejected";
+          expect(trace).toContain(`refresh request ${answer} status=${status}`);
           expect(trace).not.toContain("retiring terminal");
+          expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         } else {
           expect(existsSync(authPath)).toBe(false);
           expect(trace).toContain("retiring terminal");

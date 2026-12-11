@@ -25889,7 +25889,7 @@ test.skipIf(!tmuxAvailable())(
       // The success line arrives as a queued notice just after the row clears.
       await tui.waitForPane((pane) =>
         hasEmptyComposer(pane) &&
-        !/Compacting|Thinking/.test(pane) &&
+        !/Compacting|Working|Thinking/.test(pane) &&
         /Context compacted \((?:\d+h)?(?:\d+m)?\d+s\)/.test(pane), TIMEOUT);
       expect(checkpointFrames()).toHaveLength(1);
       expect(savedText(root.home, ids[0]!)).toContain("ACP_INTERNAL_HANDOFF");

@@ -182,7 +182,7 @@ class _Lexer:
 
     def code(self) -> None:
         """Reads the whole text as code."""
-        self.read([[_CODE, False, 0, "", []]], 0)
+        self.read([[_CODE, False, "", []]], 0)
 
     # Where each frame ended from each state it passed (_EndsLexer); the
     # main read notes none.
@@ -200,15 +200,15 @@ class _Lexer:
             self.ends[frame[1]] = end
             return self.size if end >= self.size else end + 1
         if stack and stack[-1][0] == _CODE:
-            stack[-1][3] = "}"
+            stack[-1][2] = "}"
         return end
 
     def read(self, stack: list[list], index: int) -> int:
         """Reads from `index` until `stack` is empty; returns where it ended.
-        A code frame is [_CODE, nested, start, last, states]: nested code,
-        after a template's `${` or a `{` in nested code, ends at the `}` that
-        closes it; `start` is where it began, and `last` is the last
-        character read, which tells a regex literal from a division. A
+        A code frame is [_CODE, nested, last, states]: nested code, after a
+        template's `${` or a `{` in nested code, ends at the `}` that closes
+        it, and `last` is the last character read, which tells a regex
+        literal from a division. A
         template frame is [_TEMPLATE, at, start, states]: the index of its
         backtick, and where its text not yet kept starts (None while a `${ }`
         in it is read). How a frame goes on from a place depends only on that
@@ -221,7 +221,7 @@ class _Lexer:
         while stack:
             frame = stack[-1]
             if frame_ends is not None:
-                state = (index, None if frame[0] == _TEMPLATE else frame[3] == "" or frame[3] in REGEX_BEFORE)
+                state = (index, None if frame[0] == _TEMPLATE else frame[2] == "" or frame[2] in REGEX_BEFORE)
                 known = frame_ends.get(state)
                 if known is not None:
                     index = self.close(stack, known)
@@ -244,12 +244,12 @@ class _Lexer:
                     self.literal(start, where)
                     self.keep(where, where + 2)
                     frame[2] = None
-                    stack.append([_CODE, True, where + 2, "", []])
+                    stack.append([_CODE, True, "", []])
                     index = where + 2
                 else:
                     index = after
                 continue
-            nested, last = frame[1], frame[3]
+            nested, last = frame[1], frame[2]
             stop = (NESTED_CODE_STOP if nested else CODE_STOP).search(text, index)
             if stop is None:
                 self.keep(index, size)
@@ -267,7 +267,7 @@ class _Lexer:
                 index = self.quoted(at)
                 last = token
             elif token == "`":
-                frame[3] = token
+                frame[2] = token
                 self.keep(at, at + 1)
                 stack.append([_TEMPLATE, at, at + 1, []])
                 index = at + 1
@@ -286,15 +286,15 @@ class _Lexer:
                 # The code up to the matching `}` is read as nested code of
                 # its own, after which this code goes on as after a `}`.
                 self.keep(at, at + 1)
-                frame[3] = last
-                stack.append([_CODE, True, at + 1, token, []])
+                frame[2] = last
+                stack.append([_CODE, True, token, []])
                 index = at + 1
                 continue
             else:
                 self.keep(at, at + 1)
                 index = self.close(stack, at + 1)
                 continue
-            frame[3] = last
+            frame[2] = last
         return index
 
 class _AlignedStops:

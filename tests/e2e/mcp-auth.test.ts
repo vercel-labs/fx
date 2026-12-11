@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
+import { runTrace, type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -3755,11 +3755,7 @@ describe("MCP login", () => {
     const traceDir = join(root.home, "tmp");
     mkdirSync(traceDir, { recursive: true });
     // /trace writes a report to $TMPDIR; read the newest once it is complete.
-    const captureTrace = async (): Promise<TraceReport> => {
-      const before = new Set(traceReportNames(traceDir));
-      await tui!.sendText("/trace");
-      return waitForNewTraceReport(traceDir, before);
-    };
+    const captureTrace = async (): Promise<TraceReport> => runTrace(tui!, traceDir);
     gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true, cwd: root.workspace, width: 140, height: 36,
@@ -4757,7 +4753,7 @@ describe("MCP login", () => {
       await session.waitForText(/ fixture +needs login · renewal refused/, 10_000);
       expect(await session.capturePane()).not.toContain("more access needed");
       await session.sendKeys("C-c");
-      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       await session.waitForComposer(5_000);
     }, callScript(2), 200);
     expect(toolCalls()).toBe(callsBefore);

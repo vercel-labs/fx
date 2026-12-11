@@ -292,16 +292,18 @@ pub fn refreshToken(
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        metadata.token_endpoint,
-        writer.written(),
-        .{ .outlives_cancel = true },
-    );
-    defer secret.zeroAndFree(alloc, bytes);
-    return parseTokenSet(alloc, bytes);
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = metadata.token_endpoint,
+        .payload = writer.written(),
+        .outlives_cancel = true,
+    });
+    defer response.deinit(alloc);
+    if (response.disposition == .accepted) return parseTokenSet(alloc, response.body);
+    // The error a refusal names can end the saved login, so it is read only
+    // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
+    if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
+    return OAuthError.OAuthRequestFailed;
 }
 
 /// Runs once just before a logout asks the issuer to revoke its login, so the
@@ -472,7 +474,6 @@ fn fetchJson(
     bounds: struct {
         cancel_flag: ?*std.atomic.Value(bool) = null,
         deadline: ?std.Io.Clock.Timestamp = null,
-        outlives_cancel: bool = false,
     },
 ) ![]u8 {
     var response = try transport.execute(alloc, .{
@@ -481,7 +482,6 @@ fn fetchJson(
         .url = url,
         .cancel_flag = bounds.cancel_flag,
         .deadline = bounds.deadline,
-        .outlives_cancel = bounds.outlives_cancel,
     });
     defer response.deinit(alloc);
 

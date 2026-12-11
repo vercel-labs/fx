@@ -14,6 +14,28 @@ const Allocator = std.mem.Allocator;
 pub const osc8_prefix = "\x1b]8;";
 pub const link_close = "\x1b]8;;\x1b\\";
 
+/// What one OSC 8 sequence does: it opens a link, and is that link's
+/// opener, or it closes the link.
+pub const LinkSequence = union(enum) { open: []const u8, close };
+
+/// What `sequence`, one whole escape sequence, does to the link, or null
+/// when it is no OSC 8 sequence or one that the terminal reads as no link,
+/// with no terminator or no second `;`. The one parser of OSC 8 for every
+/// writer (R1.8).
+pub fn linkSequence(sequence: []const u8) ?LinkSequence {
+    if (!std.mem.startsWith(u8, sequence, osc8_prefix)) return null;
+    const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
+        1
+    else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
+        2
+    else
+        return null;
+    if (sequence.len < osc8_prefix.len + terminator_len) return null;
+    const payload = sequence[osc8_prefix.len .. sequence.len - terminator_len];
+    const separator = std.mem.findScalar(u8, payload, ';') orelse return null;
+    return if (separator + 1 == payload.len) .close else .{ .open = sequence };
+}
+
 /// Sets `active` to the link open after `fragment`, from the one open
 /// before it: the opener of the last OSC 8 link it opens, or null after a
 /// close.
@@ -23,30 +45,20 @@ pub fn updateLink(fragment: []const u8, active: *?[]const u8) void {
         const sequence_end = display_width.ansiSequenceEnd(fragment, start);
         if (sequence_end <= start or sequence_end > fragment.len) return;
         offset = sequence_end;
-        const sequence = fragment[start..sequence_end];
-        // A sequence that the terminal reads as no link, with no terminator
-        // or no second `;`, changes nothing, and the links after it still count.
-        const terminator_len: usize = if (sequence[sequence.len - 1] == 0x07)
-            1
-        else if (sequence.len >= 2 and sequence[sequence.len - 2] == 0x1b and sequence[sequence.len - 1] == '\\')
-            2
-        else
-            continue;
-        const payload = sequence[osc8_prefix.len .. sequence.len - terminator_len];
-        const separator = std.mem.findScalar(u8, payload, ';') orelse continue;
-        active.* = if (separator + 1 == payload.len)
-            null
-        else
-            sequence;
+        // A sequence that the terminal reads as no link changes nothing,
+        // and the links after it still count.
+        switch (linkSequence(fragment[start..sequence_end]) orelse continue) {
+            .open => |opener| active.* = opener,
+            .close => active.* = null,
+        }
     }
 }
 
 /// Whether `sequence` is a complete OSC 8 link close: an OSC 8 with no
 /// address, whether a link is open or not.
 pub fn isLinkClose(sequence: []const u8) bool {
-    var link: ?[]const u8 = "";
-    updateLink(sequence, &link);
-    return link == null;
+    const effect = linkSequence(sequence) orelse return false;
+    return effect == .close;
 }
 
 /// Where the first cell that `text[start..end]` draws starts: past the
@@ -85,46 +97,121 @@ pub fn rowTakesLinkBack(opener: []const u8, lead: []const u8, draws_text: bool) 
 /// writes one (FXC-3653). `held` is the link the terminal holds before
 /// `bytes`, and after them on return.
 pub fn appendWithoutLoneLinkCloses(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, held: *?[]const u8) !void {
-    var copied: usize = 0;
-    while (nextLoneLinkClose(bytes, copied, held)) |close| {
-        try out.appendSlice(alloc, bytes[copied..close.start]);
-        copied = close.end;
-    }
-    try out.appendSlice(alloc, bytes[copied..]);
+    try appendLeavingOut(alloc, out, bytes, no_row_end, held);
 }
 
-/// `appendWithoutLoneLinkCloses` to a writer.
-pub fn writeWithoutLoneLinkCloses(writer: *std.Io.Writer, bytes: []const u8, held: *?[]const u8) std.Io.Writer.Error!void {
+/// Copies `bytes`, all of one row's text, as `appendWithoutLoneLinkCloses`
+/// does, and also leaves out each link opener after the row's last cell: a
+/// cut before the text it opens for leaves that text to the next row, or
+/// out, so on this row the link holds no cell (FXC-3739). The next row takes
+/// the link back itself (`rowTakesLinkBack`). `held` is the link the
+/// terminal holds before `bytes`, and after them on return.
+pub fn appendRowText(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, held: *?[]const u8) !void {
+    if (std.mem.find(u8, bytes, osc8_prefix) == null) return out.appendSlice(alloc, bytes);
+    try appendLeavingOut(alloc, out, bytes, rowCellsEnd(bytes), held);
+}
+
+/// `appendRowText` to a writer.
+pub fn writeRowText(writer: *std.Io.Writer, bytes: []const u8, held: *?[]const u8) std.Io.Writer.Error!void {
+    if (std.mem.find(u8, bytes, osc8_prefix) == null) return writer.writeAll(bytes);
+    const cells_end = rowCellsEnd(bytes);
     var copied: usize = 0;
-    while (nextLoneLinkClose(bytes, copied, held)) |close| {
-        try writer.writeAll(bytes[copied..close.start]);
-        copied = close.end;
+    while (nextLeftOut(bytes, copied, cells_end, held)) |left_out| {
+        try writer.writeAll(bytes[copied..left_out.start]);
+        copied = left_out.end;
     }
     try writer.writeAll(bytes[copied..]);
 }
 
-/// Whether `bytes`, written with no link open, hold a link close that
-/// closes nothing.
-pub fn hasLoneLinkClose(bytes: []const u8) bool {
+/// Whether `appendRowText` leaves out any of `bytes`, written with no link
+/// open.
+pub fn rowTextLeavesOut(bytes: []const u8) bool {
+    if (std.mem.find(u8, bytes, osc8_prefix) == null) return false;
     var held: ?[]const u8 = null;
-    return nextLoneLinkClose(bytes, 0, &held) != null;
+    return nextLeftOut(bytes, 0, rowCellsEnd(bytes), &held) != null;
+}
+
+/// A `cells_end` for bytes that are not all of a row: no opener in them is
+/// past the row's last cell.
+const no_row_end = std.math.maxInt(usize);
+
+fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, cells_end: usize, held: *?[]const u8) !void {
+    var copied: usize = 0;
+    while (nextLeftOut(bytes, copied, cells_end, held)) |left_out| {
+        try out.appendSlice(alloc, bytes[copied..left_out.start]);
+        copied = left_out.end;
+    }
+    try out.appendSlice(alloc, bytes[copied..]);
+}
+
+/// Where the last cell that the row `text` draws ends, or 0 when it draws
+/// none: the escape sequences and zero-width characters after it draw no
+/// cell, as `rowFirstCell` reads them.
+fn rowCellsEnd(text: []const u8) usize {
+    var cells_end: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = @min(@max(display_width.ansiSequenceEnd(text, index), index + 1), text.len);
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        // `rowFirstCell` counts such a unit as a cell, so nothing after it
+        // is left out.
+        if (unit.byte_len == 0) return text.len;
+        index += unit.byte_len;
+        if (unit.cell_width > 0) cells_end = index;
+    }
+    return cells_end;
 }
 
 const SequenceRange = struct { start: usize, end: usize };
 
-/// The next link close in `bytes[from..]` that closes nothing, from `held`,
-/// the link open at `from`. `held` follows each link sequence before it, or
-/// to the end when there is none.
-fn nextLoneLinkClose(bytes: []const u8, from: usize, held: *?[]const u8) ?SequenceRange {
+/// The next link sequence in `bytes[from..]` that a row leaves out: a close
+/// that closes nothing, from `held`, the link open at `from`, or an opener
+/// that starts at or past `cells_end`, the end of the row's last cell.
+/// `held` follows each link sequence before it, or to the end when there is
+/// none.
+fn nextLeftOut(bytes: []const u8, from: usize, cells_end: usize, held: *?[]const u8) ?SequenceRange {
     var offset = from;
     while (std.mem.findPos(u8, bytes, offset, osc8_prefix)) |start| {
         const end = display_width.ansiSequenceEnd(bytes, start);
         if (end <= start or end > bytes.len) return null;
         offset = end;
-        if (held.* == null and isLinkClose(bytes[start..end])) return .{ .start = start, .end = end };
-        updateLink(bytes[start..end], held);
+        const left_out: SequenceRange = .{ .start = start, .end = end };
+        switch (linkSequence(bytes[start..end]) orelse continue) {
+            .close => if (held.* == null) return left_out else {
+                held.* = null;
+            },
+            .open => |opener| if (start >= cells_end) return left_out else {
+                held.* = opener;
+            },
+        }
     }
     return null;
+}
+
+test "appendRowText leaves out each opener after the row's last cell and each close that closes nothing" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { row: []const u8, want: []const u8 }{
+        .{ .row = "ooo" ++ test_link_a, .want = "ooo" },
+        .{ .row = test_link_a ++ "aaa" ++ link_close ++ test_link_b, .want = test_link_a ++ "aaa" ++ link_close },
+        .{ .row = test_link_a ++ "aaa" ++ test_link_b ++ "\x1b[1m", .want = test_link_a ++ "aaa\x1b[1m" },
+        .{ .row = "ooo" ++ test_link_a ++ "\u{200b}" ++ link_close, .want = "ooo\u{200b}" },
+        .{ .row = link_close ++ "ooo", .want = "ooo" },
+        .{ .row = test_link_a, .want = "" },
+        .{ .row = test_link_a ++ "aaa", .want = test_link_a ++ "aaa" },
+        .{ .row = "ooo " ++ test_link_a ++ " " ++ link_close, .want = "ooo " ++ test_link_a ++ " " ++ link_close },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("row: {any}\n", .{case.row});
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var held: ?[]const u8 = null;
+        try appendRowText(alloc, &out, case.row, &held);
+        try std.testing.expectEqualStrings(case.want, out.items);
+        try std.testing.expectEqual(!std.mem.eql(u8, case.row, case.want), rowTextLeavesOut(case.row));
+    }
 }
 
 // Tests only: the checks and texts that each writer's link tests share.
@@ -173,6 +260,19 @@ pub const test_texts = [_]TestText{
     .{ .text = "ooo" ++ test_link_a ++ "\naaa" ++ link_close },
     .{ .text = "ooo" ++ test_link_a ++ "\r\naaa" ++ link_close },
     .{ .text = "ooo" ++ link_close ++ "ooo" },
+    // FXC-3739: a close with no link open at the text's start, which a diff
+    // row's prefix takes in, and a link that opens right before the spaces
+    // where a row breaks, which the row above opened and closed again.
+    .{ .text = link_close ++ "ooo" },
+    .{ .text = "oooo" ++ test_link_a ++ "  aaaa" ++ link_close, .linked_spaces = true },
+    // From #5352's deep review: the card read only `ESC]8;;` openers that
+    // end in ST, so the next row took no link back that has an `id=` or
+    // ends in BEL.
+    .{ .text = "\x1b]8;id=k1;https://a.example\x1b\\aaaa aaaa" ++ link_close, .linked_spaces = true },
+    .{ .text = "\x1b]8;;https://a.example\x07aaaa aaaa\x1b]8;;\x07", .linked_spaces = true },
+    // From #5352's deep review: a one-row cut that keeps a close with no link
+    // open, as the activity label's does.
+    .{ .text = "ooo" ++ link_close ++ "oooooooooooo" },
 };
 
 /// FXC-3672: at a cut, a zero-width mark stays on the row above, and the
