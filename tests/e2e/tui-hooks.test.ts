@@ -3,7 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
@@ -2720,4 +2720,64 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TEST_TIMEOUT * 2,
+);
+
+// A subagent's hooks report the mode its own actions run under. A full-access main starts an ask-mode child; every
+// hook payload of the child says "ask", and main's still say its own mode.
+test.skipIf(!tmuxAvailable())(
+  "TUI subagent hooks report the child's own permission mode, not main's",
+  async () => {
+    const fixture = makeFixture();
+    // Child and main hooks run at once, so each run writes a file of its own.
+    const payloadDir = join(fixture.root, "hook-payloads");
+    mkdirSync(payloadDir, { recursive: true });
+    const record = `cat > "$(mktemp '${payloadDir}/payload.XXXXXX')"`;
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreToolUse: [{ matcher: "glob_files", hooks: [{ type: "command", id: "mode-tool", command: record }] }],
+        PreModelRequest: [{ hooks: [{ type: "command", id: "mode-model", command: record }] }],
+        SubagentStart: [{ hooks: [{ type: "command", id: "mode-start", command: record }] }],
+      },
+    });
+    await trust(fixture, "mode-tool");
+    const profileDir = join(fixture.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: ["glob_files"],
+      permission_mode: "ask",
+    }));
+    const gateway = startDynamicFakeGateway((body) => {
+      const texts = userMessageTexts(body);
+      if ((texts[0] ?? "").includes("MODE_TASK")) {
+        if (toolResultsSince(body, "MODE_TASK") === 0) {
+          return fakeGatewayToolCall("child_glob", "glob_files", { pattern: "*" });
+        }
+        return fakeGatewayFinalText("narrow child done");
+      }
+      if (texts.some((text) => text.startsWith("Subagent report (untrusted agent output"))) {
+        return fakeGatewayFinalText("hook mode fixture complete");
+      }
+      return fakeGatewayToolCall("start_child", "subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "MODE_TASK look around" },
+      });
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway);
+    await session.sendText("Start the narrow child.");
+    await session.waitForReplyAndTurnEnd("hook mode fixture complete", TIMEOUT);
+
+    const payloads = readdirSync(payloadDir)
+      .map((name) => JSON.parse(readFileSync(join(payloadDir, name), "utf8")) as { hook_event_name: string; permission_mode: string; agent_id?: string });
+    const child = payloads.filter((payload) => payload.agent_id !== undefined);
+    const main = payloads.filter((payload) => payload.agent_id === undefined);
+    expect(child.map((payload) => payload.hook_event_name)).toEqual(
+      expect.arrayContaining(["PreToolUse", "PreModelRequest"]),
+    );
+    expect(main.length).toBeGreaterThan(0);
+    for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} ask`);
+    const mainMode = main[0]!.permission_mode;
+    expect(mainMode).not.toBe("ask");
+    for (const payload of main) expect(payload.permission_mode).toBe(mainMode);
+  },
+  TIMEOUT * 2,
 );
