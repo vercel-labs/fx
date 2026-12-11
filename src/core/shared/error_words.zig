@@ -26,6 +26,7 @@ const phrases = [_]Phrase{
     .{ .name = "HomeNotSet", .words = "HOME is not set" },
     .{ .name = "OutOfMemory", .words = "fx ran out of memory" },
     .{ .name = "McpConfigInvalidJson", .words = "it is not valid JSON" },
+    .{ .name = "DurablePathUnsafe", .words = "it is not a regular file, or it is reached through a link" },
 };
 
 /// Writes the error that `name` names, as the module comment says.
@@ -80,11 +81,12 @@ test "an error reads in words, never by its name" {
         .{ .name = "FileNotFound", .words = "the file was not found" },
         .{ .name = "AccessDenied", .words = "access was denied" },
         .{ .name = "ReadFailed", .words = "read failed" },
+        .{ .name = "DurablePathUnsafe", .words = "it is not a regular file, or it is reached through a link" },
         .{ .name = "TLSInitializationFailed", .words = "tls initialization failed" },
         .{ .name = "rate_limited", .words = "rate limited" },
         .{ .name = "unavailable", .words = "unavailable" },
     }) |case| {
-        var buffer: [64]u8 = undefined;
+        var buffer: [96]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try write(&writer, case.name);
         try std.testing.expectEqualStrings(case.words, writer.buffered());
