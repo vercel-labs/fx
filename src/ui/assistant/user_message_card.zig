@@ -311,7 +311,11 @@ fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
         index += display_width.displayUnitAt(text, index).byte_len;
     }
     var end = sequences_start orelse return prefix_len;
-    while (std.mem.startsWith(u8, text[end..prefix_len], osc8_close)) end += osc8_close.len;
+    while (end < prefix_len) {
+        const sequence_end = display_width.ansiSequenceEnd(text, end);
+        if (sequence_end <= end or sequence_end > prefix_len or !link_rows.isLinkClose(text[end..sequence_end])) break;
+        end = sequence_end;
+    }
     return end;
 }
 
@@ -708,25 +712,22 @@ const TabExpandedRow = struct {
     }
 };
 
-fn hyperlinkStateAfter(fragment: []const u8, initial: ?[]const u8) ?[]const u8 {
-    var active = initial;
-    var offset: usize = 0;
-    while (std.mem.findPos(u8, fragment, offset, osc8_prefix)) |start| {
-        const target_start = start + osc8_prefix.len;
-        const target_end = std.mem.findPos(
-            u8,
-            fragment,
-            target_start,
-            osc8_terminator,
-        ) orelse break;
-        const sequence_end = target_end + osc8_terminator.len;
-        active = if (target_end == target_start)
-            null
-        else
-            fragment[start..sequence_end];
-        offset = sequence_end;
+/// Sets `active` to the link open after `fragment` (`link_rows.updateLink`).
+/// A link the fragment opens is kept as a copy in `copy`: the fragment can
+/// be the tab expansion's text, which the next row's expansion writes over.
+fn followLink(alloc: std.mem.Allocator, fragment: []const u8, active: *?[]const u8, copy: *std.ArrayList(u8)) !void {
+    var after = active.*;
+    link_rows.updateLink(fragment, &after);
+    const opener = after orelse {
+        active.* = null;
+        return;
+    };
+    // An opener the fragment did not change is the copy already.
+    if (opener.ptr != copy.items.ptr) {
+        copy.clearRetainingCapacity();
+        try copy.appendSlice(alloc, opener);
     }
-    return active;
+    active.* = copy.items;
 }
 
 // Wraps `text` onto rows and repeats the rail so adjacent rows stay connected.
@@ -766,6 +767,9 @@ fn collectLogicalLinesWithFirstPrefix(
             const used = if (line_has_tab) tabs.lineBytesFor(c.skip_bytes) else c.skip_bytes;
             try build_checkpoint.consume(checkpoint, @max(c.keep_bytes, used));
             if (c.keep_bytes == 0) {
+                // An indentation wider than the row draws no row, but a link
+                // it opens or closes still counts.
+                try followLink(alloc, row_text[0..c.skip_bytes], &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
@@ -775,14 +779,15 @@ fn collectLogicalLinesWithFirstPrefix(
             // row, draw nothing, so they make no row of their own; a link
             // they close or open still counts.
             if (line_rows > 0 and display_width.visibleWidthIgnoringAnsi(fragment) == 0) {
-                active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
+                try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             // The row takes the link back only when its first cell is in
-            // it, and leaves out each close that then closes nothing.
+            // it, and leaves out each close that then closes nothing and
+            // each opener after its last cell.
             var held: ?[]const u8 = null;
             if (active_hyperlink) |opener| {
                 const first = link_rows.rowFirstCell(fragment, 0, fragment.len);
@@ -791,15 +796,8 @@ fn collectLogicalLinesWithFirstPrefix(
                     held = opener;
                 }
             }
-            try link_rows.writeWithoutLoneLinkCloses(&row_buf.writer, fragment, &held);
-            active_hyperlink = if (hyperlinkStateAfter(fragment, active_hyperlink)) |opener| copied: {
-                // An opener the fragment did not change is the copy already.
-                if (opener.ptr != opener_copy.items.ptr) {
-                    opener_copy.clearRetainingCapacity();
-                    try opener_copy.appendSlice(alloc, opener);
-                }
-                break :copied opener_copy.items;
-            } else null;
+            try link_rows.writeRowText(&row_buf.writer, fragment, &held);
+            try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
             if (held != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
             line_rows += 1;
@@ -1380,7 +1378,7 @@ fn gridWithCard(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
 
 /// The rail keeps the terminal background and `rail_fg`; every cell from the
 /// column after the rail to the column before the right edge has `fill`, and
-/// the last column keeps the terminal background, as the rail's does.
+/// the last column stays an empty plain cell.
 fn expectFilledCardRow(
     grid: *const vt_emulator.Grid,
     row: u16,
@@ -1395,7 +1393,8 @@ fn expectFilledCardRow(
     while (col < grid.cols) : (col += 1) {
         try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(grid.cellAt(row, grid.cols).?.style.bg.eql(.default));
+    const gap = grid.cellAt(row, grid.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 fn expectUnfilledRow(grid: *const vt_emulator.Grid, row: u16) !void {
@@ -1710,6 +1709,12 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
     // opens no link only to close it.
     const linked = opener ++ "abcd" ++ osc8_close;
     try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
+    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
+    // or has parameters, which the cut left to the next row.
+    inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
+        const closed = opener ++ "abcd" ++ close;
+        try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
+    }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on the row.
     const marked = "abcd\x1b[1m\u{0301}";
@@ -2086,10 +2091,10 @@ fn cardRowsText(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
     return out.toOwnedSlice(alloc);
 }
 
-/// Every row of a filled message keeps the rail's column and the last column
-/// on the terminal background, fills the columns between them, and draws no
-/// character in the last column: the fill and the text end at the same
-/// column, and the two gaps are one column each.
+/// Every row of a filled message keeps the rail's column on the terminal
+/// background, fills the columns between the rail and the last column, and
+/// leaves the last column an empty plain cell: the fill and the text end at
+/// the same column, and the two gaps are one column each.
 fn expectFillEndsWithTheText(
     grid: *const vt_emulator.Grid,
     rows: u16,
@@ -2108,7 +2113,7 @@ fn expectFillEndsWithTheText(
         }
         const gap = grid.cellAt(row, grid.cols).?;
         try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
-        try std.testing.expect(gap.style.bg.eql(.default));
+        try std.testing.expect(gap.style.eql(.{}));
     }
 }
 
@@ -2618,7 +2623,8 @@ test "sent messages stay readable and keep the rail clear under every theme and 
                 while (col < cols) : (col += 1) {
                     try std.testing.expect(grid.cellAt(1, col).?.style.bg.eql(fill));
                 }
-                try std.testing.expect(grid.cellAt(1, cols).?.style.bg.eql(.default));
+                const gap = grid.cellAt(1, cols).?;
+                try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
                 const fill_rgb = shownRgb(fill, case.terminal.bg);
                 const text_rgb = shownRgb(grid.cellAt(1, 3).?.style.fg, case.terminal.fg);
                 // WCAG AA for body text.

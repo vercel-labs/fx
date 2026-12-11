@@ -2179,6 +2179,35 @@ test "compact zero width prefix matches the first five full rows" {
     );
 }
 
+// From #5422's deep review (FXC-3814): at 1 and 3 columns the compact rows of
+// a wide character with a long run of marks showed `?` and then a line of
+// more output that was not there, and left out the text after the marks.
+test "compact command output draws the full rows of a ? that drops its marks" {
+    const alloc = std.testing.allocator;
+    const marks = @import("../../core/shared/text_utils.zig").repeat("\u{301}", 1024);
+    const styles = Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    for ([_][]const u8{ "\u{65e5}" ++ marks, "\u{65e5}" ++ marks ++ "abc" }) |text| for ([_]u16{ 1, 3 }) |cols| {
+        errdefer std.debug.print("{d} marks then {d} bytes at {d} columns\n", .{ 1024, text.len - "\u{65e5}".len - marks.len, cols });
+        var block: CommandOutputBlock = .{ .total_lines = 1 };
+        defer block.deinit(alloc);
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, text), .entry_id = 10 });
+        var compact = try renderCompactCommandOutput(alloc, block, .{ .styles = styles }, cols);
+        defer compact.deinit(alloc);
+        const full = try renderFullCommandOutputRecord(alloc, styles, text, cols);
+        defer alloc.free(full);
+        errdefer std.debug.print("compact {f}\nfull {f}\n", .{ std.zig.fmtString(compact.bytes.items), std.zig.fmtString(full) });
+        // Every row fits in the compact output, so it draws them all and
+        // says no more lines are hidden.
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, full, "\n"), compact.bytes.items);
+    };
+}
+
 test "compact incomplete retained record shows one hidden line" {
     const alloc = std.testing.allocator;
     var block: CommandOutputBlock = .{

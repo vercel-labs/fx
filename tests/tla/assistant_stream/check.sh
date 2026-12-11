@@ -44,10 +44,12 @@ StreamTail simulate-nonideal simulate $sim
 StreamTail simulate-paced simulate $sim
 StreamTail simulate-chunked simulate $sim
 RestoreReplay restore-design -
+RestoreReplay restore-design-collapse -
 RestoreReplay restore-mutant-one-escape-per-channel RestoreMatchesRetint
 RestoreReplay restore-mutant-color-only-retint RestoreMatchesRetint
 RestoreReplay restore-mutant-tail-keeps-closes RestoreMatchesRetint
 RestoreReplay restore-mutant-stale-gate RestoreMatchesRetint
+RestoreReplay restore-mutant-collapsed-color-only RestoreMatchesRetint
 RestoreReplay restore-mutant-attribute-close-is-closingfor FloorIsDirect
 RestoreReplay restore-mutant-reopen-pushes FloorIsDirect
 EOF

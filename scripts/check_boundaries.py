@@ -387,7 +387,7 @@ class StartDoor:
     function that `exceptions` names, as (file, function, reason). Each named
     file must be in the tree."""
 
-    sources: str
+    sources: str | tuple[str, ...]
     message: str
     allowed: tuple[str, ...] = ()
     exceptions: tuple[tuple[str, str, str], ...] = ()
@@ -599,7 +599,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
@@ -1226,6 +1226,9 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
+    # A banned file or folder that moved would leave the rule nothing to guard.
+    for place in (*rule.banned, *rule.step_banned):
+        tree.need(place, folder=not place.endswith(".zig"))
     sources = tree.sources(rule.folder)
     own = set(sources)
     tree.load(sources)
@@ -1429,7 +1432,10 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
-    tree.load(sources)
+    tree.load([*sources, rule.module])
+    # A constant that the module renamed would leave the rule nothing to match.
+    if not any(not is_test and public and name == rule.constant for _first, _last, is_test, public, name in tree.facts_of(rule.module).decls):
+        raise CheckError(f"{rule.module} does not declare the pub constant {rule.constant} that a boundary rule names")
     found = []
     for source in sources:
         # An import path that names no file fails the check here too.

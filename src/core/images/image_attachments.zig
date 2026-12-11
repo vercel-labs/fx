@@ -378,7 +378,8 @@ fn writeByteSize(writer: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
     const kib: u64 = 1024;
     const mib: u64 = 1024 * kib;
     if (bytes < mib) return writer.print("{d} KiB", .{@max(1, (bytes + kib / 2) / kib)});
-    const tenths = (bytes * 10 + mib / 2) / mib;
+    // A sparse file's size can fill the u64, so the tenths need more bits.
+    const tenths = (@as(u128, bytes) * 10 + mib / 2) / mib;
     try writer.print("{d}.{d} MiB", .{ tenths / 10, tenths % 10 });
 }
 
@@ -1991,18 +1992,27 @@ fn copyVerifiedImageAttachmentToDir(
     };
 }
 
+/// Captures each attachment, or none: a failure discards the snapshots
+/// already taken. When one is refused as too large, sets `refused` to its
+/// index before returning the error.
 pub fn captureImageSnapshots(
     alloc: std.mem.Allocator,
     attachments: []types.ImageAttachment,
     snapshot_dir: []const u8,
     budget: CaptureBudget,
+    refused: ?*?usize,
 ) !void {
     var captured: usize = 0;
     errdefer {
         for (attachments[0..captured]) |*attachment| discardImageSnapshot(alloc, attachment);
     }
-    for (attachments) |*attachment| {
-        try captureImageSnapshotWithBudget(alloc, attachment, snapshot_dir, budget);
+    for (attachments, 0..) |*attachment, index| {
+        captureImageSnapshotWithBudget(alloc, attachment, snapshot_dir, budget) catch |err| {
+            if (err == error.ImageTooLarge) if (refused) |slot| {
+                slot.* = index;
+            };
+            return err;
+        };
         captured += 1;
     }
 }
@@ -3790,6 +3800,11 @@ test "a too-large notice names the image, its size, the limit, and what to do" {
             .expected = "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.",
         },
         .{
+            // A sparse file can claim any size a 64-bit offset holds.
+            .image = .{ .name = "sparse.png", .size_bytes = std.math.maxInt(u64), .is_png = true },
+            .expected = "sparse.png is 17592186044416.0 MiB, more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.",
+        },
+        .{
             .image = .{ .name = "evil\x1b]0;x\x07.webp", .size_bytes = 30 * mib, .is_png = false },
             .expected = "evil\\x1b]0;x\\x07.webp is 30.0 MiB, more than the 20 MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images), so fx did not attach it. Attach a smaller copy.",
         },
@@ -4888,13 +4903,48 @@ test "partial multi-image capture rolls back earlier snapshots" {
 
     try std.testing.expectError(
         error.FileNotFound,
-        captureImageSnapshots(alloc, attachments, snapshot_dir, .{}),
+        captureImageSnapshots(alloc, attachments, snapshot_dir, .{}, null),
     );
     try std.testing.expectEqual(@as(usize, 0), try countSnapshotFiles(snapshot_dir));
     for (attachments) |attachment| {
         try std.testing.expect(attachment.snapshot_path == null);
         try std.testing.expect(attachment.snapshot_sha256 == null);
     }
+}
+
+test "capture of several images names the one it refuses as too large and keeps no snapshot" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "small.png", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "\x89PNG\r\n\x1a\nsmall");
+    }
+    const jpeg = image_data.testJpeg(64, 64);
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "large.jpg", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, &jpeg);
+        try file.setLength(std.testing.io, max_image_bytes + 1);
+    }
+    const small_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "small.png");
+    defer alloc.free(small_path);
+    const large_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "large.jpg");
+    defer alloc.free(large_path);
+    const snapshot_dir = try testSnapshotDir(alloc, &tmp);
+    defer alloc.free(snapshot_dir);
+    const attachment_values = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast(small_path), .media_type = @constCast("image/png") },
+        .{ .id = 2, .path = @constCast(large_path), .media_type = @constCast("image/jpeg") },
+    };
+    const attachments = try types.dupeImageAttachmentSlice(alloc, &attachment_values);
+    defer types.freeImageAttachmentSlice(alloc, attachments);
+
+    var refused: ?usize = null;
+    try std.testing.expectError(error.ImageTooLarge, captureImageSnapshots(alloc, attachments, snapshot_dir, .{}, &refused));
+    try std.testing.expectEqual(@as(?usize, 1), refused);
+    try std.testing.expectEqual(@as(usize, 0), try countSnapshotFiles(snapshot_dir));
 }
 
 test "twenty image capture retains one immutable snapshot per image" {
@@ -4929,7 +4979,7 @@ test "twenty image capture retains one immutable snapshot per image" {
     const snapshot_dir = try testSnapshotDir(alloc, &tmp);
     defer alloc.free(snapshot_dir);
 
-    try captureImageSnapshots(alloc, &attachments, snapshot_dir, .{});
+    try captureImageSnapshots(alloc, &attachments, snapshot_dir, .{}, null);
 
     try std.testing.expectEqual(attachments.len, try countSnapshotFiles(snapshot_dir));
 }

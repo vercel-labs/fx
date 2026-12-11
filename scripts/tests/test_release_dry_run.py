@@ -381,6 +381,14 @@ class GreenCommitTests(unittest.TestCase):
                 self.assertRegex(call, r'      ref:\n        description: .*\n        type: string\n        default: ""\n')
                 self.assertEqual(workflow.count(CHECKOUT), workflow.count("          ref: ${{ inputs.ref }}\n"))
                 self.assertEqual(workflow.count(CHECKOUT), workflow.count(f"{CHECKOUT}11d5960a326750d5838078e36cf38b85af677262 # v4\n        with:\n          ref: ${{{{ inputs.ref }}}}\n"))
+                # Each job checks out the caller's commit, the measure job that
+                # times the candidate against its control included.
+                jobs = workflow_jobs(workflow)
+                self.assertIn("measure", jobs)
+                for job, body in jobs.items():
+                    with self.subTest(name, job=job):
+                        self.assertEqual(1, body.count(CHECKOUT))
+                        self.assertIn("          ref: ${{ inputs.ref }}\n", body)
 
     def test_release_builds_its_own_commit(self) -> None:
         self.assertNotIn("ref: ${{ needs.select", release())

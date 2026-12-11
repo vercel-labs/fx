@@ -462,6 +462,19 @@ pub const Resolver = struct {
     /// the mode its own subagents follow. Reads the registry without the
     /// store lock, so the main loop can call it while a save runs.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
+        return self.liveMode(alloc, child_id, null);
+    }
+
+    /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
+    /// the mode its work was sent under, as `resolveForUser` decides it. It
+    /// reads only the registry and the hosts' modes and keeps nothing in
+    /// `alloc`, so its hooks can ask it at every event.
+    pub fn liveMode(
+        self: *Resolver,
+        alloc: Allocator,
+        child_id: []const u8,
+        user_mode: ?types.PermissionMode,
+    ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
         const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
@@ -474,7 +487,7 @@ pub const Resolver = struct {
         const child = registry.findById(child_id) orelse return error.ChildNotAttached;
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
-        const sent: types.PermissionMode = if (child.active) |work| work.permission_mode else .ask;
+        const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
     }
 
@@ -602,7 +615,7 @@ pub const Resolver = struct {
         // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, current.permission_mode, host.rules);
+        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.permission_mode, host.rules);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -857,12 +870,14 @@ fn cloneIntegrations(
     return cloneStrings(alloc, kept.items);
 }
 
-/// `values`, MCP tool names, without the ones a deny rule names, except for an
-/// agent in full access (`permissions.mcpRules`). The hosts list every loaded
-/// tool, so this is the one place the rules cut a subagent's integrations.
+/// `values`, MCP tool names, without the ones a deny rule names by the
+/// alias or by the tool's permission name in `view`, except for an agent in full access
+/// (`permissions.mcpRules`). The hosts list every loaded tool, so this is the
+/// one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
     alloc: Allocator,
     values: []const []const u8,
+    view: ?*const mcp_access.View,
     mode: types.PermissionMode,
     rules: types.PermissionRuleSet,
 ) ![][]u8 {
@@ -870,7 +885,8 @@ fn cloneWithoutDeniedMcp(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
-        if (permissions.rulesDenyAllTargetsForPermission(used, name)) continue;
+        const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);
@@ -2077,13 +2093,13 @@ test "a subagent's integrations lose the names a deny rule names outside full ac
     const names = [_][]const u8{ "mcp_a_secret", "mcp_a_open", "mcp_b_open" };
 
     for ([_]types.PermissionMode{ .ask, .auto }) |mode| {
-        const kept = try cloneWithoutDeniedMcp(alloc, &names, mode, rules);
+        const kept = try cloneWithoutDeniedMcp(alloc, &names, null, mode, rules);
         defer freeStrings(alloc, kept);
         try std.testing.expectEqual(@as(usize, 2), kept.len);
         try std.testing.expectEqualStrings("mcp_a_open", kept[0]);
         try std.testing.expectEqualStrings("mcp_b_open", kept[1]);
     }
-    const all = try cloneWithoutDeniedMcp(alloc, &names, .yolo, rules);
+    const all = try cloneWithoutDeniedMcp(alloc, &names, null, .yolo, rules);
     defer freeStrings(alloc, all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("mcp_a_secret", all[0]);

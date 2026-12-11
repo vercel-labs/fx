@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -35,7 +37,7 @@ import {
 } from "./tmux-helpers";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
@@ -350,7 +352,8 @@ function sandboxSetupPrompt(options: {
 }
 
 // Starts fx in a fresh profile whose settings set experimental.sandbox_execution
-// to `sandboxExecution`, and points it at the module's `gateway`.
+// to `sandboxExecution`, and points it at the module's `gateway`. `command`
+// starts another fx than the built one.
 async function launchSandboxSession(
   sandboxExecution: boolean,
   extras: {
@@ -358,6 +361,7 @@ async function launchSandboxSession(
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
     workspaceFxJson?: string;
+    command?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -396,6 +400,7 @@ async function launchSandboxSession(
     );
   }
   session = await TmuxSession.create({
+    cmd: extras.command,
     cwd: workspace,
     env: {
       HOME: home,
@@ -416,6 +421,22 @@ async function launchSandboxSession(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
+}
+
+/// How often fx wrote `sequence` to the terminal, from its tape. It reads
+/// whole stdout frames and joins their payloads, so a frame still
+/// half-written, a sequence that two writes split, and the input frames that
+/// `FX_RECORD_INPUT` adds cannot change the count. fx records a write after
+/// the terminal takes it, so while fx runs, the newest write can be missing:
+/// each test that counts this way also checks the whole tape once fx exits.
+async function writtenCount(tapePath: string, sequence: string): Promise<number> {
+  const frames = await readWholeStdoutFrames(tapePath, TIMEOUT);
+  return countOccurrences(Buffer.concat(frames.map((frame) => frame.payload)).toString("latin1"), sequence);
+}
+
+/// `writtenCount` over the tape of a session that ended.
+function writtenCountAfterExit(tapePath: string, sequence: string): number {
+  return countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("latin1"), sequence);
 }
 
 function fileMarkerCount(path: string, marker: string): number {
@@ -1805,6 +1826,40 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    async () => {
+      const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
+      workDirs.push(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true, { command: shellQuote(installedFx) });
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      const setup = prompt.slice(prompt.indexOf("Help me choose where fx runs remote shell commands"));
+      expect(setup).not.toContain("(deleted)");
+      expect(setup).toContain(sandboxSetupPrompt({ fxBin: installedFx }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
     },
     TEST_TIMEOUT,
@@ -3495,10 +3550,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         stderrPath: fixture.stderrPath,
       });
       await session.waitForComposer(10_000);
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(tapePath).toString("latin1"), sequence);
-      const entersBeforeSkills = alternateCount("\x1b[?1049h");
-      const leavesBeforeSkills = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(tapePath, sequence);
+      const entersBeforeSkills = await alternateCount("\x1b[?1049h");
+      const leavesBeforeSkills = await alternateCount("\x1b[?1049l");
 
       await session.sendKeys("-l '/sk'");
       await session.waitForText("browse and manage skills", 5_000);
@@ -3510,8 +3564,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
       expect(pane).toContain("skills   < All >");
       expect(pane).not.toContain("Claude");
@@ -3547,15 +3601,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
-      const entersBeforeDollar = alternateCount("\x1b[?1049h");
-      const leavesBeforeDollar = alternateCount("\x1b[?1049l");
+      const entersBeforeDollar = await alternateCount("\x1b[?1049h");
+      const leavesBeforeDollar = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("$work");
       grid = await waitForSkillsMenu(session, 1);
       expect(composerContains(grid.join("\n"), "$work")).toBe(true);
       expect(grid.join("\n")).toContain("𝒇x");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-[");
       await session.waitForPane(
         (current) =>
@@ -3564,8 +3618,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           !current.includes("↑↓ navigate"),
         5_000,
       );
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-u");
 
       await session.sendLiteralText(" $");
@@ -3736,14 +3790,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-[");
       await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
       grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter open"),
@@ -3753,8 +3807,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/settings");
       grid = await waitForSettingsMenu(session);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("←→ change"),
@@ -3765,8 +3819,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText("Sessions 0", 5_000);
       grid = await session.capturePaneGrid();
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter resume"),
@@ -3776,6 +3830,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049l")).toBe(leavesBeforeSkills);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       session = null;
     },
@@ -3916,10 +3972,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
 
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(fixture.tapePath).toString("latin1"), sequence);
-      const entersBeforeModelMenu = alternateCount("\x1b[?1049h");
-      const leavesBeforeModelMenu = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(fixture.tapePath, sequence);
+      const entersBeforeModelMenu = await alternateCount("\x1b[?1049h");
+      const leavesBeforeModelMenu = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("/mode");
       await session.sendKeys("Enter");
@@ -3941,8 +3996,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       expect(stagedPane).not.toMatch(/^models\s/m);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
@@ -3952,8 +4007,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       // The title shows only the active provider; Tab cycles the rest.
       expect(pane).toContain("models   < All >");
       expect(pane).not.toContain("OpenAI");
@@ -4037,6 +4092,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       session = null;
       expect(existsSync(fixture.tapePath)).toBe(true);
       const replay = JSON.parse(
@@ -4714,7 +4771,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("Keep this model turn active.");
-        await session.waitForText("Thinking", 10_000);
+        await session.waitForText("Working", 10_000);
 
         await session.sendLiteralText("/model");
         await session.sendKeys("Tab");
@@ -6049,7 +6106,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("Request the catalog approval fixture.");
-      await session.waitForText("Thinking", 10_000);
+      await session.waitForText("Working", 10_000);
       await session.sendLiteralText("$");
       await waitForSkillsMenu(session, 4);
 

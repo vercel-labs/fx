@@ -1055,7 +1055,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1084,7 +1084,7 @@ test.skipIf(!tmuxAvailable())("switching models from the out-of-credits card clo
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await session.sendLiteral("h");
@@ -1290,7 +1290,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   });
   const { session, gateway } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/effort");
   await waitForEffortMenu(current);
   await press(session, "Up");
@@ -1312,7 +1312,7 @@ test.skipIf(!tmuxAvailable())("a level chosen during a turn applies to the next 
   expect(bodies[second]?.reasoning).toBe("xhigh");
   // The menu opened over the running turn, above its activity row.
   const views = menuViews(current, "turn");
-  expect(views[0]?.grid.some((row) => row.includes("Thinking"))).toBe(true);
+  expect(views[0]?.grid.some((row) => row.includes("Working"))).toBe(true);
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("a short terminal shows one level at a time, ↓ scrolls to the last, and the transcript stays in view", async () => {
@@ -1863,7 +1863,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendKeys("C-p");
   await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, 5_000);
   await session.sendLiteral("pla");
@@ -1893,7 +1893,7 @@ test.skipIf(!tmuxAvailable())("B1881 E1: a failed prompt that fx gives back clos
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendHexBytes(["18"]);
   await session.waitForText("Agents 2", 5_000);
   await session.sendLiteral("pro");
@@ -1922,7 +1922,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/help");
   await session.waitForPane((pane) => pane.includes("Commands ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -1993,7 +1993,7 @@ test.skipIf(!tmuxAvailable())("a failed prompt that fx gives back closes the ope
   });
   const { session } = current;
   await session.sendText("first question");
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendText("/agents");
   await session.waitForPane((pane) => pane.includes("Agents ") && /^┃ *$/m.test(pane), 5_000);
   release();
@@ -2016,7 +2016,7 @@ function outOfCredits(): Response {
 /// another model", which lends the composer to the model picker.
 async function openCardModelPicker(session: TmuxSession, prompt: string, draft: string, release: () => void): Promise<void> {
   await session.sendText(prompt);
-  await session.waitForText("Thinking", 10_000);
+  await session.waitForText("Working", 10_000);
   await session.sendLiteral(draft);
   await session.waitForPane((pane) => pane.includes(`┃ ${draft}`), 5_000);
   release();
@@ -2066,6 +2066,78 @@ test.skipIf(!tmuxAvailable())("Enter on a pasted /model <id> <effort> in a card'
   await session.waitForPane((pane) => pane.includes(`┃ /model ${MODEL} high`), 5_000);
   await session.sendKeys("Enter");
   await session.waitForPane((pane) => pane.includes(`Switched to ${MODEL}`) && /^┃ KEEP MY DRAFT$/m.test(pane), 10_000);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+}, TIMEOUT);
+
+/// The skill whose row the `$s1` list shows. Only a row of the list holds
+/// its name on its own; the composer's dim hint joins it to `run $`.
+const DOLLAR_SKILL = "s1r-skill";
+
+/// Whether `pane` shows the composer holding exactly `run $s1`, with or
+/// without the hint that completes it.
+function holdsDollarDraft(pane: string): boolean {
+  const line = lastComposerLine(pane);
+  return line === "┃ run $s1" || line === `┃ run $${DOLLAR_SKILL}`;
+}
+
+/// Whether `pane` shows the `$` list, the one with a row for `DOLLAR_SKILL`.
+function showsDollarList(pane: string): boolean {
+  return pane.split("\n").some((line) => line.trim() === DOLLAR_SKILL || line.trim().startsWith(`${DOLLAR_SKILL} `));
+}
+
+test.skipIf(!tmuxAvailable())("a card's model picker closed over a $ draft gives the draft back with its $ list, unless Esc hid the list first", async () => {
+  let gate = Promise.resolve();
+  let asked = 0;
+  const current = await launch({
+    prepare: (workspace) => {
+      const dir = join(workspace, ".agents", "skills", DOLLAR_SKILL);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${DOLLAR_SKILL}\ndescription: A skill for the menu test\n---\n\nbody\n`);
+    },
+    respond: (body) => {
+      if (!body.includes("quota question")) return fakeGatewayFinalText("ANSWER");
+      asked += 1;
+      return gate.then(outOfCredits);
+    },
+  });
+  const { session } = current;
+  const cases = [
+    { close: "Escape", hideFirst: false },
+    { close: "C-c", hideFirst: false },
+    { close: "Escape", hideFirst: true },
+  ];
+  for (const [index, { close, hideFirst }] of cases.entries()) {
+    let release!: () => void;
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    await session.sendText(`quota question ${index}`);
+    await session.waitForPane(() => asked === index + 1, 10_000);
+    await session.sendLiteral("run $s1");
+    await session.waitForPane((pane) => holdsDollarDraft(pane) && showsDollarList(pane), 5_000);
+    if (hideFirst) {
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => holdsDollarDraft(pane) && !showsDollarList(pane), 5_000);
+    }
+    release();
+    const card = await session.waitForPane((pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"), 20_000);
+    const digit = card.split("\n").find((line) => line.includes("Switch to another model"))?.match(/([1-9])/)?.[1];
+    expect(digit).toBeDefined();
+    await session.sendKeys(digit!);
+    await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 10_000);
+    await session.sendKeys(close);
+    const back = await session.waitForPane((pane) => holdsDollarDraft(pane) && !/^┃ \/model/m.test(pane), 5_000);
+    if (hideFirst) {
+      // The list stays hidden until the next edit.
+      expect({ close, hideFirst, listed: showsDollarList(back) }).toEqual({ close, hideFirst, listed: false });
+      await session.sendLiteral("r");
+      await session.waitForPane((pane) => /^┃ run \$s1r/.test(lastComposerLine(pane) ?? "") && showsDollarList(pane), 5_000);
+    } else {
+      const listed = await session.waitForPane((pane) => holdsDollarDraft(pane) && showsDollarList(pane), 5_000).then(() => true, () => false);
+      const composer = lastComposerLine(await session.capturePane());
+      expect({ close, hideFirst, listed, composer }).toEqual({ close, hideFirst, listed: true, composer: "┃ run $s1" });
+    }
+    await session.sendKeys("C-u");
+    await session.waitForComposer(5_000);
+  }
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
 
