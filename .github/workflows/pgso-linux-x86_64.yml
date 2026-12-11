@@ -16,6 +16,10 @@ on:
         description: Build fx's Google OAuth client secret into the binaries (release runs only)
         type: boolean
         default: false
+      ref:
+        description: The commit to build and qualify; empty means the caller's own commit
+        type: string
+        default: ""
     outputs:
       artifact-id:
         description: Qualified PGSO evidence artifact ID
@@ -59,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -110,11 +115,11 @@ jobs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       training: ${{ steps.plan.outputs.training }}
       behavior: ${{ steps.plan.outputs.behavior }}
-      startup: ${{ steps.plan.outputs.startup }}
-      heavy: ${{ steps.plan.outputs.heavy }}
+      measure: ${{ steps.plan.outputs.measure }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -144,20 +149,17 @@ jobs:
       - name: Plan non-empty shards
         id: plan
         run: |
-          training="$(python3 -m scripts.pgso.distributed plan --phase training --maximum-shards 20)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --maximum-shards 20)"
-          startup="$(python3 -m scripts.pgso.distributed plan --phase startup)"
-          heavy="$(python3 -m scripts.pgso.distributed plan --phase heavy)"
+          training="$(python3 -m scripts.pgso.distributed plan --phase training --target x86_64-linux)"
+          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target x86_64-linux)"
+          measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target x86_64-linux)"
           {
             echo "training=$training"
             echo "behavior=$behavior"
-            echo "startup=$startup"
-            echo "heavy=$heavy"
+            echo "measure=$measure"
           } >> "$GITHUB_OUTPUT"
           echo "Training matrix: $training"
           echo "Behavior matrix: $behavior"
-          echo "Startup matrix: $startup"
-          echo "Heavy matrix: $heavy"
+          echo "Measure matrix: $measure"
 
       # The candidate link replays the control's link from
       # logs/control-link.json, which names the C runtime, libc, and compiler
@@ -194,6 +196,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -260,6 +263,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -340,6 +344,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -395,75 +400,18 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  startup:
-    name: Startup ${{ matrix.name }}
-    needs: [seed, candidate]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 6
-      matrix: ${{ fromJSON(needs.seed.outputs.startup) }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - name: Require native x86_64 host
-        run: test "$(uname -m)" = x86_64
-
-      - name: Setup pinned Hyperfine
-        id: setup
-        uses: ./.github/actions/setup-pgso
-        with:
-          hyperfine: "true"
-
-      - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fx-pgso-candidate
-
-      - name: Restore executable mode
-        run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
-
-      - name: Measure same-runner control and candidate
-        run: |
-          python3 -m scripts.pgso.distributed measure \
-            --kind startup \
-            --name "${{ matrix.name }}" \
-            --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --output-dir "$RUNNER_TEMP/fx-pgso-startup-${{ matrix.name }}" \
-            --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" \
-            --samples 50
-
-      - name: Upload startup evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pgso-linux-x86_64-startup-${{ github.sha }}-${{ matrix.name }}-attempt-${{ github.run_attempt }}
-          overwrite: true
-          path: |
-            ${{ runner.temp }}/fx-pgso-startup-${{ matrix.name }}/manifest.json
-            ${{ runner.temp }}/fx-pgso-startup-${{ matrix.name }}/failure.json
-            ${{ runner.temp }}/fx-pgso-startup-${{ matrix.name }}/measurements/logs
-            ${{ runner.temp }}/fx-pgso-startup-${{ matrix.name }}/driver-logs
-          if-no-files-found: error
-          retention-days: 14
-
-  heavy:
-    name: Heavy ${{ matrix.name }}
+  measure:
+    name: Measure ${{ matrix.id }}
     needs: [seed, candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 6
-      matrix: ${{ fromJSON(needs.seed.outputs.heavy) }}
+      matrix: ${{ fromJSON(needs.seed.outputs.measure) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host
@@ -494,33 +442,49 @@ jobs:
         with:
           hyperfine: "true"
 
-      - name: Measure immutable profile-linked benchmark pair
+      - name: Measure each same-runner control and candidate pair
         run: |
           python3 -m scripts.pgso.distributed measure \
-            --kind heavy \
-            --name "${{ matrix.name }}" \
+            --startup "${{ matrix.startup }}" \
+            --heavy "${{ matrix.heavy }}" \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --output-dir "$RUNNER_TEMP/fx-pgso-heavy-${{ matrix.name }}" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-measure-${{ matrix.id }}" \
             --hyperfine "${{ steps.setup.outputs.hyperfine-bin }}" \
             --samples 50
 
-      - name: Upload heavy-workload evidence
-        if: always()
+      - name: Upload startup evidence
+        if: always() && matrix.startup != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: pgso-linux-x86_64-heavy-${{ github.sha }}-${{ matrix.name }}-attempt-${{ github.run_attempt }}
+          name: pgso-linux-x86_64-startup-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           overwrite: true
           path: |
-            ${{ runner.temp }}/fx-pgso-heavy-${{ matrix.name }}/manifest.json
-            ${{ runner.temp }}/fx-pgso-heavy-${{ matrix.name }}/failure.json
-            ${{ runner.temp }}/fx-pgso-heavy-${{ matrix.name }}/measurements/logs
-            ${{ runner.temp }}/fx-pgso-heavy-${{ matrix.name }}/driver-logs
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/startup/*/manifest.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/startup/*/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/startup/*/measurements/logs
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/startup/*/driver-logs
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload heavy-workload evidence
+        if: always() && matrix.heavy != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-linux-x86_64-heavy-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/manifest.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/failure.json
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/measurements/logs
+            ${{ runner.temp }}/fx-pgso-measure-${{ matrix.id }}/heavy/*/driver-logs
           if-no-files-found: error
           retention-days: 14
 
   aggregate:
     name: Aggregate release eligibility
-    needs: [unit-tests, candidate, behavior, startup, heavy]
+    needs: [unit-tests, candidate, behavior, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -528,6 +492,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native x86_64 host

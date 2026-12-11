@@ -175,6 +175,11 @@ function createRuntime(options) {
   let nextHandle = 1;
   let exitedResolve;
   let exitCode = null;
+  // Once `abort()` settled `exited`, the host may start another fx on the same
+  // stores while this module still runs, so no new request, workspace call,
+  // session, sign-in, configuration, or prompt history write, host tool call,
+  // journal flush, URL open, or clipboard copy starts; each gets the status of
+  // a refusal (`sdk/tests/test-wasm-abort-effects.mjs`).
   let aborted = false;
   let coreOutput;
   let outputError;
@@ -324,6 +329,12 @@ function createRuntime(options) {
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
+    if (aborted) {
+      // Never sent: its status reads as the cancel an abort gives a stream.
+      controller.abort(abortReason);
+      streams.set(handle, { controller, responseError: abortReason, responseSettled: Promise.resolve(), leftover: new Uint8Array() });
+      return handle;
+    }
     const state = {
       controller,
       reader: null,
@@ -423,6 +434,7 @@ function createRuntime(options) {
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
+    if (aborted) return -1;
     const controller = new AbortController();
     httpRequests.add(controller);
     let onAbort;
@@ -541,13 +553,14 @@ function createRuntime(options) {
 
   // Resolves once the agent's journal holds every event the core sent.
   function journalFlush() {
-    if (typeof options.journalFlush !== "function") return -1;
+    if (aborted || typeof options.journalFlush !== "function") return -1;
     return Promise.resolve().then(() => options.journalFlush()).then(() => 0, () => -1);
   }
 
   let pendingHostToolResult = null;
   function hostToolCall(namePtr, nameLen, argumentsPtr, argumentsLen, outputPtr, outputCap, statusPtr, callIdPtr, callIdLen) {
     pendingHostToolResult = null;
+    if (aborted) return -2;
     if (typeof options.hostToolExecutor !== "function") return -1;
     if (options.traceWasi) console.error("fx host tool call start");
     let input;
@@ -568,12 +581,13 @@ function createRuntime(options) {
   }
 
   function openUrl(urlPtr, urlLen) {
-    if (typeof options.openUrl !== "function") return 0;
+    if (aborted || typeof options.openUrl !== "function") return 0;
     return Promise.resolve().then(() => options.openUrl(text(urlPtr, urlLen))).then((accepted) =>
       accepted === false ? 0 : 1).catch(() => 0);
   }
 
   function clipboardCopy(valuePtr, valueLen) {
+    if (aborted) return Promise.resolve(0);
     let clipboard = options.clipboard;
     if (clipboard === undefined) {
       try { clipboard = globalThis.navigator?.clipboard; } catch { clipboard = null; }
@@ -606,7 +620,7 @@ function createRuntime(options) {
   }
 
   function oauthSessionCommit(valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
-    if (!options.oauthSessionStore?.commit) return -1;
+    if (aborted || !options.oauthSessionStore?.commit) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     const value = bytes(valuePtr, valueLen).slice();
     return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
@@ -620,7 +634,7 @@ function createRuntime(options) {
   }
 
   function oauthSessionRemove(expectedPtr, expectedLen) {
-    if (!options.oauthSessionStore?.remove) return -1;
+    if (aborted || !options.oauthSessionStore?.remove) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
       result === false || result === "missing" ? 1 : 0
@@ -645,6 +659,9 @@ function createRuntime(options) {
   }
 
   function configSet(idPtr, idLen, valuePtr, valueLen) {
+    // A host without a store keeps nothing, which is no failure; a write
+    // after `abort()` is refused as a failed one.
+    if (aborted) return -1;
     if (!options.configStore?.set) return 0;
     const configId = text(idPtr, idLen);
     const value = text(valuePtr, valueLen);
@@ -676,7 +693,7 @@ function createRuntime(options) {
   }
 
   function promptHistoryAppend(timestampMs, workspacePtr, workspaceLen, valuePtr, valueLen) {
-    if (!options.promptHistoryStore?.append) return -1;
+    if (aborted || !options.promptHistoryStore?.append) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
     const value = text(valuePtr, valueLen);
     return Promise.resolve().then(() => options.promptHistoryStore.append(workspaceRoot, value, Number(timestampMs))).then((result) => {
@@ -691,7 +708,7 @@ function createRuntime(options) {
   }
 
   function promptHistoryClear(workspacePtr, workspaceLen) {
-    if (!options.promptHistoryStore?.clear) return -1;
+    if (aborted || !options.promptHistoryStore?.clear) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
     return Promise.resolve().then(() => options.promptHistoryStore.clear(workspaceRoot)).then(() => {
       options.emit?.("history.clear", { workspaceRoot });
@@ -717,7 +734,7 @@ function createRuntime(options) {
   }
 
   function sessionCommit(idPtr, idLen, valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     const id = text(idPtr, idLen);
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
@@ -740,7 +757,7 @@ function createRuntime(options) {
   }
 
   function sessionRemove(idPtr, idLen) {
-    if (!options.sessionStore) return -1;
+    if (aborted || !options.sessionStore) return -1;
     return Promise.resolve().then(() => options.sessionStore.remove(text(idPtr, idLen))).then(() => 0).catch(() => -1);
   }
 
@@ -755,6 +772,7 @@ function createRuntime(options) {
   }
 
   function workspaceExec(commandPtr, commandLen, timeoutMs, outputPtr, outputCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present) return Promise.resolve(-2);
     if (!workspace.valid) return Promise.resolve(-4);
     const commandBytes = checkedBytes(commandPtr, commandLen);
@@ -815,6 +833,7 @@ function createRuntime(options) {
   }
 
   function workspaceReadFile(pathPtr, pathLen, outPtr, outCap, resultPtr) {
+    if (aborted) return Promise.resolve(-3);
     if (!workspace.present || (workspace.valid && typeof workspace.adapter.readFile !== "function")) {
       return Promise.resolve(-2);
     }

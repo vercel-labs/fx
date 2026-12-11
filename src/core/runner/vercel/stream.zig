@@ -399,6 +399,7 @@ pub fn callBuffered(
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(wiped);
     var chunk: [read_chunk_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const count = try stream.read(&chunk);
         if (count == 0) break;

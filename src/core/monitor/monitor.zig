@@ -573,6 +573,48 @@ pub const Registry = struct {
         return null;
     }
 
+    /// What happens to a session's log folder when that session closes.
+    pub const CloseLogAction = enum { keep, remove_logs };
+
+    /// Flush plan produced right before a session closes (while its writer lock
+    /// is still held). Free `change` with `Change.deinit` when non-null.
+    pub const ClosePlan = struct {
+        change: ?Change = null,
+        log_action: CloseLogAction = .remove_logs,
+
+        pub fn deinit(self: ClosePlan, alloc: Allocator) void {
+            if (self.change) |change| change.deinit(alloc);
+        }
+    };
+
+    /// Pure rule for whether a closing session keeps its log folder.
+    pub fn closeLogAction(has_live: bool, has_pending_note: bool) CloseLogAction {
+        return if (has_live or has_pending_note) .keep else .remove_logs;
+    }
+
+    /// Captures any unsaved monitor record change for `session_id` (bypassing
+    /// `saveDue`) and decides whether to keep or remove its log folder. Returns
+    /// null when the registry currently belongs to a different session.
+    pub fn flushForSession(self: *Registry, alloc: Allocator, session_id: []const u8) Allocator.Error!?ClosePlan {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session) |known| {
+            if (!std.mem.eql(u8, known, session_id)) return null;
+        }
+        const log_action = closeLogAction(self.items.items.len > 0, self.restart_note != null);
+        const change = try self.takeChangeLocked(alloc);
+        return .{ .change = change, .log_action = log_action };
+    }
+
+    /// Whether a restart note is loaded in memory and has not yet posted.
+    pub fn hasRestartNote(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.restart_note != null;
+    }
+
     /// The monitors and next ID to save when they changed since the last save,
     /// copied, or null when the record is current. An empty `entries` slice
     /// means the record goes. Free with `Change.deinit`.
@@ -580,7 +622,14 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        return self.takeChangeLocked(alloc);
+    }
+
+    fn takeChangeLocked(self: *Registry, alloc: Allocator) Allocator.Error!?Change {
         if (self.version == self.saved_version) return null;
+        // Keep the on-disk record intact while an unposted restart note still
+        // depends on it (`tests/tla/monitor/MonitorRecords.tla` NoteNotLostBeforePost).
+        if (self.restart_note != null and self.items.items.len == 0) return null;
         var out: std.ArrayList(saved.Entry) = .empty;
         errdefer {
             freeEntries(alloc, out.items);
@@ -681,11 +730,16 @@ pub const Registry = struct {
         const departed = try self.takeDeparted();
         self.conversation = conversation;
         self.next_id = 1;
+        // The departing session's record was already flushed before its writer
+        // lock closed; start the newly opened session with no pending save so
+        // `saveChange` never overwrites its saved record before resume loads it.
+        self.saved_version = self.version;
         if (!same_session) {
             if (self.session) |old| self.alloc.free(old);
             self.session = replacement;
         }
-        // A restart note not yet posted belongs to the conversation that closed.
+        // A restart note not yet posted belongs to the conversation that closed;
+        // its on-disk record stays intact for the next time that session opens.
         if (self.restart_note) |note| {
             self.alloc.free(note);
             self.restart_note = null;
@@ -712,7 +766,6 @@ pub const Registry = struct {
         }
         for (self.items.items) |item| freeItem(self.alloc, item);
         self.items.clearRetainingCapacity();
-        self.version += 1;
         return .{ .session = old, .exec_ids = exec_ids };
     }
 
@@ -1130,6 +1183,61 @@ test "the list names each monitor with its end conditions, and says so when none
     const one = try registry.listText(alloc);
     defer alloc.free(one);
     try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
+}
+
+test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors or pending notes exist" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // Open session A and start a monitor, exhausting saveDue so periodic saves would wait.
+    _ = try registry.followSession("sess-a", 1);
+    try std.testing.expect(registry.saveDue(10_000));
+    try std.testing.expect(!registry.saveDue(10_100));
+    const id1 = try registry.add(alloc, "shell-1", "ci", "gh pr checks 1 --watch", "merged");
+    defer alloc.free(id1);
+
+    // A different session id must not flush or touch sess-a's state.
+    try std.testing.expect((try registry.flushForSession(alloc, "sess-b")) == null);
+    try std.testing.expect(registry.hasUnsaved());
+
+    // Closing sess-a flushes immediately even inside the saveDue window and keeps logs.
+    const plan1 = (try registry.flushForSession(alloc, "sess-a")) orelse return error.ExpectedPlan;
+    defer plan1.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan1.log_action);
+    try std.testing.expect(plan1.change != null);
+    try std.testing.expectEqual(@as(usize, 1), plan1.change.?.entries.len);
+    try std.testing.expectEqualStrings("mon-1", plan1.change.?.entries[0].id);
+    try std.testing.expect(!registry.hasUnsaved());
+
+    // Switching to sess-b stops sess-a's monitors without leaving sess-b marked unsaved.
+    const switched = try registry.followSession("sess-b", 2);
+    if (switched.departed) |departed| registry.freeDeparted(departed);
+    try std.testing.expect(switched.opened);
+    try std.testing.expect(!registry.hasUnsaved());
+
+    // A pending unposted restart note keeps logs on close even with 0 live monitors,
+    // and starting then stopping a monitor before the note posts does not wipe the record.
+    registry.setRestartNote(try alloc.dupe(u8, "pending note"));
+    const temp_id = try registry.add(alloc, "shell-tmp", "tmp", "sleep 60", null);
+    defer alloc.free(temp_id);
+    try std.testing.expect(registry.remove(temp_id));
+    const plan2 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
+    defer plan2.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan2.log_action);
+    try std.testing.expect(plan2.change == null);
+
+    // Once the note posts and no monitors run, closing removes logs.
+    const posted = registry.takeRestartNote(20_000).?;
+    alloc.free(posted);
+    const id2 = try registry.add(alloc, "shell-2", "build", "sleep 60", null);
+    defer alloc.free(id2);
+    try std.testing.expect(registry.remove(id2));
+    const plan3 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
+    defer plan3.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.remove_logs, plan3.log_action);
+    try std.testing.expect(plan3.change != null);
+    try std.testing.expectEqual(@as(usize, 0), plan3.change.?.entries.len);
 }
 
 test {

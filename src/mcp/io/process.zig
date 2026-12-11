@@ -78,6 +78,22 @@ pub fn signalAllForExit(io: std.Io) void {
     }
 }
 
+/// How many servers still run, not yet reaped: after `signalAllForExit`, the
+/// ones that have not ended on their own yet.
+pub fn runningForExit(io: std.Io) usize {
+    everyone.mutex.lockUncancelable(io);
+    defer everyone.mutex.unlock(io);
+    var running: usize = 0;
+    var it = everyone.list.first;
+    while (it) |node| : (it = node.next) {
+        const p: *Process = @fieldParentPtr("node", node);
+        p.pid_lock.lockUncancelable(io);
+        defer p.pid_lock.unlock(io);
+        if (p.pid != null) running += 1;
+    }
+    return running;
+}
+
 /// The helper that stops what is left of the servers once the program is
 /// gone, by exit or by crash. It hears
 /// each group that starts ("+") and each one that is reaped ("-"). When its

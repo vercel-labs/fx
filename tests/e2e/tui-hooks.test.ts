@@ -2,17 +2,20 @@
 // fake gateway, checks what the person sees on the pane, and checks what really
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
+  answeredToolRun,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
+  heldFakeGatewayFinalText,
   shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
@@ -159,26 +162,35 @@ async function launchGateway(
     isolated: true,
     width: 120,
     height: 40,
-    env: {
-      HOME: fixture.home,
-      AI_GATEWAY_API_KEY: "tui-hooks-key",
-      VERCEL_OIDC_TOKEN: undefined,
-      AI_AGENT: undefined,
-      FX_MODEL: MODEL,
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-      FX_SOUND: "0",
-      FX_AUTO_UPGRADE: "0",
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_PERMISSION_MODE: "yolo",
-      ...extraEnv,
-    },
+    env: fxEnv(fixture, gateway, extraEnv),
   });
   shell = { session, gateway, fixture };
   await session.waitForComposer(TIMEOUT);
   return shell;
+}
+
+// The environment fx runs with on the screen, against `gateway`.
+function fxEnv(
+  fixture: Fixture,
+  gateway: ReturnType<typeof startFakeGateway>,
+  extraEnv: Record<string, string> = {},
+): Record<string, string | undefined> {
+  return {
+    HOME: fixture.home,
+    AI_GATEWAY_API_KEY: "tui-hooks-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    AI_AGENT: undefined,
+    FX_MODEL: MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_SOUND: "0",
+    FX_AUTO_UPGRADE: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_PERMISSION_MODE: "yolo",
+    ...extraEnv,
+  };
 }
 
 function savedEffort(fixture: Fixture): string | undefined {
@@ -440,12 +452,14 @@ function isReportTurn(body: string): boolean {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "an Interrupt hook runs when the person stops a turn",
+  "an Interrupt hook runs when the person stops a turn, and reports the turn's own mode",
   async () => {
     const fixture = makeFixture();
     const log = join(fixture.workspace, "interrupt.log");
+    // The hook keeps its input before it writes its line, so the input is whole once the line lands.
+    const payload = join(fixture.workspace, "interrupt.json");
     writeProjectHooks(fixture, {
-      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `echo stopped >> '${log}'` }] }] },
+      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `cat > '${payload}'; echo stopped >> '${log}'` }] }] },
     });
     await trust(fixture, "stop-log");
     const current = await launch(fixture, [
@@ -461,6 +475,8 @@ test.skipIf(!tmuxAvailable())(
     // The Interrupt hook runs once, after the stop, and its line lands in the workspace.
     await untilChange(fixture.workspace, () => existsSync(log) && readFileSync(log, "utf8").endsWith("\n"));
     expect(readFileSync(log, "utf8").split("\n").filter((line) => line.length > 0)).toHaveLength(1);
+    // fx runs this screen in full access (FX_PERMISSION_MODE=yolo), and the hook reports it.
+    expect(JSON.parse(readFileSync(payload, "utf8")).permission_mode).toBe("full-access");
   },
   TEST_TIMEOUT,
 );
@@ -666,7 +682,7 @@ test.skipIf(!tmuxAvailable())(
     expect(scrollback).not.toContain("set to block on failure");
     expect(scrollback).not.toContain("Ran 1 hook");
 
-    // The run log is written before the job ends, so it is on disk once the notice shows; the watch still waits for it.
+    // The run log is written before the job ends, so it is on disk once the notice shows; the wait still checks for it.
     const logs = join(fixture.home, ".fx", "logs");
     const logPath = join(logs, "hooks.jsonl");
     await untilChange(logs, () => runLogWritten(logPath));
@@ -1274,6 +1290,31 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// SessionEnd reports the mode the session works in when it ends, not the one it started in.
+test.skipIf(!tmuxAvailable())(
+  "SessionEnd after a Shift+Tab switch reports the mode the session ends in",
+  async () => {
+    const fixture = makeFixture();
+    const payload = join(fixture.workspace, "session-end.json");
+    // The hook keeps its input under a temporary name and renames it, so the file is whole once it exists.
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-mode", `cat > '${payload}.part' && mv '${payload}.part' '${payload}'`));
+    await trust(fixture, "end-mode");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("first answer")]);
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    await session.sendKeys("BTab");
+    await session.waitForText("ask ·", 10_000);
+    await session.sendText("/new");
+    await untilChange(fixture.workspace, () => existsSync(payload));
+    const sent = JSON.parse(readFileSync(payload, "utf8")) as { hook_event_name: string; permission_mode: string };
+    expect(`${sent.hook_event_name} ${sent.permission_mode}`).toBe("SessionEnd ask");
+  },
+  TEST_TIMEOUT,
+);
+
 // How long fx may take to end the processes of a SessionEnd hook that was still running when fx quit.
 const SESSION_END_GONE_MS = 10_000;
 
@@ -1351,25 +1392,346 @@ test.skipIf(!tmuxAvailable())(
       const stepBegins = lines.filter((line) => line.includes("stage_begin name="));
       expect(stepBegins[0]).toContain("stage_begin name=exit_records_clear");
       expect(stepBegins[1]).toContain("stage_begin name=terminal_release");
-      // The release has one begin. The stop of the `/mods` jobs, which can wait, is named inside the MCP step.
+      // The release has one begin. Each step's end is named by the next step's begin: no step has a mark of its own.
       expect(stepBegins.filter((line) => line.includes("stage_begin name=terminal_release"))).toHaveLength(1);
-      const mcpBegin = lines.findIndex((line) => line.includes("stage_begin name=mcp_children_terminate"));
-      const modsBegin = lines.findIndex((line) => line.includes("stage_begin name=mods_stop"));
-      expect(modsBegin).toBeGreaterThan(mcpBegin);
-      expect(lines.findIndex((line) => line.includes("stage name=mcp_children_terminated"))).toBeGreaterThan(modsBegin);
-      const released = lines.findIndex((line) => line.includes("stage name=terminal_released"));
+      const released = lines.findIndex((line) => line.includes("stage name=terminal_release "));
       expect(released).toBeGreaterThan(lines.indexOf(stepBegins[1]!));
       const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
       const hookEnd = lines.findIndex((line) => line.includes("[hooks]") && line.includes("end-holder"));
-      const closed = lines.findIndex((line) => line.includes("stage name=transcript_loads_stopped"));
+      const closed = lines.findIndex((line) => line.includes("stage name=session_close "));
       expect(begin).toBeGreaterThanOrEqual(0);
       expect(hookEnd).toBeGreaterThan(begin);
       expect(closed).toBeGreaterThan(hookEnd);
-      const complete = lines.findIndex((line) => line.includes("stage name=complete"));
-      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_written"))).toBeGreaterThan(complete);
+      // The exit's own save and stop ends whatever still runs, then the report is written and its write named.
+      const saveAndStop = lines.findIndex((line) => line.includes("stage_begin name=save_and_stop"));
+      expect(saveAndStop).toBeGreaterThan(closed);
+      const reportBegin = lines.findIndex((line) => line.includes("stage_begin name=shutdown_report_write"));
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeGreaterThan(saveAndStop);
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeLessThan(reportBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
       expect(lines.at(-1)).toContain("exit_ready");
     } finally {
       if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// How long fx may take to exit after the Ctrl+C that ends it, whatever still runs: a SessionEnd hook, a subagent's
+// command that ignores SIGTERM, and a model request that never answers.
+const EXIT_BUDGET_MS = 2_000;
+// How long fx may take to exit after one more Ctrl+C during that exit.
+const FORCED_EXIT_BUDGET_MS = 500;
+// The test's own share of each measured time: the tmux client that sends the key, the pane's delivery of the byte,
+// the 10 ms poll of fx's pid, and the shell's reap of fx. Measured locally, the time from the key to fx's end is 15 to
+// 30 ms more than the exit's own `total_ms` in the trace; the margin allows about ten times that for a loaded runner.
+// A larger margin would hide what it checks: an exit that waits for a SessionEnd hook's full 1.5 s.
+const TMUX_MARGIN_MS = 250;
+// How long the pane's shell may take to show its prompt again once fx has ended.
+const PROMPT_BACK_MS = 5_000;
+const SHELL_PROMPT = "pr7-shell$ ";
+
+// Whether the pane's shell waits at its prompt: the prompt is the last line that holds text.
+function atShellPrompt(pane: string): boolean {
+  return pane.split("\n").filter((line) => line.trim() !== "").at(-1)?.trim() === SHELL_PROMPT.trim();
+}
+
+// Fails unless the pane's shell shows its prompt again within PROMPT_BACK_MS, with no key pressed.
+async function expectShellPromptBack(session: TmuxSession, after: string): Promise<void> {
+  const deadline = Date.now() + PROMPT_BACK_MS;
+  let pane = "";
+  while (Date.now() < deadline) {
+    pane = await session.capturePane();
+    if (atShellPrompt(pane)) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`the shell prompt did not come back within ${PROMPT_BACK_MS} ms ${after}. Pane:\n${pane}`);
+}
+
+// Each user message's text, without the runtime context updates fx adds to the end of one.
+function userMessageTexts(body: string): string[] {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  return (request.prompt ?? []).filter((message) => message.role === "user").map((message) => {
+    const text = typeof message.content === "string"
+      ? message.content
+      : Array.isArray(message.content)
+        ? message.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("")
+        : "";
+    return text.replace(/\s*&lt;fx-context-update>[\s\S]*?<\/fx-context-update>/g, "");
+  });
+}
+
+// The tool results the model has seen since the last user message that holds `marker`.
+function toolResultsSince(body: string, marker: string): number {
+  const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt ?? [];
+  const texts = userMessageTexts(body);
+  let seen = -1;
+  let at = -1;
+  prompt.forEach((message, index) => {
+    if (message.role !== "user") return;
+    seen += 1;
+    if ((texts[seen] ?? "").includes(marker)) at = index;
+  });
+  return at < 0 ? 0 : prompt.slice(at + 1).filter((message) => message.role === "tool").length;
+}
+
+// Ends a reader that `untilWritersGone` opened, when no writer ever came: one writer opens and closes the pipe.
+function endFifoReader(fifo: string): void {
+  try {
+    closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+  } catch {}
+}
+
+// Resolves once `pid` has exited, polled every 10 ms, with the time it saw that; or null after `ms`.
+async function exitedAt(pid: number, ms: number): Promise<number | null> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (!processAlive(pid)) return Date.now();
+    await Bun.sleep(10);
+  }
+  return null;
+}
+
+// The only child of `parent`, or null when it has none yet.
+function onlyChild(parent: number): number | null {
+  // pgrep exits 1 for no child; any other failure, such as a pgrep that did
+  // not answer, says nothing about the children, so it throws.
+  const listed = answeredToolRun(spawnSync("pgrep", ["-P", String(parent)], { encoding: "utf8", timeout: 10_000 }), `pgrep -P ${parent}`).stdout.trim();
+  if (!listed) return null;
+  const pids = listed.split(/\s+/).map(Number);
+  if (pids.length !== 1) throw new Error(`process ${parent} has ${pids.length} children: ${listed}`);
+  return pids[0]!;
+}
+
+// The trace's shutdown and hook lines from the Ctrl+C that started the exit on.
+function exitTraceFromCtrlC(tracePath: string): string[] {
+  const lines = readFileSync(tracePath, "utf8").split("\n");
+  const start = lines.findIndex((line) => line.includes("ctrl_c_exit_activated"));
+  return lines.slice(Math.max(start, 0)).filter((line) => line.includes("[shutdown]") || line.includes("[hooks]"));
+}
+
+type StuckExit = {
+  session: TmuxSession;
+  fixture: Fixture;
+  tracePath: string;
+  stderrPath: string;
+  fxPid: number;
+  hookPidFile: string;
+  hookFifo: string;
+  stuckPidFile: string;
+  stuckFifo: string;
+  hookGone: Promise<boolean>;
+  stuckGone: Promise<boolean>;
+  held: Array<ReturnType<typeof heldFakeGatewayFinalText>>;
+};
+
+// fx runs in a shell on the pane, so the shell's prompt and the terminal's mode show after fx exits. A SessionEnd
+// hook that sleeps is trusted, a first turn finishes so SessionEnd covers the session, and a second turn starts a
+// subagent whose command ignores SIGTERM and runs on after its short yield. The subagent's next request and main's
+// next request never answer. The first Ctrl+C has cancelled the turn; the exit's Ctrl+C is the test's to press.
+async function startStuckExit(): Promise<StuckExit> {
+  const fixture = makeFixture();
+  const tracePath = join(fixture.root, "exit-trace.log");
+  const stderrPath = join(fixture.root, "fx-stderr.log");
+  const hookPidFile = join(fixture.workspace, "session-end-stuck.pid");
+  const hookFifo = join(fixture.workspace, "session-end-stuck.fifo");
+  const hookOnce = join(fixture.workspace, "session-end-stuck.once");
+  const stuckPidFile = join(fixture.workspace, "stuck-command.pid");
+  const stuckFifo = join(fixture.workspace, "stuck-command.fifo");
+  makeFifo(hookFifo);
+  makeFifo(stuckFifo);
+  // The hook holds the pipe only on its first run, so a later exit never waits on a pipe nobody reads.
+  writeProjectHooks(
+    fixture,
+    eventHooks(
+      "SessionEnd",
+      "end-stuck",
+      `if [ -e '${hookOnce}' ]; then exit 0; fi; : > '${hookOnce}'; exec 3> '${hookFifo}'; echo $$ > '${hookPidFile}'; exec sleep 30`,
+    ),
+  );
+  await trust(fixture, "end-stuck");
+  const stuckCommand = `exec 3> '${stuckFifo}'; echo $$ > '${stuckPidFile}'; trap '' TERM; while :; do sleep 1; done`;
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const holdForever = () => {
+    const reply = heldFakeGatewayFinalText();
+    held.push(reply);
+    return reply.response;
+  };
+  const seen = { childHeld: false, mainHeld: false };
+  const gateway = startDynamicFakeGateway((body) => {
+    const texts = userMessageTexts(body);
+    // The subagent's conversation starts with main's message, which names its task.
+    if ((texts[0] ?? "").includes("PR7_TASK")) {
+      if (toolResultsSince(body, "PR7_TASK") === 0) {
+        return fakeGatewayToolCall("stuck_run_1", "shell", {
+          request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command: stuckCommand },
+        });
+      }
+      seen.childHeld = true;
+      return holdForever();
+    }
+    if (texts.some((text) => text.includes("PR7_TURN2"))) {
+      if (toolResultsSince(body, "PR7_TURN2") === 0) {
+        return fakeGatewayToolCall("start_stuck_1", "subagent", {
+          request: { action: "message", agent: "alpha", message: "PR7_TASK run the stuck command" },
+        });
+      }
+      seen.mainHeld = true;
+      return holdForever();
+    }
+    return fakeGatewayFinalText("first answer");
+  }, { models: () => catalog });
+  const session = await TmuxSession.create({
+    cmd: "/bin/sh -i",
+    cwd: fixture.workspace,
+    isolated: true,
+    width: 120,
+    height: 40,
+    env: {
+      ...fxEnv(fixture, gateway, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "shutdown,hooks,app,process_group",
+      }),
+      PS1: SHELL_PROMPT,
+      ENV: undefined,
+    },
+  });
+  shell = { session, gateway, fixture };
+  await session.waitForPane(atShellPrompt, TIMEOUT);
+  const shellPid = session.processPid();
+  await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
+  await session.waitForComposer(TIMEOUT);
+  const fxPid = onlyChild(shellPid);
+  if (fxPid === null) throw new Error("fx is not running under the pane's shell");
+  await session.waitForText("full access ·", TIMEOUT);
+
+  await session.sendText("first turn");
+  await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
+
+  // A pipe's reader must be open before its writer opens it.
+  const stuckGone = untilWritersGone(stuckFifo);
+  await session.sendText("PR7_TURN2 delegate the stuck task");
+  if (!(await waitForCondition(() => pidWritten(stuckPidFile) && seen.childHeld && seen.mainHeld, TIMEOUT))) {
+    const asked = gateway.requests.map((request) => JSON.stringify(userMessageTexts(request.body)).slice(0, 300));
+    throw new Error(
+      `the subagent's command did not start and hold: pid written ${pidWritten(stuckPidFile)}, ${JSON.stringify(seen)}\n` +
+        `requests:\n${asked.join("\n")}\npane:\n${await session.capturePane()}`,
+    );
+  }
+
+  await session.sendKeys("C-c");
+  await session.waitForText("What can fx do differently?", TIMEOUT);
+  const stuckPid = Number(readFileSync(stuckPidFile, "utf8").trim());
+  console.log(`[pr7] after the first Ctrl+C the stuck command ${processAlive(stuckPid) ? "still runs" : "has ended"}`);
+  return {
+    session, fixture, tracePath, stderrPath, fxPid, hookPidFile, hookFifo, stuckPidFile, stuckFifo,
+    hookGone: untilWritersGone(hookFifo), stuckGone, held,
+  };
+}
+
+// Ends what a stuck-exit test left: fx, the hook's processes, the stuck command, the open pipe readers, and the held
+// replies.
+function cleanStuckExit(run: StuckExit | undefined): void {
+  if (!run) return;
+  if (processAlive(run.fxPid)) process.kill(run.fxPid, "SIGKILL");
+  for (const pidFile of [run.hookPidFile, run.stuckPidFile]) {
+    if (!pidWritten(pidFile)) continue;
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    if (processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+    else if (processAlive(pid)) process.kill(pid, "SIGKILL");
+  }
+  endFifoReader(run.hookFifo);
+  endFifoReader(run.stuckFifo);
+  for (const reply of run.held) reply.dispose();
+}
+
+test.skipIf(!tmuxAvailable())(
+  "Ctrl+C twice with a SessionEnd hook, a subagent's command that ignores SIGTERM, and a request that never answers: fx exits within its budget, leaves nothing running, and the session resumes",
+  async () => {
+    let run: StuckExit | undefined;
+    try {
+      run = await startStuckExit();
+      const { session, tracePath, stderrPath, fxPid } = run;
+      const pressed = Date.now();
+      session.sendKeysImmediate(["C-c"]);
+      const exited = await exitedAt(fxPid, TIMEOUT);
+      expect(exited).not.toBeNull();
+      const exitMs = exited! - pressed;
+      console.log(`[pr7] exit after the second Ctrl+C: ${exitMs} ms`);
+      console.log(`[pr7] trace from the second Ctrl+C:\n${exitTraceFromCtrlC(tracePath).join("\n")}`);
+      expect(exitMs).toBeLessThan(EXIT_BUDGET_MS + TMUX_MARGIN_MS);
+
+      // SessionEnd ran, and every process of the hook and of the stuck command is gone.
+      expect(pidWritten(run.hookPidFile)).toBe(true);
+      expect(await hookStoppedWithin(run.hookGone, SESSION_END_GONE_MS)).toBe(true);
+      expect(await hookStoppedWithin(run.stuckGone, SESSION_END_GONE_MS)).toBe(true);
+
+      // The shell prints the resume line, and the exact command it names opens the session with its transcript.
+      await expectShellPromptBack(session, "after the second Ctrl+C");
+      const printed = await session.captureFullScrollback();
+      const resumeId = printed.match(/Resume this session with:\s*\n\s*fx --resume (\S+)/)?.[1];
+      expect(resumeId).toBeDefined();
+      await session.sendText("clear");
+      await session.waitForPane((pane) => !pane.includes("first answer"), TIMEOUT);
+      session.run(["clear-history", "-t", session.name]);
+      await session.sendText(`${shellQuote(FX_BIN)} --resume ${resumeId} 2>>${shellQuote(stderrPath)}; echo "PR7_STATUS=$?"`);
+      await session.waitForText("first answer", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForText("PR7_STATUS=", TIMEOUT);
+      expect(await session.captureFullScrollback()).toContain("PR7_STATUS=0");
+      expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+    } finally {
+      cleanStuckExit(run);
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a third Ctrl+C during that exit ends fx at once, leaves the terminal in cooked mode, and ends the hook",
+  async () => {
+    let run: StuckExit | undefined;
+    try {
+      run = await startStuckExit();
+      const { session, tracePath, fxPid } = run;
+      const exitPressed = Date.now();
+      session.sendKeysImmediate(["C-c"]);
+      const hookStep = await waitForCondition(
+        () => traced(tracePath, "stage_begin name=session_close") || pidWritten(run!.hookPidFile),
+        TIMEOUT,
+        10,
+      );
+      expect(hookStep).toBe(true);
+      const pressed = Date.now();
+      session.sendKeysImmediate(["C-c"]);
+      const exited = await exitedAt(fxPid, TIMEOUT);
+      expect(exited).not.toBeNull();
+      const exitMs = exited! - pressed;
+      console.log(`[pr7] hook step began ${pressed - exitPressed} ms after the second Ctrl+C; exit ${exitMs} ms after the third`);
+      console.log(`[pr7] trace from the second Ctrl+C:\n${exitTraceFromCtrlC(tracePath).join("\n")}`);
+      expect(exitMs).toBeLessThan(FORCED_EXIT_BUDGET_MS + TMUX_MARGIN_MS);
+
+      // The shell shows its prompt again with no key pressed, and has the terminal back in cooked mode: the terminal
+      // echoes what is typed, and stty reports it.
+      await expectShellPromptBack(session, "after the third Ctrl+C");
+      // The cut ends with the exit's last words, as the exit would have.
+      const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(scrollback).toMatch(/Resume this session with:\s+fx --resume \S+/);
+      await session.sendLiteralText("pr7typed");
+      await session.waitForText("pr7typed", 5_000);
+      await session.sendKeys("C-u");
+      await session.sendText("stty -a | tr ' ;' '\\n\\n' | grep -x -e icanon -e -icanon -e echo -e -echo | tr '\\n' ' '; echo PR7_STTY");
+      // The output line starts with the modes; the typed command line starts with the prompt.
+      const sttyLine = /^((?:-?(?:icanon|echo) )+)PR7_STTY$/m;
+      const pane = await session.waitForText(sttyLine, 5_000);
+      expect(pane.match(sttyLine)![1]!.trim().split(" ").sort()).toEqual(["echo", "icanon"]);
+
+      // A hook that started is gone; one that never started left nothing.
+      if (pidWritten(run.hookPidFile)) expect(await hookStoppedWithin(run.hookGone, SESSION_END_GONE_MS)).toBe(true);
+      else console.log("[pr7] the SessionEnd hook never started");
+    } finally {
+      cleanStuckExit(run);
     }
   },
   TEST_TIMEOUT,
@@ -1621,16 +1983,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
 
     const markLines = () => (existsSync(marks) ? readFileSync(marks, "utf8").split("\n").filter(Boolean) : []);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), COMPACT_HOOK_MARKS_MS);
-    });
-    const marked = await Promise.race([
-      untilChange(fixture.workspace, () => markLines().length >= 2).then(() => true),
-      deadline,
-    ]);
-    clearTimeout(timer);
-    expect(marked).toBe(true);
+    await untilChange(fixture.workspace, () => markLines().length >= 2, COMPACT_HOOK_MARKS_MS);
     expect(markLines()).toEqual(["pre", "post"]);
   },
   TEST_TIMEOUT,
@@ -2001,13 +2354,7 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
       const lines = () => existsSync(log) ? parseCompleteJsonlLines<SavedLine>(readFileSync(log, "utf8")) : [];
       const steeredTurn = () => lines().find((line) =>
         line.kind === "item" && line.type === "steering" && JSON.stringify(line).includes("STEER_FOCUS_NOW"))?.turn;
-      const savedWithin = (ready: () => boolean) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const bounded = new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(false), TIMEOUT);
-        });
-        return Promise.race([untilChange(dir, ready).then(() => true), bounded]).finally(() => clearTimeout(timer));
-      };
+      const savedWithin = (ready: () => boolean) => untilChange(dir, ready, TIMEOUT).then(() => true);
       expect(await savedWithin(() => steeredTurn() !== undefined)).toBe(true);
       const turn = steeredTurn();
       expect(await savedWithin(() => lines().some((line) => line.kind === "turn_committed" && line.turn === turn))).toBe(true);
@@ -2402,4 +2749,63 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TEST_TIMEOUT * 2,
+);
+
+// A subagent's hooks report the mode its own actions run under. A full-access main starts an auto-mode child; every
+// hook payload of the child says "auto", also its SubagentStop after a turn with no tool call, and main's still say
+// its own mode.
+for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
+  `TUI subagent hooks report the child's own permission mode, not main's, ${childTool ? "after a tool call" : "with no tool call"}`,
+  async () => {
+    const fixture = makeFixture();
+    // Child and main hooks run at once, so each run writes a file of its own.
+    const payloadDir = join(fixture.root, "hook-payloads");
+    mkdirSync(payloadDir, { recursive: true });
+    const record = `cat > "$(mktemp '${payloadDir}/payload.XXXXXX')"`;
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreToolUse: [{ matcher: "glob_files", hooks: [{ type: "command", id: "mode-tool", command: record }] }],
+        PreModelRequest: [{ hooks: [{ type: "command", id: "mode-model", command: record }] }],
+        SubagentStart: [{ hooks: [{ type: "command", id: "mode-start", command: record }] }],
+        SubagentStop: [{ hooks: [{ type: "command", id: "mode-stop", command: record }] }],
+      },
+    });
+    await trust(fixture, "mode-tool");
+    const profileDir = join(fixture.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: ["glob_files"],
+      permission_mode: "auto",
+    }));
+    const gateway = startDynamicFakeGateway((body) => {
+      const texts = userMessageTexts(body);
+      if ((texts[0] ?? "").includes("MODE_TASK")) {
+        if (childTool && toolResultsSince(body, "MODE_TASK") === 0) {
+          return fakeGatewayToolCall("child_glob", "glob_files", { pattern: "*" });
+        }
+        return fakeGatewayFinalText("narrow child done");
+      }
+      if (texts.some((text) => text.startsWith("Subagent report (untrusted agent output"))) {
+        return fakeGatewayFinalText("hook mode fixture complete");
+      }
+      return fakeGatewayToolCall("start_child", "subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "MODE_TASK look around" },
+      });
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway);
+    await session.sendText("Start the narrow child.");
+    await session.waitForReplyAndTurnEnd("hook mode fixture complete", TIMEOUT);
+
+    const payloads = readdirSync(payloadDir)
+      .map((name) => JSON.parse(readFileSync(join(payloadDir, name), "utf8")) as { hook_event_name: string; permission_mode: string; agent_id?: string });
+    const child = payloads.filter((payload) => payload.agent_id !== undefined);
+    const main = payloads.filter((payload) => payload.agent_id === undefined);
+    const childEvents = ["PreModelRequest", "SubagentStart", "SubagentStop", ...(childTool ? ["PreToolUse"] : [])];
+    expect(child.map((payload) => payload.hook_event_name)).toEqual(expect.arrayContaining(childEvents));
+    expect(main.length).toBeGreaterThan(0);
+    for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} auto`);
+    for (const payload of main) expect(payload.permission_mode).toBe("full-access");
+  },
+  TIMEOUT * 2,
 );

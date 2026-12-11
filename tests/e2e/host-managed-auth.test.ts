@@ -295,9 +295,9 @@ describe("host-managed authentication", () => {
         expect(asked.stdout).toContain("CODEX_HOST_MANAGED_OK");
       } else {
         expect(sent).toHaveLength(2);
-        expect(sent[1]!.max_output_tokens).toBe(32_768);
+        expect(sent[1]!.max_output_tokens).toBe(65_536);
         expect(JSON.stringify(sent[1])).toContain("before any text or tool call, likely while thinking.");
-        expect(asked.stderr).toContain("Asking the model to take a smaller step. The next requests allow 32768 output tokens.");
+        expect(asked.stderr).toContain("Asking the model to take a smaller step. The next requests allow 65536 output tokens.");
         expect(asked.stdout).toContain("GROK_HOST_MANAGED_OK");
       }
     }

@@ -125,9 +125,9 @@ class Scan:
     one of `patterns`, and none declares a container-level variable, mutable
     global state, when `globals` is set: in every byte outside each file's
     top-level tests when `outside_tests` is set, or in the whole file when it
-    is not. A test holds its bytes from its first one to the end of its last
-    line, so code before it on its first line is the module's, and code after
-    it on its last line is the test's. The rule reads the part of each file
+    is not. A test holds the bytes from its first token to the end of its
+    last one, so code before it on its first line and code after it on its
+    last line are the module's. The rule reads the part of each file
     that `view` names, as Zig's tokenizer reads it: "code", outside
     comments and strings; "strings", its strings alone; "code_and_strings",
     all but its comments; or "text", every byte. The files and folders
@@ -156,7 +156,9 @@ class DoorScan:
     the functions that `allowed_in` names with their file, and in the
     top-level declarations that `allowed_decls` names with their file, such
     as a test's fixture struct after the file's first test, whose methods'
-    names other functions of the file share. A line belongs to the innermost
+    names other functions of the file share. A test holds its bytes as Scan
+    says, so a call or a pattern before a test on its first line, or after
+    it on its last line, is the module's. A line belongs to the innermost
     function that holds it. Zig's own parser reads the calls
     and the functions, so a call that zig fmt splits over lines is one call;
     a pattern reads one line of the code view (see Scan)."""
@@ -385,7 +387,7 @@ class StartDoor:
     function that `exceptions` names, as (file, function, reason). Each named
     file must be in the tree."""
 
-    sources: str
+    sources: str | tuple[str, ...]
     message: str
     allowed: tuple[str, ...] = ()
     exceptions: tuple[tuple[str, str, str], ...] = ()
@@ -410,9 +412,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
-    # A test helper after the file's first test, from #5119, which merged after
-    # this rule began to read code below a file's first test (#5335).
-    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
@@ -580,7 +579,7 @@ ACTS = (
     r"Allocator",
 )
 
-RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | NameFrontDoor | StartDoor, ...]] = {
+RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
         NoReach(
@@ -600,7 +599,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
         OwnImports(
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
             paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
@@ -732,6 +731,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
                 ("src/mcp/io/process.zig", "directSpawn", "the MCP engine's default for its own lab; fx hands in the door"),
                 ("src/mcp/io/process.zig", "directOutliving", "the MCP engine's default for its own lab; fx hands in the door"),
             ),
+        ),
+    ),
+    "image-fit": (
+        FrontDoor("src/core/images/image_fit", "image_fit.zig", "Only src/core/images/image_fit/image_fit.zig may be imported from outside the image_fit module:"),
+        OwnImports(
+            "src/core/images/image_fit",
+            "The image_fit module may import only std and its own files; its tests may also use the shared fuzz and allocator helpers:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+            paths=("src/core/shared/testing_allocator.zig",),
         ),
     ),
     "recovery": (
@@ -977,6 +985,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Name
             "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
             "Read one with toolDetailForEntry, or add a setter:",
             allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
+        ),
+    ),
+    "transcript-derived": (
+        FrontDoor(
+            "src/ui/transcript/derived",
+            "derived.zig",
+            "Only src/ui/transcript/derived/derived.zig may be imported from outside the transcript's derived state:",
+        ),
+        OwnImports(
+            "src/ui/transcript/derived",
+            "The transcript's derived state may import only std, the transcript entries, and the tool-group projection:",
+            paths=(
+                "src/ui/render_engine/transcript_blocks.zig",
+                "src/ui/transcript/tool_group_projection.zig",
+                "src/core/shared/testing_allocator.zig",
+            ),
         ),
     ),
     "capability-resolver": (
@@ -1254,7 +1278,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
         text = tree.text(source)
         lines = zig_text.lines(text)
         viewed = view_of(rule.view, facts, text)
-        spans = test_spans(facts, viewed) if rule.outside_tests else []
+        spans = test_spans(facts) if rule.outside_tests else []
         searched = blanked(viewed, spans)
         if rule.multiline:
             joined = zig_text.decode(searched)
@@ -1271,14 +1295,10 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     return found
 
 
-def test_spans(facts: zig_facts.Facts, searched: bytes) -> list[tuple[int, int]]:
-    """The bytes of each top-level test of the file that `searched` reads:
-    from its first byte to the end of its last line (see Scan)."""
-    spans = []
-    for start, end in facts.test_bytes:
-        line_end = searched.find(b"\n", end)
-        spans.append((start, len(searched) if line_end < 0 else line_end))
-    return spans
+def test_spans(facts: zig_facts.Facts) -> list[tuple[int, int]]:
+    """The bytes of each top-level test of the file: from its first token to
+    the end of its last one (see Scan)."""
+    return [(start, end) for start, end in facts.test_bytes]
 
 
 def blanked(searched: bytes, spans: list[tuple[int, int]]) -> bytes:
@@ -1353,19 +1373,21 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
             holding = [(first, name) for first, last, name in facts.functions or () if first <= number <= last]
             return max(holding)[1] if holding else ""
 
-        def in_test(number: int) -> bool:
-            return any(first <= number <= last for first, last, _ in facts.tests)
+        spans = test_spans(facts)
+
+        def in_test(start: int) -> bool:
+            return any(first <= start < last for first, last in spans)
 
         def allowed_here(number: int) -> bool:
             return (source, innermost(number)) in rule.allowed_in or any(first <= number <= last for first, last in listed)
 
-        hits = {call.line for call in facts.calls or () if rule.matches(call)}
+        hits = {call.line for call in facts.calls or () if rule.matches(call) and not in_test(call.start)}
         if code:
-            code_lines = zig_text.lines(zig_text.decode(view_of("code", facts, tree.text(source))))
+            code_lines = zig_text.lines(zig_text.decode(blanked(view_of("code", facts, tree.text(source)), spans)))
             hits |= {number for number, line in enumerate(code_lines, start=1) if any(pattern.search(line) for pattern in patterns)}
             if rule.alias is not None:
                 hits |= alias_write_lines(rule, code_lines, facts.functions or ())
-        hits = {number for number in hits if not in_test(number) and not allowed_here(number)}
+        hits = {number for number in hits if not allowed_here(number)}
         if hits:
             lines = zig_text.lines(tree.text(source))
             found += [f"{display(source)}:{number}: {display(lines[number - 1])}" for number in sorted(hits)]

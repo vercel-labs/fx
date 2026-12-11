@@ -641,9 +641,15 @@ fn requestRefreshToken(
         .outlives_cancel = true,
     });
     defer response.deinit(alloc);
+    // A redirect's body is not the token endpoint's answer, so its
+    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    if (response.redirected()) {
+        debug_trace.logf("auth", "Grok refresh request redirected status={d}", .{response.status});
+        return error.GrokOAuthRequestFailed;
+    }
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Grok refresh request rejected", .{});
-        if (std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
+        debug_trace.logf("auth", "Grok refresh request rejected status={d}", .{response.status});
+        if (response.refusedByIssuer() and std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
             return error.CredentialRefreshRejected;
         }
         return error.GrokOAuthRequestFailed;
@@ -1327,6 +1333,36 @@ test "Grok refresh uses form encoding and accepts omitted token rotation" {
     try std.testing.expect(std.mem.find(u8, state.payload[0..state.payload_len], "grant_type=refresh_token") != null);
     try std.testing.expect(response.refresh_token == null);
     try std.testing.expectEqual(@as(?i64, 3600), response.expires_in);
+}
+
+/// A token endpoint that refuses every refresh with `status` and `body`, and
+/// counts the requests it gets.
+const RefusingTokenEndpoint = struct {
+    status: u16,
+    body: []const u8,
+    requests: usize = 0,
+
+    fn provider(self: *RefusingTokenEndpoint) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RefusingTokenEndpoint = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "a Grok refresh that gets a redirect fails as a request and keeps the login, whatever its body says" {
+    // From the token endpoint itself, this body ends the saved login.
+    const body = "{\"error\":\"invalid_grant\"}";
+    for ([_]u16{ 302, 307 }) |status| {
+        var redirect: RefusingTokenEndpoint = .{ .status = status, .body = body };
+        try std.testing.expectError(error.GrokOAuthRequestFailed, requestRefreshToken(std.testing.allocator, redirect.provider(), "grant_type=refresh_token"));
+        try std.testing.expectEqual(@as(usize, 1), redirect.requests);
+    }
+    var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
+    try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "grant_type=refresh_token"));
 }
 
 /// The saved login a refresh in these tests starts from, owned by the caller.

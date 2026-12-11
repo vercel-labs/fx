@@ -28,6 +28,7 @@ const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
 const hold_marker = @import("../../shared/hold_marker.zig");
@@ -85,6 +86,7 @@ const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
+const InstructionReadCheck = @import("instruction_read_check.zig").InstructionReadCheck;
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
 const resend_strategy = @import("resend_strategy.zig");
@@ -1320,11 +1322,13 @@ fn normalize_terminal_model_input(
 
 /// Returns the top-level arguments of an exact {"request":{...}}
 /// read_tool_result call, its wrapper an object or JSON text of one, or null
-/// to replay the call as it was sent.
+/// to replay the call as it was sent. Null too for arguments nested past
+/// `json_depth.stringify_max_depth`, which std.json.Stringify cannot write back.
 fn projected_read_tool_result_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
@@ -1344,6 +1348,22 @@ fn projected_read_tool_result_arguments(
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "read_tool_result history replays a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object and the request wrapper are two of the levels.
+    const request = "{\"handle\":" ++ text_utils.repeat("[", limit - 2) ++ text_utils.repeat("]", limit - 2) ++ "}";
+    const rewritten = (try projected_read_tool_result_arguments(alloc, "{\"request\":" ++ request ++ "}")) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(rewritten);
+    try std.testing.expectEqualStrings(request, rewritten);
+
+    const past_limit = "{\"request\":{\"handle\":" ++ text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1) ++ "}}";
+    const refused = try projected_read_tool_result_arguments(alloc, past_limit);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
 }
 
 fn free_projected_tool_replay(alloc: Allocator, source: ChatMessage, projected: ChatMessage) void {
@@ -1411,10 +1431,14 @@ fn legacyTerminalAction(arguments_json: []const u8) ?[]const u8 {
     return "unknown";
 }
 
+/// Returns a legacy terminal exec call's arguments as a shell run, or null
+/// when it is not one. Null too for arguments nested past
+/// `json_depth.stringify_max_depth`, which std.json.Stringify cannot write back.
 fn projectLegacyTerminalExecArguments(
     alloc: Allocator,
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
@@ -1444,6 +1468,22 @@ fn projectLegacyTerminalExecArguments(
     text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "a legacy exec call nested past the stringify depth is not mapped onto shell" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object is one of the levels; the shell call keeps `cwd` as deep.
+    const cwd = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    const mapped = (try projectLegacyTerminalExecArguments(alloc, "{\"action\":\"exec\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}")) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(mapped);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}", mapped);
+
+    const past_limit = "{\"action\":\"exec\",\"command\":\":\",\"cwd\":" ++ text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit) ++ "}";
+    const refused = try projectLegacyTerminalExecArguments(alloc, past_limit);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
 }
 
 test "boundary messages are framed by who wrote them, whatever the turn" {
@@ -1855,7 +1895,8 @@ fn project_subagent_request_messages(
     for (source, 0..) |message, message_index| {
         if (message.role != .assistant) continue;
         for (message.tool_calls) |call| {
-            if (!std.mem.eql(u8, call.name, "subagent")) continue;
+            if (call.argument_integrity != .valid or
+                !std.mem.eql(u8, call.name, "subagent")) continue;
             if (legacy_subagent_action(call.arguments_json)) |action| {
                 try calls.append(alloc, .{
                     .assistant_index = message_index,
@@ -1948,7 +1989,8 @@ fn project_subagent_request_messages(
                 projected_calls.deinit(alloc);
             }
             for (message.tool_calls) |call| {
-                const history_call = if (std.mem.eql(u8, call.name, "subagent"))
+                const history_call = if (call.argument_integrity == .valid and
+                    std.mem.eql(u8, call.name, "subagent"))
                     find_subagent_history_call(calls.items, message_index, call.id)
                 else
                     null;
@@ -2031,6 +2073,73 @@ test "rejected subagent arguments keep their call and result during projection" 
         try std.testing.expectEqualStrings("rejected", projected[1].tool_call_id.?);
         try std.testing.expectEqualStrings("not executed", projected[1].content.?);
         try std.testing.expectEqual(types.PersistedToolStatus.failure, projected[1].tool_result_status.?);
+    }
+}
+
+test "subagent history replays a call fx rejected as it was sent, neither made inert nor unwrapped" {
+    // As in the shell and read_tool_result projections, whatever the rejected
+    // call's text holds: a removed manager action, a wrapped run, or a wrapped
+    // run that shares its id with a valid call.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const tool = tool_dispatch.Tool{
+        .name = "subagent",
+        .description = "subagent",
+        .model_schema = .{ .name = "subagent", .description = "subagent" },
+        .executor_kind = .subagent,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    const registry = tool_dispatch.Registry{ .tools = &.{tool} };
+    const legacy = "{\"command\":{\"create\":{\"name\":\"worker\",\"mode\":\"persistent\",\"prompt\":\"do it\"}}}";
+    const wrapped = "{\"request\":{\"action\":\"run\",\"task\":\"rejected\"}}";
+    for ([_]types.ToolArgumentIntegrity{ .malformed_json, .non_object_json }) |integrity| {
+        const rejected = [_]ToolCall{
+            .{ .id = "legacy", .name = "subagent", .arguments_json = legacy, .argument_integrity = integrity },
+            .{ .id = "wrapped", .name = "subagent", .arguments_json = wrapped, .argument_integrity = integrity },
+        };
+        const rejected_messages = [_]ChatMessage{
+            .{ .role = .assistant, .tool_calls = &rejected },
+            .{ .role = .tool, .tool_call_id = "legacy", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+            .{ .role = .tool, .tool_call_id = "wrapped", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+        };
+        const kept = try project_subagent_request_messages(
+            alloc,
+            registry,
+            true,
+            &rejected_messages,
+            agent_stream_provider.unavailable_provider,
+            .{ .provider = .gateway, .model = "test" },
+        );
+        try std.testing.expectEqual(@as(usize, 2), kept[0].tool_calls.len);
+        try std.testing.expectEqualStrings(legacy, kept[0].tool_calls[0].arguments_json);
+        try std.testing.expectEqualStrings(wrapped, kept[0].tool_calls[1].arguments_json);
+        try std.testing.expectEqual(types.ChatRole.tool, kept[1].role);
+        try std.testing.expectEqualStrings("not executed", kept[1].content.?);
+
+        const shared = [_]ToolCall{
+            .{ .id = "shared", .name = "subagent", .arguments_json = "{\"request\":{\"action\":\"run\",\"task\":\"valid\"}}" },
+            .{ .id = "shared", .name = "subagent", .arguments_json = wrapped, .argument_integrity = integrity },
+        };
+        const shared_messages = [_]ChatMessage{
+            .{ .role = .assistant, .tool_calls = &shared },
+            .{ .role = .tool, .tool_call_id = "shared", .tool_name = "subagent", .content = "ran", .tool_result_status = .success },
+            .{ .role = .tool, .tool_call_id = "shared", .tool_name = "subagent", .content = "not executed", .tool_result_status = .failure },
+        };
+        const projected = try project_subagent_request_messages(
+            alloc,
+            registry,
+            true,
+            &shared_messages,
+            agent_stream_provider.unavailable_provider,
+            .{ .provider = .gateway, .model = "test" },
+        );
+        try std.testing.expectEqual(@as(usize, 2), projected[0].tool_calls.len);
+        try std.testing.expectEqualStrings("{\"action\":\"run\",\"task\":\"valid\"}", projected[0].tool_calls[0].arguments_json);
+        try std.testing.expectEqualStrings(wrapped, projected[0].tool_calls[1].arguments_json);
     }
 }
 
@@ -2207,12 +2316,15 @@ fn project_read_tool_result_request_messages(
 /// Returns the arguments a shell call is stored and admitted with: an exact
 /// {"request":{...}} unwrapped, its wrapper an object or JSON text of one,
 /// and a missing action filled in when
-/// `infer_action` names exactly one. Null keeps the call as it was sent.
+/// `infer_action` names exactly one. Null keeps the call as it was sent, as it
+/// does for arguments nested past `json_depth.stringify_max_depth`, which
+/// std.json.Stringify cannot write back.
 fn normalized_terminal_request_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
     infer_action: ?tool_dispatch.InferActionFn,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2247,6 +2359,26 @@ fn normalized_terminal_request_arguments(
     return try out.toOwnedSlice();
 }
 
+fn inferRunForTest(_: std.json.ObjectMap) ?[]const u8 {
+    return "run";
+}
+
+test "shell intake keeps a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object is one of the levels; the call with its action filled in keeps `cwd` as deep.
+    const cwd = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    const inferred = (try normalized_terminal_request_arguments(alloc, "{\"command\":\":\",\"cwd\":" ++ cwd ++ "}", inferRunForTest)) orelse
+        return error.TestExpectedRewrite;
+    defer alloc.free(inferred);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\":\",\"cwd\":" ++ cwd ++ "}", inferred);
+
+    const past_limit = "{\"command\":\":\",\"cwd\":" ++ text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit) ++ "}";
+    const refused = try normalized_terminal_request_arguments(alloc, past_limit, inferRunForTest);
+    defer if (refused) |json| alloc.free(json);
+    try std.testing.expect(refused == null);
+}
+
 fn managed_subagent_action(action: []const u8) ?[]const u8 {
     for ([_][]const u8{ "run", "message" }) |known| {
         if (std.mem.eql(u8, action, known)) return known;
@@ -2260,11 +2392,14 @@ fn managed_subagent_action(action: []const u8) ?[]const u8 {
 /// JSON text of one within the depth limit. Decode reads an object wrapper
 /// of any action but never a text one, so with `any_text_action` a text
 /// wrapper is unwrapped whatever it asks for, and decode judges the fields.
+/// Null too for arguments nested past `json_depth.stringify_max_depth`,
+/// which std.json.Stringify cannot write back.
 fn normalized_subagent_request_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
     any_text_action: bool,
 ) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2282,6 +2417,24 @@ fn normalized_subagent_request_arguments(
     defer out.deinit();
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+test "subagent replay and intake keep a call nested past the stringify depth as it was sent" {
+    const alloc = std.testing.allocator;
+    const limit = json_depth.stringify_max_depth;
+    // The arguments object and the request wrapper are two of the levels.
+    const request = "{\"action\":\"run\",\"task\":" ++ text_utils.repeat("[", limit - 2) ++ text_utils.repeat("]", limit - 2) ++ "}";
+    const past_limit = "{\"request\":{\"action\":\"run\",\"task\":" ++ text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1) ++ "}}";
+    for ([_]bool{ false, true }) |any_text_action| {
+        const unwrapped = (try normalized_subagent_request_arguments(alloc, "{\"request\":" ++ request ++ "}", any_text_action)) orelse
+            return error.TestExpectedRewrite;
+        defer alloc.free(unwrapped);
+        try std.testing.expectEqualStrings(request, unwrapped);
+
+        const refused = try normalized_subagent_request_arguments(alloc, past_limit, any_text_action);
+        defer if (refused) |json| alloc.free(json);
+        try std.testing.expect(refused == null);
+    }
 }
 
 fn agentShellWriteLeaseSessionId(
@@ -3174,6 +3327,8 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
             "[1]",
             "\"{\\\"action\\\":\\\"run\\\"}\"",
             "{",
+            // Deeper than tool input and than std.json.Stringify may go.
+            text_utils.repeat("{\"a\":", 300) ++ "1" ++ text_utils.repeat("}", 300),
         }) ++ @import("fuzz_corpus").request_wrapper_text.*),
     });
 }
@@ -3585,13 +3740,7 @@ fn liveAuthorityUnavailable(
     return resolved.decision == .unavailable;
 }
 
-fn permissionModeForAction(
-    captured: types.PermissionMode,
-    root_live: ?types.PermissionMode,
-    child_live: ?types.PermissionMode,
-) types.PermissionMode {
-    return child_live orelse root_live orelse captured;
-}
+const permissionModeForAction = runtime_deps.permissionModeForAction;
 
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
     const snapshot = deps.snapshot_root_permission_mode orelse return null;
@@ -4058,6 +4207,7 @@ fn lateTargetResolution(
     tool_call: ToolCall,
     maybe_preparation: ?tool_preparation.Result,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
     stale_freshness: PreparedCallFreshness,
 ) !LateTargetResolution {
     const stale = staleLateTargetResolution(stale_freshness);
@@ -4088,6 +4238,7 @@ fn lateTargetResolution(
         context_delivery_state,
         resolved_candidate,
         instructions,
+        read_check,
     )) {
         debug_trace.eventf(
             "tool",
@@ -4246,6 +4397,7 @@ fn queueAttachedFolderRules(
     remind_sources: *std.ArrayList([]const u8),
     pending_notes: *std.ArrayList(ChatMessage),
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !void {
     if (images.len == 0 and attached.isEmpty()) return;
     const targets = try std.mem.concat(arena, context_contract.ApplicableTarget, &.{
@@ -4263,6 +4415,7 @@ fn queueAttachedFolderRules(
         .omission_summary = attached.omission_summary,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     for (selected.notices) |notice| try deps.pushContextNotice(notice);
@@ -4338,6 +4491,7 @@ fn candidateHasApplicableContextDelta(
     context_delivery_state: *const context_contract.DeliveryState,
     candidate: tool_preparation.Candidate,
     instructions: *runtime_user_hooks.InstructionFilterState,
+    read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
         .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
@@ -4352,6 +4506,7 @@ fn candidateHasApplicableContextDelta(
         .evaluated_endpoints = context_delivery_state.evaluated_endpoints.items,
         .context_limits = config.context_limits,
         .instruction_filter = instructions.filter(),
+        .outside_read_policy = read_check.policy(),
     });
     defer selected.deinit(arena);
     return selected.content != null;
@@ -5480,20 +5635,6 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .gateway_team = request.gateway_team,
         .started_ms = request.started_ms,
     });
-}
-
-/// The turn's user hooks, with the permission mode the model hooks report. A copy, so the loop's own
-/// `user_hooks.mode`, which the tool steps set, stays as it was. Null when no hook is active, so a turn
-/// without hooks does no work here.
-fn modelRequestHooks(
-    user_hooks: *const runtime_user_hooks.TurnHooks,
-    permission_mode: types.PermissionMode,
-    deps: *const AgentRuntimeDeps,
-) ?runtime_user_hooks.TurnHooks {
-    if (!user_hooks.active()) return null;
-    var copy = user_hooks.*;
-    copy.mode = permissionModeForAction(permission_mode, snapshotRootPermissionMode(deps), null);
-    return copy;
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
@@ -7555,6 +7696,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         else
             runtime_assistant_stream.onStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json),
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
+        .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
 }
 
@@ -7710,9 +7852,12 @@ fn renewRejectedCredentialForJob(
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
 
+    /// The request is on its way, and its model has done nothing yet: only
+    /// the provider's own signal says that it thinks
+    /// (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
     fn admit(raw: *anyopaque) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        runtime_assistant_stream.publishTurnPhase(self.stream, .thinking);
+        runtime_assistant_stream.publishTurnPhase(self.stream, .working);
     }
 };
 
@@ -8083,7 +8228,7 @@ pub fn processAgentPrompt(
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
-                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null);
+                var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null, effective_job.permission_mode);
                 interrupt_hooks.interrupt(interrupt_arena.allocator());
             }
         }
@@ -8797,8 +8942,7 @@ fn processQueuedPromptInner(
     // request. A person's prompt goes through UserPromptSubmit before the skills and the model read it.
     // Fx's own turns (subagent, mail, recovery) are not asked. No cancel flag: a cancelled run starts no
     // hook, so a block would pass unchecked, and a session start lost to a cancel would never run again.
-    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null);
-    turn_hooks.mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
+    var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
@@ -9717,12 +9861,98 @@ pub const BeforeSummary = struct {
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
 
+/// The capabilities a `/compact` works with for `model`. It runs outside a
+/// turn, so when the ones at hand name no context window, as right after a
+/// switch to a provider that no request reached yet, it resolves them as a
+/// turn's first request does. When they cannot be resolved, it goes on with
+/// the ones at hand; a cancel stops the compaction by its own flag.
+pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) model_capabilities.Capabilities {
+    const available = deps.available_model_capabilities(deps.ctx, model);
+    if (available.context_window != null) return available;
+    compactor.traceLog(false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
+    return deps.resolve_model_capabilities(deps.ctx, arena, model) catch |err| {
+        compactor.traceLog(false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
+        return available;
+    };
+}
+
+test "a /compact resolves capabilities that name no context window, and keeps the ones at hand when that fails" {
+    const Stand = struct {
+        var resolves: usize = 0;
+        var fails = false;
+        fn available(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn known(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{ .context_window = 8192 };
+        }
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_capabilities.Capabilities {
+            resolves += 1;
+            if (fails) return error.ModelCatalogUnavailable;
+            return .{ .context_window = 65536 };
+        }
+    };
+    var unused: u8 = 0;
+    // Only the capability callbacks are read.
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &unused;
+    deps.available_model_capabilities = Stand.available;
+    deps.resolve_model_capabilities = Stand.resolve;
+    try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 1), Stand.resolves);
+
+    Stand.fails = true;
+    try std.testing.expectEqual(@as(?u32, null), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+
+    // Capabilities that name a window need no resolve.
+    deps.available_model_capabilities = Stand.known;
+    try std.testing.expectEqual(@as(?u32, 8192), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
+    try std.testing.expectEqual(@as(usize, 2), Stand.resolves);
+}
+
+/// The sizes a `/compact` works with. It runs outside a turn, so first it
+/// takes the calibration `history` saved for `provider`'s `model`, as a
+/// turn's first request does: after a resume, or once the conversation came
+/// back to them from another provider or model.
+pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
+    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    return compactionSize(agent, capabilities, percent, provider, model);
+}
+
+test "a /compact takes the calibration its history saved for its own provider and model" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &calls },
+    } }};
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    // Another provider that names the same model measured the last request.
+    agent.storeRequestTokenCalibration("codex\x00fixture/model", .{ .request = measured, .exact_input_tokens = 7 });
+
+    const size = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "fixture/model");
+    const correction = size.correction orelse return error.TestExpectedCorrection;
+    try std.testing.expectEqual(@as(usize, 100), correction.estimated);
+    try std.testing.expectEqual(@as(usize, 90), correction.measured);
+
+    // A provider and model with no saved call of their own get none.
+    const elsewhere = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "other/model");
+    try std.testing.expect(elsewhere.correction == null);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, and how
 /// far fx's token estimate ran from the provider's count.
-pub fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
+fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
-    size.fixed_tokens = agent.request_fixed_tokens;
+    size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
         if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
@@ -10595,7 +10825,7 @@ fn processQueuedPromptLoop(
     var turn_file_mutation_denials: runtime_tool_admission.TurnFileMutationDenials = .{};
     var turn_review_cache: runtime_tool_admission.TurnReviewCache = .{};
     var review_wait_line: runtime_tool_admission.ReviewWaitLine = .{ .deps = deps };
-    var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag);
+    var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, config.cancel_flag, job.permission_mode);
     // A replacement tool output is cut to the same limit as the tool's own output.
     user_hooks.max_tool_result_bytes = job.agent_settings.max_tool_result_bytes;
     var terminal_validation_retry: runtime_tool_admission.TerminalValidationRetryState = .{};
@@ -10661,6 +10891,14 @@ fn processQueuedPromptLoop(
     var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
     // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
     var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
+    // The permission policy decides each rule file outside the workspace that a selection would load.
+    var instruction_read_check: InstructionReadCheck = .{
+        .deps = deps,
+        .arena = arena,
+        .workspace_root = config.workspace_root,
+        .captured_permission_mode = job.permission_mode,
+        .local_grants = &local_grants,
+    };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -10675,6 +10913,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         &pending_context_notes,
         &instruction_filter_state,
+        &instruction_read_check,
     );
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
@@ -11512,14 +11751,14 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
+                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
                 }) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
-                } else null;
+                } else null);
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
@@ -11966,8 +12205,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
             };
             request_recovery.beginSend();
-            var model_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
-            const streamed = streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
+            const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
                 runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
@@ -12226,8 +12464,7 @@ fn processQueuedPromptLoop(
                     model_request.attempt_evidence = &replay_evidence;
                     const replay_wait_started_ms = io_mod.milliTimestamp();
                     request_started_ms = replay_wait_started_ms;
-                    var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
-                    stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
+                    stream_result = try streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                     noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
@@ -14177,12 +14414,9 @@ fn processQueuedPromptLoop(
         // One permission hint per prepared call, by its index; calls that no hook answered keep `.none`.
         const hook_permissions = try arena.alloc(runtime_user_hooks.PermissionHint, prepared_tool_calls.len);
         @memset(hook_permissions, .none);
-        // The step's hook mode; the PermissionRequest callback reads it when a prompt comes up.
-        const hook_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
-        user_hooks.mode = hook_mode;
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
-                const applied = try user_hooks.preToolUse(arena, hook_mode, prepared, subject);
+                const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
                 if (config.cancel_flag.load(.seq_cst)) break;
@@ -14323,6 +14557,7 @@ fn processQueuedPromptLoop(
                 .remind_sources = remind_sources.items,
                 .context_limits = config.context_limits,
                 .instruction_filter = instruction_filter_state.filter(),
+                .outside_read_policy = instruction_read_check.policy(),
             }) catch |err| {
                 return settleFailedContextGate(
                     deps,
@@ -14366,6 +14601,7 @@ fn processQueuedPromptLoop(
                             &context_delivery_state,
                             candidate,
                             &instruction_filter_state,
+                            &instruction_read_check,
                         ) catch |err| {
                             if (config.cancel_flag.load(.seq_cst)) break :context_probes;
                             return settleFailedContextGate(
@@ -15080,7 +15316,9 @@ fn processQueuedPromptLoop(
             if (tool_call.argument_integrity != .valid) {
                 unreachable;
             }
-            if (config.cancel_flag.load(.seq_cst)) {
+            // The step's previous tool call can return normally while a cancel
+            // waits in a one-thread host, which only the pulse reads.
+            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 try finishPendingCancelledCalls(
                     deps,
@@ -15529,6 +15767,7 @@ fn processQueuedPromptLoop(
                     tool_call,
                     preparation_batch.preparations[tool_call_index],
                     &instruction_filter_state,
+                    &instruction_read_check,
                     call_freshness,
                 ) catch |err| {
                     return settleFailedContextGate(
@@ -16175,7 +16414,7 @@ fn processQueuedPromptLoop(
                 }
             }
 
-            if (config.cancel_flag.load(.seq_cst)) {
+            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 _ = try stream_ctx.provisional_statuses.finishDeniedCall(
                     deps,
@@ -16270,7 +16509,7 @@ fn processQueuedPromptLoop(
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
-                if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
+                if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     break :blk ToolExecutionResult{
                         .status = .failure,
                         .cancelled = true,
@@ -16282,7 +16521,11 @@ fn processQueuedPromptLoop(
             };
             tool_scope.result_commit = execution.result_commit;
 
-            if (execution.cancelled and config.cancel_flag.load(.seq_cst)) {
+            // A tool the host cancelled, such as a browser workspace `shell.run`
+            // that `abort()` ended, comes back before a one-thread host has
+            // pulsed, so the pulse runs before the turn decides whether the
+            // step's next tool call, or the next request's checkpoint, comes.
+            if (execution.cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, true);
                 if (execution.result_commit) |commit| {
                     try commit.commit();
@@ -16808,7 +17051,10 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_provider_completion) {
-            const raw_final = completion.content.?;
+            // The streamed text, as on the other paths: it holds the paragraph
+            // break after a tool with no row that the provider's content lacks,
+            // and it matches the reply that keeps the provider's replay.
+            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 

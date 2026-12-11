@@ -4,6 +4,7 @@
 // verbs, Ctrl+C) and the status line once it stopped changing. Checked
 // against HostLifecycle.tla through HostLifecycleTrace.tla.
 import { expect, test } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts, binary } from "../lib/context";
 import { BUN, FIXTURE, fixture, fxEnv, merge, runFx, save, serverEvents, stdioServer, waitFor, writeProfile, writeProject, type Fixture } from "./driver";
@@ -181,3 +182,68 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { await shell.stop(); }
 }, 150_000);
+
+// A cut that runs after the waits' deadline, as on a machine that gave fx no
+// CPU until then, still gives the servers it SIGTERMs at least 50 ms to end
+// before it kills them (`closer.signalled_floor_ms`, D13). SIGSTOP holds every
+// thread of fx, as such a machine does, until the deadline passed.
+test("a cut after the waits' deadline still gives the SIGTERMed servers a moment to end", async () => {
+  const shell = new Shell(setup("hl-late-cut", ["a", "b"], []));
+  const heldPath = join(shell.f.base, "shutdown.held");
+  const releasePath = join(shell.f.base, "shutdown.release");
+  try {
+    await shell.start({ FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath });
+    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
+    const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
+    const fxPid = shell.tui.processPid();
+    await shell.tui.sendKeys("C-c");
+    await shell.tui.waitForText("press ctrl+c again to exit", 10_000);
+    await shell.tui.sendKeys("C-c");
+    await waitFor("the exit held", () => existsSync(heldPath), 10_000);
+    const heldAt = Date.now();
+    process.kill(fxPid, "SIGSTOP");
+    // The stimulus is time itself: the exit's waits end 1250 ms after it began.
+    await Bun.sleep(Math.max(0, heldAt + 1_500 - Date.now()));
+    process.kill(fxPid, "SIGCONT");
+    await waitFor("fx gone", () => shell.tui.paneStatus().dead, 10_000);
+    await waitFor("every server gone", () => pids.every((pid) => !alive(pid)), 5_000);
+    expect(shell.tui.paneStatus().status).toBe(0);
+    expect(serverEvents(shell.f).filter((e) => e.ev === "sigterm").map((e) => e.name).sort()).toEqual(["a", "b"]);
+  } finally {
+    writeFileSync(releasePath, "go");
+    await shell.stop();
+  }
+}, 120_000);
+
+// A close and a cut stop the servers as the exit does: SIGTERM first, a
+// short grace, then the kill of what is left (`closer.letSignalledChildrenEnd`).
+for (const how of ["SIGTERM close", "SIGINT cut of the exit"] as const) {
+  test(`a ${how} SIGTERMs the servers before it kills what is left`, async () => {
+    const shell = new Shell(setup(how === "SIGTERM close" ? "hl-sigterm-close" : "hl-sigint-cut", ["a", "b"], []));
+    const heldPath = join(shell.f.base, "shutdown.held");
+    const releasePath = join(shell.f.base, "shutdown.release");
+    try {
+      await shell.start(how === "SIGTERM close" ? {} : { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath });
+      await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
+      const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
+      const fxPid = shell.tui.processPid();
+      if (how === "SIGTERM close") {
+        process.kill(fxPid, "SIGTERM");
+      } else {
+        // The exit holds while it gives the terminal back; the signal cuts it there.
+        await shell.tui.sendKeys("C-c");
+        await shell.tui.waitForText("press ctrl+c again to exit", 10_000);
+        await shell.tui.sendKeys("C-c");
+        await waitFor("the exit held", () => existsSync(heldPath), 10_000);
+        process.kill(fxPid, "SIGINT");
+      }
+      await waitFor("fx gone", () => shell.tui.paneStatus().dead, 10_000);
+      await waitFor("every server gone", () => pids.every((pid) => !alive(pid)), 5_000);
+      expect(shell.tui.paneStatus().status).toBe(how === "SIGTERM close" ? 143 : 130);
+      expect(serverEvents(shell.f).filter((e) => e.ev === "sigterm").map((e) => e.name).sort()).toEqual(["a", "b"]);
+    } finally {
+      writeFileSync(releasePath, "go");
+      await shell.stop();
+    }
+  }, 120_000);
+}

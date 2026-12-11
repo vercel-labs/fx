@@ -375,7 +375,7 @@ pub const StatuslineItems = struct {
     context_used: u64 = 0,
     context_total: ?u32 = null,
     session_title: ?[]const u8 = null,
-    /// The main agent's running monitors, shown as "1 monitor" or "2 monitors".
+    /// The shown instance's running monitors, shown as "1 monitor" or "2 monitors".
     monitor_count: usize = 0,
 };
 
@@ -960,6 +960,17 @@ pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
         buffer,
         "{s}Resume this session with:\nfx --resume {s}{s}\n",
         .{ dim_style, session_id, reset_style },
+    );
+}
+
+/// The resume line in fx's own theme for the terminal's mode, as the exit
+/// prints it once it released a named theme: for the line a cut of the exit
+/// writes, kept before that release.
+pub fn formatOwnResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    return std.mem.print(
+        buffer,
+        "{s}Resume this session with:\nfx --resume {s}{s}\n",
+        .{ shared_theme.builtin(is_light).dim_style, session_id, reset_style },
     );
 }
 

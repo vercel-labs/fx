@@ -2397,6 +2397,53 @@ test "the turns a provider block kept send another model's reasoning as text, th
     try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", messages.items[6].provider_replay.?.source.model);
 }
 
+test "the turns a provider block kept send the block model's reasoning from another provider as text, the last one too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const elsewhere: core_types.ProviderReplay = .{ .source = .{ .provider = .codex, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"x\"}]" };
+    const named = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = elsewhere } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = elsewhere } },
+    };
+    // A block whose provider fx cannot name goes as fx's text and keeps
+    // nothing, so the turns after it keep their own reasoning.
+    const unnamed = [_]HistoryTurn{
+        .{ .compacted_summary = .{
+            .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } },
+        named[1],
+        named[2],
+    };
+    const Projection = enum { whole, steering };
+    // A closed history goes in one range from its start. A steering
+    // continuation sends the newest turn in its own range, which starts
+    // after the block, so the block's kept turns are counted from before it.
+    for ([_]Projection{ .whole, .steering }) |projection| {
+        for ([_][]const HistoryTurn{ &named, &unnamed }, [_]bool{ false, true }) |history, keeps| {
+            var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+            switch (projection) {
+                .whole => try appendHistoryChatMessages(arena, &messages, history),
+                .steering => try appendSteeringActiveContextHistoryChatMessages(arena, &messages, history, 0),
+            }
+            try std.testing.expectEqual(keeps, messages.items[0].provider_replay == null);
+            for ([_][]const u8{ "a", "b" }) |reply| {
+                const sent = for (messages.items) |item| {
+                    if (item.role == .assistant and item.content != null and std.mem.eql(u8, item.content.?, reply)) break item;
+                } else return error.TestExpectedReply;
+                try std.testing.expectEqual(keeps, sent.provider_replay != null);
+            }
+        }
+    }
+}
+
 test "active context rejects corrupt retained-tail accounting" {
     const history = [_]HistoryTurn{
         .{ .assistant = .{
@@ -2965,7 +3012,7 @@ fn appendHistoryRangeChatMessages(
     for (history[start..end], start..) |turn, index| {
         const strip_for = if (turn == .compacted_summary) null else if (kept) |*after| after.next() else null;
         const first_message = messages.items.len;
-        defer if (strip_for) |model| keepOnlyReplayOf(messages.items[first_message..], model);
+        defer if (strip_for) |writer| keepOnlyReplayOf(messages.items[first_message..], writer);
         if (isSupersededResume(history, index)) continue;
         const interrupted_projection: InterruptedChatProjection = if (isResumedLater(history, index))
             .steering_continuation
@@ -3040,17 +3087,18 @@ pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguag
     };
 }
 
-/// The whole turns a provider block kept right after it, and the model that
-/// wrote the block: their reasoning from any other model goes as text.
+/// The whole turns a provider block kept right after it, and the provider
+/// and model that wrote the block: their reasoning from any other provider
+/// or model goes as text.
 const KeptAfterBlock = struct {
-    model: []const u8,
+    writer: model_provider.ProviderSelection,
     left: usize,
 
-    /// The block's model for the next raw turn while it is a kept one.
-    fn next(self: *KeptAfterBlock) ?[]const u8 {
+    /// The block's writer for the next raw turn while it is a kept one.
+    fn next(self: *KeptAfterBlock) ?model_provider.ProviderSelection {
         if (self.left == 0) return null;
         self.left -= 1;
-        return self.model;
+        return self.writer;
     }
 };
 
@@ -3068,20 +3116,36 @@ fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?Ke
             },
         };
         const block = (try compactor.providerBlock(arena, entry.summary)) orelse return null;
-        return .{ .model = block.model, .left = block.kept_turns -| raw };
+        // A block whose provider fx cannot name went as text, so it keeps nothing.
+        const provider = model_provider.parse(block.provider) orelse return null;
+        return .{ .writer = .{ .provider = provider, .model = block.model }, .left = block.kept_turns -| raw };
     }
     return null;
 }
 
-/// Sends `projected`'s reasoning from any model but `model` as text: it
-/// followed what a block of `model` replaced, and only `model` reads that
-/// block (ProviderCompaction.tla KeptAfterBlock). The replay is borrowed, so
-/// nothing is freed.
-fn keepOnlyReplayOf(projected: []core_types.ChatMessage, model: []const u8) void {
+/// Sends `projected`'s reasoning from any provider and model but `writer`
+/// as text: it followed what a block of `writer` replaced, and only `writer`
+/// reads that block (ProviderCompaction.tla KeptAfterBlock, whose model
+/// stands for the provider and model). The replay is borrowed, so nothing is
+/// freed.
+fn keepOnlyReplayOf(projected: []core_types.ChatMessage, writer: model_provider.ProviderSelection) void {
     for (projected) |*sent| {
         const replay = sent.provider_replay orelse continue;
-        if (!std.mem.eql(u8, replay.source.model, model)) sent.provider_replay = null;
+        if (!replay.matches(writer)) sent.provider_replay = null;
     }
+}
+
+test "only the provider and model that wrote a kept block keep their reasoning after it" {
+    const writer: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "shared/model" };
+    var messages = [_]core_types.ChatMessage{
+        .{ .role = .assistant, .content = "same writer", .provider_replay = .{ .source = writer, .parts_json = "[]" } },
+        .{ .role = .assistant, .content = "same model elsewhere", .provider_replay = .{ .source = .{ .provider = .codex, .model = "shared/model" }, .parts_json = "[]" } },
+        .{ .role = .assistant, .content = "other model", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "other/model" }, .parts_json = "[]" } },
+    };
+    keepOnlyReplayOf(&messages, writer);
+    try std.testing.expect(messages[0].provider_replay != null);
+    try std.testing.expect(messages[1].provider_replay == null);
+    try std.testing.expect(messages[2].provider_replay == null);
 }
 
 /// Appends a checkpoint as a request sends it. A provider's compaction block
@@ -3110,7 +3174,7 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
             .replay_fallback = text,
             .context_origin = .handoff,
         });
-        return .{ .model = model, .left = block.kept_turns };
+        return .{ .writer = .{ .provider = provider, .model = model }, .left = block.kept_turns };
     }
     try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
     return null;

@@ -15,6 +15,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
+const google_session = @import("../auth/google_session.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
@@ -693,40 +694,59 @@ const CredentialRead = struct {
 const KeychainRead = enum { blocking, deferred };
 
 /// The system and the `FX_DISABLE_KEYCHAIN` value that decide whether the
-/// launch can read the macOS Keychain. A test's fake fx login Keychain
-/// (`oauth_session.FakeOAuthKeychain`) stands in for it on any system.
+/// launch can read the macOS Keychain. A test's fake fx login or Google
+/// Keychain stands in for it on any system.
 const KeychainRule = struct { os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8 };
 
 fn keychainRule() KeychainRule {
     if (comptime builtin.is_test) {
-        if (oauth_session.testKeychainInstalled()) return .{ .os_tag = .macos, .disable_switch = null };
+        if (oauth_session.testKeychainInstalled() or google_session.testKeychainInstalled()) {
+            return .{ .os_tag = .macos, .disable_switch = null };
+        }
     }
     return .{ .os_tag = builtin.target.os.tag, .disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN") };
 }
 
-/// Reading the Keychain spawns a helper process that dominates launch time,
-/// so only lookups that can reach it are worth resolving after the first
-/// frame. An environment credential wins precedence without touching the
-/// Keychain, and other providers read profile files.
+const EnvCredentialPresence = struct {
+    gateway_env: bool = false,
+    gemini_env: bool = false,
+};
+
+/// Reading the macOS Keychain spawns a helper process (`osascript` or
+/// `/usr/bin/security`) that dominates launch time, so a lookup is deferred
+/// past the first frame whenever the first source its precedence reads lives
+/// in the Keychain (AI Gateway fx login and stored key; Google plan login and
+/// stored Gemini API key). Lookups where an environment credential wins first
+/// (`VERCEL_OIDC_TOKEN`, `AI_GATEWAY_API_KEY`, or `GEMINI_API_KEY` when
+/// `.gemini_api_key` is preferred) and file-only providers (Codex, Grok)
+/// resolve inline without touching the Keychain.
 fn keychainReadDeferrable(
     os_tag: std.Target.Os.Tag,
     disable_switch: ?[]const u8,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
-    env_credential_present: bool,
+    env_presence: EnvCredentialPresence,
 ) bool {
-    if (!native_keychain.mayUseKeychainFor(os_tag, disable_switch) or provider != .gateway) return false;
-    // A preference the Gateway reads as none walks the automatic precedence.
-    const source = credentials.effectivePreferred(provider, preferred) orelse return !env_credential_present;
-    return switch (source) {
-        .fx_login, .stored_key => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
+    if (!native_keychain.mayUseKeychainFor(os_tag, disable_switch)) return false;
+    const first_source: credentials.Source = switch (provider) {
+        .gateway => credentials.effectivePreferred(.gateway, preferred) orelse
+            if (env_presence.gateway_env) return false else .fx_login,
+        .google => credentials.effectivePreferred(.google, preferred) orelse .google_subscription,
+        .codex, .grok, .configured => return false,
+    };
+    return switch (first_source) {
+        .fx_login, .stored_key, .google_subscription => true,
+        .gemini_api_key => !env_presence.gemini_env,
+        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .host_managed, .configured => false,
     };
 }
 
-fn envCredentialPresent(secret_store: host.SecretStore) bool {
-    return credentials.sourcePresence(secret_store, .vercel_oidc_token) == .present or
-        credentials.sourcePresence(secret_store, .ai_gateway_api_key) == .present;
+fn envCredentialPresence(secret_store: host.SecretStore) EnvCredentialPresence {
+    return .{
+        .gateway_env = credentials.sourcePresence(secret_store, .vercel_oidc_token) == .present or
+            credentials.sourcePresence(secret_store, .ai_gateway_api_key) == .present,
+        .gemini_env = credentials.geminiApiKeyEnvPresent(),
+    };
 }
 
 fn loadStartupStateFromOwnedWorkspace(
@@ -863,7 +883,7 @@ fn loadStartupStateWithKeychainRead(
                 rule.disable_switch,
                 state.provider,
                 settings.credential_source,
-                envCredentialPresent(secret_store),
+                envCredentialPresence(secret_store),
             )) {
                 state.deferred_credential = .{
                     .provider = state.provider,
@@ -1683,25 +1703,72 @@ test "credential onboarding can be skipped independently from Keychain" {
     try std.testing.expect(onboarding_skipped);
 }
 
-test "only a Keychain-backed Gateway credential is deferred past the first frame" {
-    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, .fx_login, false));
-    try std.testing.expect(keychainReadDeferrable(.macos, "0", .gateway, .stored_key, true));
-    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, null, false));
-    // An environment credential wins automatic precedence without the Keychain.
-    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, null, true));
-    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .ai_gateway_api_key, false));
-    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .vercel_oidc_token, false));
-    try std.testing.expect(!keychainReadDeferrable(.macos, null, .codex, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(.macos, "1", .gateway, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(.macos, "true", .gateway, .fx_login, false));
-    try std.testing.expect(!keychainReadDeferrable(.linux, null, .gateway, .fx_login, false));
+test "only a Keychain-backed credential is deferred past the first frame" {
+    const none: EnvCredentialPresence = .{};
+    const gw_env: EnvCredentialPresence = .{ .gateway_env = true };
+    const gemini_env: EnvCredentialPresence = .{ .gemini_env = true };
+
+    // Gateway: Keychain-backed sources defer; env winners do not.
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, .fx_login, none));
+    try std.testing.expect(keychainReadDeferrable(.macos, "0", .gateway, .stored_key, gw_env));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, null, none));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, null, gemini_env));
+    // An environment credential wins automatic Gateway precedence without the Keychain.
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, null, gw_env));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .ai_gateway_api_key, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, .vercel_oidc_token, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "1", .gateway, .fx_login, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "true", .gateway, .fx_login, none));
+    try std.testing.expect(!keychainReadDeferrable(.linux, null, .gateway, .fx_login, none));
+
+    // File-only and custom providers never defer.
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .codex, .fx_login, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .codex, null, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .grok, null, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .{ .configured = .{ .len = 0 } }, null, none));
+}
+
+test "Google Keychain credentials defer past the first frame on macOS when Keychain is enabled" {
+    const none: EnvCredentialPresence = .{};
+    const gw_env: EnvCredentialPresence = .{ .gateway_env = true };
+    const gemini_env: EnvCredentialPresence = .{ .gemini_env = true };
+    const both_env: EnvCredentialPresence = .{ .gateway_env = true, .gemini_env = true };
+
+    // Automatic Google precedence reads google_subscription (Keychain) before gemini_api_key,
+    // even when GEMINI_API_KEY is set.
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, null, none));
+    try std.testing.expect(keychainReadDeferrable(.macos, "0", .google, null, gemini_env));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, null, both_env));
+    // Non-Google preferences read as none for Google (same automatic precedence).
+    for ([_]credentials.Source{ .fx_login, .stored_key, .chatgpt_subscription, .grok_subscription, .host_managed }) |source| {
+        try std.testing.expect(keychainReadDeferrable(.macos, null, .google, source, none));
+        try std.testing.expect(keychainReadDeferrable(.macos, null, .google, source, gemini_env));
+    }
+
+    // Explicit google_subscription always reads Keychain first.
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, .google_subscription, none));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, .google_subscription, gemini_env));
+
+    // Explicit gemini_api_key checks GEMINI_API_KEY env first; defers only when env is unset.
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, .gemini_api_key, none));
+    try std.testing.expect(keychainReadDeferrable(.macos, null, .google, .gemini_api_key, gw_env));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .google, .gemini_api_key, gemini_env));
+    try std.testing.expect(!keychainReadDeferrable(.macos, null, .google, .gemini_api_key, both_env));
+
+    // Disabled switch or non-macOS never defers.
+    try std.testing.expect(!keychainReadDeferrable(.macos, "1", .google, null, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "true", .google, .google_subscription, none));
+    try std.testing.expect(!keychainReadDeferrable(.macos, "1", .google, .gemini_api_key, none));
+    try std.testing.expect(!keychainReadDeferrable(.linux, null, .google, null, none));
+    try std.testing.expect(!keychainReadDeferrable(.linux, null, .google, .google_subscription, none));
+    try std.testing.expect(!keychainReadDeferrable(.linux, null, .google, .gemini_api_key, none));
 }
 
 test "a preference the Gateway reads as none defers the Keychain read as no preference does" {
     for ([_]credentials.Source{ .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription }) |source| {
-        try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, source, false));
+        try std.testing.expect(keychainReadDeferrable(.macos, null, .gateway, source, .{}));
         // An environment credential still wins automatic precedence.
-        try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, source, true));
+        try std.testing.expect(!keychainReadDeferrable(.macos, null, .gateway, source, .{ .gateway_env = true }));
     }
 }
 
@@ -1798,6 +1865,92 @@ test "a run that reads its credential beside its start leaves a Keychain fx logi
     try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
     try std.testing.expect(blocking.deferred_credential == null);
     try std.testing.expectEqualStrings("keychain-access", blocking.credential.?.token);
+}
+
+test "interactive Google launch leaves a Keychain credential unresolved for the caller" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"google\":true},\"provider\":\"google\"}");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    // Test with FakeGoogleKeychain installed (exercises the macOS deferred path on every OS).
+    var env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PROVIDER", .value = "" },
+        .{ .key = "GEMINI_API_KEY", .value = "" },
+        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "" },
+    });
+    defer env.deinit();
+
+    var fake_google: google_session.FakeGoogleKeychain = .{
+        .alloc = alloc,
+        .value = try google_session.testKeychainLoginJsonAlloc(alloc, "ya29.fxsentinel-p1-google-kc"),
+    };
+    defer fake_google.deinit();
+    fake_google.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    var deferred = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .deferred, &.{});
+    defer deferred.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), fake_google.load_calls);
+    try std.testing.expect(deferred.credential == null);
+    const request = deferred.deferred_credential orelse return error.TestExpectedDeferredCredential;
+    try std.testing.expectEqual(model_provider.ProviderId.google, request.provider);
+    try std.testing.expectEqual(@as(?credentials.Source, null), request.preferred);
+
+    var blocking = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .blocking, &.{});
+    defer blocking.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fake_google.load_calls);
+    try std.testing.expect(blocking.deferred_credential == null);
+    try std.testing.expectEqual(credentials.Source.google_subscription, blocking.credential.?.source);
+    try std.testing.expectEqualStrings("ya29.fxsentinel-p1-google-kc", blocking.credential.?.token);
+}
+
+test "interactive Google launch without fake Keychain defers on macOS only when switch is off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"google\":true},\"provider\":\"google\"}");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PROVIDER", .value = "" },
+        .{ .key = "GEMINI_API_KEY", .value = "" },
+        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "" },
+    });
+    defer env.deinit();
+
+    var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .deferred, &.{});
+    defer state.deinit(alloc);
+    if (comptime builtin.target.os.tag == .macos) {
+        const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
+        try std.testing.expectEqual(model_provider.ProviderId.google, request.provider);
+    } else {
+        try std.testing.expect(state.deferred_credential == null);
+    }
+
+    var disabled_env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PROVIDER", .value = "" },
+        .{ .key = "GEMINI_API_KEY", .value = "" },
+        .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
+    });
+    defer disabled_env.deinit();
+    var disabled_state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .deferred, &.{});
+    defer disabled_state.deinit(alloc);
+    try std.testing.expect(disabled_state.deferred_credential == null);
 }
 
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {

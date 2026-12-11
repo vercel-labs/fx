@@ -140,7 +140,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
-            const text = editor.input.items;
+            return queryOf(app, command);
+        }
+
+        /// The column `command`, the composer's `/provider` command, is in,
+        /// whether its list shows or Esc hid it.
+        fn queryOf(app: *App, command: picker_state.ProviderCommand) Query {
+            const text = app.input_runtime.edit_state.input.items;
             var words: [picker_columns.provider_word_count]picker_columns.Word = undefined;
             const word_count = picker_columns.leadingWords(text, command.args_start, &words);
             var facts: picker_columns.ProviderWordFacts = .{};
@@ -367,10 +373,10 @@ pub fn Runtime(comptime App: type) type {
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
-                .provider => list_window.advanceSelectionWithin(&picker.provider_column_index, &picker.provider_column_window_start, count, delta, rows),
-                .method => list_window.advanceSelectionWithin(&picker.method_column_index, &picker.method_column_window_start, count, delta, rows),
-                .team => list_window.advanceSelectionWithin(&picker.team_column_index, &picker.team_column_window_start, count, delta, rows),
-                .key_source => list_window.advanceSelectionWithin(&picker.key_source_column_index, &picker.key_source_column_window_start, count, delta, rows),
+                .provider => list_window.advanceSelectionWithin(&picker.draft.provider_column_index, &picker.draft.provider_column_window_start, count, delta, rows),
+                .method => list_window.advanceSelectionWithin(&picker.draft.method_column_index, &picker.draft.method_column_window_start, count, delta, rows),
+                .team => list_window.advanceSelectionWithin(&picker.draft.team_column_index, &picker.draft.team_column_window_start, count, delta, rows),
+                .key_source => list_window.advanceSelectionWithin(&picker.draft.key_source_column_index, &picker.draft.key_source_column_window_start, count, delta, rows),
                 .api_key => {},
             }
         }
@@ -585,31 +591,94 @@ pub fn Runtime(comptime App: type) type {
 
         /// Opens `/provider google api-key` directly on the masked key field,
         /// for a worker. The line borrows the composer, so the person's draft
-        /// waits aside until the prompt closes, saved or not (`closeKeyColumn`,
-        /// `app_commands.giveBackModelPickerDraft`).
+        /// waits aside until the prompt closes, saved or not
+        /// (`closeKeyColumn`).
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
             // First: opening the field closes the menus that set a draft
             // aside (`auth.picker_opening`), and so would give this one back.
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
+            app.input_runtime.picker.key_field_open = true;
             app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
-            errdefer {
-                abandon(app);
-                _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key);
-            }
+            errdefer _ = closeKeyColumn(app);
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = true;
             app.shell.render_requests.request(.footer);
         }
 
-        /// Whether the key column's `/provider ... api-key` line still holds
-        /// the composer.
-        pub fn keyLineHoldsComposer(app: *App) bool {
+        /// Whether the composer holds the key column's line as the column
+        /// wrote it, `/provider <provider> api-key `, its list shown or hidden
+        /// by Esc. An edit to the line makes the text the person's.
+        fn keyLineHoldsComposer(app: *App) bool {
+            if (!app.input_runtime.picker.key_field_open) return false;
+            const command = picker_state.rawProviderCommand(&app.input_runtime.edit_state) orelse return false;
+            const query = queryOf(app, command);
+            return query.stage == .api_key and query.query.len == 0;
+        }
+
+        /// Closes the key column: its masked field, its line in the composer,
+        /// and the draft a worker's Gemini key prompt set aside, which comes
+        /// back in the line's place. Every way the column ends comes here, so
+        /// the line goes when the field goes: an ended entry, a saved or
+        /// failed key, or an edit to the line while the key saves
+        /// (`settleKeyColumn`), another surface that takes the composer or
+        /// sets it aside, such as the agent list, a model picker, or a query
+        /// menu (`app_commands.closeComposerMenus`), the sign-in picker's
+        /// close (`input_completion_runtime.closeAuthPicker`), Ctrl+X over a
+        /// prompt that covers the field, Esc on the `/provider` list, every
+        /// agent switch, and an error as a prompt opens. The line never
+        /// rides in a draft set aside, so nothing has to find it there later.
+        /// A save in flight goes on, and its end finds the column closed and
+        /// touches no composer, which may be another agent's by then. Text
+        /// that replaced the line stays. True when the column was open or a
+        /// draft came back.
+        pub fn closeKeyColumn(app: *App) bool {
             if (comptime !supported(App)) return false;
+            const line_held = keyLineHoldsComposer(app);
             const picker = &app.input_runtime.picker;
-            return picker.key_field_open and picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) == .provider;
+            const was_open = picker.key_field_open;
+            if (was_open) {
+                app.auth.cancelInlineApiKeyEntry(app.alloc);
+                picker.key_field_open = false;
+                app.shell.render_requests.request(.footer);
+            }
+            if (app.input_runtime.modelPickerHoldingDraft() == .google_api_key) {
+                const borrowed_bytes = app.input_runtime.edit_state.input.items.len;
+                if (!line_held and borrowed_bytes > 0) {
+                    debug_trace.logf("input", "key column closed; discarding borrowed composer bytes={d} picker=google_api_key to restore the draft", .{borrowed_bytes});
+                }
+                if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return was_open;
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
+            if (line_held) app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            return was_open;
+        }
+
+        /// Closes the key column once its field takes no more keys, as while
+        /// its key saves, for a surface that takes the composer
+        /// (`app_commands.closeComposerMenus`). A field that still takes keys
+        /// is the sign-in picker's, and closes with it
+        /// (`input_completion_runtime.closeAuthPicker`), which also drops a
+        /// prompt that waited for the sign-in. True when the column closed.
+        pub fn closeKeyColumnPastEntry(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            if (app.auth.apiKeyInlineActive()) return false;
+            return closeKeyColumn(app);
+        }
+
+        /// Closes the key column once nothing holds it open: the field took
+        /// its last key (Enter, Esc, Ctrl+C, or Ctrl+D) and no save runs, or
+        /// its line left the composer. While a key saves, the line stays to
+        /// say so. Runs after every key, so text read with Ctrl+C lands in the
+        /// draft that comes back, and on every tick, so a save's end retires it.
+        pub fn settleKeyColumn(app: *App) void {
+            if (comptime !supported(App)) return;
+            if (!app.input_runtime.picker.key_field_open) return;
+            const in_use = app.auth.apiKeyInlineActive() or app.auth.apiKeySaveInFlight();
+            if (in_use and keyLineHoldsComposer(app)) return;
+            _ = closeKeyColumn(app);
         }
 
         /// Opens one of the api-key stages under the `api-key` argument: the
@@ -631,14 +700,18 @@ pub fn Runtime(comptime App: type) type {
             const stable_prefix = try app.alloc.dupe(u8, prefix);
             defer app.alloc.free(stable_prefix);
 
-            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = stage == .api_key;
             if (stage == .api_key) {
+                // First: opening the field closes the surfaces that hold the
+                // composer, with any key column open before (`auth.picker_opening`),
+                // which would take this column's line too.
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
                     .google => app.auth.openGoogleApiKeyPickerInline(app.alloc),
                 }
             }
+            errdefer if (stage == .api_key) app.auth.cancelInlineApiKeyEntry(app.alloc);
+            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
+            app.input_runtime.picker.key_field_open = stage == .api_key;
             app.shell.render_requests.request(.footer);
         }
 
@@ -674,35 +747,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Lets go of the picker's state outside the draft: the team list it
+        /// loaded and the key column.
         pub fn abandon(app: *App) void {
             if (comptime !supported(App)) return;
             app.auth.releaseLoadedTeamSelection(app.alloc);
-            if (!app.input_runtime.picker.key_field_open) return;
-            app.auth.cancelInlineApiKeyEntry(app.alloc);
-            app.input_runtime.picker.key_field_open = false;
-        }
-
-        /// Retires the key column once the entry it was showing has ended, so a
-        /// saved or cancelled key does not leave the breadcrumb behind.
-        pub fn closeKeyColumn(app: *App) void {
-            if (comptime !supported(App)) return;
-            const picker = &app.input_runtime.picker;
-            if (!picker.key_field_open) return;
-            if (app.auth.apiKeyInlineActive()) return;
-            // Enter pops the entry stage before the save thread finishes; the
-            // column stays to say "saving the key..." until the result lands.
-            if (app.auth.apiKeySaveInFlight()) return;
-            picker.key_field_open = false;
-            // A worker's key prompt set the person's draft aside, and it
-            // comes back in place of the line.
-            if (app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) {
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-            // Text that replaced the breadcrumb while the key saved stays.
-            if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            app.shell.render_requests.request(.footer);
+            _ = closeKeyColumn(app);
         }
 
         /// A configured connection commits like a built-in provider. The auth
@@ -886,8 +936,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn pinProviderHighlight(app: *App, index: usize, count: usize) void {
             const picker = &app.input_runtime.picker;
-            picker.provider_column_index = index;
-            picker.provider_column_window_start = list_window.updateEdgeStart(
+            picker.draft.provider_column_index = index;
+            picker.draft.provider_column_window_start = list_window.updateEdgeStart(
                 0,
                 count,
                 index,
@@ -923,10 +973,10 @@ pub fn Runtime(comptime App: type) type {
         fn currentIndex(app: *App, stage: ProviderPickerStage) usize {
             const picker = &app.input_runtime.picker;
             return switch (stage) {
-                .provider => picker.provider_column_index,
-                .method => picker.method_column_index,
-                .team => picker.team_column_index,
-                .key_source => picker.key_source_column_index,
+                .provider => picker.draft.provider_column_index,
+                .method => picker.draft.method_column_index,
+                .team => picker.draft.team_column_index,
+                .key_source => picker.draft.key_source_column_index,
                 .api_key => 0,
             };
         }
@@ -941,8 +991,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn selectCurrentTeam(app: *App) void {
             const picker = &app.input_runtime.picker;
-            picker.team_column_index = 0;
-            picker.team_column_window_start = 0;
+            picker.draft.team_column_index = 0;
+            picker.draft.team_column_window_start = 0;
 
             const selection = app.auth.loadedTeamSelection() orelse return;
             // Only the rows the column shows can be the default, so the
@@ -953,8 +1003,8 @@ pub fn Runtime(comptime App: type) type {
             // use (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused).
             const index = team_readiness.defaultIndex(shown, saved);
             if (index >= shown.len) return;
-            picker.team_column_index = index;
-            picker.team_column_window_start = list_window.updateEdgeStart(
+            picker.draft.team_column_index = index;
+            picker.draft.team_column_window_start = list_window.updateEdgeStart(
                 0,
                 shown.len,
                 index,
@@ -973,7 +1023,7 @@ pub fn Runtime(comptime App: type) type {
         fn syncMethodSelection(app: *App, provider: model_provider.ProviderId, method: provider_picker_catalog.Method) void {
             for (provider_picker_catalog.providerMethods(provider), 0..) |candidate, index| {
                 if (candidate != method) continue;
-                app.input_runtime.picker.method_column_index = index;
+                app.input_runtime.picker.draft.method_column_index = index;
                 return;
             }
         }
@@ -1129,6 +1179,11 @@ const ColumnTestApp = struct {
         arrived_teams: ?anyerror!login_flow.TeamSelection = null,
         /// How often Enter on oauth got each `TeamOutcome`.
         team_outcomes_seen: [@typeInfo(TeamOutcome).@"enum".field_names.len]usize = @splat(0),
+        /// What the auth runtime answers when the person picks the Google plan (`FakeAuthRuntime`).
+        plan_answer: PlanAnswer = .switched,
+        /// How often the Google plan got each `PlanAnswer`, and how often a Google sign-in began.
+        plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0),
+        google_sign_ins: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
 
@@ -1218,6 +1273,11 @@ const ColumnTestApp = struct {
 /// handles each answer. `loading` answers later, through `takeTeamList`.
 const TeamOutcome = enum { ready, loading, needs_sign_in, blocked, unavailable };
 
+/// How the auth runtime answers the Google plan (`applySourceChoice`): it
+/// switched, it refused while work runs (`busy`), the plan can't be used
+/// now, or there is no saved plan (`error.GoogleSignInRequired`).
+const PlanAnswer = enum { switched, busy, unavailable, sign_in_required };
+
 /// One team the fake Vercel login lists. Caller owns the result.
 fn fakeTeamsForTest(alloc: std.mem.Allocator) !login_flow.TeamSelection {
     var selection: login_flow.TeamSelection = .{};
@@ -1247,13 +1307,21 @@ const FakeAuthRuntime = struct {
     /// The same three answers as the real `applySourceChoice`.
     pub const SourceChoice = enum { switched, busy, unavailable };
 
-    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, _: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
+    pub fn applySourceChoice(app: *ColumnTestApp, _: *Agent, source: credentials.Source) error{ GoogleSignInRequired, OutOfMemory }!SourceChoice {
         app.auth.handoffs += 1;
-        return .switched;
+        if (source != .google_subscription) return .switched;
+        app.auth.plan_answers_seen[@backingInt(app.auth.plan_answer)] += 1;
+        return switch (app.auth.plan_answer) {
+            .switched => .switched,
+            .busy => .busy,
+            .unavailable => .unavailable,
+            .sign_in_required => error.GoogleSignInRequired,
+        };
     }
 
     pub fn beginGoogleSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
         app.auth.handoffs += 1;
+        app.auth.google_sign_ins += 1;
     }
 
     pub fn beginSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
@@ -1425,7 +1493,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     defer app.deinit();
     app.auth.inventory_refresh_active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/provider co");
-    app.input_runtime.picker.provider_column_index = 2;
+    app.input_runtime.picker.draft.provider_column_index = 2;
 
     const pending = columnFor(&app, .provider, "co");
     try std.testing.expectEqual(@as(usize, 1), pending.count);
@@ -1433,7 +1501,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     try Runtime(ColumnTestApp).autocomplete(&app);
     Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.picker.draft.provider_column_index);
 
     app.auth.inventory_refresh_active = false;
     const ready = columnFor(&app, .provider, "co");
@@ -1683,17 +1751,17 @@ test "the highlighted row wins when it has the typed label, else the first exact
     // The built-in and the connection both read `vercel`: the highlight decides,
     // for Enter and for Space alike, so Space on the connection opens nothing.
     const rt = Runtime(ColumnTestApp);
-    app.input_runtime.picker.provider_column_index = 0;
+    app.input_runtime.picker.draft.provider_column_index = 0;
     try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
     try std.testing.expect(providerRowOpensMethods(column.provider_rows[0]));
-    app.input_runtime.picker.provider_column_index = 1;
+    app.input_runtime.picker.draft.provider_column_index = 1;
     try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 1), rt.typedIndex(&app, query, &column));
     try std.testing.expect(!providerRowOpensMethods(column.provider_rows[1]));
 
     // The highlight rests on a row that does not read `vercel`, so the first exact match wins.
-    app.input_runtime.picker.provider_column_index = 2;
+    app.input_runtime.picker.draft.provider_column_index = 2;
     try std.testing.expectEqual(@as(?usize, 0), rt.selectedIndex(&app, query, &column));
     try std.testing.expectEqual(@as(?usize, 0), rt.typedIndex(&app, query, &column));
 
@@ -1705,7 +1773,7 @@ test "the highlighted row wins when it has the typed label, else the first exact
         .token_start = 0,
     };
     fillColumn(&app, .provider, "verc", &column);
-    app.input_runtime.picker.provider_column_index = 1;
+    app.input_runtime.picker.draft.provider_column_index = 1;
     try std.testing.expectEqual(@as(?usize, null), rt.typedIndex(&app, partial, &column));
     try std.testing.expectEqual(@as(?usize, 1), rt.selectedIndex(&app, partial, &column));
 }
@@ -1729,7 +1797,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         app.auth.team_list_loading = case.teams_loading;
         app.auth.inventory_refresh_active = case.inventory_refresh;
         try app.input_runtime.textReplacementState().replace(alloc, "/provider ");
-        app.input_runtime.picker.provider_column_index = 0;
+        app.input_runtime.picker.draft.provider_column_index = 0;
 
         var column: ColumnBuffer = .{};
         fillColumn(&app, .provider, "", &column);
@@ -1739,7 +1807,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         try rt.autocomplete(&app);
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
         rt.navigate(&app, 1, list_window.default_max_picker_rows);
-        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.draft.provider_column_index);
     }
 }
 
@@ -1764,11 +1832,11 @@ test "Space on a highlighted connection named vercel is consumed and keeps the t
 
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel");
     const picker = &app.input_runtime.picker;
-    picker.provider_column_index = 1;
+    picker.draft.provider_column_index = 1;
 
     try std.testing.expectEqual(rt.SpaceAction.consumed, rt.spaceAction(&app));
     try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.provider_column_index);
 }
 
 test "Tab on a highlighted connection named vercel keeps that connection highlighted" {
@@ -1794,7 +1862,7 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     // highlight rests on the connection.
     try app.input_runtime.textReplacementState().replace(alloc, "/provider verc");
     const picker = &app.input_runtime.picker;
-    picker.provider_column_index = 1;
+    picker.draft.provider_column_index = 1;
 
     try rt.autocomplete(&app);
     try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
@@ -1805,7 +1873,7 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
     fillColumn(&app, .provider, "vercel", &column);
     try std.testing.expectEqual(@as(usize, 2), column.count);
     try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[1]);
-    try std.testing.expectEqual(@as(usize, 1), picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.provider_column_index);
 }
 
 /// `ColumnTestApp` on the libfx terminal's host profile, where the picker is
@@ -2003,11 +2071,11 @@ test "Left from a later column writes the provider and keeps the method highligh
     try std.testing.expect(try rt.stepBack(&app));
     try std.testing.expectEqualStrings("/login vercel ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(ProviderPickerStage.method, rt.columnQuery(&app).?.stage);
-    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.method_column_index);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.picker.draft.method_column_index);
 
     try std.testing.expect(try rt.stepBack(&app));
     try std.testing.expectEqualStrings("/login ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.draft.provider_column_index);
 }
 
 test "the key column retires when its entry ends and leaves other text alone" {
@@ -2018,25 +2086,75 @@ test "the key column retires when its entry ends and leaves other text alone" {
 
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expectEqual(ProviderPickerStage.api_key, rt.columnQuery(&app).?.stage);
 
     app.auth.key_entry_active = false;
     app.auth.save_in_flight = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(app.input_runtime.picker.key_field_open);
 
     app.auth.save_in_flight = false;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // Text typed while the key saved is the person's, so it stays.
-    try app.input_runtime.textReplacementState().replace(alloc, "hello");
+    // Text typed while the key saved is the person's, so it stays, even when
+    // it reads as a `/provider` command: the edit closed the column.
+    for ([_][]const u8{ "hello", "/provider vercel", "/provider vercel api-key x", "/login vercel api-key" }) |typed| {
+        try app.input_runtime.textReplacementState().replace(alloc, typed);
+        app.input_runtime.picker.key_field_open = true;
+        app.auth.save_in_flight = true;
+        rt.settleKeyColumn(&app);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        app.auth.save_in_flight = false;
+        rt.settleKeyColumn(&app);
+        try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "closing the key column while its key saves takes the line, and the save's end touches nothing" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider google api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
-    try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.auth.save_in_flight);
+
+    // Another composer's text, once the save ends.
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.auth.save_in_flight = false;
+    rt.settleKeyColumn(&app);
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+}
+
+test "the key line counts as the column's while Esc hides its list, so the close still takes it" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
+    try std.testing.expect(rt.columnQuery(&app) == null);
+
+    // The hidden list keeps the column open while the key saves.
+    rt.settleKeyColumn(&app);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
@@ -2061,13 +2179,16 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
     const Key = enum { enter, right, left, tab, space, up, down, escape };
     switch (random.enumValue(Key)) {
         .enter => {
-            // Enter on oauth gets one of the answers the team list gives.
+            // Enter on oauth gets one of the answers the team list gives, and
+            // Enter on the Google plan one of the answers the plan gives.
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (rt.hasQuery(app) and try rt.submit(app)) return;
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
         },
         .right => {
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (editor.cursor == editor.input.items.len and rt.hasQuery(app) and try rt.submit(app)) return;
             _ = editor.setCursor(@min(editor.cursor + 1, editor.input.items.len));
         },
@@ -2078,14 +2199,16 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         .tab => if (rt.hasQuery(app)) try rt.autocomplete(app),
         .space => {
             app.auth.team_outcome = random.enumValue(TeamOutcome);
+            app.auth.plan_answer = random.enumValue(PlanAnswer);
             if (rt.hasQuery(app) and try rt.advanceOnSpace(app)) return;
             try app.input_runtime.insertionState().insertSlice(app.alloc, " ");
         },
         .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
         .down => rt.navigate(app, 1, list_window.default_max_picker_rows),
+        // As `input_completion_runtime.dismissVisibleInlinePicker` does.
         .escape => if (rt.hasQuery(app)) {
-            rt.abandon(app);
             app.input_runtime.picker.dismissInlinePicker(editor, .provider);
+            rt.abandon(app);
         },
     }
 }
@@ -2116,11 +2239,11 @@ const WalkStep = enum { picker_key, composer_edit, key_field_key, teams_arrived,
 
 /// One step a person or fx can take: a key in the key field while it is open,
 /// a team list or key save that finishes, a picker key, or a composer edit.
-/// Then the tick that retires a key column whose entry ended
-/// (`collectApiKeySaveFacts`).
+/// Then the settle that every key and tick runs, which retires a key column
+/// whose entry ended or whose line left (`settleKeyColumn`).
 fn applyRandomStepForTest(app: *ColumnTestApp, random: std.Random, pieces: []const []const u8) !WalkStep {
     const rt = Runtime(ColumnTestApp);
-    defer rt.closeKeyColumn(app);
+    defer rt.settleKeyColumn(app);
     if (app.auth.key_entry_active) {
         applyRandomKeyFieldKeyForTest(app, random);
         return .key_field_key;
@@ -2182,11 +2305,12 @@ test "a /provider column follows its text whatever edits and picker keys made it
     const rt = Runtime(ColumnTestApp);
     const pieces = [_][]const u8{ "/provider ", "/login ", "/prov", "vercel", "verc", "VERCEL", "google", "codex", "oauth", "oaut", "api-key", "plan", "new", " ", "  ", "x" };
     // Texts a walk starts from, as typed or pasted, so it reaches the later
-    // columns often.
-    const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google " };
+    // columns often. The walk count grows with the start texts, so each one
+    // keeps about as many walks as before.
+    const starts = [_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth", "/provider vercel api-key", "/provider vercel api-key ", "/login google ", "/provider google ", "/provider google plan" };
     var prng = std.Random.DefaultPrng.init(0x7072_6f76_6964_6572);
     const random = prng.random();
-    const sequence_count = 2000;
+    const sequence_count = 2700;
     const max_steps = 32;
     const stage_count = @typeInfo(ProviderPickerStage).@"enum".field_names.len;
     // How often an edit followed a picker key into each column, so the walk
@@ -2203,11 +2327,18 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // loaded for, and on the method column of another provider.
     var teams_on_their_provider: usize = 0;
     var teams_on_another_provider: usize = 0;
+    // How often the Google plan got each answer, the Google sign-ins that
+    // began, and those that began in the step of each answer.
+    var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
+    var google_sign_ins: usize = 0;
+    var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
         edited.auth.key_entry_active = false;
         edited.auth.available = randomDetectedKeysForTest(random);
+        // Half the walks have a saved Google plan to pick; the rest sign in.
+        if (random.boolean()) edited.auth.available.insert(.google_subscription);
         // The provider whose oauth Enter started the team list that loads.
         var teams_loading_for: ?model_provider.ProviderId = null;
         // Half the walks start after Enter on oauth began a team list, so the
@@ -2227,8 +2358,17 @@ test "a /provider column follows its text whatever edits and picker keys made it
             defer alloc.free(text_before);
             const handoffs_before = edited.auth.handoffs;
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
+            const answers_before = edited.auth.plan_answers_seen;
+            const sign_ins_before = edited.auth.google_sign_ins;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
+            // A step picks the Google plan at most once, so the sign-ins it
+            // began belong to that pick's answer.
+            for (edited.auth.plan_answers_seen, answers_before, 0..) |after, answers, answer| {
+                if (after == answers) continue;
+                try std.testing.expectEqual(answers + 1, after);
+                sign_ins_by_answer[answer] += edited.auth.google_sign_ins - sign_ins_before;
+            }
             switch (step) {
                 .picker_key => {
                     after_picker_key = true;
@@ -2267,6 +2407,8 @@ test "a /provider column follows its text whatever edits and picker keys made it
             };
         }
         for (edited.auth.team_outcomes_seen, 0..) |count, outcome| team_outcomes_seen[outcome] += count;
+        for (edited.auth.plan_answers_seen, 0..) |count, answer| plan_answers_seen[answer] += count;
+        google_sign_ins += edited.auth.google_sign_ins;
         handoffs += edited.auth.handoffs;
     }
     // An edit reaches the key column only while its key saves: the open
@@ -2288,4 +2430,22 @@ test "a /provider column follows its text whatever edits and picker keys made it
     try std.testing.expect(handoffs > 0);
     try std.testing.expect(teams_on_their_provider > 0);
     try std.testing.expect(teams_on_another_provider > 0);
+    for (plan_answers_seen, 0..) |count, answer| {
+        if (count == 0) std.debug.print("no pick of the Google plan got {t}\n", .{@as(PlanAnswer, @fromBackingInt(@intCast(answer)))});
+        try std.testing.expect(count > 0);
+    }
+    try std.testing.expect(google_sign_ins > 0);
+    // The plan opens one sign-in for each answer that leaves no plan to use:
+    // it can't be used now, or there is no saved plan. A switch needs none,
+    // and a refusal while work runs opens none, since a sign-in would change
+    // the credential just as the choice would (#5068).
+    for (sign_ins_by_answer, plan_answers_seen, 0..) |began, seen, index| {
+        const answer: PlanAnswer = @fromBackingInt(@intCast(index));
+        const expected: usize = switch (answer) {
+            .switched, .busy => 0,
+            .unavailable, .sign_in_required => seen,
+        };
+        if (began != expected) std.debug.print("{d} Google sign-ins began on {d} {t} answers\n", .{ began, seen, answer });
+        try std.testing.expectEqual(expected, began);
+    }
 }
