@@ -1,4 +1,4 @@
-"""Build a Linux PGSO candidate early, from the last qualified night's profile.
+"""Build a PGSO candidate early, from the last qualified night's profile.
 
 The nightly release dry run qualifies a PGSO candidate with fresh profiles and
 strict identity checks, so a change that breaks the pipeline (an IR outliner
@@ -11,25 +11,28 @@ it.
 qualification of the target passed, and its candidate artifact. That artifact
 is the one source of the profile: `profiles/merged.profdata`, the production
 profile after the benchmark supplements and the startup exemption, and the
-function lists the night's candidate build wrote to `logs/`.
+function lists the night's candidate build wrote to `logs/`. TARGETS names
+each target's nightly job and artifact; Linux arm64 and macOS arm64 have one.
 
 `candidate` rebuilds the control and the bitcode from this checkout, applies
 that profile with the night's lists, outlines, runs the `ir_size.py` passes,
-links, and runs the candidate gates: the ELF layout against the control, the
-release-safe IR evidence, the size ceiling and the preferred headroom, and the
-candidate's `help` and `--version`. Code changed since the night no longer
+links, and runs the candidate gates: the binary layout against the control, the
+release-safe IR evidence, the target's size ceiling and the preferred headroom,
+and the candidate's `help` and `--version`. Code changed since the night no longer
 matches its profile records, and LLVM compiles those functions as unprofiled
 after a hash-mismatch warning. This mode accepts such warnings for at most
 MAX_STALE_MISMATCH_SHARE of the profile's functions; any other stderr from
 profile use is judged by the nightly's own rule (`check_profile_use_stderr`).
 
-`report` opens or comments on the issue STALE_ISSUE_TITLE when a run on main
+`already-checked` says whether a scheduled check of a commit already built and
+reported. `report` opens or comments on the target's issue when a run on main
 fails, and closes it when one passes.
 
 Usage:
   python3 -m scripts.pgso.stale find-profile --repo OWNER/NAME [--target T]
-  python3 -m scripts.pgso.stale candidate --profile-dir DIR --output-dir DIR --llvm-bin DIR [--zig ZIG]
-  python3 -m scripts.pgso.stale report --repo OWNER/NAME --result success|failure --run-url URL --commit SHA
+  python3 -m scripts.pgso.stale candidate --profile-dir DIR --output-dir DIR --llvm-bin DIR [--target T] [--zig ZIG]
+  python3 -m scripts.pgso.stale already-checked --repo OWNER/NAME --sha SHA --run-id ID [--target T]
+  python3 -m scripts.pgso.stale report --repo OWNER/NAME --result success|failure --run-url URL --commit SHA [--target T]
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import release_dry_run
+from scripts.pgso import platforms
 from scripts.pgso.model import PgsoError, copy_file, read_sha256, read_text, write_text
 from scripts.pgso.pipeline import (
     ArtifactSpec,
@@ -67,19 +71,59 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # (2.2%).
 MAX_STALE_MISMATCH_SHARE = 0.10
 
-# Where each target's nightly qualification puts its verdict and its profile:
-# the aggregate job as the release dry run names it, and the candidate
-# artifact's name before its commit and attempt.
-NIGHTLY = {
-    "aarch64-linux": ("build-linux-aarch64 / Aggregate release eligibility", "pgso-linux-arm64-candidate-"),
+@dataclasses.dataclass(frozen=True)
+class StaleTarget:
+    """Where a target's nightly qualification puts its verdict and its
+    profile, and where its stale-profile check runs and reports."""
+
+    # The aggregate job as the release dry run names it.
+    aggregate_job: str
+    # The night's candidate artifact name before its commit and attempt.
+    artifact_prefix: str
+    workflow: str
+    candidate_job: str
+    issue_title: str
+
+
+TARGETS = {
+    "aarch64-linux": StaleTarget(
+        aggregate_job="build-linux-aarch64 / Aggregate release eligibility",
+        artifact_prefix="pgso-linux-arm64-candidate-",
+        workflow="pgso-stale-linux-arm64.yml",
+        candidate_job="Stale-profile PGSO candidate (Linux arm64)",
+        issue_title="Stale-profile PGSO check failed",
+    ),
+    "aarch64-macos": StaleTarget(
+        aggregate_job="build-macos-arm64 / Aggregate release eligibility",
+        artifact_prefix="pgso-candidate-",
+        workflow="pgso-stale-macos-arm64.yml",
+        candidate_job="Stale-profile PGSO candidate (macOS arm64)",
+        issue_title="Stale-profile PGSO check failed on macOS arm64",
+    ),
 }
 NIGHTLY_WORKFLOW = "release-dry-run.yml"
 NIGHTLY_RUNS_SEARCHED = 20
+STALE_REPORT_JOB = "Report the result"
 
-# The lists the night's candidate build wrote, which its profile goes with.
-NIGHT_LISTS = ("startup-exempt.txt", "startup-order.txt", "no-merge-functions.txt", "cold-rodata-exclude.txt")
+# The lists the night's candidate build wrote, which its profile goes with. A
+# target with startup scenarios also writes the startup lists.
+STARTUP_LISTS = ("startup-exempt.txt", "startup-order.txt")
+NIGHT_LISTS = ("no-merge-functions.txt", "cold-rodata-exclude.txt")
 
-STALE_ISSUE_TITLE = "Stale-profile PGSO check failed"
+
+def stale_target(target: str) -> StaleTarget:
+    try:
+        return TARGETS[target]
+    except KeyError:
+        raise PgsoError(f"no nightly qualification for target {target!r}") from None
+
+
+def has_startup_lists(target: str) -> bool:
+    return bool(platforms.for_target(target).STARTUP_SCENARIOS)
+
+
+def night_lists(target: str) -> tuple[str, ...]:
+    return (STARTUP_LISTS if has_startup_lists(target) else ()) + NIGHT_LISTS
 
 # LLVM's warning for a function whose profile record no longer fits its code:
 # its control flow or its number of counters changed. The function is then
@@ -167,7 +211,7 @@ def load_night_profile(directory: pathlib.Path, target: str) -> NightProfile:
     profile_sha256 = read_sha256(profile, "night's profile")
     if profile_sha256 != profile_record.get("sha256"):
         raise PgsoError("the night's profile does not match its manifest")
-    lists = {name: directory / "logs" / name for name in NIGHT_LISTS}
+    lists = {name: directory / "logs" / name for name in night_lists(target)}
     for name, path in lists.items():
         read_text(path, f"night's {name}")
     source_sha = identity.get("source_sha")
@@ -191,12 +235,14 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     for name, path in night.lists.items():
         copy_file(path, paths.logs / name, f"night's {name}", f"stale candidate {name}")
     profile_use = StaleProfileUse(profiled_function_count(toolchain, paths.merged_profile, paths.logs))
+    # The same lists the nightly's candidate build passes for this target.
+    startup = has_startup_lists(arguments.target)
     apply_profile(
         toolchain,
         paths,
         bitcode_sha256,
-        opt_size_functions=paths.startup_exempt,
-        no_outline_functions=paths.startup_order,
+        opt_size_functions=paths.startup_exempt if startup else None,
+        no_outline_functions=paths.startup_order if startup else None,
         no_merge_functions=paths.no_merge_functions,
         cold_rodata_exclude_functions=paths.logs / "cold-rodata-exclude.txt",
         stderr_check=profile_use,
@@ -258,9 +304,8 @@ def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str
     passed, and the name of its newest candidate artifact that has not
     expired. A release dry run has more jobs than one page lists, so its jobs
     and artifacts are read page by page."""
-    if target not in NIGHTLY:
-        raise PgsoError(f"no nightly qualification for target {target!r}")
-    aggregate_job, artifact_prefix = NIGHTLY[target]
+    nightly = stale_target(target)
+    aggregate_job, artifact_prefix = nightly.aggregate_job, nightly.artifact_prefix
     runs = api(f"repos/{repo}/actions/workflows/{NIGHTLY_WORKFLOW}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}")
     for run in runs["workflow_runs"]:
         jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
@@ -276,33 +321,32 @@ def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str
     raise PgsoError(f"no qualified nightly profile for {target} in the last {NIGHTLY_RUNS_SEARCHED} release dry runs")
 
 
-STALE_WORKFLOW = "pgso-stale-linux-arm64.yml"
-STALE_CANDIDATE_JOB = "Stale-profile PGSO candidate (Linux arm64)"
-STALE_REPORT_JOB = "Report the result"
-
-
-def already_checked(repo: str, sha: str, run_id: int, api: GhApi = _gh_api) -> bool:
+def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = _gh_api) -> bool:
     """Whether an earlier scheduled check of `sha` built the candidate and
     reported its result. A run that ended before that, such as one whose
     decision or report failed, does not count, and an answer that cannot be
     read counts as no check, so the commit is checked again."""
+    check = stale_target(target)
     try:
-        runs = api(f"repos/{repo}/actions/workflows/{STALE_WORKFLOW}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
+        runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
         for run in runs["workflow_runs"]:
             if run["id"] == run_id:
                 continue
             jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
-            if jobs.get(STALE_CANDIDATE_JOB) in ("success", "failure") and jobs.get(STALE_REPORT_JOB) == "success":
+            if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(STALE_REPORT_JOB) == "success":
                 return True
     except (PgsoError, KeyError, TypeError) as error:
         emit_progress(f"cannot read the earlier checks of {sha}, so checking it: {error}", sink=sys.stderr)
     return False
 
 
-def report(result: str, *, repo: str, run_url: str, commit: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh) -> str:
-    """Opens or comments on STALE_ISSUE_TITLE after a failure on main, and
+def report(
+    result: str, *, repo: str, run_url: str, commit: str, target: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh
+) -> str:
+    """Opens or comments on the target's issue after a failure on main, and
     closes it after a pass."""
-    numbers = release_dry_run.open_issue_numbers(repo, gh, title=STALE_ISSUE_TITLE)
+    title = stale_target(target).issue_title
+    numbers = release_dry_run.open_issue_numbers(repo, gh, title=title)
     if result == "failure":
         body = (
             f"The stale-profile PGSO check failed on `{commit}`.\n\n"
@@ -311,7 +355,7 @@ def report(result: str, *, repo: str, run_url: str, commit: str, gh: release_dry
             "Fix it on main; the next passing check closes this issue."
         )
         if not numbers:
-            gh(["issue", "create", "--repo", repo, "--title", STALE_ISSUE_TITLE, "--body-file", "-"], body)
+            gh(["issue", "create", "--repo", repo, "--title", title, "--body-file", "-"], body)
             return "opened an issue"
         gh(["issue", "comment", str(numbers[0]), "--repo", repo, "--body-file", "-"], body)
         return f"commented on #{numbers[0]}"
@@ -337,11 +381,13 @@ def _parser() -> argparse.ArgumentParser:
     checked.add_argument("--repo", required=True)
     checked.add_argument("--sha", required=True)
     checked.add_argument("--run-id", required=True, type=int)
+    checked.add_argument("--target", default="aarch64-linux")
     reporter = commands.add_parser("report", help="open, update, or close the stale-profile issue")
     reporter.add_argument("--repo", required=True)
     reporter.add_argument("--result", required=True, choices=("success", "failure"))
     reporter.add_argument("--run-url", required=True)
     reporter.add_argument("--commit", required=True)
+    reporter.add_argument("--target", default="aarch64-linux")
     return parser
 
 
@@ -353,9 +399,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif arguments.command == "candidate":
             print(run_candidate(arguments))
         elif arguments.command == "already-checked":
-            print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id) else "false")
+            print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id, arguments.target) else "false")
         else:
-            print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit))
+            print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit, target=arguments.target))
     except (PgsoError, release_dry_run.ReleaseDryRunError) as error:
         show_error("pgso stale", error)
         return 1
