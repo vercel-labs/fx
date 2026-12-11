@@ -974,6 +974,13 @@ describe("cli: closed output pipe", () => {
 });
 
 describe("cli: closed terminal", () => {
+  // How long the helper waits for fx to exit once it closed fx's terminal,
+  // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
+  // that never ends reaches this, not a runner that stalls fx for a few
+  // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
+  // 15 s TIMEOUT after the helper's 8 s needle deadline, less 2 s to start and
+  // clean up, so a real hang fails here with fx killed and its wait printed.
+  const CHILD_EXIT_BOUND_S = 5;
   const PTY_HELPER = [
     "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
     "flags = sys.argv[1].split('+')[1:]",
@@ -1086,8 +1093,9 @@ describe("cli: closed terminal", () => {
     "                break",
     "    else:",
     "        os.close(master)",
+    "closed_at = time.monotonic()",
     "try:",
-    "    rc = proc.wait(timeout=2.0)",
+    `    rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
     "except subprocess.TimeoutExpired:",
     "    try:",
     "        os.killpg(proc.pid, signal.SIGKILL)",
@@ -1097,6 +1105,7 @@ describe("cli: closed terminal", () => {
     "        except ProcessLookupError:",
     "            pass",
     "    rc = proc.wait(timeout=2.0)",
+    "wait_ms = round((time.monotonic() - closed_at) * 1000)",
     "if err_master is not None:",
     "    stderr_txt = (bytes(buf) + drain(err_master)).decode('utf-8', 'replace')",
     "    os.close(err_master)",
@@ -1106,7 +1115,7 @@ describe("cli: closed terminal", () => {
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
     "if ctty and rc < 0: rc = 128 - rc  # killed by a signal: the shell's 128 + signal",
-    "result = {'status': rc, 'stderr': stderr_txt}",
+    "result = {'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms}",
     "if stdout_file: result['stdout'] = open(stdout_path, encoding='utf-8', errors='replace').read()",
     "print(json.dumps(result))",
   ].join("\n");
@@ -1183,7 +1192,11 @@ describe("cli: closed terminal", () => {
       const exitCode = await proc.exited;
       const helperErr = await new Response(proc.stderr).text();
       if (exitCode !== 0) throw new Error(`pty helper failed (${exitCode}): ${helperErr}`);
-      return JSON.parse(lines[lines.length - 1]!);
+      const { wait_ms: waitMs, ...observed } = JSON.parse(lines[lines.length - 1]!);
+      // With a controlling terminal the helper reports a signal as 128 plus its number, so the wait, not the status, shows the kill.
+      const killed = waitMs >= CHILD_EXIT_BOUND_S * 1000 ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
+      console.log(`cli: closed terminal: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
+      return observed;
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
