@@ -1055,7 +1055,7 @@ test "frame surface draws a row with a link or marks past the engine's limits, u
     const flood = "e" ++ text_utils.repeat("\u{0301}", 40);
     _ = try surface.writeAnsiBandNoWrap(5, 1, link ++ "ab\x1b]8;;\x1b\\" ++ flood ++ "f", .footer, .same_owner);
     try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(5, 1).?.codepoint);
-    try std.testing.expectEqual(@as(u32, 0), surface.cellAt(5, 1).?.style.hyperlink_id);
+    try std.testing.expect(surface.cellAt(5, 1).?.style.eql(.{}));
     try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(5, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'f'), surface.cellAt(5, 4).?.codepoint);
 }

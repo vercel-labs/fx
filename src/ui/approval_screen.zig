@@ -2508,7 +2508,7 @@ test "file approval transcript viewport resumes styled links without leaking int
     defer review_row.deinit(alloc);
     try grid.rowTextTrimmed(6, &review_row);
     try std.testing.expect(std.mem.find(u8, review_row.items, "+ x") != null);
-    try std.testing.expectEqual(@as(u32, 0), review_cell.style.hyperlink_id);
+    try std.testing.expect(review_cell.codepoint == ' ' and review_cell.style.eql(.{}));
 
     try std.testing.expectEqual(@as(u32, 0), footer_cell.style.hyperlink_id);
 }

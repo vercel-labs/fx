@@ -1388,7 +1388,11 @@ Settled while removing v1 (2026-10-17):
   names the session whose folder sits directly in `v2` under its own
   name: a link in `v2` is no session folder of its own, as the store
   refuses to open one, so it is refused as not a session folder rather
-  than read as the session it points to. **Why:** every write would
+  than read as the session it points to. The path above that last part is
+  resolved on the file system, `..` and links included, as `cd -P` would,
+  so `<link>/..` is the link's target's parent, not the folder the text
+  names. A last part of `..` is resolved with the rest, so
+  `<session>/blobs/..` names that session. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
@@ -2789,7 +2793,16 @@ not drop the cached prompt):
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
-  A host with no picker (fx-term.wasm) opens a fresh session, and the prompt
+  A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
+  with Super+R typed early, keeps the prompt for the new session the launch
+  opened: Esc sends it there, a session the person opens gets it in its
+  composer, unsent, and a restart prints it as for another session. A `/new`,
+  `/clear`, or `/reset` that runs before the prompt goes, such as one a host
+  passes on from keys typed while fx loads, replaces that session too, and
+  the prompt waits in the composer of the one it opened, unsent. A host
+  with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
+  and for a resume it cannot open (a missing id, an empty `last`, or a session
+  it cannot read, which the native TUI refuses at launch), and the prompt
   waits in its composer the same way. A launch prompt waits while any menu
   holds the composer as its search box, such as the agent list Ctrl+X opens
   in place of the picker, so it is never typed into a search; when the menu

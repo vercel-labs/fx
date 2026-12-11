@@ -15,6 +15,7 @@ test {
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
     _ = @import("acp/server.zig");
+    _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
@@ -41,7 +42,6 @@ test {
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
-    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/agent/question_answer.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
@@ -59,6 +59,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
@@ -114,6 +115,7 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
@@ -581,6 +583,7 @@ test {
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
+    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");

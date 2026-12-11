@@ -653,6 +653,18 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// Whether the next frame keeps the terminal's background, since a read
+        /// of the terminal's own waits to ask: a frame that gave it fx's first
+        /// would make the read find fx's color, so fx would settle on a guess
+        /// (`theme_monitor.Monitor.keepsTerminalBackground`).
+        fn keepsTerminalBackground(app: *App) bool {
+            if (comptime !@hasField(App, "terminal_input_runtime")) return false;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            if (!monitor.keepsTerminalBackground()) return false;
+            monitor.noteBackgroundKept();
+            return true;
+        }
+
         /// Redraws after a switch out of a pin in `settled`, the mode that
         /// settled at once, or the one fx has, and notes `settled` as the
         /// terminal's only once the redraw holds, since a failed one puts the
@@ -1270,6 +1282,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // A frame kept the terminal's background for a read that no
+            // longer needs it, so the theme's goes out now, also when the
+            // read's answer changes nothing.
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
+                    debug_trace.logf("theme", "theme_background_released", .{});
+                    app.shell.render_requests.request(.footer);
+                }
+            }
             // Owed bytes go out as soon as the terminal takes bytes, before
             // and without any frame (`transcript_io.drainOwedBytes`).
             if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
@@ -2160,6 +2181,7 @@ pub fn Runtime(comptime App: type) type {
                 active_committed_layout,
                 paste_events_enabled,
             );
+            const keep_terminal_background = keepsTerminalBackground(app);
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2180,6 +2202,7 @@ pub fn Runtime(comptime App: type) type {
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
                     .screen_theme = screen_theme,
+                    .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
@@ -4722,8 +4745,8 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
 }
 
 /// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
+/// edge has `fill`, the rail's column keeps the terminal's background, and
+/// the last column stays an empty plain cell.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
@@ -4731,7 +4754,8 @@ fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Colo
     while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
+    const gap = screen.cellAt(row, screen.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {

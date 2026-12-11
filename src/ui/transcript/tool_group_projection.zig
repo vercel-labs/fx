@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const link_rows = @import("../render_engine/link_rows.zig");
 const types = @import("../../core/shared/types.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
@@ -577,24 +578,51 @@ fn clipSummary(
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
-    if (cols == 0) return try alloc.dupe(u8, "");
-    if (cols == 1) return try alloc.dupe(u8, "…");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    // The row leaves out a close that closes nothing and an opener after its
+    // last cell (`link_rows.appendRowText`, #5352's deep review).
+    var held: ?[]const u8 = null;
+    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) {
+        try link_rows.appendRowText(alloc, &out, text, &held);
+        return out.toOwnedSlice(alloc);
+    }
+    if (cols == 0) return out.toOwnedSlice(alloc);
+    if (cols == 1) {
+        try out.appendSlice(alloc, "…");
+        return out.toOwnedSlice(alloc);
+    }
     const prefix = display_width.cutPrefixIgnoringAnsi(text, cols - 1);
+    try link_rows.appendRowText(alloc, &out, prefix, &held);
     // The cut takes the sequences off the text's end; the ones that end a
     // style stay, so the marker draws outside it.
-    var ends: std.ArrayList(u8) = .empty;
-    defer ends.deinit(alloc);
-    try transcript_blocks.appendStyleEnds(alloc, &ends, prefix, text[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &out, prefix, text[prefix.len..]);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
-    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, ends.items, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
+    if (held != null) try out.appendSlice(alloc, link_close);
+    try out.appendSlice(alloc, "…");
     // A cut inside a styled run can leave the final SGR open; close it so the
     // accent cannot bleed into whatever the terminal paints next.
-    if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
-        return clipped;
-    defer alloc.free(clipped);
-    return try std.mem.concat(alloc, u8, &.{ clipped, "\x1b[0m" });
+    if (std.mem.findScalar(u8, out.items, 0x1b) != null and !std.mem.endsWith(u8, out.items, "\x1b[0m")) {
+        try out.appendSlice(alloc, "\x1b[0m");
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "a clipped tool group summary closes only a link it holds, at every width" {
+    // From #5352's deep review: the summary wrote a close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts) |case| {
+        // A summary is one line.
+        if (std.mem.findAny(u8, case.text, "\r\n") != null) continue;
+        for (0..33) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            const row = try clipSummary(alloc, case.text, cols);
+            defer alloc.free(row);
+            errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
+            try link_rows.expectRowsLinkTheirOwnText(row);
+        }
+    }
 }
 
 const StatToken = struct {

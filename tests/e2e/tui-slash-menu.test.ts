@@ -1623,8 +1623,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const s = session;
       await s.waitForComposer(10_000);
       await s.sendText("hello");
-      await s.waitForText("PREVIEW_REPLY", 10_000);
-      await s.waitForComposer(10_000);
+      await s.waitForReplyAndTurnEnd("bold words", 10_000);
+      await waitForSettledPane(s, (current) => current.includes("PREVIEW_REPLY with code and bold words"));
       const transcriptRow = (escapes: string) => escapes.split("\n").find((line) => line.includes("PREVIEW_REPLY")) ?? "";
       const welcomeRow = (escapes: string) => escapes.split("\n")[0];
       const before = await s.capturePaneEscapes();
