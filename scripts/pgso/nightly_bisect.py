@@ -16,11 +16,11 @@ the code drifted too far from the night's profile. The bisect never qualifies
 a release.
 
 Usage:
-  python3 -m scripts.pgso.bisect commits --good SHA --bad SHA --width N --output FILE
-  python3 -m scripts.pgso.bisect plan --commits FILE --results DIR --width N [--plans DIR]
-  python3 -m scripts.pgso.bisect download --repo OWNER/NAME --run-id ID --dir DIR
-  python3 -m scripts.pgso.bisect scenario --repo-root DIR --binary FILE --name NAME --output-dir DIR [--bun BUN]
-  python3 -m scripts.pgso.bisect report --commits FILE --results DIR --width N --repo OWNER/NAME [--plans DIR]
+  python3 -m scripts.pgso.nightly_bisect commits --good SHA --bad SHA --width N --output FILE
+  python3 -m scripts.pgso.nightly_bisect plan --commits FILE --results DIR --width N [--plans DIR]
+  python3 -m scripts.pgso.nightly_bisect download --repo OWNER/NAME --run-id ID --dir DIR
+  python3 -m scripts.pgso.nightly_bisect scenario --repo-root DIR --binary FILE --name NAME --output-dir DIR [--bun BUN]
+  python3 -m scripts.pgso.nightly_bisect report --commits FILE --results DIR --width N --repo OWNER/NAME [--plans DIR]
 """
 
 from __future__ import annotations
@@ -295,7 +295,7 @@ def report(
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso.bisect")
+    parser = argparse.ArgumentParser(prog="python3 -m scripts.pgso.nightly_bisect")
     commands = parser.add_subparsers(dest="command", required=True)
     span = commands.add_parser("commits", help="write the range from the good to the bad commit")
     span.add_argument("--good", required=True)

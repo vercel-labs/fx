@@ -1,7 +1,7 @@
 name: PGSO bisect round
 
 # One round of .github/workflows/pgso-bisect.yml: the planner in
-# scripts/pgso/bisect.py names the commits to probe from the verdicts so far,
+# scripts/pgso/nightly_bisect.py names the commits to probe from the verdicts so far,
 # and each probe is one job that builds the commit's candidate with the
 # stale-profile path and writes its verdict. It never qualifies a release.
 on:
@@ -52,14 +52,14 @@ jobs:
       - name: Download the range, the earlier plans, and the verdicts so far
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -m scripts.pgso.bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
+        run: python3 -m scripts.pgso.nightly_bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
 
       - name: Plan the round
         id: plan
         env:
           WIDTH: ${{ inputs.width }}
         run: |
-          python3 -m scripts.pgso.bisect plan --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
+          python3 -m scripts.pgso.nightly_bisect plan --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
             --plans "$RUNNER_TEMP/bisect/plans" --width "$WIDTH" > "$RUNNER_TEMP/plan.json"
           cat "$RUNNER_TEMP/plan.json"
           printf 'status=%s\n' "$(jq -r .status "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
@@ -170,7 +170,7 @@ jobs:
           BUN: ${{ steps.setup.outputs.bun-bin }}
         run: |
           set -o pipefail
-          python3 -m scripts.pgso.bisect scenario \
+          python3 -m scripts.pgso.nightly_bisect scenario \
             --repo-root "$GITHUB_WORKSPACE" \
             --binary "$RUNNER_TEMP/fx-pgso-stale/candidate/fx" \
             --name "$SCENARIO" \

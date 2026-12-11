@@ -3,7 +3,7 @@ name: PGSO bisect
 # Finds the first main commit that breaks the PGSO pipeline, such as the one a
 # failed nightly qualification hides among the commits since the last night
 # that passed. It probes first-parent commits between good_sha and bad_sha in
-# rounds: scripts/pgso/bisect.py plans each round from the verdicts so far,
+# rounds: scripts/pgso/nightly_bisect.py plans each round from the verdicts so far,
 # and each probe is one job (.github/workflows/pgso-bisect-round.yml). A probe
 # builds the commit's candidate with the stale-profile path and the newest
 # qualified night's profile, and in the single-scenario mode runs one behavior
@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/bisect"
-          python3 -m scripts.pgso.bisect commits --good "$GOOD" --bad "$BAD" --width "$WIDTH" --output "$RUNNER_TEMP/bisect/commits.json"
+          python3 -m scripts.pgso.nightly_bisect commits --good "$GOOD" --bad "$BAD" --width "$WIDTH" --output "$RUNNER_TEMP/bisect/commits.json"
 
       - name: Find the newest qualified night's profile
         id: night
@@ -264,9 +264,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WIDTH: ${{ inputs.width }}
         run: |
-          python3 -m scripts.pgso.bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
+          python3 -m scripts.pgso.nightly_bisect download --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --dir "$RUNNER_TEMP/bisect"
           status=0
-          python3 -m scripts.pgso.bisect report --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
+          python3 -m scripts.pgso.nightly_bisect report --commits "$RUNNER_TEMP/bisect/commits.json" --results "$RUNNER_TEMP/bisect/results" \
             --plans "$RUNNER_TEMP/bisect/plans" --width "$WIDTH" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/report.md" || status=$?
           tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/report.md"
           exit "$status"
