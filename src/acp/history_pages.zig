@@ -186,10 +186,11 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
         alloc: Allocator,
         region: *Region,
         limit: ?usize,
+        scratch: *std.heap.ArenaAllocator,
 
         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
             try sessions.sendHistoryTurnAsUpdates(
-                .{ .state = self.ctx.state, .page = &self.region.updates },
+                .{ .state = self.ctx.state, .page = &self.region.updates, .scratch = self.scratch },
                 self.alloc,
                 self.ctx.session_id,
                 &self.region.sources,
@@ -198,7 +199,11 @@ fn replayRegion(ctx: Context, alloc: Allocator, region: *Region, stop: u64, limi
             if (self.limit) |most| if (self.region.updates.items.items.len >= most) return PageError.HistoryPageFull;
         }
     };
-    var visitor: Visitor = .{ .ctx = ctx, .alloc = alloc, .region = region, .limit = limit };
+    // Each turn's replay frames, cleared after the turn: the page arena keeps
+    // only the updates they make.
+    var scratch = std.heap.ArenaAllocator.init(ctx.state.alloc);
+    defer scratch.deinit();
+    var visitor: Visitor = .{ .ctx = ctx, .alloc = alloc, .region = region, .limit = limit, .scratch = &scratch };
     const from: ?LogCursor = if (region.start) |turn| turn.cursor else null;
     var turns = std.heap.ArenaAllocator.init(ctx.state.alloc);
     defer turns.deinit();

@@ -622,7 +622,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
             if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
-            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
+            const moved = app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
+            // A `$` list's highlight is its draft's.
+            if (comptime @hasDecl(App, "keepSkillHighlightWithDraft")) app.keepSkillHighlightWithDraft();
+            return moved;
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {

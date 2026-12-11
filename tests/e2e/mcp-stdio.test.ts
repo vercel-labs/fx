@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isProcessAlive } from "./process-alive";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -7219,17 +7220,22 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
           : fakeGatewayFinalText("BRIDGE_TTY_DONE");
       });
     }
-    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+    // Each run's own gateway, stopped with the run, so none stays open when a test runs twice.
+    const runGateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
-      cwd: root.workspace,
-      env: { ...fixtureEnv(root, gateway), ...env },
-      timeoutMs: 80_000,
-    });
-    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
-    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
-    return seen;
+    try {
+      const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, runGateway), ...env },
+        timeoutMs: 80_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+      return seen;
+    } finally {
+      runGateway.stop();
+    }
   };
 
   test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
@@ -7287,22 +7293,25 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 120_000);
 
-  test("a new fx starts at once and leaves a folder whose live file is a FIFO or a link", async () => {
+  test("a new fx starts at once and leaves a folder whose live file is a FIFO, a link, or a second name", async () => {
     const root = bridgeRoot("bridge-sweep-hostile");
     // A short folder of the test's own as the temp folder, so a socket path fits and the sweep sees only this test's.
     const base = mkdtempSync("/tmp/fxsw-");
     const outside = join(base, "outside");
     writeFileSync(outside, "outside-original");
-    // Two folders of this user's with a socket, so each looks like a killed fx's: one whose live file is a FIFO
-    // that no process writes, which a plain open waits on forever, and one whose live file is a link outside.
+    // Three folders of this user's with a socket, so each looks like a killed fx's: one whose live file is a FIFO
+    // that no process writes, which a plain open waits on forever, one whose live file is a link outside, and one
+    // whose live file is a second name of a file outside, which no bridge makes (`wire.openLiveFile`).
     const fifoFolder = join(base, "fx-mcp-00000000000000f1");
     const linkFolder = join(base, "fx-mcp-00000000000000f2");
-    const listeners = [fifoFolder, linkFolder].map((folder) => {
+    const secondNameFolder = join(base, "fx-mcp-00000000000000f3");
+    const listeners = [fifoFolder, linkFolder, secondNameFolder].map((folder) => {
       mkdirSync(folder, { mode: 0o700 });
       return Bun.listen({ unix: join(folder, "s"), socket: { data() {} } });
     });
     expect(Bun.spawnSync(["mkfifo", join(fifoFolder, "live")]).exitCode).toBe(0);
     symlinkSync(outside, join(linkFolder, "live"));
+    linkSync(outside, join(secondNameFolder, "live"));
     const runGateway = startFakeGateway([
       fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
       fakeGatewayFinalText("HOSTILE_LIVE_DONE"),
@@ -7317,6 +7326,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         expect(existsSync(join(folder, "s"))).toBe(true);
         expect(lstatSync(join(folder, "live")).isFile()).toBe(false);
       }
+      // The second name stays, as its folder's socket does, and the file it names keeps both names.
+      expect(existsSync(join(secondNameFolder, "s"))).toBe(true);
+      expect(lstatSync(join(secondNameFolder, "live")).nlink).toBe(2);
       expect(readFileSync(outside, "utf8")).toBe("outside-original");
     } finally {
       runGateway.stop();
