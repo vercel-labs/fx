@@ -1278,3 +1278,45 @@ scenario("auto mode safety review receives monitor kind, every interval, and sto
   expect(reviewBodies[0]).toContain("100 events");
   await shell.quit();
 });
+
+scenario("a saved deny on the plain shell command overrides an earlier scheduled monitor allow and runs nothing", async (profile) => {
+  const marker = join(profile.workspace, "must-not-run.txt");
+  const cmd = `touch '${marker}'; echo sched_ran`;
+  profile.script("Start the first schedule.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: cmd, label: "job" }),
+    () => fakeGatewayFinalText("FIRST_SCHED_STARTED"),
+  ]);
+  profile.script("Start the schedule again.", [
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "5m", command: cmd, label: "job" }),
+    () => fakeGatewayFinalText("SECOND_SCHED_TRIED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  // 1. Start and approve with "2" ("Yes, and don't ask again for this scheduled command").
+  await shell.session.sendText("Start the first schedule.");
+  await shell.session.waitForText("Would you like to run the following command every 5m?", 30_000);
+  await shell.session.sendKeys("2");
+  await shell.session.waitForReplyAndTurnEnd("FIRST_SCHED_STARTED", 30_000);
+  await waitFor(() => existsSync(marker), "first approved scheduled run to create marker", 30_000);
+  await shell.session.sendText("/monitor stop mon-1");
+  await shell.session.waitForText("Monitor mon-1 stopped.", 30_000);
+  rmSync(marker, { force: true });
+
+  // 2. Also add a saved-session allow for the scheduled monitor, then a saved-session deny on the plain shell command.
+  await shell.session.sendText(`/permissions remember allow monitor ${JSON.stringify({ action: "start", every: "5m", command: cmd })}`);
+  await shell.session.waitForText("Remember allow for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("saved-session permission rule updated", 30_000);
+
+  await shell.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: cmd })}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("saved-session permission rule updated", 30_000);
+
+  // 3. Starting the scheduled monitor again must be denied without running the command.
+  await shell.session.sendText("Start the schedule again.");
+  await shell.session.waitForReplyAndTurnEnd("SECOND_SCHED_TRIED", 30_000);
+  expect(toolResult(profile, "m2")).toContain("permission");
+  expect(existsSync(marker)).toBe(false);
+  expect(monitorTrace(profile, "event=start kind=scheduled_command")).toHaveLength(1);
+  await shell.quit();
+});

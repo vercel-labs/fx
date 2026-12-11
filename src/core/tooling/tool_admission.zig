@@ -256,6 +256,28 @@ pub fn permissionTargetKindForCallWithRegistry(
         permissionTargetKind(tool_registry, call.name);
 }
 
+/// The tool-name domain for session "always" grants (`permissions.sessionGrantMatch`
+/// and `suggestedSessionGrants`). Plain shell runs use `"run_command"` (which
+/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, and scheduled
+/// monitors use `"monitor:scheduled:<every>"`, keeping grant domains strictly
+/// disjoint without encoding prefixes into command text (`vercel-labs/fx/96`).
+pub fn sessionGrantToolNameForCall(
+    tool_registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) ![]const u8 {
+    const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
+    if (!try callUsesCommandAuthority(tool_registry, arena, call)) return base;
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
+    const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
+    if (trimmed_every.len > 0) {
+        return arena.print("monitor:scheduled:{s}", .{trimmed_every});
+    }
+    return "monitor:stream";
+}
+
 pub fn suggestedSessionGrantsForCall(
     workspace_root: []const u8,
     tool_registry: tool_dispatch.Registry,
@@ -264,12 +286,12 @@ pub fn suggestedSessionGrantsForCall(
     target_path: []const u8,
     shell_epoch: u64,
 ) ![]PermissionGrant {
-    const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    const grant_tool_name = try sessionGrantToolNameForCall(tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCallWithRegistry(tool_registry, arena, call);
     return permissions.suggestedSessionGrants(
         arena,
         workspace_root,
-        permission_name,
+        grant_tool_name,
         target_path,
         target_kind,
         shell_epoch,
@@ -1887,6 +1909,7 @@ fn requestPermissionOutcomeResolved(
         return ordinaryPermissionOutcome(.once);
     }
     const permission_name = try permissionNameForCall(input, arena, call);
+    const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err|
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
@@ -1938,7 +1961,7 @@ fn requestPermissionOutcomeResolved(
             .allow => {},
             .ask => {
                 if (grants_apply) {
-                    if (permissions.sessionGrantMatch(local_grants, permission_name, target.path)) |match| {
+                    if (permissions.sessionGrantMatch(local_grants, grant_tool_name, target.path)) |match| {
                         used_session_grant = true;
                         if (shell_grant_call) grant_epoch = match.shell_epoch;
                         continue;
@@ -1951,6 +1974,35 @@ fn requestPermissionOutcomeResolved(
     }
 
     if (input.session_permission_state) |state| {
+        // Deny wins before any allow (`vercel-labs/fx/95`): for a monitor
+        // command, check the plain-run ("foreground") key first so a saved
+        // deny on the underlying shell command overrides an earlier saved
+        // allow on the monitor key. A plain-run allow never approves a monitor.
+        if (command_call) {
+            const cmd_ctx = runCommandContext(input, arena, call) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (cmd_ctx) |resolved_cmd| {
+                if (resolved_cmd.monitor_kind != .none) {
+                    var base_cmd = resolved_cmd;
+                    base_cmd.monitor_kind = .none;
+                    base_cmd.monitor_every = null;
+                    const base_key = commandStateKeyForContext(arena, base_cmd) catch |err| switch (err) {
+                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (base_key) |resolved_base| {
+                        if (session_permission_state.decide(state.*, resolved_base) == .deny) {
+                            return .{
+                                .decision = .policy_denied,
+                                .denial_reason = .policy_denied,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         // A call with no key goes on without its saved rule, so a key lost to
         // out of memory, which a failed write into memory also is, would skip a saved deny.
         const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
@@ -1977,33 +2029,6 @@ fn requestPermissionOutcomeResolved(
             },
             .unresolved => {},
         };
-        // A saved-session deny on the base command also denies any stream or
-        // scheduled monitor of that command, while a base allow never approves one.
-        if (command_call) {
-            const cmd_ctx = runCommandContext(input, arena, call) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-            if (cmd_ctx) |resolved_cmd| {
-                if (resolved_cmd.monitor_kind != .none) {
-                    var base_cmd = resolved_cmd;
-                    base_cmd.monitor_kind = .none;
-                    base_cmd.monitor_every = null;
-                    const base_key = commandStateKeyForContext(arena, base_cmd) catch |err| switch (err) {
-                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-                        else => null,
-                    };
-                    if (base_key) |resolved_base| {
-                        if (session_permission_state.decide(state.*, resolved_base) == .deny) {
-                            return .{
-                                .decision = .policy_denied,
-                                .denial_reason = .policy_denied,
-                            };
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // A hook that asks for a person prompts the way a configured ask does.
@@ -2038,7 +2063,7 @@ fn requestPermissionOutcomeResolved(
             if (used_session_grant) .session_grant else .configured_rule,
         ), grant_epoch), vision_path_authority);
     }
-    const all_allowed_epoch: ?u64 = if (grants_apply) sessionGrantsAllowAll(local_grants, permission_name, policy_targets) else null;
+    const all_allowed_epoch: ?u64 = if (grants_apply) sessionGrantsAllowAll(local_grants, grant_tool_name, policy_targets) else null;
     if (all_allowed_epoch) |allowed_epoch| {
         if (shell_grant_call and policy_targets.len > 0) {
             grant_epoch = allowed_epoch;
@@ -2232,7 +2257,7 @@ fn exactApprovalLocalGrants(
         .ordinary, .run_command => {
             var targets = try permissionTargetsForCall(input, arena, call);
             defer targets.deinit(arena);
-            const permission_name = try permissionNameForCall(input, arena, call);
+            const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
             const grants = try arena.alloc(
                 PermissionGrant,
                 local_grants.len + targets.items.len,
@@ -2243,12 +2268,12 @@ fn exactApprovalLocalGrants(
                     .shell_epoch = human_approval.shell_epoch,
                     .tool_name = try arena.dupe(
                         u8,
-                        permissions.permissionNameForTool(permission_name),
+                        permissions.permissionNameForTool(grant_tool_name),
                     ),
                     .target_path = try arena.dupe(
                         u8,
                         permissions.patternForSessionGrantMatch(
-                            permission_name,
+                            grant_tool_name,
                             target.path,
                         ),
                     ),
@@ -3508,21 +3533,13 @@ fn commandStateIdentity(
             command.command,
         ),
     };
-    const placed = if (command.placement == .local)
-        identity
-    else
-        try command_environment.placementPermissionCommandIdentity(
-            arena,
-            command.placement,
-            command.placement_profile,
-            placementDestination(command),
-            identity,
-        );
-    return command_environment.monitorPermissionCommandIdentity(
+    if (command.placement == .local) return identity;
+    return command_environment.placementPermissionCommandIdentity(
         arena,
-        command.monitor_kind,
-        command.monitor_every,
-        placed,
+        command.placement,
+        command.placement_profile,
+        placementDestination(command),
+        identity,
     );
 }
 
@@ -3536,19 +3553,35 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
     return .{ .project = built_in.project_id };
 }
 
+/// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
+/// length-prefixed key field so raw shell command text can never collide with
+/// monitor keys (`vercel-labs/fx/96`), while plain captured runs keep the
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+fn commandStateMode(
+    arena: Allocator,
+    command: command_admission.CommandContext,
+) ![]const u8 {
+    return switch (command.monitor_kind) {
+        .none => switch (command.execution_mode) {
+            .captured => "foreground",
+            .tty => "tty",
+        },
+        .stream => "monitor-stream",
+        .scheduled => arena.print("monitor-scheduled:{s}", .{command.monitor_every orelse ""}),
+    };
+}
+
 pub fn commandStateKeyForContext(
     arena: Allocator,
     command: command_admission.CommandContext,
 ) !session_permission_state.RuleKey {
     const command_identity = try commandStateIdentity(arena, command);
+    const mode = try commandStateMode(arena, command);
     return session_permission_state.commandKeyV2(
         arena,
         command_identity,
         command.resolved_cwd,
-        switch (command.execution_mode) {
-            .captured => "foreground",
-            .tty => "tty",
-        },
+        mode,
         @tagName(command.target_os),
     );
 }
@@ -3624,23 +3657,15 @@ fn commandPermissionIdentityForContext(
             command.command,
         ),
     };
-    // The monitor prefix wraps placement, so `commandFromPermissionIdentity`
-    // strips monitor then placement for configured rules while session grants keep both.
-    const placed = if (command.placement == .local)
-        identity
-    else
-        try command_environment.placementPermissionCommandIdentity(
-            arena,
-            command.placement,
-            command.placement_profile,
-            placementDestination(command),
-            identity,
-        );
-    return command_environment.monitorPermissionCommandIdentity(
+    // The placement is the outermost prefix, so
+    // `commandFromPermissionIdentity` strips it first.
+    if (command.placement == .local) return identity;
+    return command_environment.placementPermissionCommandIdentity(
         arena,
-        command.monitor_kind,
-        command.monitor_every,
-        placed,
+        command.placement,
+        command.placement_profile,
+        placementDestination(command),
+        identity,
     );
 }
 
@@ -13495,16 +13520,119 @@ test "scheduled monitor permission key, session grant, ask label, and deny rules
     const single_target = try permissionTargetForCall(input, arena, single_call);
     const sched_5m_target = try permissionTargetForCall(input, arena, sched_5m);
     const sched_10m_target = try permissionTargetForCall(input, arena, sched_10m);
+    const single_grant_tool = try sessionGrantToolNameForCall(registry, arena, single_call);
+    const sched_5m_grant_tool = try sessionGrantToolNameForCall(registry, arena, sched_5m);
+    const sched_10m_grant_tool = try sessionGrantToolNameForCall(registry, arena, sched_10m);
     const single_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, single_call, single_target, 0);
-    try std.testing.expect(permissions.sessionGrantMatch(single_grants, "run_command", single_target) != null);
-    try std.testing.expect(permissions.sessionGrantMatch(single_grants, "run_command", sched_5m_target) == null);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, single_grant_tool, single_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, sched_5m_grant_tool, sched_5m_target) == null);
     const sched_5m_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, sched_5m, sched_5m_target, 0);
-    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, "run_command", sched_5m_target) != null);
-    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, "run_command", sched_10m_target) == null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, sched_5m_grant_tool, sched_5m_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, sched_10m_grant_tool, sched_10m_target) == null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, single_grant_tool, single_target) == null);
 
     var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .deny }};
     const rules: types.PermissionRuleSet = .{ .rules = &deny_rule };
     try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", single_target, .command_cwd));
     try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_5m_target, .command_cwd));
     try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_10m_target, .command_cwd));
+}
+
+test "raw shell commands never collide with monitor keys, old plain-run keys still match, and base deny beats saved monitor allow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    // #96: A raw shell command whose text looks like an internal monitor prefix
+    // must NEVER collide with a stream or scheduled monitor's saved-session key.
+    const attacker_stream_cmd: ToolCall = .{
+        .id = "atk1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"@fx-monitor:stream:/bin/echo hi\"}",
+    };
+    const real_stream: ToolCall = .{
+        .id = "mon1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"command\":\"/bin/echo hi\"}",
+    };
+    const attacker_sched_cmd: ToolCall = .{
+        .id = "atk2",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"@fx-monitor:scheduled:2:5m:/bin/echo hi\"}",
+    };
+    const real_sched_5m: ToolCall = .{
+        .id = "mon2",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"/bin/echo hi\"}",
+    };
+    const real_sched_10m: ToolCall = .{
+        .id = "mon3",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"/bin/echo hi\"}",
+    };
+    const plain_run: ToolCall = .{
+        .id = "sh1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"/bin/echo hi\"}",
+    };
+
+    const k_atk_stream = try permissionStateKeyForCall(input, arena, attacker_stream_cmd);
+    const k_real_stream = try permissionStateKeyForCall(input, arena, real_stream);
+    const k_atk_sched = try permissionStateKeyForCall(input, arena, attacker_sched_cmd);
+    const k_real_5m = try permissionStateKeyForCall(input, arena, real_sched_5m);
+    const k_real_10m = try permissionStateKeyForCall(input, arena, real_sched_10m);
+    const k_plain = try permissionStateKeyForCall(input, arena, plain_run);
+
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_atk_stream, k_real_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_atk_sched, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_plain, k_real_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_plain, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
+
+    // R3.5: Old plain-run saved key ("foreground") still matches a plain shell run.
+    const legacy_plain_key = try session_permission_state.commandKeyV2(
+        arena,
+        "/bin/echo hi",
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    try std.testing.expect(session_permission_state.RuleKey.eql(legacy_plain_key, k_plain));
+
+    // #95: Saved allow on the scheduled key + saved deny on the plain key MUST deny.
+    var s0: session_permission_state.State = .{};
+    defer s0.deinit(std.testing.allocator);
+    var r1 = try session_permission_state.apply(std.testing.allocator, s0, .{ .set = .{
+        .key = k_real_5m,
+        .display_identity = "monitor.scheduled 5m /bin/echo hi",
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var s1 = r1.takeApplied().?;
+    defer s1.deinit(std.testing.allocator);
+    var r2 = try session_permission_state.apply(std.testing.allocator, s1, .{ .set = .{
+        .key = k_plain,
+        .display_identity = "shell.run /bin/echo hi",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var saved_state = r2.takeApplied().?;
+    defer saved_state.deinit(std.testing.allocator);
+    var input_with_state = input;
+    input_with_state.session_permission_state = &saved_state;
+    const outcome = try requestPermissionOutcome(input_with_state, arena, real_sched_5m, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
 }
