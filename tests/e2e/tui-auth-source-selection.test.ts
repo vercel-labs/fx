@@ -6961,12 +6961,22 @@ function heldModels(armed: boolean): HeldModels {
 const STALE_SAVE_KEY = "fxsentinel-stale-switch-key";
 const STALE_SAVED_ONLY = "Saved the API key to profile file. Your later choice stays in use.";
 
+type StaleKeySaveOptions = {
+  /** Profile settings beside the connection and models, such as a saved credential choice. */
+  settings?: Record<string, unknown>;
+  issuerUrl?: string;
+  /** Runs once the servers and settings exist, before fx starts, with the environment `fx ask` needs. */
+  beforeStart?: (env: Record<string, string | undefined>) => Promise<void>;
+  /** Runs on the started fx before the key is entered. */
+  beforeSave?: () => Promise<void>;
+};
+
 /**
  * fx on `provider` with a local connection beside the fake gateway, whose
  * model list waits for each armed hold by the key it is sent with: the new
  * key's check (armed) and the environment key's (armed by the test).
  */
-async function startStaleKeySave(testHome: string, provider: "gateway" | "local") {
+async function startStaleKeySave(testHome: string, provider: "gateway" | "local", options: StaleKeySaveOptions = {}) {
   const localModels: string[] = [];
   const local = Bun.serve({
     hostname: "127.0.0.1",
@@ -6981,49 +6991,66 @@ async function startStaleKeySave(testHome: string, provider: "gateway" | "local"
     [`Bearer ${STALE_SAVE_KEY}`]: heldModels(true),
     [`Bearer ${ENV_TOKEN}`]: heldModels(false),
   };
-  gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_REPLY")], {
-    models: async (request) => {
-      const hold = holds[request.headers.get("authorization") ?? ""];
-      if (hold?.armed) {
-        hold.started = true;
-        await hold.held;
-      }
-      return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
-    },
-  });
-  mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({
-    session_titles: false,
-    provider,
-    providers: {
-      local: {
-        protocol: "openai-chat-completions",
-        base_url: `http://127.0.0.1:${local.port}/v1`,
-        auth: { type: "none" },
-        model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+  const stop = () => {
+    for (const hold of Object.values(holds)) hold.release();
+    local.stop(true);
+  };
+  try {
+    gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_REPLY")], {
+      models: async (request) => {
+        const hold = holds[request.headers.get("authorization") ?? ""];
+        if (hold?.armed) {
+          hold.started = true;
+          await hold.held;
+        }
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
       },
-    },
-    models: { gateway: FAKE_GATEWAY_MODEL, local: "local-model" },
-  }), { mode: 0o600 });
-  session = await startFx(testHome, stderrPath!, gateway, undefined, undefined, { FX_MODEL: undefined });
-  await session.waitForComposer(TIMEOUT);
+    });
+    mkdirSync(join(testHome, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(testHome, ".fx", "settings.json"), JSON.stringify({
+      session_titles: false,
+      provider,
+      providers: {
+        local: {
+          protocol: "openai-chat-completions",
+          base_url: `http://127.0.0.1:${local.port}/v1`,
+          auth: { type: "none" },
+          model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        },
+      },
+      models: { gateway: FAKE_GATEWAY_MODEL, local: "local-model" },
+      ...options.settings,
+    }), { mode: 0o600 });
+    await options.beforeStart?.({
+      HOME: testHome,
+      AI_GATEWAY_API_KEY: ENV_TOKEN,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: undefined,
+    });
+    session = await startFx(testHome, stderrPath!, gateway, options.issuerUrl, undefined, { FX_MODEL: undefined });
+    await session.waitForComposer(TIMEOUT);
+    await options.beforeSave?.();
 
-  // The inline field asks the save to switch to the gateway; its check waits.
-  await session.sendText("/provider vercel api-key new");
-  await session.waitForText("Paste or type a key", TIMEOUT);
-  await session.sendLiteralText(STALE_SAVE_KEY);
-  await session.sendKeys("Enter");
-  await session.waitForPane(() => holds[`Bearer ${STALE_SAVE_KEY}`].started, TIMEOUT);
-  await session.sendKeys("C-u");
+    // The inline field asks the save to switch to the gateway; its check waits.
+    await session.sendText("/provider vercel api-key new");
+    await session.waitForText("Paste or type a key", TIMEOUT);
+    await session.sendLiteralText(STALE_SAVE_KEY);
+    await session.sendKeys("Enter");
+    await session.waitForPane(() => holds[`Bearer ${STALE_SAVE_KEY}`].started, TIMEOUT);
+    await session.sendKeys("C-u");
+  } catch (err) {
+    stop();
+    throw err;
+  }
   return {
     local,
     localModels,
     saveCheck: holds[`Bearer ${STALE_SAVE_KEY}`],
     envModels: holds[`Bearer ${ENV_TOKEN}`],
-    stop() {
-      for (const hold of Object.values(holds)) hold.release();
-      local.stop(true);
-    },
+    stop,
   };
 }
 
@@ -7120,6 +7147,77 @@ tmuxTest(
       await session!.waitForText("GATEWAY_REPLY", TIMEOUT);
       expect(gateway!.requests[0].headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
       expect(fixture.localModels).toEqual([]);
+      await expectStaleSaveLeftNoTrace(home);
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "an inline key save that lands after /logout keeps the key fx falls back to",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-logout-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    oauth = startFakeOAuth("unused-token");
+    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
+    const fixture = await startStaleKeySave(home, "gateway", {
+      settings: { credential_source: "fx_login" },
+      issuerUrl: oauth.issuerUrl,
+    });
+    try {
+      // The sign-out changes the credential the gateway gets; it is no
+      // provider pick.
+      await session!.sendText("/logout");
+      await session!.waitForText("Signed out of fx.", TIMEOUT);
+
+      fixture.saveCheck.release();
+      await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      await session!.sendText("which key answers");
+      await session!.waitForText("GATEWAY_REPLY", TIMEOUT);
+      expect(gateway!.requests[0].headers.get("authorization")).not.toBe(`Bearer ${STALE_SAVE_KEY}`);
+      await expectStaleSaveLeftNoTrace(home);
+    } finally {
+      fixture.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "an inline key save that lands after a second instance resumes a local session keeps the local provider",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-stale-key-resume-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fixture = await startStaleKeySave(home, "gateway", {
+      // A session saved on the local connection for the second instance to resume.
+      beforeStart: async (env) => {
+        const seeded = await runFx(["ask", "--provider", "local", "seed local session"], { env, timeoutMs: 20_000 });
+        if (seeded.code !== 0) throw new Error(seeded.stdout + seeded.stderr);
+      },
+      beforeSave: async () => {
+        await session!.sendText("/launch");
+        await session!.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+      },
+    });
+    try {
+      // The resume moves the second instance to the session's provider; it
+      // is no provider pick.
+      await session!.sendText("/resume");
+      await session!.waitForPane((pane) => pane.includes("enter resume") && pane.includes("seed local session"), TIMEOUT);
+      await session!.sendKeys("Enter");
+      await session!.waitForText("session resumed", TIMEOUT);
+
+      fixture.saveCheck.release();
+      await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      // The resumed history already shows a local reply, so wait on requests.
+      await session!.sendText("which provider answers");
+      await session!.waitForPane(() => fixture.localModels.length > 1 || gateway!.requests.length > 0, TIMEOUT);
+      expect(fixture.localModels).toEqual(["local-model", "local-model"]);
+      expect(gateway!.requests).toHaveLength(0);
       await expectStaleSaveLeftNoTrace(home);
     } finally {
       fixture.stop();

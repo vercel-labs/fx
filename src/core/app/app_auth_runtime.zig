@@ -1386,7 +1386,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
                 3, 4 => cancelAndPopPickerStage(app, agent),
-                '\r' => try submitApiKeyEntry(app),
+                '\r' => try submitApiKeyEntry(app, agent),
                 8, 127 => _ = app.auth.deleteApiKeyByte(),
                 else => _ = try app.auth.appendApiKeyByte(app.alloc, byte),
             }
@@ -1633,10 +1633,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn submitApiKeyEntry(app: *App) !void {
+        fn submitApiKeyEntry(app: *App, agent: *AppAgent) !void {
             const view = app.auth.pickerView();
             if (view.api_key_mask_count == 0) return;
-            switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, view.api_key_target))) {
+            switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, agent, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
                 .busy => try app.writeDomainNotice(.{
@@ -1647,30 +1647,41 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The provider choice generation when the person pressed Enter on a
-        /// key, so the save makes the key live and switches only while no
-        /// newer choice came (`noteProviderChoice`). A Gemini key always
-        /// switches to Google. A Gateway key switches only from the inline
-        /// `/provider vercel api-key` field: the person named the provider on
-        /// the way in, and adding a key in the staged hub is not a request to
-        /// switch.
-        fn keySaveTicket(app: *App, target: auth_runtime.ApiKeyTarget) ?auth_runtime.ApiKeySaveTicket {
-            if (comptime !@hasField(App, "provider_selection")) return null;
+        /// The context when the person pressed Enter on a key, so the save
+        /// makes the key live and switches only while it still holds
+        /// (`keySaveContext`). A Gemini key always switches to Google. A
+        /// Gateway key switches only from the inline `/provider vercel
+        /// api-key` field: the person named the provider on the way in, and
+        /// adding a key in the staged hub is not a request to switch.
+        fn keySaveTicket(app: *App, agent: *AppAgent, target: auth_runtime.ApiKeyTarget) ?auth_runtime.ApiKeySaveTicket {
+            const asked = keySaveContext(app, agent) orelse return null;
             const switch_provider = switch (target) {
                 .google => true,
                 .gateway => if (comptime provider_picker_runtime.supported(App)) app.input_runtime.picker.key_field_open else false,
             };
-            return .{ .choice_generation = app.provider_selection.choice_generation, .switch_provider = switch_provider };
+            return .{ .asked = asked, .switch_provider = switch_provider };
         }
 
-        fn choiceGeneration(app: *App) ?u64 {
+        /// The person's provider choices so far and what `agent` runs on: its
+        /// identity, its provider, and the auth runtime's `routingStamp`. A
+        /// background model change, such as Token Pass's start model, keeps it.
+        fn keySaveContext(app: *App, agent: *AppAgent) ?auth_runtime.KeySaveContext {
             if (comptime !@hasField(App, "provider_selection")) return null;
-            return app.provider_selection.choice_generation;
+            var hasher = std.hash.Wyhash.init(app.auth.routingStamp());
+            hasher.update(std.mem.asBytes(&@intFromPtr(agent)));
+            const provider = provider_runtime.providerOf(app, agent);
+            hasher.update(@tagName(provider));
+            hasher.update(provider.label());
+            return .{
+                .choice_generation = app.provider_selection.choice_generation,
+                .routing_stamp = hasher.final(),
+            };
         }
 
         /// Every choice of a provider, a credential, a team, or a sign-in
-        /// advances the generation, even one fx refuses: a key save that was
-        /// started before it only stores its key (`keySaveTicket`).
+        /// advances the generation, even one fx refuses or one that leaves
+        /// the routing as it was: a key save started before it only stores
+        /// its key (`keySaveTicket`).
         fn noteProviderChoice(app: *App) void {
             if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
         }
@@ -1680,8 +1691,8 @@ pub fn Runtime(comptime App: type) type {
             return saved.switch_provider and !provider_runtime.providerOf(app, agent).eql(target);
         }
 
-        /// A key save that a newer provider choice replaced: the key is
-        /// stored, and that choice keeps its provider and credential.
+        /// A key save that a newer choice or a change of routing replaced: the
+        /// key is stored, and the agent keeps its provider and credential.
         fn writeKeyStoredOnlyNotice(app: *App, comptime saved_where: []const u8, backend: []const u8) !void {
             const body = try app.alloc.print(saved_where ++ " Your later choice stays in use.", .{backend});
             defer app.alloc.free(body);
@@ -1694,7 +1705,7 @@ pub fn Runtime(comptime App: type) type {
             // Runs every tick: the key column has to retire whenever its entry
             // ended, whether it was saved, cancelled, or replaced.
             defer provider_picker_runtime.Runtime(App).settleKeyColumn(app);
-            const result = app.auth.takeApiKeySaveResult(app.alloc, choiceGeneration(app)) orelse return;
+            const result = app.auth.takeApiKeySaveResult(app.alloc, keySaveContext(app, agent)) orelse return;
             try applyApiKeySaveResult(app, agent, result);
         }
 
@@ -6598,7 +6609,7 @@ test "every provider, credential, team, and sign-in choice advances the provider
 
     // A key save started before any of these only stores its key
     // (`auth_runtime.Runtime.takeApiKeySaveResult`).
-    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in, selection };
+    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in };
     var missed: usize = 0;
     for (std.enums.values(Choice)) |choice| {
         const before = app.provider_selection.choice_generation;
@@ -6609,7 +6620,6 @@ test "every provider, credential, team, and sign-in choice advances the provider
             .team_apply => _ = try rt.applyTeamChoice(&app, app.agent(), 0),
             .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
             .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
-            .selection => try app.provider_selection.replaceSelection(local, "local-model"),
         }
         if (app.provider_selection.choice_generation == before) {
             std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });
@@ -6619,6 +6629,42 @@ test "every provider, credential, team, and sign-in choice advances the provider
     try std.testing.expectEqual(@as(usize, 0), missed);
     // The pick of the provider already in use is refused with a notice, and still counts.
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
+}
+
+test "a key save's context follows the routing the agent runs on, not a model fx picks on its own" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const rt = Runtime(ConfiguredSwitchApp);
+    const local = try bindConfiguredTest(&app, "local");
+    _ = try app.auth.selectForProvider(alloc, .gateway, null);
+    const asked = rt.keySaveContext(&app, app.agent()).?;
+
+    // Token Pass's start model changes no routing.
+    try app.provider_selection.replaceModel("deepseek/deepseek-v4.1-flash");
+    try std.testing.expectEqual(asked, rt.keySaveContext(&app, app.agent()).?);
+
+    // A resumed session moves the agent to its own provider.
+    try app.provider_selection.replaceSelection(local, "local-model");
+    try std.testing.expect(!std.meta.eql(asked, rt.keySaveContext(&app, app.agent()).?));
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    try std.testing.expectEqual(asked, rt.keySaveContext(&app, app.agent()).?);
+
+    // A sign-out or another credential changes what the gateway gets.
+    var other: credentials.Credential = .{ .token = try alloc.dupe(u8, "other-test-key"), .source = .stored_key };
+    _ = app.auth.adoptCredential(alloc, &other);
+    other.deinit(alloc);
+    try std.testing.expect(!std.meta.eql(asked, rt.keySaveContext(&app, app.agent()).?));
 }
 
 test "a key save that a newer choice replaced keeps the provider, credential, and preferences, and says so" {
