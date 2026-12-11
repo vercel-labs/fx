@@ -1574,7 +1574,10 @@ fn callBridgeToolWithin(
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = server_room_pause_ms;
     const answer = while (true) {
-        // A cancelled call is never sent: the runtime posts a call before it reads the cancel.
+        // The runtime sends no call cancelled before it is queued
+        // (`Runtime.submit`). This check, also after a wait for room, ends
+        // such a call before its binding check and its row, with a reply
+        // that says nothing ran.
         if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
