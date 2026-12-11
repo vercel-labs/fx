@@ -172,7 +172,8 @@ same order as the corpus.
 
 Every root E2E file also needs a weight in `tests/e2e/ci-shard-weights.json`
 and a macOS weight in `tests/e2e/macos-shard-weights.json`. CI fails on a
-missing or stale entry.
+missing or stale entry. Each training and verification scenario in the corpus
+also needs a weight in `scripts/pgso/shard-weights.json`.
 
 ### Adding a Command
 
