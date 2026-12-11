@@ -57,8 +57,8 @@ pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
 /// on disk keeps no version fx can combine, so nothing of a changed item is taken that only the disk grants. A hook
 /// item and the sandbox give nothing and block actions; MCP servers and profiles give none; a settings file keeps its
 /// unguarded keys and the guarded keys that did not change, loses `changed_keys`, and blocks actions, since a lost
-/// key falls to a default fx cannot judge against the record. A changed list of rejected project servers is the one
-/// changed key that stays, and every project server approval goes with it. When a key that names where prompts go
+/// key falls to a default fx cannot judge against the record. A changed mode is ask, never wider than the record's. A
+/// changed list of rejected project servers stays, and every project server approval goes with it. When a key that names where prompts go
 /// changed, or the file cannot be read, requests are held as well.
 pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const Entry, changed_keys: []const []const u8) std.mem.Allocator.Error!Narrower {
     switch (item) {
@@ -85,6 +85,11 @@ pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const E
             drop_approvals = true;
             continue;
         }
+        // The default mode could be wider than the one the person accepted; ask is never wider.
+        if (std.mem.eql(u8, key, "permission_mode")) {
+            try setEverywhere(arena, &values, found, key, "\"ask\"");
+            continue;
+        }
         try dropEverywhere(arena, &values, found, key);
     }
     if (drop_approvals) for (project_approval_keys) |key| try dropEverywhere(arena, &values, found, key);
@@ -102,9 +107,14 @@ const project_approval_keys = [_][]const u8{ "enableAllProjectMcpServers", "enab
 
 /// Removes `key` wherever `found` sets it: at the top level and in each workspace.
 fn dropEverywhere(arena: std.mem.Allocator, values: *std.ArrayList(put_back.KeyValue), found: []const keys.Entry, key: []const u8) std.mem.Allocator.Error!void {
-    try values.append(arena, .{ .workspace = null, .key = key, .value = null });
+    try setEverywhere(arena, values, found, key, null);
+}
+
+/// Sets `key` to the JSON text `value` (null removes it) at the top level and in each workspace where `found` sets it.
+fn setEverywhere(arena: std.mem.Allocator, values: *std.ArrayList(put_back.KeyValue), found: []const keys.Entry, key: []const u8, value: ?[]const u8) std.mem.Allocator.Error!void {
+    try values.append(arena, .{ .workspace = null, .key = key, .value = value });
     for (found) |entry| if (entry.workspace != null and std.mem.eql(u8, entry.key, key)) {
-        try values.append(arena, .{ .workspace = entry.workspace, .key = key, .value = null });
+        try values.append(arena, .{ .workspace = entry.workspace, .key = key, .value = value });
     };
 }
 
@@ -283,6 +293,24 @@ test "with only the record's fingerprint, a changed list of rejected project ser
     const kept = try std.json.parseFromSliceLeaky(std.json.Value, arena, dropped.entries[0].bytes, .{});
     try testing.expect(kept.object.get("additional_directories") == null);
     try testing.expect(kept.object.get("enableAllProjectMcpServers").?.bool);
+}
+
+test "with only the record's fingerprint, a changed mode is ask wherever the disk sets it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const disk = file("{\"permission_mode\":\"full-access\",\"workspaces\":{\"/w\":{\"permission_mode\":\"auto\"}}}");
+    const result = try withoutRecord(arena, .settings, &disk, &.{"permission_mode"});
+    try testing.expect(result.blocks);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
+    try testing.expectEqualStrings("ask", parsed.object.get("permission_mode").?.string);
+    try testing.expectEqualStrings("ask", parsed.object.get("workspaces").?.object.get("/w").?.object.get("permission_mode").?.string);
+
+    // A mode the disk no longer sets is ask too: the default could be wider than the record's.
+    const unset = file("{\"theme\":\"dark\"}");
+    const from_unset = try withoutRecord(arena, .settings, &unset, &.{"permission_mode"});
+    const served = try std.json.parseFromSliceLeaky(std.json.Value, arena, from_unset.entries[0].bytes, .{});
+    try testing.expectEqualStrings("ask", served.object.get("permission_mode").?.string);
 }
 
 test "of two trust files that differ, neither is taken, and actions wait for the person" {

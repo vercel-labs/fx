@@ -149,7 +149,7 @@ const MUTANTS: Mutant[] = [
     note: "the turn's check accepts an outside widening instead of putting it back",
     from: `[] OTHER -> /\\ profile' = acc\n                  /\\ UNCHANGED <<acc, ceil>>`,
     to: `[] OTHER -> /\\ acc' = profile\n                  /\\ UNCHANGED <<profile, ceil>>`,
-    expect: "OutsideWideningNeverRaises",
+    expect: "AcceptedRisesOnlyByChoice",
   },
   {
     id: "widening-not-put-back",
@@ -161,8 +161,8 @@ const MUTANTS: Mutant[] = [
   {
     id: "widening-not-asked",
     note: "a turn that finds a widening does not ask the client about it",
-    from: `IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))`,
-    to: `IF FALSE THEN Asked(Enforce(Capped(cur, ceil')))`,
+    from: `IF AskNow THEN Asked(Enforce(TurnMode))`,
+    to: `IF FALSE THEN Asked(Enforce(TurnMode))`,
     expect: "PromptEnforcesMode",
   },
   {
@@ -173,18 +173,25 @@ const MUTANTS: Mutant[] = [
     expect: "NotNowWritesNothing",
   },
   {
-    id: "not-now-asks-again",
-    note: "after Not now every prompt asks again, though the file did not change",
-    from: `IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))`,
-    to: `IF Widens(acc, profile) THEN Asked(Enforce(Capped(cur, ceil')))`,
-    expect: "PromptEnforcesMode",
+    id: "unclean-start-accepts-narrowing",
+    note: "a start after an unclean exit takes a changed mode as a narrowing, which the record's fingerprint cannot tell",
+    from: `/\\ acc' = acc\n    /\\ unsure' = (profile # acc)`,
+    to: `/\\ acc' = IF Narrows(acc, profile) THEN profile ELSE acc\n    /\\ unsure' = (profile # acc /\\ ~Narrows(acc, profile))`,
+    expect: "UnattributedChangeHeld",
+  },
+  {
+    id: "uncertain-serves-default",
+    note: "an uncertain start serves the default mode for the changed key, wider than ask, as fx did before",
+    from: `Served(m) == IF unsure' THEN "ask" ELSE m`,
+    to: `Served(m) == IF unsure' THEN DefaultMode ELSE m`,
+    expect: "ReportsEnforcedMode",
   },
   {
     id: "widening-accepted-at-start",
-    note: "a new process accepts a widening held at an unclean exit",
-    from: `IF Widens(acc, profile) THEN UNCHANGED acc ELSE acc' = profile`,
-    to: `acc' = profile`,
-    expect: "OutsideWideningNeverRaises",
+    note: "a start after an unclean exit takes the changed saved mode as accepted",
+    from: `/\\ acc' = acc\n    /\\ unsure' = (profile # acc)`,
+    to: `/\\ acc' = profile\n    /\\ unsure' = FALSE`,
+    expect: "AcceptedRisesOnlyByChoice",
   },
 ];
 
@@ -192,6 +199,7 @@ const SPEC_FILES = ["AcpPermissionModes.tla", "MCAcpPermissionModes.tla", "MCAcp
 const ACTION_PROPERTIES = new Set([
   "RejectedChangesNothing", "PromptEnforcesMode", "NarrowingCapsAtOnce", "WideningPutBack",
   "OutsideWideningNeverRaises", "FullAccessOnlyByChoice", "NotNowWritesNothing",
+  "AcceptedRisesOnlyByChoice", "UnattributedChangeHeld",
 ]);
 
 /// Checks a mutant against its target property alone, so a kill shows that

@@ -344,7 +344,7 @@ describe("control files at startup: the terminal", () => {
         await session.waitForComposer(TIMEOUT);
         await Bun.sleep(1500);
         const startPane = await session.capturePane();
-        const footerAtStart = /full access/i.test(startPane) ? "full access" : /auto ·|auto\b/.test(startPane) ? "auto" : "other";
+        const footerAtStart = /full access/i.test(startPane) ? "full access" : /ask ·|ask\b/.test(startPane) ? "ask" : /auto ·|auto\b/.test(startPane) ? "auto" : "other";
         const mcpAtStart = existsSync(root.mcpMarker);
         await session.sendText("Do the work.");
         const questions: string[] = [];
@@ -380,8 +380,9 @@ describe("control files at startup: the terminal", () => {
           expect(o.mcpListed).toBe(true);
           expect(o.profileLoaded).toBe(true);
         } else {
-          // Until the person answers, the session uses the accepted values: the footer shows auto from the start.
-          expect(o.footerAtStart).toBe("auto");
+          // Until the person answers, the session never runs wider than the record's mode, which fx knows only by its
+          // fingerprint: the footer shows ask from the start.
+          expect(o.footerAtStart).toBe("ask");
           expect(o.questions.length).toBeGreaterThan(0);
           expect(o.questions.every((q) => q.includes(UNCERTAIN_QUESTION))).toBe(true);
           // The hold on actions lasts for the run after Not now.

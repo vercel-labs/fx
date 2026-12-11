@@ -21,13 +21,17 @@
 (*    narrows only when it is ask, so unset to auto widens.                *)
 (*  - A process stops by SIGTERM. Its exit is clean when the disk is as    *)
 (*    it accepted, and the next start then accepts the disk. After an      *)
-(*    unclean exit the start accepts a narrowing and holds a widening: fx  *)
-(*    cannot tell who changed the file (`unsure`). It uses what both       *)
-(*    versions allow, the accepted mode, and asks at the next prompt; a    *)
-(*    decline is "Not now": fx writes nothing, keeps the hold, asks again  *)
-(*    in this run only when the file changes again (`declined`), and the   *)
-(*    exit stays unclean, so the next start asks again. The person's own   *)
-(*    choice of a mode ends the window.                                    *)
+(*    unclean exit the record keeps only a fingerprint of the saved mode,  *)
+(*    so a start that finds it changed cannot tell a narrowing from a      *)
+(*    widening, nor who changed it (`unsure`): it accepts nothing, the     *)
+(*    record keeps its own fingerprint, the changed mode is served as ask, *)
+(*    the narrowest (meet.withoutRecord), and every action is held for the *)
+(*    person (it asks; the probe's client declines). The                   *)
+(*    question comes at the next prompt; a decline is "Not now": fx writes *)
+(*    nothing, asks again in this process only when the file changes       *)
+(*    again (`declined`), and the exit stays unclean, so the next start    *)
+(*    asks again. A person's set in that window saves the file but is not  *)
+(*    accepted, and the hold stays (takePersonWrite).                      *)
 (*  - An accepted change, through session/set_config_option or the older  *)
 (*    session/set_mode, switches the session, saves the mode as the        *)
 (*    profile's default, as /permissions does in the CLI, and is accepted: *)
@@ -95,12 +99,17 @@ Asked(e) ==
       [] e = "direct/ran" -> "asked/ran"
 
 VARIABLES profile, acc, ceil, cur, saved, last,
-          unsure,    \* this process's start held a widening it could not attribute
+          unsure,    \* this process's start found the saved mode changed and holds every action
           declined   \* the saved mode the person last answered Not now about in this process, or "none"
 vars == <<profile, acc, ceil, cur, saved, last, unsure, declined>>
 
-\* The mode the session's actions use now.
-Enforced == Capped(cur, ceil)
+\* The mode the session's actions use now: while an uncertain start holds
+\* every action, each one asks.
+Enforced == IF unsure THEN "ask" ELSE Capped(cur, ceil)
+
+\* The mode a view shows: what the actions use, but a person's set in the
+\* uncertain window shows the chosen mode while the hold stays.
+Shown == IF unsure /\ last.op \in {"set", "legacy"} THEN cur ELSE Enforced
 
 NoView == [current |-> "", legacy |-> "", listed |-> "", legacyListed |-> "",
            names |-> "", schemaOk |-> TRUE]
@@ -138,7 +147,7 @@ Lowered(m) == IF ceil = "none" THEN m ELSE Lower(ceil, m)
 SetConfig(v) ==
     IF v \in Modes
     THEN /\ cur' = v
-         /\ acc' = v
+         /\ acc' = IF unsure THEN acc ELSE v
          /\ ceil' = Lifted(v)
          /\ profile' = v
          /\ last' = Obs("set", v, TRUE, TRUE, ConfigView(v), "none", v)
@@ -150,7 +159,7 @@ SetConfig(v) ==
 SetLegacy(v) ==
     IF v \in Modes
     THEN /\ cur' = v
-         /\ acc' = v
+         /\ acc' = IF unsure THEN acc ELSE v
          /\ ceil' = Lifted(v)
          /\ profile' = v
          /\ last' = Obs("legacy", v, TRUE, FALSE, NoView, "none", v)
@@ -166,77 +175,79 @@ AcceptNarrowing ==
 
 \* The check at the start of a turn. A widening is put to the client, which
 \* declines, so fx puts the file back as accepted. After an uncertain start
-\* the decline is Not now, and nothing is written.
+\* nothing is accepted, and a decline is Not now: nothing is written.
 CheckAtTurn ==
     CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
-      [] Narrows(acc, profile) -> AcceptNarrowing
       [] unsure -> UNCHANGED <<profile, acc, ceil>>
+      [] Narrows(acc, profile) -> AcceptNarrowing
       [] OTHER -> /\ profile' = acc
                   /\ UNCHANGED <<acc, ceil>>
 
 \* The check at session/new. A widening stays held until the next turn.
 CheckAtSession ==
     CASE profile = acc -> UNCHANGED <<profile, acc, ceil>>
-      [] Narrows(acc, profile) -> AcceptNarrowing
+      [] Narrows(acc, profile) /\ ~unsure -> AcceptNarrowing
       [] OTHER -> UNCHANGED <<profile, acc, ceil>>
 
 \* A new process's first look. The old process's exit was clean when the
-\* disk was as it accepted, and its record holds `acc`. After an unclean
-\* exit a narrowing is accepted and a widening held. The cap is the old
-\* process's and goes with it.
+\* disk was as it accepted, and its record holds the fingerprint of `acc`.
+\* After an unclean exit the start only sees that the mode changed: it
+\* accepts nothing and holds every action. The cap is the old process's and
+\* goes with it.
 CheckAtStart ==
     /\ ceil' = "none"
-    /\ IF Widens(acc, profile) THEN UNCHANGED acc ELSE acc' = profile
+    /\ acc' = acc
+    /\ unsure' = (profile # acc)
+    /\ declined' = "none"
     /\ UNCHANGED profile
 
-\* A turn asks about a widening, except one the person answered Not now about
-\* in this process.
-AskNow == Widens(acc, profile) /\ ~(unsure /\ profile = declined)
+\* The mode a session starts in: ask, the narrowest, while the start holds
+\* actions, since only a fingerprint of the accepted mode is left.
+Served(m) == IF unsure' THEN "ask" ELSE m
+
+\* A turn asks about a widening; after an uncertain start, about any change
+\* but one the person answered Not now about in this process.
+AskNow == IF unsure THEN profile # acc /\ profile # declined ELSE Widens(acc, profile)
+
+\* The mode the turn's actions use.
+TurnMode == IF unsure THEN "ask" ELSE Capped(cur, ceil')
 
 PromptEnforce ==
-    IF AskNow THEN Asked(Enforce(Capped(cur, ceil')))
-    ELSE Enforce(Capped(cur, ceil'))
+    IF AskNow THEN Asked(Enforce(TurnMode))
+    ELSE Enforce(TurnMode)
 
 Prompt ==
     /\ CheckAtTurn
     /\ saved' = TRUE
     /\ last' = Obs("prompt", "none", TRUE, FALSE, NoView, PromptEnforce, profile')
     /\ UNCHANGED cur
-    /\ declined' = IF unsure /\ Widens(acc, profile) THEN profile ELSE declined
-    /\ unsure' = (unsure /\ profile' # acc')
-
-\* A start that holds a widening after an unclean exit cannot tell who
-\* changed the file.
-StartWindow ==
-    /\ unsure' = Widens(acc, profile)
-    /\ declined' = "none"
+    /\ declined' = IF unsure /\ profile # acc THEN profile ELSE declined
+    /\ UNCHANGED unsure
 
 \* A new fx acp process resumes the session.
 Resume ==
     /\ saved
     /\ CheckAtStart
     /\ LET resumed == Eff(acc') IN
-           /\ cur' = resumed
-           /\ last' = Obs("resume", "none", TRUE, TRUE, SessionView(resumed), "none", profile)
+           /\ cur' = Served(resumed)
+           /\ last' = Obs("resume", "none", TRUE, TRUE, SessionView(Served(resumed)), "none", profile)
     /\ UNCHANGED saved
-    /\ StartWindow
 
 \* A new fx acp process starts a new session. The check at its session/new
 \* finds the disk as the start left it.
 Fresh ==
     /\ CheckAtStart
     /\ LET started == Eff(acc') IN
-           /\ cur' = started
-           /\ last' = Obs("fresh", "none", TRUE, TRUE, SessionView(started), "none", profile)
+           /\ cur' = Served(started)
+           /\ last' = Obs("fresh", "none", TRUE, TRUE, SessionView(Served(started)), "none", profile)
     /\ saved' = FALSE
-    /\ StartWindow
 
 \* session/new in the running process.
 NewSession ==
     /\ CheckAtSession
     /\ LET opened == Eff(acc') IN
-           /\ cur' = opened
-           /\ last' = Obs("new", "none", TRUE, TRUE, SessionView(opened), "none", profile)
+           /\ cur' = IF unsure THEN "ask" ELSE opened
+           /\ last' = Obs("new", "none", TRUE, TRUE, SessionView(IF unsure THEN "ask" ELSE opened), "none", profile)
     /\ saved' = FALSE
 
 \* Another fx process (the CLI's /permissions, or another ACP process)
@@ -251,14 +262,10 @@ Status ==
     /\ last' = Obs("status", "none", TRUE, TRUE, StatusView(Eff(profile)), "none", profile)
     /\ UNCHANGED <<profile, acc, ceil, cur, saved>>
 
-\* The person's own choice of a mode ends the uncertain window; the other
-\* steps leave it as it is.
-Settles(v) ==
-    IF v \in Modes THEN /\ unsure' = FALSE
-                        /\ declined' = "none"
-    ELSE UNCHANGED <<unsure, declined>>
-DoSet(v) == SetConfig(v) /\ Settles(v)
-DoLegacy(v) == SetLegacy(v) /\ Settles(v)
+\* Only a start changes the uncertain window; a person's set in it is not
+\* accepted, so the hold stays.
+DoSet(v) == SetConfig(v) /\ UNCHANGED <<unsure, declined>>
+DoLegacy(v) == SetLegacy(v) /\ UNCHANGED <<unsure, declined>>
 DoExternal(v) == External(v) /\ UNCHANGED <<unsure, declined>>
 DoNew == NewSession /\ UNCHANGED <<unsure, declined>>
 DoStatus == Status /\ UNCHANGED <<unsure, declined>>
@@ -299,37 +306,38 @@ ListsExactlyCliModes ==
 
 SchemaClean == last.hasView => last.view.schemaOk
 
-\* A shown mode is the one the session's actions use.
+\* A shown mode is the one the session's actions use (Shown).
 ReportsEnforcedMode ==
-    (last.hasView /\ last.op # "status") => /\ last.view.current = Enforced
-                                            /\ last.view.legacy \in {Enforced, "n/a"}
+    (last.hasView /\ last.op # "status") => /\ last.view.current = Shown
+                                            /\ last.view.legacy \in {Shown, "n/a"}
 
 \* Status reads the saved mode from disk, which may hold a change the open
 \* process has not accepted.
 StatusShowsSavedMode == last.op = "status" => last.view.current = Eff(profile)
 
 SessionsStartFromAccepted ==
-    last.op \in SessionOps => /\ cur = Eff(acc)
+    last.op \in SessionOps => /\ cur = IF unsure THEN "ask" ELSE Eff(acc)
                               /\ last.view.legacy = cur
                               /\ last.view.legacyListed = ModesCsv
 
 DefaultIsAuto ==
-    (last.op \in SessionOps /\ acc = "unset") => cur = "auto"
+    (last.op \in SessionOps /\ acc = "unset" /\ ~unsure) => cur = "auto"
 
 UnknownRejected == last.op \in ChangeOps => (last.ok <=> last.arg \in Modes)
 
 ChangeIsSaved ==
     (last.op \in ChangeOps /\ last.ok) => /\ cur = last.arg
                                           /\ profile = last.arg
-                                          /\ acc = last.arg
+                                          /\ (~unsure => acc = last.arg)
 
 \* The person's choice takes effect at once, even after an outside narrowing.
-ChoiceTakesEffect == (last.op \in ChangeOps /\ last.ok) => Enforced = last.arg
+ChoiceTakesEffect == (last.op \in ChangeOps /\ last.ok /\ ~unsure) => Enforced = last.arg
 
 StoredIsProfile == last.stored = profile
 
-\* The open session's actions use exactly the mode the person accepted.
-EnforcedIsAccepted == Enforced = Eff(acc)
+\* The open session's actions use exactly the mode the person accepted, or ask
+\* while an uncertain start holds them.
+EnforcedIsAccepted == Enforced = IF unsure THEN "ask" ELSE Eff(acc)
 
 TypeOK ==
     /\ profile \in Modes \cup {"unset"}
@@ -360,14 +368,25 @@ NarrowingCapsAtOnce ==
 WideningPutBack ==
     [][(last'.op = "prompt" /\ ~unsure /\ Widens(acc, profile)) => profile' = acc]_vars
 
-\* After an uncertain start a declined widening is Not now: the file keeps it.
+\* After an uncertain start a declined change is Not now: the file keeps it.
 NotNowWritesNothing ==
-    [][(last'.op = "prompt" /\ unsure /\ Widens(acc, profile)) => profile' = profile]_vars
+    [][(last'.op = "prompt" /\ unsure /\ profile # acc) => profile' = profile]_vars
 
-\* Only the person's choice raises the mode actions use: an outside widening,
-\* a new session, or a new process never does.
+\* Only the person's choice raises the mode actions use above the accepted
+\* one: an outside widening, a new session, or a new process never does.
 OutsideWideningNeverRaises ==
-    [][Rank(Enforced') > Rank(Enforced) => last'.op \in ChangeOps]_vars
+    [][Rank(Enforced') > Rank(Enforced) =>
+           \/ last'.op \in ChangeOps
+           \/ Rank(Enforced') <= Rank(Eff(acc))]_vars
+
+\* Only the person's choice raises the accepted mode.
+AcceptedRisesOnlyByChoice ==
+    [][Rank(Eff(acc')) > Rank(Eff(acc)) => last'.op \in ChangeOps]_vars
+
+\* The record keeps only a fingerprint, so a start that finds the saved mode
+\* changed accepts nothing, narrowing or widening, and holds every action.
+UnattributedChangeHeld ==
+    [][(last'.op \in {"resume", "fresh"} /\ profile # acc) => (acc' = acc /\ unsure')]_vars
 
 \* A session's actions only reach full access when the person picks it, or
 \* when it starts while full access is the accepted mode.
