@@ -111,7 +111,7 @@ describe("tui: direct-write audit", () => {
     expect(output).toContain("path=src/core/app/app_entry_runtime.zig");
     expect(output).toContain("function=writeRealStdout");
     // The audit reads every Zig file under src/, about 1.4 million lines in
-    // December 2026, and grows with the tree. It took about 3 s idle and up to
+    // December 2026, and grows with the tree. It took 2 to 3.5 s idle and up to
     // 8 s with twice as many busy processes as CPUs, as a loaded CI runner has,
     // past Bun's 5 s default. 30 s, as the stale-name test below has for two
     // runs of it, leaves room for a busier runner and a larger tree.
