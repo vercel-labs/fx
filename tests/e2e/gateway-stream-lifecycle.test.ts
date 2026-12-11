@@ -4582,7 +4582,8 @@ describe("gateway stream lifecycle", () => {
       const readResult = toolResultOutput(gateway.requests[1]!.body, readCallId);
       expect(readResult).toContain("export const app = 1;");
       expect(readResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
-      expect(readResult).toContain("the permission policy does not allow reading it");
+      expect(readResult).not.toContain(`${siteDir}/AGENTS.md`);
+      expect(readResult).not.toContain("project-rules-omitted");
       for (const request of gateway.requests) expect(request.body).not.toContain(siteRule);
     } finally {
       gateway.stop();

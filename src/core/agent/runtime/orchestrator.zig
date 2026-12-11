@@ -3586,13 +3586,7 @@ fn liveAuthorityUnavailable(
     return resolved.decision == .unavailable;
 }
 
-fn permissionModeForAction(
-    captured: types.PermissionMode,
-    root_live: ?types.PermissionMode,
-    child_live: ?types.PermissionMode,
-) types.PermissionMode {
-    return child_live orelse root_live orelse captured;
-}
+const permissionModeForAction = runtime_deps.permissionModeForAction;
 
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
     const snapshot = deps.snapshot_root_permission_mode orelse return null;
@@ -10709,6 +10703,7 @@ fn processQueuedPromptLoop(
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
         .arena = arena,
+        .workspace_root = config.workspace_root,
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
     };
