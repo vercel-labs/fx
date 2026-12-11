@@ -18736,11 +18736,12 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             },
             .google_api_key_prompt => {
                 try std.testing.expect(app.auth.picker_active);
-                // Ctrl+C closes the prompt and its key line, and no `$` list
-                // shows over the composer it leaves.
+                // Ctrl+C closes the prompt and its key line and gives the
+                // draft back, with the `$` list of its own `$` word, as typed.
                 try sendTerminalBytes(&app, "\x03");
                 try std.testing.expect(!app.auth.picker_active);
-                try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+                try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+                try expectSkillListAt(&app, "use ".len);
             },
         }
     }
@@ -18982,6 +18983,7 @@ test "every menu that sets a $ draft aside gives it back with the $ list the typ
         .{ .menu = .card_model_picker, .exit = .escape },
         .{ .menu = .card_model_picker, .exit = .query_cleared },
         .{ .menu = .google_api_key_prompt, .exit = .escape },
+        .{ .menu = .google_api_key_prompt, .exit = .ctrl_c },
         .{ .menu = .skills_command, .exit = .escape },
         .{ .menu = .usage, .exit = .escape },
         .{ .menu = .help, .exit = .escape },
