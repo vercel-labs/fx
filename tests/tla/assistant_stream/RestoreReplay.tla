@@ -26,10 +26,20 @@
 (* can still matter (Spent): the style is the default and the retint's     *)
 (* span stack is empty, so neither the restore nor the tail's close        *)
 (* pairing reads it (FXC-3759). The replies hold no line end and never     *)
-(* fill the stack, which end a span without its close; the pacer keeps     *)
-(* its log after either. The log's byte bound is out of scope: a log past  *)
-(* it collapses to the tracked state's restore, which a flip maps color by *)
-(* color; tests in src/ui/assistant/pacer.zig pin those three.             *)
+(* fill the stack, which end a span without its close; the pacer keeps its *)
+(* log after either, and tests in src/ui/assistant/pacer.zig pin both.     *)
+(*                                                                         *)
+(* A log past its bound, MaxLog tokens for the 256 bytes of the code,      *)
+(* collapses (Collapse, RestoreLog.collapse) to a short text that leaves   *)
+(* the same style: bold set apart from the colors' opens, and the          *)
+(* underline, opened first, as the text opens an outer style before an     *)
+(* inner one; each color's open, in the order the text set them; then the  *)
+(* closes of what those opens set and the style has not. A flip retints a  *)
+(* collapsed log as text too, so the restore and the tail's closes read    *)
+(* one rule (FXC-3798). A collapsed log keeps no open that a later one     *)
+(* overrode, so after a flip it can miss what that open's new style sets:  *)
+(* the collapse configs check one span, whose collapsed log is its whole   *)
+(* history, and tests in src/ui/assistant/pacer.zig pin the rest.          *)
 (*                                                                         *)
 (* The floor is the whole reply rewritten through each flip, as if it had  *)
 (* been drawn before them. RestoreMatchesRetint: the cells shown so far    *)
@@ -60,13 +70,17 @@
 (*                        drops a color the new open does not set, so the  *)
 (*                        gate can close while the log still draws a       *)
 (*                        style, as #5375 did                              *)
+(*   "collapsed_color_only"                                                *)
+(*                        a flip maps a collapsed log color by color and   *)
+(*                        keeps its old attributes, as SgrState.retint did *)
+(*                        before FXC-3798                                  *)
 (*   "clear_on_state"     the log clears whenever the style is the         *)
 (*                        default, though an outer span whose close is     *)
 (*                        still to come is open                            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
-CONSTANTS Variant, MaxFlips, Structures
+CONSTANTS Variant, MaxFlips, Structures, MaxLog
 
 Slots == {"h", "c"}
 Themes == {"A", "B"}
@@ -83,9 +97,10 @@ VARIABLES
     log,     \* the pacer's restore state
     sgr,     \* the pacer's tracked SGR state, as the terminal draws it
     shape,   \* the reply's structure
-    flips
+    flips,
+    collapsed \* the log passed its bound since the last reset
 
-vars == <<th, cur, pending, store, floor, log, sgr, shape, flips>>
+vars == <<th, cur, pending, store, floor, log, sgr, shape, flips, collapsed>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 IsPrefix(p, s) == Len(p) <= Len(s) /\ SubSeq(s, 1, Len(p)) = p
@@ -266,8 +281,49 @@ Spent(lg) ==
     /\ StyleAfter(lg, Default) = Default
     /\ (Variant = "clear_on_state" \/ StackAfter(lg, "A", "A", <<>>) = <<>>)
 
-\* The pacer's log after one more token: it starts again empty once spent.
-LogAfter(lg, tok) == LET next == Logged(lg, tok) IN IF Spent(next) THEN <<>> ELSE next
+\* The last place in lg of a token that P holds for, or 0.
+LastAt(lg, P(_)) ==
+    LET at == {i \in DOMAIN lg : P(lg[i])}
+    IN IF at = {} THEN 0 ELSE CHOOSE i \in at : \A j \in at : j <= i
+
+SetsFg(tok) == \/ tok.k = "open" /\ th[tok.s][tok.t].fg
+               \/ tok.k = "sgr" /\ tok.fg # "keep"
+SetsBg(tok) == \/ tok.k = "open" /\ th[tok.s][tok.t].bg
+               \/ tok.k = "sgr" /\ tok.bg # "keep"
+IsBoldOn(tok) == tok = BoldOn
+EndsBold(tok) == tok.k = "plain" /\ "22" \in Range(tok.codes)
+
+\* The open whose color a channel holds: colors are unique to a slot and a
+\* theme.
+Opens == {Open(s, t) : s \in Slots, t \in Themes}
+FgOpen(st) == CHOOSE o \in Opens : th[o.s][o.t].fg /\ FgColor(o.s, o.t) = st.fg
+BgOpen(st) == CHOOSE o \in Opens : th[o.s][o.t].bg /\ BgColor(o.s, o.t) = st.bg
+
+\* What a log past its bound becomes (SgrState.writeRestore): bold that an
+\* sgr set apart from any color, or that no color's open sets, and the
+\* underline, opened first; each color's open, in the order the text set
+\* them; then the closes of what those opens set and the style has not.
+Collapse(lg) ==
+    LET st == StyleAfter(lg, Default)
+        f == IF st.fg = "d" THEN <<>> ELSE <<FgOpen(st)>>
+        b == IF st.bg = "d" THEN <<>> ELSE <<BgOpen(st)>>
+        opens == IF f = b THEN f
+                 ELSE IF LastAt(lg, SetsBg) > LastAt(lg, SetsFg) THEN f \o b
+                 ELSE b \o f
+        openBold == \E i \in DOMAIN opens : th[opens[i].s][opens[i].t].bold
+        apartBold == st.bold /\ (LastAt(lg, IsBoldOn) > LastAt(lg, EndsBold) \/ ~openBold)
+        apart == (IF apartBold THEN <<BoldOn>> ELSE <<>>) \o (IF st.ul THEN <<Underline>> ELSE <<>>)
+        drawn == StyleAfter(apart \o opens, Default)
+        closes == (IF drawn.bold /\ ~st.bold THEN <<Plain(<<"22">>)>> ELSE <<>>)
+                  \o (IF drawn.fg # st.fg THEN <<Plain(<<"39">>)>> ELSE <<>>)
+                  \o (IF drawn.bg # st.bg THEN <<Plain(<<"49">>)>> ELSE <<>>)
+    IN apart \o opens \o closes
+
+Bounded(lg) == IF Len(lg) > MaxLog THEN Collapse(lg) ELSE lg
+
+\* The pacer's log after one more token: it starts again empty once spent,
+\* and past its bound it collapses.
+LogAfter(lg, tok) == LET next == Logged(lg, tok) IN IF Spent(next) THEN <<>> ELSE Bounded(next)
 
 \* A flip that gives an entry only the new color, with the old attributes.
 ColorOnly(tok, from, to) ==
@@ -343,6 +399,7 @@ Init ==
     /\ log = IF Variant = "one_per_channel" THEN OneEmpty ELSE <<>>
     /\ sgr = Default
     /\ flips = 0
+    /\ collapsed = FALSE
 
 \* One tick: a reset, the restore while the tracked state is active, then the
 \* next token.
@@ -350,6 +407,11 @@ Emit ==
     /\ pending # <<>>
     /\ store' = store \o Restore(log, sgr) \o <<Head(pending)>>
     /\ log' = After(log, Head(pending))
+    \* A reset, or a log that is spent, starts the log again.
+    /\ collapsed' = IF Variant = "one_per_channel" \/ Head(pending).k = "reset"
+                       \/ Spent(Logged(log, Head(pending)))
+                    THEN FALSE
+                    ELSE collapsed \/ Len(Logged(log, Head(pending))) > MaxLog
     /\ sgr' = Apply(sgr, Head(pending))
     /\ pending' = Tail(pending)
     /\ UNCHANGED <<th, cur, floor, shape, flips>>
@@ -366,7 +428,10 @@ Flip ==
                        [] OTHER -> Rewrite(pending, cur, to, TRUE, LogSeed(log, cur, to), <<>>)
        /\ log' = CASE Variant = "one_per_channel" -> OneMap(log, cur, to)
                    [] Variant = "color_only" -> [i \in DOMAIN log |-> ColorOnly(log[i], cur, to)]
-                   [] OTHER -> Retint(log, cur, to)
+                   [] Variant = "collapsed_color_only" /\ collapsed -> [i \in DOMAIN log |-> ColorOnly(log[i], cur, to)]
+                   [] OTHER -> Bounded(Retint(log, cur, to))
+       /\ collapsed' = IF Variant = "one_per_channel" THEN FALSE
+                       ELSE collapsed \/ Len(Retint(log, cur, to)) > MaxLog
        \* one_per_channel keeps its own restore and reads no tracked state.
        /\ sgr' = CASE Variant = "stale_gate" -> StaleMap(sgr, cur, to)
                    [] Variant = "one_per_channel" -> sgr
@@ -391,4 +456,8 @@ RestoreMatchesRetint ==
 \* The floor draws what the reply drawn in the active theme draws, so the
 \* check above compares the paced reply with a direct render too.
 FloorIsDirect == Draw(floor) = Draw(Reply(shape, cur))
+
+\* The tracked state is the style the log draws, also after a collapse, so
+\* the gate on the restore reads what the restore draws.
+TrackedStateReadsLog == Variant # "one_per_channel" => sgr = StyleAfter(log, Default)
 =============================================================================

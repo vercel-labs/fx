@@ -83,6 +83,20 @@ pub const View = struct {
     receipt: ?Receipt = null,
 };
 
+/// The row the highlight is on, kept as a value while a frame shows no rows.
+const HeldRow = struct {
+    path: [file_index.max_path_len]u8,
+    len: usize,
+    kind: file_index.CandidateKind,
+
+    /// `Rows.copy` holds every row's path to `file_index.max_path_len`.
+    fn of(row: file_index.SearchResult) HeldRow {
+        var held: HeldRow = .{ .path = undefined, .len = row.path.len, .kind = row.kind };
+        @memcpy(held.path[0..row.path.len], row.path);
+        return held;
+    }
+};
+
 pub const State = struct {
     active: bool = false,
     indexed: bool = true,
@@ -111,6 +125,11 @@ pub const State = struct {
     visible_rows: u16 = list_window.default_max_picker_rows,
     prepared: ?Snapshot = null,
     presented: ?Snapshot = null,
+    /// The highlighted row of the last rows a frame showed, while the frames
+    /// since show none, such as a folder that lists again, so the highlight
+    /// finds the same path among the rows that come next. It belongs to the
+    /// episode it was kept in.
+    held: ?HeldRow = null,
 
     pub fn initInto(self: *State) void {
         const state_info = @typeInfo(State).@"struct";
@@ -132,6 +151,7 @@ pub const State = struct {
 
     pub fn invalidate(self: *State) void {
         self.episode +%= 1;
+        self.held = null;
         self.active = false;
         self.trusted = false;
         self.source = null;
@@ -145,8 +165,9 @@ pub const State = struct {
     /// The draft this binding belongs to leaves the composer
     /// (`picker_state.State.takeDraft`). Its folder request ends with it, so
     /// the binding lists again when the draft comes back, and it keeps its
-    /// rows, so its highlight finds the same path among the new ones. No
-    /// row is accepted until a frame shows the new rows.
+    /// rows, so its highlight finds the same path among the new ones, also
+    /// after a frame showed the folder still listing (`held`). No row is
+    /// accepted until a frame shows the new rows.
     pub fn park(self: *State) void {
         self.directory_request = null;
         self.lookup_dirty = true;
@@ -198,6 +219,7 @@ pub const State = struct {
         self.directory_request = null;
         self.refresh_requested = self.refresh_requested or !self.active or self.indexed != indexed or self.scope_epoch != scope_epoch;
         self.episode +%= 1;
+        self.held = null;
         self.active = true;
         self.indexed = indexed;
         self.scope_epoch = scope_epoch;
@@ -292,17 +314,15 @@ pub const State = struct {
         else
             current_rows orelse return .{};
         var selected_index: ?usize = if (!self.selection_missing and value.items().len > 0) 0 else null;
-        if (current_rows) |old| {
-            if (old.items().len > 0) selected_index = null;
-            if (!self.selection_missing and index < old.items().len) {
-                const choice = old.items()[index];
-                for (value.items(), 0..) |item, i| {
-                    if (item.kind == choice.kind and std.mem.eql(u8, item.path, choice.path)) {
-                        selected_index = i;
-                        break;
-                    }
-                }
+        const shown: []const file_index.SearchResult = if (current_rows) |old| old.items() else &.{};
+        if (shown.len > 0) {
+            selected_index = null;
+            if (!self.selection_missing and index < shown.len) {
+                const choice = shown[index];
+                selected_index = rowIndex(value.items(), choice.path, choice.kind);
             }
+        } else if (self.held) |*held| {
+            selected_index = if (self.selection_missing) null else rowIndex(value.items(), held.path[0..held.len], held.kind);
         }
         return .{
             .items = value.items(),
@@ -317,20 +337,39 @@ pub const State = struct {
         if (!self.active or receipt.episode != self.episode) return;
         if (self.prepared) |ready| {
             if (ready.id == receipt.revision and ready.episode == receipt.episode) {
-                if (self.presented) |*old| old.deinit(alloc);
+                if (self.presented) |*old| {
+                    if (ready.items().len == 0) self.holdHighlight(old, index.*);
+                    old.deinit(alloc);
+                }
                 self.presented = ready;
                 self.prepared = null;
             }
         }
         const value = self.current() orelse return;
         if (value.id != receipt.revision) return;
+        if (value.items().len > 0) self.held = null;
         self.selection_missing = self.selection_missing or (receipt.selected == null and value.items().len > 0);
         index.* = receipt.selected orelse 0;
         window.* = receipt.window_start;
         self.visible_rows = receipt.visible_rows;
         self.trusted = true;
     }
+
+    /// A frame is about to show no rows in place of `shown`: keeps the row
+    /// the highlight is on in `shown`, when the highlight is on one of this
+    /// episode's rows. Rows shown since then would have replaced it.
+    fn holdHighlight(self: *State, shown: *const Snapshot, index: usize) void {
+        if (shown.episode != self.episode or shown.items().len == 0) return;
+        self.held = if (!self.selection_missing and index < shown.items().len) HeldRow.of(shown.items()[index]) else null;
+    }
 };
+
+fn rowIndex(rows: []const file_index.SearchResult, path: []const u8, kind: file_index.CandidateKind) ?usize {
+    for (rows, 0..) |row, i| {
+        if (row.kind == kind and std.mem.eql(u8, row.path, path)) return i;
+    }
+    return null;
+}
 
 test "file completion deinit restores every defined field for reuse" {
     var state: State = .{};
@@ -526,6 +565,46 @@ test "file picker rejected selection stays unselected through loading and retry"
     try std.testing.expect(state.selected(index) == null);
     state.navigate(&index, &window, 1);
     try std.testing.expectEqualStrings("./b.txt", state.selected(index).?.path);
+}
+
+test "file picker keeps its highlighted path through frames without rows, only within its query" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    const rows = [_]file_index.SearchResult{
+        .{ .path = "./a.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./b.txt", .kind = .file, .matched_spans = &.{} },
+        .{ .path = "./c.txt", .kind = .file, .matched_spans = &.{} },
+    };
+    var index: usize = 0;
+    var window: usize = 0;
+    _ = state.reconcile(file_picker_path.query_at("@./", 3), 0, false);
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    state.navigate(&index, &window, 2);
+    for ([_]Status{ .loading, .unavailable, .loading }) |status| {
+        state.stage(alloc, .{}, status, null);
+        state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+        try std.testing.expect(state.selected(index) == null);
+    }
+    // The folder lists again in another order.
+    const reordered = [_]file_index.SearchResult{ rows[1], rows[2], rows[0] };
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &reordered));
+    const view = state.view(index, window);
+    try std.testing.expectEqual(Status.ready, view.status);
+    try std.testing.expectEqual(@as(?usize, 1), view.receipt.?.selected);
+    state.acknowledge(alloc, view.receipt.?, &index, &window);
+    try std.testing.expectEqualStrings("./c.txt", state.selected(index).?.path);
+
+    // Another query starts on its first row.
+    state.stage(alloc, .{}, .loading, null);
+    state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
+    _ = state.reconcile(file_picker_path.query_at("@./x", 4), 0, false);
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    try std.testing.expectEqual(@as(?usize, 0), state.view(index, window).receipt.?.selected);
+    _ = state.reconcile(file_picker_path.query_at("@./", 3), 0, false);
+    state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
+    try std.testing.expectEqual(@as(?usize, 0), state.view(index, window).receipt.?.selected);
 }
 
 test "file picker occurrence scope and cursor changes invalidate identical query authority" {

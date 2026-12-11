@@ -1470,7 +1470,7 @@ test "activity surface painter limits tool animation to its marker" {
     try std.testing.expectEqual(@as(u21, '●'), first_marker.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), second_marker.codepoint);
     try std.testing.expect(first_text.style.eql(second_text.style));
-    try std.testing.expect(!first_text.style.flags.bold);
+    try std.testing.expect(first_text.codepoint == 'R' and first_text.style.eql(.{}));
 
     _ = try paintActivityIntoSurface(&first.surface, .{
         .label = "thinking",
