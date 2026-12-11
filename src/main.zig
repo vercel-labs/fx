@@ -1735,7 +1735,7 @@ const App = struct {
     /// records, so the next reports go out unchanged.
     pub fn noteScreenRepainted(self: *App) void {
         self.program_status.resend();
-        AgentsAppRuntime.invalidateSubagentStatus(self);
+        AgentsAppRuntime.resendSubagentStatus(self);
     }
 
     pub fn suspendToJobControl(self: *App) !void {

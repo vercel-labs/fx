@@ -174,6 +174,9 @@ pub const SubagentRecord = struct {
     /// The last report written, so unchanged activity is not written again;
     /// null while the terminal holds no record for the subagent.
     last_hash: ?u64 = null,
+    /// The next report goes out even when it matches the last one, and the
+    /// terminal still holds the record, so the record's end still clears it.
+    resend_due: bool = false,
 
     /// Returns the report to write when `activity` changes the record: the
     /// subagent's state while it works or waits on the user, and a clear
@@ -192,14 +195,15 @@ pub const SubagentRecord = struct {
         // A working report changes only with the title, so the main loop
         // finds an unchanged one without encoding it on every pass.
         const working_key: ?u64 = if (activity == .working) std.hash.Wyhash.hash(working_report_seed, title) else null;
-        if (working_key != null and self.last_hash == working_key) return null;
+        if (!self.resend_due and working_key != null and self.last_hash == working_key) return null;
         var writer: std.Io.Writer = .fixed(buffer);
         // `max_subagent_report_bytes` holds the largest report.
         writeRecord(&writer, activity, .idle, .{ .id = id, .title = title }) catch unreachable;
         const report = writer.buffered();
         const hash = working_key orelse std.hash.Wyhash.hash(0, report);
-        if (self.last_hash == hash) return null;
+        if (!self.resend_due and self.last_hash == hash) return null;
         self.last_hash = hash;
+        self.resend_due = false;
         return report;
     }
 
@@ -208,6 +212,7 @@ pub const SubagentRecord = struct {
     pub fn clear(self: *SubagentRecord, buffer: *SubagentReportBuffer, id: []const u8) ?[]const u8 {
         if (self.last_hash == null or !validIdSegment(id)) return null;
         self.last_hash = null;
+        self.resend_due = false;
         var writer: std.Io.Writer = .fixed(buffer);
         writer.print(prefix ++ "state=clear:id=" ++ subagent_id_prefix ++ "{s}" ++ terminator, .{id}) catch unreachable; // A valid id fits.
         return writer.buffered();
@@ -217,6 +222,15 @@ pub const SubagentRecord = struct {
     /// report is written even when it matches the last one.
     pub fn invalidate(self: *SubagentRecord) void {
         self.last_hash = null;
+        self.resend_due = false;
+    }
+
+    /// fx painted the screen again, so a record the terminal holds is
+    /// written again with its state. A terminal that attached again holds
+    /// none yet, and the terminal fx drew on keeps them, so fx still clears
+    /// each one when its subagent's work ends.
+    pub fn resend(self: *SubagentRecord) void {
+        self.resend_due = self.last_hash != null;
     }
 };
 
@@ -743,6 +757,28 @@ test "program status reports a subagent in its own record until its work ends" {
     _ = record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working).?;
     record.invalidate();
     try std.testing.expect(record.update(&buffer, "Ab3_x-9.zQ+w", "reviewer", .working) != null);
+}
+
+test "a subagent record sent again after a repaint is still cleared when its work ends" {
+    var record = SubagentRecord{};
+    var buffer: SubagentReportBuffer = undefined;
+    const working = "\x1b]7501;state=working:id=subagent/w1:app=fx:title=cmV2aWV3ZXI=\x1b\\";
+    try expectSubagentReport(&record, "w1", "reviewer", .working, working);
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .working) == null);
+
+    // fx painted the screen again: the same state goes out once more.
+    record.resend();
+    try expectSubagentReport(&record, "w1", "reviewer", .working, working);
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .working) == null);
+
+    // The terminal may still hold the record, so its end clears it.
+    record.resend();
+    try expectSubagentReport(&record, "w1", "reviewer", .settled, "\x1b]7501;state=clear:id=subagent/w1\x1b\\");
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .settled) == null);
+
+    // A subagent with no record gets none from a repaint.
+    record.resend();
+    try std.testing.expect(record.update(&buffer, "w1", "reviewer", .settled) == null);
 }
 
 test "program status gives no record to an id the protocol does not allow" {
