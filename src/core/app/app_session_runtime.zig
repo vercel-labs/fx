@@ -2229,7 +2229,7 @@ pub fn Runtime(comptime App: type) type {
                     "event=js_host_session_restore outcome=dropped reason=picker_unsupported",
                     .{},
                 );
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .neutral,
@@ -2250,7 +2250,7 @@ pub fn Runtime(comptime App: type) type {
                 .remembered, .last => latest: {
                     const entries = agent.session_persistence.js_host_store.list(app.alloc) catch |err| {
                         traceJsHostRestoreFailure("list", null, err);
-                        try continueWithFreshJsHostSession(app, agent);
+                        try continueWithFreshJsHostSessionForResume(app, agent);
                         return;
                     };
                     listed = entries;
@@ -2260,7 +2260,7 @@ pub fn Runtime(comptime App: type) type {
                             "event=js_host_session_restore outcome=dropped reason=missing_record target=last",
                             .{},
                         );
-                        try continueWithFreshJsHostSession(app, agent);
+                        try continueWithFreshJsHostSessionForResume(app, agent);
                         return;
                     }
                     var latest_index: usize = 0;
@@ -2275,7 +2275,7 @@ pub fn Runtime(comptime App: type) type {
 
             var loaded = (agent.session_persistence.js_host_store.load(app.alloc, session_id) catch |err| {
                 traceJsHostRestoreFailure(jsHostLoadFailureStage(err), session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             }) orelse {
                 debug_trace.logf(
@@ -2283,7 +2283,7 @@ pub fn Runtime(comptime App: type) type {
                     "event=js_host_session_restore outcome=dropped reason=missing_record id={s}",
                     .{session_id},
                 );
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             var loaded_owned = true;
@@ -2295,7 +2295,7 @@ pub fn Runtime(comptime App: type) type {
             if (resend) {
                 appendCheckpointInterruptedTurn(app, &loaded.state) catch |err| {
                     traceJsHostRestoreFailure("checkpoint", session_id, err);
-                    try continueWithFreshJsHostSession(app, agent);
+                    try continueWithFreshJsHostSessionForResume(app, agent);
                     return;
                 };
             }
@@ -2305,19 +2305,19 @@ pub fn Runtime(comptime App: type) type {
                 loaded.state.history,
             ) catch |err| {
                 traceJsHostRestoreFailure("display", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             defer display.deinit(app.alloc);
             const resume_model = resumeModel(app, agent, loaded.state.preferences) catch |err| {
                 traceJsHostRestoreFailure("model", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             defer if (resume_model) |model| app.alloc.free(model);
             hydrateResumedSession(app, agent, loaded.state, &display, notice, resume_model) catch |err| {
                 traceJsHostRestoreFailure("hydrate", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
 
@@ -2359,6 +2359,15 @@ pub fn Runtime(comptime App: type) type {
             state.history = grown;
             checkpoint.deinit(app.alloc);
             state.recovery_checkpoint = null;
+        }
+
+        /// A resume this host cannot open, or a bare --resume with no picker,
+        /// falls back to a fresh session, which the launch did not name, so
+        /// the launch's first prompt waits in its composer, unsent, as when a
+        /// picker closes without opening one (D112).
+        fn continueWithFreshJsHostSessionForResume(app: *App, agent: *AppAgent) !void {
+            try continueWithFreshJsHostSession(app, agent);
+            launchPromptWaitsForPick(agent);
         }
 
         fn continueWithFreshJsHostSession(app: *App, agent: *AppAgent) !void {
@@ -2488,7 +2497,12 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
                     if (comptime @hasField(App, "session_folder_relaunch")) {
                         if (takeWaitingLaunchPrompt(agent, question.request.session_id)) |prompt| {
-                            if (prompt.sends) relaunch.launch_prompt = prompt.text else relaunch.unsent_prompt = prompt.text;
+                            if (prompt.sends) {
+                                relaunch.launch_prompt = prompt.text;
+                            } else {
+                                relaunch.unsent_prompt = prompt.text;
+                                relaunch.unsent_named_session = prompt.named_session;
+                            }
                         }
                         if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
                         app.session_folder_relaunch = relaunch;
@@ -2517,19 +2531,23 @@ pub fn Runtime(comptime App: type) type {
             return session_persistence.FolderRelaunch.stopsWork(instances, turn_running);
         }
 
-        /// The launch's first prompt while it waits for the answer (D112),
-        /// for the restart into `session_id`: the restart sends it only when
-        /// it opens the launch's own session, and prints it otherwise so it is
-        /// not lost. Null when no prompt waits. Caller owns the prompt.
+        /// The launch's first prompt while it waits (D112), for the answer or
+        /// behind a picker opened before it went, for the restart into
+        /// `session_id`: the restart sends it only when it opens the launch's
+        /// own session, and prints it otherwise so it is not lost. Null when
+        /// no prompt waits. Caller owns the prompt.
         fn takeWaitingLaunchPrompt(agent: *AppAgent, session_id: []const u8) ?session_persistence.FolderRelaunch.Prompt {
             if (comptime !agents.hasAgentField(App, "submission")) return null;
-            if (!agent.submission.launch_prompt_waits) return null;
             const prompt = agent.submission.launch_prompt orelse return null;
+            // A plain launch's prompt, which a picker opened before it went
+            // holds back, was for the new session the launch opened: a
+            // session of its own, as one the launch named is.
+            const named_session = agent.submission.launch_prompt_session.named() or !agent.submission.launch_prompt_waits;
             agent.submission.launch_prompt = null;
             agent.submission.launch_prompt_waits = false;
             const sends = agent.submission.launch_prompt_session.is(session_id);
-            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} prompt_bytes={d}", .{ sends, prompt.len });
-            return .{ .text = prompt, .sends = sends };
+            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} named_session={} prompt_bytes={d}", .{ sends, named_session, prompt.len });
+            return .{ .text = prompt, .sends = sends, .named_session = named_session };
         }
 
         /// One loop turn of the picker's open: takes a finished worker
@@ -2803,9 +2821,12 @@ pub fn Runtime(comptime App: type) type {
             task.showNotices(.{ .context = app, .emit = conversionNotice });
             // The launch's first prompt goes in the launch's own session; any
             // other session the person opened gets it in its composer, unsent
-            // (D112), as a picker that opens none does.
+            // (D112), as a picker that opens none does. A plain launch's
+            // prompt was for the new session it opened, which this replaces.
             if (comptime agents.hasAgentField(App, "submission")) {
-                if (agent.submission.launch_prompt_session.is(v2.id())) agent.submission.launch_prompt_waits = false;
+                if (agent.submission.launch_prompt != null) {
+                    agent.submission.launch_prompt_waits = !agent.submission.launch_prompt_session.is(v2.id());
+                }
             }
             startPickedSessionWork(app, agent, startup_pick);
         }
@@ -7570,6 +7591,9 @@ pub fn Runtime(comptime App: type) type {
             } else null;
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
+            }
+            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+                if (v2.saved()) app.flushMonitorRecordForSession(agent, v2.id());
             }
             disableSubagentHost(app, agent);
             v2.close();

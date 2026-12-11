@@ -20,10 +20,11 @@ pub fn Runtime(comptime App: type) type {
     return struct {
         const Session = app_session_runtime.Runtime(App);
 
-        /// Tells the agent which monitors a restart ended, once the session
-        /// that held them is open again, and raises `Registry.next_id` past
-        /// any saved IDs and existing `mon-N.log` files so new monitors never
-        /// reuse an old ID or append to an old log.
+        /// Loads the session's saved monitors once it opens again, raises
+        /// `Registry.next_id` past any saved IDs and existing `mon-N.log`
+        /// files, and queues the restart note. The on-disk record stays intact
+        /// until `postRestartNote` delivers it so an early quit or deferred
+        /// post never loses the monitors.
         fn noteLeftRunning(app: *App) void {
             const home = io_mod.homeDir() orelse return;
             const id = Session.activeSessionId(&app.main_agent) orelse return;
@@ -35,19 +36,30 @@ pub fn Runtime(comptime App: type) type {
             registry.raiseNextId(loaded.next_id);
             const text = saved.note(registry.alloc, loaded.entries) catch return;
             registry.setRestartNote(text);
-            // The note is the record's last use: the monitors are not running,
-            // and the agent starts the ones it wants.
-            saved.clear(app.alloc, home, id);
             debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
         }
 
-        /// Removes the session's record after a quit the user chose, so the
-        /// next resume has nothing to restart.
-        pub fn clearRecord(app: *App) void {
+        /// Flushes any unsaved monitor record change for `session_id` right
+        /// before `closeV2Session` releases its exclusive writer lock (R3.6),
+        /// bypassing `saveDue`. Keeps both the record and logs when monitors
+        /// were running or a restart note is still unposted; removes stale logs
+        /// only when neither remains.
+        pub fn flushForClose(app: *App, session_id: []const u8) void {
             const home = io_mod.homeDir() orelse return;
-            const id = Session.activeSessionId(&app.main_agent) orelse return;
-            saved.clear(app.alloc, home, id);
-            output_log.removeSession(app.alloc, home, id);
+            const registry = &app.main_agent.monitors;
+            const plan = (registry.flushForSession(app.alloc, session_id) catch return) orelse return;
+            defer plan.deinit(app.alloc);
+            if (plan.change) |change| {
+                saved.save(app.alloc, home, session_id, change.next_id, change.entries) catch |err| {
+                    debug_trace.logf("monitor", "event=record_flush_failed err={s}", .{@errorName(err)});
+                    registry.markUnsaved();
+                    return;
+                };
+                debug_trace.logf("monitor", "event=record_flushed count={d}", .{change.entries.len});
+            }
+            if (plan.log_action == .remove_logs) {
+                output_log.removeSession(app.alloc, home, session_id);
+            }
         }
 
         /// Saves the record when the monitors changed, and posts the restart
@@ -89,17 +101,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Stops the monitors of a session that is no longer open, in the
-        /// background so the loop never waits on a command, and removes that
-        /// session's record.
+        /// background so the loop never waits on a command. The departed
+        /// session's record was already flushed before its writer lock closed,
+        /// so this path never modifies disk after unlock (R3.6).
         fn stopDeparted(app: *App, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.exec_ids.len});
-            if (departed.session) |session| {
-                if (io_mod.homeDir()) |home| {
-                    saved.clear(app.alloc, home, session);
-                    output_log.removeSession(app.alloc, home, session);
-                }
-                registry.alloc.free(session);
-            }
+            if (departed.session) |session| registry.alloc.free(session);
             const runtime = &app.main_agent.managed_executions;
             startBackgroundStops(runtime, registry.alloc, departed.exec_ids, "session_changed");
             app.writeDomainNotice(.{
@@ -182,10 +189,28 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             registry.alloc.free(text);
+            // The note reached the agent's queue: clear the old record and
+            // stale pre-close logs when no live monitor runs, or flush live
+            // monitors at once so a crash never replays the old record
+            // (`tests/tla/monitor/MonitorRecords.tla` NoDuplicateNote).
+            if (io_mod.homeDir()) |home| {
+                if (Session.activeSessionId(&app.main_agent)) |id| {
+                    if (registry.count() == 0) {
+                        saved.clear(app.alloc, home, id);
+                        output_log.removeSession(app.alloc, home, id);
+                    } else if (registry.takeChange(app.alloc) catch null) |change| {
+                        defer change.deinit(app.alloc);
+                        saved.save(app.alloc, home, id, change.next_id, change.entries) catch |err| {
+                            debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                            registry.markUnsaved();
+                        };
+                    }
+                }
+            }
             app.writeDomainNotice(.{
                 .topic = "monitor",
                 .tone = .neutral,
-                .body = "monitors ended when fx restarted; the agent can start them again",
+                .body = "previous monitors were stopped when this session closed; the agent can start them again",
             }, true) catch |err| debug_trace.logf("monitor", "event=restart_notice_failed err={s}", .{@errorName(err)});
         }
 

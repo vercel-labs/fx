@@ -15,6 +15,10 @@ on:
         description: Build fx's Google OAuth client secret into the binaries (release runs only)
         type: boolean
         default: false
+      ref:
+        description: The commit to build and qualify; empty means the caller's own commit
+        type: string
+        default: ""
     outputs:
       artifact-id:
         description: Qualified PGSO evidence artifact ID
@@ -57,6 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host
@@ -129,6 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host
@@ -195,6 +201,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host
@@ -275,6 +282,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host
@@ -349,6 +357,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host
@@ -429,6 +438,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Require native arm64 host

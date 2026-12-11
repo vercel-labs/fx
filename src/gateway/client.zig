@@ -223,6 +223,7 @@ test "native network failure evidence excludes opaque and configuration failures
     };
 
     for (excluded) |err| {
+        errdefer std.debug.print("failed case: {t}\n", .{err});
         try std.testing.expectEqual(
             @as(?agent_stream_provider.NetworkFailureEvidence, null),
             networkFailureEvidence(err, .definitely_unsent),
@@ -1905,6 +1906,7 @@ test "connection setup policy makes cancellation absorbing" {
         .{ .request_failed = error.TlsInitializationFailed },
     };
     for (outcomes) |outcome| {
+        errdefer std.debug.print("failed case: {t}\n", .{outcome});
         const decision = decideConnectionSetup(.{
             .attempt = 1,
             .attempt_limit = 3,
@@ -2097,6 +2099,7 @@ test "expected provider tool name only trusts advertised provider schemas" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const expected = try expectedProviderToolName(std.testing.allocator, case.payload);
         try std.testing.expect(expected != null);
         try std.testing.expectEqualStrings(case.name, expected.?);
@@ -3855,6 +3858,7 @@ fn spawn_gateway_cancel_watcher(
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
 ) !std.Io.Future(void) {
+    // `zig build check-single-threaded-watcher` checks this refusal.
     if (comptime builtin.single_threaded) {
         @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
     }
@@ -6348,6 +6352,7 @@ test "provider framing assembles Gateway data fields" {
         "data:{\"type\":\"text-delta\",\"delta\":\"EXPECTED_FINAL\"}\n\n",
         "data: {\"type\":\"text-delta\",\ndata: \"delta\":\"EXPECTED_FINAL\"}\n\n",
     }) |answer| {
+        errdefer std.debug.print("failed case: {s}\n", .{answer});
         const payload = try std.mem.concat(std.testing.allocator, u8, &.{
             "data: {\"type\":\"text-delta\",\"delta\":\"CONTROL_PREFIX\\n\"}\n\n",
             answer,
@@ -6474,6 +6479,7 @@ test "consumeSseStream accepts response-metadata model IDs up to durable_model.m
     };
     const lengths = [_]usize{ 300, durable_model.max_bytes, durable_model.max_bytes + 1 };
     for (lengths) |model_len| {
+        errdefer std.debug.print("failed case: {d}\n", .{model_len});
         const model_id = try alloc.alloc(u8, model_len);
         defer alloc.free(model_id);
         @memset(model_id, 'm');
@@ -6793,6 +6799,7 @@ test "consumeSseStream wipes the parse and the detail of an error event that quo
         "data: {\"type\":\"error\",\"message\":\"refused \\u0053ECRET_MARK\"}\n\n" ++
             "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused\"}}\n\n" ++ test_error_finish,
     }) |wire| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ wire, size });
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(wire);
@@ -6816,6 +6823,7 @@ test "consumeSseStream wipes the detail of an error event that quotes the key wh
         "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\ndata: {not json\n\n",
         "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\ndata: {not json\n\n",
     }) |wire| {
+        errdefer std.debug.print("failed case: {s}\n", .{wire});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reader = std.Io.Reader.fixed(wire);
         var cancel_flag = std.atomic.Value(bool).init(false);
@@ -7020,9 +7028,9 @@ test "consumeSseStream reads a gateway stream timeout named by the finish or an 
             "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"gateway_stream_timeout\"}}\n\n", .cause = .gateway_stream_timeout },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
     }
 }
@@ -7039,9 +7047,9 @@ test "consumeSseStream lets a content filter or a classified code outrank a name
             "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"gateway_stream_timeout\"}}\n\n", .cause = .non_retryable },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
     }
 }
@@ -7053,9 +7061,9 @@ test "consumeSseStream lets a content filter finish decide on its own" {
         "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\n\n" ++ content_filter,
         "data: {\"type\":\"error\",\"error\":{\"message\":\"no code\"}}\n\n" ++ content_filter,
     }) |payload| {
+        errdefer std.debug.print("failed case: {s}\n", .{payload});
         var completion = try testStreamOutcome(payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{payload});
         try std.testing.expectEqual(types.ProviderFinishReason.content_filter, completion.finish_reason.?);
         try std.testing.expectEqual(@as(?types.ProviderFailureCause, null), completion.provider_failure_cause);
     }
@@ -7084,9 +7092,9 @@ test "consumeSseStream reads a streamed output filter error as a content filter 
         "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"retry\"}}\n\n" ++ test_filter_type_event,
         test_filter_type_event ++ test_bad_request_event,
     }) |payload| {
+        errdefer std.debug.print("failed case: {s}\n", .{payload});
         var completion = try testStreamOutcome(payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{payload});
         try std.testing.expectEqual(@as(?types.ProviderFinishReason, .content_filter), completion.finish_reason);
         try std.testing.expectEqual(@as(?types.ProviderFailureCause, null), completion.provider_failure_cause);
         try std.testing.expect(std.mem.startsWith(u8, completion.provider_failure_detail.?, test_filter_detail));
@@ -7128,9 +7136,9 @@ test "consumeSseStream keeps every other invalid request error and an explicit f
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.finish, completion.finish_reason);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
         try std.testing.expectEqual(@as(usize, 0), completion.tool_calls.len);
@@ -7186,9 +7194,9 @@ test "consumeSseStream takes the cause and detail from the event that decided" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.finish, completion.finish_reason);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
         try std.testing.expectEqualStrings(case.detail, completion.provider_failure_detail.?);
@@ -7233,9 +7241,9 @@ test "consumeSseStream names the error a provider's wrapper nests in the notice 
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqualStrings(case.detail, completion.provider_failure_detail.?);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
     }
@@ -7299,9 +7307,9 @@ test "jsonNestsDeeperThan measures nesting up to its limit" {
         .{ .json = "[[],[[[]]]]", .limit_2 = true, .limit_3 = true },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.json});
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.json, .{});
         defer parsed.deinit();
-        errdefer std.debug.print("json: {s}\n", .{case.json});
         try std.testing.expectEqual(case.limit_2, jsonNestsDeeperThan(parsed.value, 2));
         try std.testing.expectEqual(case.limit_3, jsonNestsDeeperThan(parsed.value, 3));
     }
@@ -7392,9 +7400,9 @@ test "consumeSseStream marks a provider error with neither a code nor a status u
         .{ .payload = "data: {\"type\":\"error\",\"error\":{\"message\":\"cut off\"}}\n\n", .finish = null, .cause = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.finish, completion.finish_reason);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
     }
@@ -7417,9 +7425,9 @@ test "consumeSseStream lets a classified code decide a stream without a finish" 
         .{ .payload = "data: {\"type\":\"error\",\"error\":{\"code\":\"gateway_stream_timeout\",\"message\":\"too long\"}}\n\n", .finish = null, .cause = .gateway_stream_timeout },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.payload});
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
-        errdefer std.debug.print("payload: {s}\n", .{case.payload});
         try std.testing.expectEqual(case.finish, completion.finish_reason);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
     }
@@ -7546,6 +7554,7 @@ test "consumeSseStream ends at an unreadable finish as a stream without a finish
     };
 
     for (finishes) |finish| {
+        errdefer std.debug.print("failed case: {s}\n", .{finish});
         const payload = try std.mem.concat(std.testing.allocator, u8, &.{ delta, finish });
         defer std.testing.allocator.free(payload);
         var reader = std.Io.Reader.fixed(payload);
@@ -7747,10 +7756,12 @@ test "Gateway replay preserves restarted reasoning and text segments" {
     defer if (distinct_id_replay) |replay| alloc.free(replay);
 
     for ([_]bool{ false, true }) |reuse_ids| {
+        errdefer std.debug.print("failed case: {}\n", .{reuse_ids});
         var payload: std.Io.Writer.Allocating = .init(alloc);
         defer payload.deinit();
         const labels = [_][]const u8{ "A", "B", "C" };
         for (labels) |label| {
+            errdefer std.debug.print("failed case: {s}\n", .{label});
             const id = if (reuse_ids) "0" else label;
             try Fixture.event(&payload.writer, .{ .type = "reasoning-start", .id = id });
             try Fixture.event(&payload.writer, .{ .type = "reasoning-delta", .id = id, .delta = "" });
@@ -7798,6 +7809,7 @@ test "Gateway replay preserves restarted reasoning and text segments" {
 test "Gateway replay rejects late deltas without a segment restart" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "reasoning", "text" }) |kind| {
+        errdefer std.debug.print("failed case: {s}\n", .{kind});
         const payload = try alloc.print(
             "data: {{\"type\":\"{s}-start\",\"id\":\"0\"}}\n\n" ++
                 "data: {{\"type\":\"{s}-end\",\"id\":\"0\"}}\n\n" ++
@@ -8213,6 +8225,7 @@ test "E2E gateway URL override accepts loopback HTTP only" {
 test "E2E gateway URL override refuses a bracketed host with text after it" {
     // `std.Uri.parse` reads the first as host `[::1]` and port 43123, dropping `evil.test`.
     for ([_][]const u8{ "http://[::1]evil.test:43123/v1/models", "http://[::1]x:43123/v1/models", "http://[]:43123/v1/models" }) |url| {
+        errdefer std.debug.print("failed case: {s}\n", .{url});
         try std.testing.expectError(
             error.InvalidE2EGatewayUrl,
             selectE2eGatewayUrl(url, "https://ai-gateway.vercel.sh/v1/models"),
@@ -8517,6 +8530,7 @@ test "consumeSseStream absent outer input uses exact-id ended fallback for compa
     };
 
     for (final_names) |final_name| {
+        errdefer std.debug.print("failed case: {s}\n", .{final_name});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}}\n\n" ++
                 "data: {{\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{{\\\"path\\\":\\\"README.md\\\"}}\"}}\n\n" ++
@@ -8552,6 +8566,7 @@ test "consumeSseStream present unsupported final input does not use streamed fal
     };
 
     for (final_inputs) |final_input| {
+        errdefer std.debug.print("failed case: {s}\n", .{final_input});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}}\n\n" ++
                 "data: {{\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{{\\\"path\\\":\\\"SHOULD_NOT_SURVIVE\\\"}}\"}}\n\n" ++
@@ -9140,6 +9155,7 @@ test "consumeSseStream rejects a final tool name that conflicts with streamed id
     };
 
     for (final_inputs) |final_input| {
+        errdefer std.debug.print("failed case: {s}\n", .{final_input});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"A\",\"toolName\":\"read_file\"}}\n\n" ++
                 "data: {{\"type\":\"tool-input-delta\",\"id\":\"A\",\"delta\":\"{{\\\"path\\\":\\\"victim.txt\\\"}}\"}}\n\n" ++
@@ -9404,6 +9420,7 @@ test "an AI Gateway call id an earlier step, this turn, or the wire already uses
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(alloc);
     for ([_][]const u8{ "dup", "gone", alias, "fresh" }) |id| {
+        errdefer std.debug.print("failed case: {s}\n", .{id});
         try payload.print(alloc, "data: {{\"type\":\"tool-call\",\"toolCallId\":\"{s}\",\"toolName\":\"edit_file\",\"input\":{{\"path\":\"new\"}}}}\n\n", .{id});
     }
     try payload.appendSlice(alloc, test_tool_calls_finish);
@@ -9797,6 +9814,7 @@ test "consumeSseStream preserves consolidated tool calls across the transport bu
     };
 
     for ([_]usize{ 192 * 1024, 300 * 1024, 4 * 1024 * 1024 }) |content_len| {
+        errdefer std.debug.print("failed case: {d}\n", .{content_len});
         const payload = try consolidatedToolCallSseForTest(alloc, content_len);
         defer alloc.free(payload);
 
@@ -12252,6 +12270,7 @@ test "a fetch on an open job and one on the caller's own client reach a server o
     const alloc = std.testing.allocator;
     const answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}";
     for ([_]bool{ true, false }) |on_open_job| {
+        errdefer std.debug.print("failed case: {}\n", .{on_open_job});
         var server = try raw_answer_testing.AnswerServer.startIpv6Loopback(alloc, answer);
         const url = server.url(alloc, "/v1/models") catch |err| {
             server.abandon();
@@ -13632,6 +13651,7 @@ test "an unreadable stream event from any provider is an unreadable reply" {
         error.MalformedResponsesEvent,
         error.MalformedMessagesEvent,
     }) |err| {
+        errdefer std.debug.print("failed case: {t}\n", .{err});
         const evidence = networkFailureEvidence(err, .possibly_sent) orelse return error.TestExpectedNetworkFailureEvidence;
         try std.testing.expectEqual(agent_stream_provider.NetworkFailureCause.unreadable_reply, evidence.cause);
     }

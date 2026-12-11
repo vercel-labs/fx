@@ -9,7 +9,9 @@
 // Escs must also cancel a turn whose reply is still streaming and give the
 // composer back. `abort()` while a workspace `shell.run` waits must end the
 // turn with no model request after it, and with no later command or session
-// save either when the step holds a second `shell.run`.
+// save either when the step holds a second `shell.run`. A Ctrl+C that a host
+// with its own interrupt key passes on while the first of two `shell.run`
+// calls runs must end the step after that call, which ends normally.
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -142,10 +144,11 @@ function createHeldWorkspace() {
 }
 
 // A browser workspace whose `shell.run` holds each command that starts with
-// "hold" until fx aborts it, and runs every other one at once. It logs each
-// call and whether it came after `abort()`.
+// "hold" until fx aborts it or the test releases it, and runs every other one
+// at once. It logs each call and whether it came after `abort()`.
 function createRecordingWorkspace() {
   const calls = [];
+  const held = [];
   let aborted = false;
   return {
     workspace: {
@@ -160,11 +163,14 @@ function createRecordingWorkspace() {
             call.abortSeen = true;
             resolve({ stdout: "", stderr: "", exitCode: 124 });
           }, { once: true });
+          held.push(() => resolve({ stdout: `${command} ran\n`, stderr: "", exitCode: 0 }));
         });
       },
     },
     calls,
     markAborted() { aborted = true; },
+    // Ends the oldest held command with an ordinary result.
+    release() { held.shift()?.(); },
   };
 }
 
@@ -413,6 +419,33 @@ async function twoShellRunsAbortScenario(secondHolds) {
   console.log(secondHolds ? "TWO_HELD_SHELL_RUNS_ABORT_RAN_ONE" : "TWO_SHELL_RUNS_ABORT_RAN_ONE");
 }
 
+// A host whose interrupt key is not Ctrl+C gives the person's Ctrl+C to fx as
+// input only, so the first of two workspace `shell.run` calls in one step
+// still ends with its ordinary result, and fx reads the Ctrl+C once that call
+// is over. The cancel ends the step there: the second command never starts,
+// and no model request follows.
+async function twoShellRunsCtrlCScenario() {
+  const gateway = createShellRunGateway(["hold-1", "side-effect-2"]);
+  const workspace = createRecordingWorkspace();
+  const terminal = await start(gateway, { workspace: workspace.workspace, interruptKey: "\x1c" });
+  const diagnostics = () => `requests=${JSON.stringify(gateway.requests)}, exec=${JSON.stringify(workspace.calls)}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  terminal.runtime.write("RUN_TWO_SHELLS\r");
+  await waitFor(() => workspace.calls.length === 1, "the first workspace shell.run to start", diagnostics);
+  const beforeCancel = terminal.capture.text().length;
+  terminal.runtime.write("\x03");
+  workspace.release();
+  await waitFor(
+    () => terminal.capture.text().slice(beforeCancel).includes("Cancelled"),
+    "Ctrl+C to cancel the turn",
+    diagnostics,
+  );
+  terminal.runtime.write("/exit\r");
+  await expectExit(terminal, `after Ctrl+C: ${diagnostics()}`);
+  if (workspace.calls[0].abortSeen) throw new Error(`the first command was aborted, not ended normally: ${diagnostics()}`);
+  if (workspace.calls.length !== 1) throw new Error(`Ctrl+C during the first shell.run started ${workspace.calls.length - 1} more commands: ${diagnostics()}`);
+  if (gateway.requests.length !== 1) throw new Error(`Ctrl+C during the first shell.run sent ${gateway.requests.length - 1} more model requests: ${diagnostics()}`);
+}
+
 // Esc ends the wait for the person, and the next prompt reaches the model.
 async function escScenario() {
   const gateway = createFakeGateway();
@@ -592,9 +625,10 @@ if (abortChild) {
   try { shellRunAbortScenarioInChild(); } catch (error) { failures.push(`shell.run abort: ${error.message}`); }
   try { twoShellRunsAbortScenarioInChild(false); } catch (error) { failures.push(`two shell.run abort: ${error.message}`); }
   try { twoShellRunsAbortScenarioInChild(true); } catch (error) { failures.push(`two held shell.run abort: ${error.message}`); }
+  try { await twoShellRunsCtrlCScenario(); } catch (error) { failures.push(`two shell.run Ctrl+C: ${error.message}`); }
   if (failures.length) {
     console.error(`term refused turn failed:\n${failures.join("\n")}`);
     process.exit(1);
   }
-  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true, shell_run_abort_sends_none=true, two_shell_runs_abort_runs_one=true, two_held_shell_runs_abort_runs_one=true");
+  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true, shell_run_abort_sends_none=true, two_shell_runs_abort_runs_one=true, two_held_shell_runs_abort_runs_one=true, two_shell_runs_ctrl_c_runs_one=true");
 }

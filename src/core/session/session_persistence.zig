@@ -1289,17 +1289,29 @@ pub const FolderRelaunch = struct {
     /// sends it in the session, as any launch prompt goes in. Owned by the
     /// app allocator; whoever holds the restart frees it with `deinit`.
     launch_prompt: ?[]u8 = null,
-    /// A launch prompt for another session than the one the restart opens:
-    /// fx prints it before the restart instead of sending it. Owned like
-    /// `launch_prompt`.
+    /// A launch prompt for another session than the one the restart opens,
+    /// or for none: fx prints it before the restart instead of sending it.
+    /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
+    unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
-    /// A waiting launch prompt for the restart, and whether it is for the
-    /// session the restart opens.
-    pub const Prompt = struct { text: []u8, sends: bool };
+    /// A waiting launch prompt for the restart, whether it is for the
+    /// session the restart opens, and whether it had a session of its own.
+    pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
+
+    /// Why fx prints `unsent_prompt` and does not send it.
+    pub fn unsentReason(self: *const FolderRelaunch) []const u8 {
+        return if (self.unsent_named_session)
+            "the first prompt of the launch was for another session, so it was not sent"
+        else
+            "the launch named no session, so its first prompt was not sent";
+    }
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};

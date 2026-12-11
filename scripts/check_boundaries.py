@@ -412,9 +412,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
-    # A test helper after the file's first test, from #5119, which merged after
-    # this rule began to read code below a file's first test (#5335).
-    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),
@@ -736,6 +733,15 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
         ),
     ),
+    "image-fit": (
+        FrontDoor("src/core/images/image_fit", "image_fit.zig", "Only src/core/images/image_fit/image_fit.zig may be imported from outside the image_fit module:"),
+        OwnImports(
+            "src/core/images/image_fit",
+            "The image_fit module may import only std and its own files; its tests may also use the shared fuzz and allocator helpers:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+            paths=("src/core/shared/testing_allocator.zig",),
+        ),
+    ),
     "recovery": (
         FrontDoor("src/core/recovery", "recovery.zig", "Only src/core/recovery/recovery.zig may be imported from outside the recovery module:"),
         OwnImports("src/core/recovery", "The recovery module may import only std and its own files:"),
@@ -979,6 +985,22 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "Only the detail setters of src/ui/transcript/runtime.zig take a tool detail to change with toolDetailPtr. "
             "Read one with toolDetailForEntry, or add a setter:",
             allowed_in=tuple(("src/ui/transcript/runtime.zig", name) for name in TRANSCRIPT_DETAIL_SETTERS),
+        ),
+    ),
+    "transcript-derived": (
+        FrontDoor(
+            "src/ui/transcript/derived",
+            "derived.zig",
+            "Only src/ui/transcript/derived/derived.zig may be imported from outside the transcript's derived state:",
+        ),
+        OwnImports(
+            "src/ui/transcript/derived",
+            "The transcript's derived state may import only std, the transcript entries, and the tool-group projection:",
+            paths=(
+                "src/ui/render_engine/transcript_blocks.zig",
+                "src/ui/transcript/tool_group_projection.zig",
+                "src/core/shared/testing_allocator.zig",
+            ),
         ),
     ),
     "capability-resolver": (

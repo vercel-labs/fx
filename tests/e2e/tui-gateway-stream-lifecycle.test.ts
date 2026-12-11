@@ -3236,7 +3236,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       expect(queuedGateway.modelRequests).toHaveLength(1);
       expect(queuedGateway.requests).toHaveLength(1);
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3292,7 +3292,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.modelRequests.length).toBe(failedLoads + 1);
       expect(queuedGateway.requests).toHaveLength(1);
       // The full-window catalog limit is bounded, as the retried catalog says.
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 

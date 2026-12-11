@@ -7,6 +7,7 @@ const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_blocks = render_engine.transcript_blocks;
+const link_rows = render_engine.link_rows;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const frame_surface = render_engine.frame_surface;
@@ -63,7 +64,16 @@ const ActivityLabelPreview = struct {
 
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
-    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) return .{ .bytes = row };
+    if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
+        if (!link_rows.hasLoneLinkClose(row)) return .{ .bytes = row };
+        // A close with no link open closes nothing, so it is left out.
+        var kept: std.ArrayList(u8) = .empty;
+        errdefer kept.deinit(alloc);
+        var held: ?[]const u8 = null;
+        try link_rows.appendWithoutLoneLinkCloses(alloc, &kept, row, &held);
+        const allocation = try kept.toOwnedSlice(alloc);
+        return .{ .bytes = allocation, .allocation = allocation };
+    }
 
     const marker = omissionMarker(cols);
     const prefix = display_width.cutPrefixIgnoringAnsi(row, @as(usize, cols) - marker.len);
@@ -107,13 +117,6 @@ fn appendSgrs(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u
     }
 }
 
-/// The length of the escape sequences at the start of `text`.
-fn leadingSequencesLen(text: []const u8) usize {
-    var index: usize = 0;
-    while (index < text.len and text[index] == 0x1b) index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
-    return index;
-}
-
 /// The columns of the widest character in `text`, outside its sequences.
 fn widestUnitWidth(text: []const u8) usize {
     var widest: usize = 0;
@@ -130,24 +133,39 @@ fn widestUnitWidth(text: []const u8) usize {
     return widest;
 }
 
-/// The columns of the first character of `text`, after the sequences at its
-/// start, or 0 when it has none.
+/// The columns of the first character of `text` that draws a cell, after
+/// the sequences and zero-width characters at its start, or 0 when it has
+/// none.
 fn firstUnitWidth(text: []const u8) usize {
-    const start = leadingSequencesLen(text);
+    const start = link_rows.rowFirstCell(text, 0, text.len);
     if (start >= text.len) return 0;
     return display_width.displayUnitAt(text, start).cell_width;
 }
 
 /// Appends `text`, which starts at `row[start..]`, with the styles and the
-/// link that `row` has at its first character. The sequences at its start
-/// count toward that state and are not written again, so a link that they
-/// close never opens with no text.
+/// link that `row` has at the first cell it draws (`link_rows.rowFirstCell`).
+/// The sequences before that cell count toward that state and are not
+/// written again, and its zero-width characters come first, so a link that
+/// they close never opens with no cell in it. A close after it that closes
+/// nothing is left out.
 fn appendTakingBackState(alloc: std.mem.Allocator, out: *std.ArrayList(u8), row: []const u8, start: usize, text: []const u8) !void {
-    const lead = leadingSequencesLen(text);
+    const lead = link_rows.rowFirstCell(text, 0, text.len);
+    try appendWithoutSequences(alloc, out, text[0..lead]);
     const before_text = row[0 .. start + lead];
     try appendSgrs(alloc, out, before_text);
-    if (transcript_blocks.openLinkAfter(before_text)) |open| try out.appendSlice(alloc, open);
-    try out.appendSlice(alloc, text[lead..]);
+    var held = transcript_blocks.openLinkAfter(before_text);
+    if (held) |open| try out.appendSlice(alloc, open);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, out, text[lead..], &held);
+}
+
+/// Appends `text` without its escape sequences.
+fn appendWithoutSequences(alloc: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |escape| {
+        try out.appendSlice(alloc, text[index..escape]);
+        index = @max(display_width.ansiSequenceEnd(text, escape), escape + 1);
+    }
+    try out.appendSlice(alloc, text[index..]);
 }
 
 /// Appends a row of the label: the first after its prefix, the others after
@@ -167,7 +185,8 @@ fn appendStaticActivityLine(
 ) !void {
     if (first) {
         try out.appendSlice(alloc, prefix);
-        try out.appendSlice(alloc, chunk);
+        var held = transcript_blocks.openLinkAfter(prefix);
+        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
         return;
     }
     // What the rows above wrote, which can leave out the sequences at their
@@ -180,7 +199,9 @@ fn appendStaticActivityLine(
     if (display_width.visibleWidthIgnoringAnsi(chunk) > 0) {
         try appendTakingBackState(alloc, out, row, drawn_len, chunk);
     } else {
-        try out.appendSlice(alloc, chunk);
+        // The rows above closed their link, so a close here closes nothing.
+        var held: ?[]const u8 = null;
+        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
     }
 }
 
@@ -285,12 +306,31 @@ fn wrappedStaticActivityLabel(
             remaining = "";
         } else {
             var chunk = display_width.wrapCutIgnoringAnsi(remaining, available);
-            if (chunk.len == 0) {
-                const unit = display_width.displayUnitAt(remaining, 0);
-                chunk = remaining[0..unit.byte_len];
+            if (display_width.visibleWidthIgnoringAnsi(chunk) == 0) {
+                // A row that would end at a break before it draws a cell,
+                // such as at a tab, which draws none, takes the sequences
+                // and zero-width characters before its first cell with the
+                // text after them, so no row is empty.
+                const first_cell = link_rows.rowFirstCell(remaining, 0, remaining.len);
+                const rest = remaining[first_cell..];
+                var more = display_width.wrapCutIgnoringAnsi(rest, available);
+                if (more.len == 0 and rest.len > 0) more = rest[0..display_width.displayUnitAt(rest, 0).byte_len];
+                chunk = remaining[0 .. first_cell + more.len];
             }
             try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first, row, row.len - remaining.len);
             remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
+            if (remaining.len > 0 and link_rows.rowFirstCell(remaining, 0, remaining.len) == remaining.len) {
+                // What the label holds after the break draws no cell, so it
+                // starts no row: the styles it ends end on this row, and a
+                // link it closes closes here. The check stops at the first
+                // cell, so a long label is not read again on each row.
+                const through = row[0 .. row.len - remaining.len];
+                try transcript_blocks.appendStyleEnds(alloc, &out, through, remaining);
+                if (transcript_blocks.linkOpenAfter(out.items) and !transcript_blocks.linkOpenAfter(row)) {
+                    try out.appendSlice(alloc, transcript_blocks.link_close);
+                }
+                remaining = "";
+            }
         }
         row_count += 1;
         first = false;
@@ -894,6 +934,45 @@ test "a wrapped activity label that starts with a wide character fits every row 
     try std.testing.expectEqualStrings("\u{6f22}\n \u{5b57}\n ...", four.bytes);
 }
 
+// From FXC-3741: at 1 column a wrapped label broke at a tab, which draws no
+// cell, before the row drew one, and an empty row came first; and what the
+// label held after its last break, a tab, a zero-width joiner, or only
+// sequences, started a row that drew nothing.
+test "a wrapped activity label at 1 column writes no row that draws nothing" {
+    const alloc = std.testing.allocator;
+    const Case = struct { label: []const u8, drawn: []const u8 };
+    const cases = [_]Case{
+        .{ .label = "\x1b[0m\t\x1b[4mde\x1b[22m", .drawn = "de" },
+        .{ .label = "abc\x1b]8;id=k1;https://a.example\x1b\\  \u{200d}\t", .drawn = "abc" },
+        .{ .label = "a  \x1b[1m\x1b]8;id=k1;https://a.example\x1b\\\t\nmore", .drawn = "a" },
+        .{ .label = "\x1b]8;id=k1;https://a.example\x1b\\a  \x1b]8;;\x07\x1b[0m\n", .drawn = "a" },
+        // A tab and a character too wide for the row: only the marker draws.
+        .{ .label = "\t\u{4e2d}\r", .drawn = "." },
+        .{ .label = "ab cd", .drawn = "abcd" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |keep_end| {
+        const wrapped = try wrappedStaticActivityLabel(alloc, case.label, 1, 16, keep_end);
+        defer wrapped.deinit(alloc);
+        errdefer std.debug.print("label {f}, keep_end={}: {f}\n", .{ std.zig.fmtString(case.label), keep_end, std.zig.fmtString(wrapped.bytes) });
+        var rows = std.mem.splitScalar(u8, wrapped.bytes, '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| {
+            count += 1;
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) == 1);
+        }
+        try std.testing.expectEqual(case.drawn.len, count);
+
+        const fed = try std.mem.replaceOwned(u8, alloc, wrapped.bytes, "\n", "\r\n");
+        defer alloc.free(fed);
+        var grid = try vt_emulator.Grid.init(alloc, 1, 20);
+        defer grid.deinit();
+        try grid.feed(fed);
+        for (case.drawn, 1..) |byte, row| {
+            try std.testing.expectEqual(@as(u21, byte), grid.cellAt(@intCast(row), 1).?.codepoint);
+        }
+    };
+}
+
 test "a last activity row that draws only its marker keeps the row above's style and link out of it" {
     // From #4670's deep review: for a label that keeps its start, the row
     // above wrote a style that opens for the text after its break, and left a
@@ -1190,6 +1269,27 @@ test "a wrapped activity row opens no link that closes before its text" {
                 try std.testing.expect(std.mem.find(u8, "fx.sh/billing ", linked[0..linked_cells]) != null);
                 if (std.mem.find(u8, row, open) != null) try std.testing.expect(linked_cells > 0);
             }
+        };
+    }
+}
+
+test "a wrapped activity label links each cell as its text does, and opens no link it draws nothing in, at every width" {
+    // From #5305's deep review (FXC-3693): a row took the label's link back
+    // when only the sequences at its start left it open, so a zero-width
+    // character before a close or another link opened it with no cell in
+    // it, and a row that drew nothing wrote its close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
+        const text = case.text;
+        // A label is one row of text.
+        if (std.mem.findAny(u8, text, "\r\n\t") != null) continue;
+        for (1..33) |cols_usize| for ([_]bool{ false, true }) |keeps_end| {
+            const cols: u16 = @intCast(cols_usize);
+            const preview = try wrappedStaticActivityLabel(alloc, text, cols, 16, keeps_end);
+            defer preview.deinit(alloc);
+            errdefer std.debug.print("{d} columns, keeps end {}: text {any}\nrows: {any}\n", .{ cols, keeps_end, text, preview.bytes });
+            if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(preview.bytes);
+            try link_rows.expectCellsLinkedAsTheirText(alloc, preview.bytes, cols, .{ .linked_spaces = case.linked_spaces });
         };
     }
 }

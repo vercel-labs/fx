@@ -70,7 +70,6 @@ pub fn Commands(comptime App: type) type {
                 const line = switch (err) {
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    error.ImageTooLarge => try app.alloc.dupe(u8, image_attachments.image_too_large_notice),
                     else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(line);
@@ -237,7 +236,7 @@ pub fn Commands(comptime App: type) type {
                 .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
                 .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
                 .timed_out => .{ .topic = "images", .tone = .@"error", .body = "terminal didn't send the clipboard image; paste again" },
-                .too_large => return writeImageTooLargeNotice(app),
+                .too_large => return writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = null, .is_png = true }),
                 .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
             };
             try app.writeDomainNotice(notice, true);
@@ -250,7 +249,7 @@ pub fn Commands(comptime App: type) type {
                     .tone = .@"error",
                     .body = "unsupported image type",
                 }, true),
-                error.ImageTooLarge => writeImageTooLargeNotice(app),
+                error.ImageTooLarge => writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = bytes.len, .is_png = image_attachments.isPng(bytes) }),
                 else => writeClipboardPasteFailure(app, err),
             };
             defer loaded.deinit(app.alloc);
@@ -267,11 +266,13 @@ pub fn Commands(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
         }
 
-        fn writeImageTooLargeNotice(app: *App) !void {
+        fn writeImageTooLargeNotice(app: *App, image: image_attachments.TooLargeImage) !void {
+            const notice = try image_attachments.tooLargeNotice(app.alloc, image);
+            defer app.alloc.free(notice);
             try app.writeDomainNotice(.{
                 .topic = "images",
                 .tone = .@"error",
-                .body = image_attachments.image_too_large_notice,
+                .body = notice,
             }, true);
         }
 
@@ -748,6 +749,34 @@ test "attachPath after a resumed session badges the next collision-free id" {
     try expectBadgeProjection(alloc, &app, "[Image 3]");
 }
 
+test "a PNG path over 20 MiB attaches as a smaller JPEG copy, and the notice says so" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png_downscale = @import("png_downscale.zig");
+    const small = try png_downscale.testSolidGrayPng(alloc, 300, 200, 40);
+    defer alloc.free(small);
+    const png = try png_downscale.testPaddedPng(alloc, small, image_attachments.max_image_bytes);
+    defer alloc.free(png);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CleanShot 2026-12-10.png", .data = png });
+    const path = try realTmpPath(alloc, &tmp, "CleanShot 2026-12-10.png");
+    defer alloc.free(path);
+    const root = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeApp{ .alloc = alloc, .next_image_id_counter = 6, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    try Commands(FakeApp).attachPath(&app, path);
+
+    try std.testing.expectEqualStrings("[Image #6]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqualStrings("image/jpeg", app.agent().pending_images.items[0].media_type);
+    try expectTranscriptContains(&app, "Image #6 (CleanShot 2026-12-10.png) is a 300×200 PNG of 20.0 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 300×200 JPEG copy of ");
+    try std.testing.expect(std.mem.find(u8, app.text(), "exceeds") == null);
+}
+
 test "path and clipboard insertion recover from provider size rejection without mutating the draft" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -790,7 +819,7 @@ test "path and clipboard insertion recover from provider size rejection without 
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
     try std.testing.expectEqualStrings(
-        "image exceeds the 20 MiB limit\n",
+        "Image #8 (provider-too-large.png) is 20.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy.\n",
         app.text(),
     );
     try std.testing.expectEqual(@as(usize, 0), try countSnapshotFiles(snapshot_dir));
@@ -1383,7 +1412,7 @@ test "terminal clipboard failures leave the draft alone and say what to do" {
         .{ .outcome = .denied, .needle = "clipboard access denied", .tone = .@"error" },
         .{ .outcome = .busy, .needle = "terminal clipboard is busy", .tone = .@"error" },
         .{ .outcome = .timed_out, .needle = "didn't send the clipboard image", .tone = .@"error" },
-        .{ .outcome = .too_large, .needle = image_attachments.image_too_large_notice, .tone = .@"error" },
+        .{ .outcome = .too_large, .needle = "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.", .tone = .@"error" },
         .{ .outcome = .malformed, .needle = "unreadable clipboard image", .tone = .@"error" },
     };
     for (cases) |case| {

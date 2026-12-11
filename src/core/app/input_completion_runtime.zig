@@ -1615,8 +1615,9 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// Opens the model picker for `agent`: the choice changes that
         /// agent's model, not the one on screen (`app.model_choice_target`).
+        /// Null picks the model of the agent on screen, for main's worker.
         /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
+        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
@@ -1629,6 +1630,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             // After the close, which lets go of an earlier picker's agent.
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
+            // A picker that cannot open closes as Esc closes it: it lets go
+            // of its agent, so the card comes back, and gives the draft back.
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraft(app, reason);
             try openCurrentModelPicker(app);
         }
 
@@ -1646,22 +1650,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const commands = app_commands.Handlers(App);
             _ = commands.closeComposerMenus(app, composer_agent, reason, composer_menu.ComposerMenuSet.initOne(.agents));
             commands.closePanelsIfPresent(app);
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
-                const auth_picker = app.auth.pickerView();
-                if (auth_picker.active) {
-                    // As Esc on it does, closing it ends a sign-in in progress
-                    // and clears a half-typed code or key, and a prompt that
-                    // waited for the sign-in is not sent; Up brings it back.
-                    debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
-                    app.auth.closePicker(app.alloc);
-                    // An inline key entry keeps its `/login vercel api-key`
-                    // line in the composer until the next tick retires the
-                    // key column. Retire it now, as that tick does after Esc,
-                    // so the picker does not set the line aside as the draft.
-                    provider_picker_runtime.Runtime(App).closeKeyColumn(app);
-                }
-            }
+            closeAuthPicker(app, reason);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (composer_agent.session_persistence.fork_menu.active()) {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
@@ -1676,6 +1665,36 @@ pub fn CompletionRuntime(comptime App: type) type {
             // After the agent list, whose draft comes back with the `$` list
             // of its `$` word, as `closeFooterMenus` closes it.
             if (comptime @hasField(App, "skills")) app.skills.closeMenu();
+        }
+
+        /// Closes the sign-in picker as Esc on it does: a sign-in in progress
+        /// ends, a half-typed code, team search, or key is cleared, and a
+        /// prompt that waited for the sign-in is not sent; Up brings it back.
+        /// An inline key entry keeps its `/provider ... api-key` line in the
+        /// composer until the next tick retires the key column, so it is
+        /// retired now, as that tick does after Esc: the line goes, and a
+        /// worker's key prompt gives back the draft it set aside.
+        fn closeAuthPicker(app: *App, reason: []const u8) void {
+            if (comptime !(@hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView"))) return;
+            const auth_picker = app.auth.pickerView();
+            if (!auth_picker.active) return;
+            debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
+            app.auth.closePicker(app.alloc);
+            provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+        }
+
+        /// The screen is about to show another agent. The sign-in picker,
+        /// with its code entry, team search, and key field, is the app's,
+        /// not the agent's, and takes every key typed on screen, so it
+        /// closes here as Esc closes it (`closeAuthPicker`): nothing typed on
+        /// the next agent's screen reaches a field opened on this one (R4.8).
+        /// The `/provider` picker's state outside the draft closes too
+        /// (`provider_picker_runtime.abandon`), so the draft that leaves takes
+        /// no key field or team list with it. A key that already saves goes on.
+        pub fn closeAuthForScreenChange(app: *App) void {
+            closeAuthPicker(app, "agent_switched");
+            provider_picker_runtime.Runtime(App).abandon(app);
         }
 
         fn composerAgentOf(app: *App) *AppAgent {

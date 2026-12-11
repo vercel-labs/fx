@@ -199,6 +199,9 @@ pub fn encodedImageBytes(raw_bytes: usize) ?usize {
     return std.math.mul(usize, groups, 4) catch null;
 }
 
+/// The most raw bytes whose padded base64 fits `max_encoded_image_bytes`.
+pub const max_raw_image_bytes: usize = max_encoded_image_bytes / 4 * 3;
+
 pub fn fitsEncodedImageLimit(raw_bytes: usize) bool {
     const encoded = encodedImageBytes(raw_bytes) orelse return false;
     return encoded <= max_encoded_image_bytes;
