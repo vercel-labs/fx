@@ -345,12 +345,31 @@ pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
     return true;
 }
 
-/// The end of the zero-width units at `text[start..]` that are not ASCII.
+/// The end of the zero-width units at `text[start..]` that are not ASCII. It
+/// stops at the first ASCII byte, such as a tab, without reading past it, so
+/// `marksRunEnd` reads each unit of a run once (vercel-labs/fx/89).
 fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
-    const marks_end = zeroWidthMarksEnd(text, start);
     var end = start;
-    while (end < marks_end and text[end] >= 0x80) end += 1;
+    while (end < text.len and text[end] >= 0x80) {
+        const unit = displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
     return end;
+}
+
+// Vercel security finding vercel-labs/fx/89: each tab-separated mark group
+// scanned the whole run after it, so command output of a wide character and
+// many tab and mark pairs took quadratic time at one column.
+test "the marks that go with a character drawn as ? read each unit of a long tab-separated run once" {
+    const alloc = std.testing.allocator;
+    const pairs = 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..pairs) |_| try text.appendSlice(alloc, "\t\u{301}");
+    const reads_before = unitReadsForTest();
+    try std.testing.expectEqual(text.items.len, marksRunEnd(text.items, 0));
+    try std.testing.expect(unitReadsForTest() - reads_before <= 2 * pairs + 2);
 }
 
 // FXC-3789: at one column a tab moves no column, so the terminal joins a mark
