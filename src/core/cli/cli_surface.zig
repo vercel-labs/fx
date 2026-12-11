@@ -2399,6 +2399,9 @@ fn runNonInteractiveWithDeps(
             return if (exit_code == 0) .handled_success else .{ .handled_exit = exit_code };
         },
         .acp => |rest| {
+            // A client's terminal auth method appends its args to the agent
+            // invocation, so the login `initialize` advertises arrives here.
+            if (acpRunsLogin(rest)) return runLoginCommand(alloc, cfg, deps, &.{});
             var bad: ?BadAgentValue = null;
             var acp_opts = parseAcpArgs(alloc, rest, &bad) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -2454,86 +2457,7 @@ fn runNonInteractiveWithDeps(
         },
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
-        .login => |rest| {
-            const login_args = parseLoginArgs(rest) catch |err| {
-                switch (err) {
-                    error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
-                    error.InvalidLoginProviderArgs => {
-                        try writeFlagFailure(alloc, deps, .login, rest);
-                        try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
-                    },
-                }
-                return usage_failure;
-            };
-            if (cfg.auth_mode == .host_managed) {
-                try writeHostManagedAuthResult(deps);
-                return .handled_success;
-            }
-            const login_provider = try loginProvider(alloc, deps, login_args) orelse {
-                try writeStderr(deps, "fx login: no provider selected\n");
-                return .handled_failure;
-            };
-            if (login_args.api_key) {
-                const saved = if (login_provider == .google)
-                    try runGeminiPasteSetup(alloc, deps, "fx login google")
-                else
-                    try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
-                return if (saved) .handled_success else .handled_failure;
-            }
-            // A hung-up terminal still ends the login before any request
-            // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
-            // exits 129 before it sends the sign-outs earlier logins kept").
-            // Then the sign-outs that earlier stopped logins or failed logouts kept are
-            // sent first, so logins stopped one after another do not fill the
-            // record past `pending_revocation.max_entries`, which drops the
-            // oldest unrevoked. The trace starts before them, so it keeps
-            // their failures.
-            try failIfLoginTerminalHungUp();
-            configureCommandTrace(alloc);
-            try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
-            if (login_provider == .google) {
-                return runGooglePlanLogin(alloc, cfg, deps);
-            }
-            // Preserve the original `fx login` behavior for scripts and users.
-            runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
-                if (isTerminalOrOutputGone(err)) return err;
-                try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
-                return .handled_failure;
-            };
-            var token_pass_notice: TokenPassLoginNotice = .{};
-            defer token_pass_notice.deinit(alloc);
-            var switch_notice: ProviderSwitchLoginNotice = .{};
-            defer switch_notice.deinit(alloc);
-            if (!try activateProviderSelection(
-                alloc,
-                cfg,
-                deps,
-                login_provider,
-                .provider_login,
-                if (login_provider == .gateway) .fx_login else null,
-                if (login_provider == .gateway) &token_pass_notice else null,
-                &switch_notice,
-            )) return .handled_failure;
-            try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
-            switch (login_provider) {
-                .gateway => {
-                    try writeStdout(deps, "Signed in to Vercel.\n");
-                    if (!token_pass_notice.active) {
-                        try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
-                    }
-                    if (token_pass_notice.line) |line| {
-                        try writeStdout(deps, line);
-                        try writeStdout(deps, "\n");
-                    }
-                },
-                .codex => try writeStdout(deps, "Signed in with Codex.\n"),
-                .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-                .google => unreachable,
-                .configured => try writeStdout(deps, configuredLoginNotice()),
-            }
-            try switch_notice.write(deps);
-            return .handled_success;
-        },
+        .login => |rest| return runLoginCommand(alloc, cfg, deps, rest),
         .logout => |rest| {
             const logout_args = parseLogoutArgs(rest) catch |err| {
                 switch (err) {
@@ -3609,6 +3533,103 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
 }
 
 /// `fx login google`, which starts the command trace first.
+/// `fx login`. A client's terminal auth method runs it, as `fx acp login`
+/// when the client appends the method's args to the agent invocation.
+/// Whether `fx acp`'s args are the login a client's terminal auth method
+/// starts: the method's args follow the agent invocation, so a client runs
+/// `fx acp login`.
+fn acpRunsLogin(rest: []const [:0]const u8) bool {
+    return rest.len == 1 and std.mem.eql(u8, rest[0], "login");
+}
+
+test "fx acp runs the login a client's terminal auth method appends" {
+    try std.testing.expect(acpRunsLogin(&.{"login"}));
+    try std.testing.expect(!acpRunsLogin(&.{}));
+    try std.testing.expect(!acpRunsLogin(&.{ "login", "--model", "provider/astra" }));
+    try std.testing.expect(!acpRunsLogin(&.{"--model"}));
+}
+
+fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [:0]const u8) !RunResult {
+    const login_args = parseLoginArgs(rest) catch |err| {
+        switch (err) {
+            error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
+            error.InvalidLoginProviderArgs => {
+                try writeFlagFailure(alloc, deps, .login, rest);
+                try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
+            },
+        }
+        return usage_failure;
+    };
+    if (cfg.auth_mode == .host_managed) {
+        try writeHostManagedAuthResult(deps);
+        return .handled_success;
+    }
+    const login_provider = try loginProvider(alloc, deps, login_args) orelse {
+        try writeStderr(deps, "fx login: no provider selected\n");
+        return .handled_failure;
+    };
+    if (login_args.api_key) {
+        const saved = if (login_provider == .google)
+            try runGeminiPasteSetup(alloc, deps, "fx login google")
+        else
+            try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
+        return if (saved) .handled_success else .handled_failure;
+    }
+    // A hung-up terminal still ends the login before any request
+    // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
+    // exits 129 before it sends the sign-outs earlier logins kept").
+    // Then the sign-outs that earlier stopped logins or failed logouts kept are
+    // sent first, so logins stopped one after another do not fill the
+    // record past `pending_revocation.max_entries`, which drops the
+    // oldest unrevoked. The trace starts before them, so it keeps
+    // their failures.
+    try failIfLoginTerminalHungUp();
+    configureCommandTrace(alloc);
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    if (login_provider == .google) {
+        return runGooglePlanLogin(alloc, cfg, deps);
+    }
+    // Preserve the original `fx login` behavior for scripts and users.
+    runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
+        return .handled_failure;
+    };
+    var token_pass_notice: TokenPassLoginNotice = .{};
+    defer token_pass_notice.deinit(alloc);
+    var switch_notice: ProviderSwitchLoginNotice = .{};
+    defer switch_notice.deinit(alloc);
+    if (!try activateProviderSelection(
+        alloc,
+        cfg,
+        deps,
+        login_provider,
+        .provider_login,
+        if (login_provider == .gateway) .fx_login else null,
+        if (login_provider == .gateway) &token_pass_notice else null,
+        &switch_notice,
+    )) return .handled_failure;
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    switch (login_provider) {
+        .gateway => {
+            try writeStdout(deps, "Signed in to Vercel.\n");
+            if (!token_pass_notice.active) {
+                try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
+            }
+            if (token_pass_notice.line) |line| {
+                try writeStdout(deps, line);
+                try writeStdout(deps, "\n");
+            }
+        },
+        .codex => try writeStdout(deps, "Signed in with Codex.\n"),
+        .grok => try writeStdout(deps, "Signed in with Grok.\n"),
+        .google => unreachable,
+        .configured => try writeStdout(deps, configuredLoginNotice()),
+    }
+    try switch_notice.write(deps);
+    return .handled_success;
+}
+
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {

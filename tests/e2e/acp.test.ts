@@ -18195,7 +18195,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "missing API key returns JSON-RPC error on initialize",
+    "missing API key offers the terminal login on initialize and refuses session/new with it",
     async () => {
       const root = createIsolatedRoot("fx-acp-missing-auth-");
       try {
@@ -18208,12 +18208,26 @@ describe("acp: model-independent", () => {
             FX_DISABLE_KEYCHAIN: "1",
           },
         });
-        const resp = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
-        expect(resp.error).toBeDefined();
+        const initialized = await client.request("initialize", {
+          protocolVersion: 1,
+          clientCapabilities: { auth: { terminal: true } },
+        }, 1) as any;
+        expect(initialized.error).toBeUndefined();
+        expect(initialized.result.authMethods).toEqual([{
+          id: "terminal-login",
+          name: "Log in from the terminal",
+          description: "Run fx login in a terminal to choose a provider and sign in.",
+          type: "terminal",
+          args: ["login"],
+        }]);
+        const resp = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(resp.error.code).toBe(-32000);
         expect(resp.error.message).toContain("fx login");
         expect(resp.error.message).toContain("fx login vercel --api-key");
         expect(resp.error.message).not.toContain("fx setup");
         expect(resp.error.message).toContain("AI_GATEWAY_API_KEY");
+        const authenticated = await client.request("authenticate", { methodId: "terminal-login" }, 3) as any;
+        expect(authenticated.error.code).toBe(-32000);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -18233,7 +18247,7 @@ describe("acp: model-independent", () => {
       (client as any).proc.stdin!.write(`{"jsonrpc":"2.0","id":101,"method":"initialize","params":${deep}}\n`);
       const refused = await readResponse(client, 101) as any;
       expect(refused.error.code).toBe(-32600);
-      // Without a gateway key, initialize answers with an error; the answer still carries its id.
+      // The refused frame never started the connection, so this initialize answers, with its id.
       const next = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }, 9999) as any;
       expect(next.id).toBe(9999);
       expect(client.closed).toBe(false);
@@ -25142,7 +25156,7 @@ describe("acp: model catalog authentication", () => {
       expectedAuthorization: `Bearer ${SEEDED_GATEWAY_TOKEN}`,
       expectedTeamId: "team_123",
       expectPrivate: true,
-      expectInitializeFailure: false,
+      expectSignInRefusal: false,
     },
     {
       name: "rejects seeded login without a selected team",
@@ -25150,7 +25164,7 @@ describe("acp: model catalog authentication", () => {
       expectedAuthorization: null,
       expectedTeamId: null,
       expectPrivate: false,
-      expectInitializeFailure: true,
+      expectSignInRefusal: true,
     },
   ]) {
     test(
@@ -25183,14 +25197,16 @@ describe("acp: model catalog authentication", () => {
             },
           });
           const initialized = await client.request("initialize", { protocolVersion: 1 }, 1) as any;
-          if (scenario.expectInitializeFailure) {
-            expect(initialized.error).toBeDefined();
-            expect(initialized.error.message).toContain("fx login");
+          expect(initialized.error).toBeUndefined();
+          const resp = await client.request("session/new", {}, 2) as any;
+          if (scenario.expectSignInRefusal) {
+            // A saved login with no team still cannot send a request, and the
+            // reply names the sign-in the client can run.
+            expect(resp.error.code).toBe(-32000);
+            expect(resp.error.message).toContain("fx login");
             expect(gateway.modelRequests).toHaveLength(0);
             return;
           }
-          expect(initialized.error).toBeUndefined();
-          const resp = await client.request("session/new", {}, 2) as any;
           expect(gateway.modelRequests).toHaveLength(1);
           const modelRequest = gateway.modelRequests[0]!;
           expect(modelRequest.headers.get("authorization")).toBe(
