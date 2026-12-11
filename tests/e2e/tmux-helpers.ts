@@ -582,9 +582,9 @@ export function reviewedActionEvidence(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const instruction = texts.find((text) => text.includes("<permission_review>"));
-  if (!instruction) throw new Error("review request has no permission_review instruction");
-  const action = instruction.slice(instruction.lastIndexOf("\naction: "));
+  const reviewData = texts.find((text) => text.includes("<review_data"));
+  if (!reviewData) throw new Error("review request has no review_data block");
+  const action = reviewData.slice(reviewData.lastIndexOf("\naction: "));
   const line = action.split("\n").find((entry) => /^(command|arguments_json|path): /.test(entry));
   if (!line) throw new Error("review request has no reviewed action line");
   return line

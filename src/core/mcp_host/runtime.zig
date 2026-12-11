@@ -208,8 +208,8 @@ const FirstConnect = enum { not_started, under_way, over };
 
 /// Notes the server's engine phase at a publish, and says whether the server is in its first connect attempt.
 /// The attempt is over once the server leaves `connecting` for any phase: ready, the backoff after a failure,
-/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when a sign-in
-/// check made its flags new while it ran or it joined a shared owner that ran it; only idle waits for one.
+/// failed, or idle. A server first seen ready, in a backoff, or failed has had its attempt, as when it joined a
+/// shared owner that ran it; only idle waits for one.
 /// A publish sees every phase: each pass of the owner loop publishes, and a backoff lasts at least a second
 /// (`request.reconnectDelay`).
 fn noteFirstConnect(first: *FirstConnect, phase: engine.Phase) bool {
@@ -1357,6 +1357,15 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
+        // A call cancelled before it is queued is never sent: the owner would
+        // send it before it reads the cancel. It ends as a call that a cancel
+        // takes from the queue does. Other requests keep their cancel's own
+        // meaning: a logout still signs out and stops waiting for its
+        // revocation, and a tools wait still starts the list.
+        if (req.kind == .call) if (cancel) |flag| if (flag.load(.acquire)) {
+            req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+            return;
+        };
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
         const io = r.io;
@@ -1922,8 +1931,7 @@ pub const Runtime = struct {
         switch (how) {
             .accepted, .unchecked => {
                 if (how == .unchecked) debug_trace.logf("mcp", "MCP login kept server={s} reason=the check request didn't show whether the server takes the token", .{name});
-                try r.saveCredential(i);
-                r.setLoginFlags(i, .{ .signed_in = true });
+                try r.saveSignedIn(i);
                 r.endLogin(i);
                 r.signInEnded(if (how == .accepted) .{ .signed_in = name } else .{ .signed_in_unchecked = name }, .none);
             },
@@ -2299,8 +2307,7 @@ pub const Runtime = struct {
                 // The engine holds the new tokens, unsaved. The server hasn't
                 // taken them yet: it is asked, and its answer ends the sign-in.
                 const l = r.loginFor(i) orelse {
-                    try r.saveCredential(i);
-                    r.setLoginFlags(i, .{ .signed_in = true });
+                    try r.saveSignedIn(i);
                     return r.signInEnded(.{ .signed_in = name }, .none);
                 };
                 l.confirming = true;
@@ -3547,9 +3554,6 @@ pub const Runtime = struct {
         if (was_working and now.kind.dropped()) r.notify(.{ .login_dropped = .{ .server = s.name, .reason = now } });
     }
 
-    /// The flags of a server whose saved login another fx removed: signed out
-    /// after a logout, and needing a login, for the reason recorded, after a
-    /// drop (`dropped_logins`), as that fx says it.
     /// Gives server `i` the login flags `fresh`. A login changes how the server signs in, not what its
     /// connect attempts since fx loaded its config did, so `first_connect` and `attempts` stay: a check
     /// that runs while it connects is no first attempt, and one that keeps failing keeps its note.
@@ -3560,6 +3564,19 @@ pub const Runtime = struct {
         r.flags[i] = flags;
     }
 
+    /// Server `i` signed in with the tokens the engine holds: its flags say so first, and then the
+    /// login is saved, so the save's own record stays. `tried` names the login this fx saved, which
+    /// a refresh, a logout, and a drop tell from another fx's by it, and `not_saved` says a save
+    /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
+    /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
+    fn saveSignedIn(r: *Runtime, i: usize) !void {
+        r.setLoginFlags(i, .{ .signed_in = true });
+        try r.saveCredential(i);
+    }
+
+    /// The flags of a server whose saved login another fx removed: signed out
+    /// after a logout, and needing a login, for the reason recorded, after a
+    /// drop (`dropped_logins`), as that fx says it.
     fn flagsAfterLoginGone(record: ?dropped_logins.Record) Flags {
         var flags: Flags = .{};
         const gone = record orelse return flags;
@@ -3867,7 +3884,7 @@ test "only a server's first connect attempt since fx loaded its config counts, a
 }
 
 test "a server first seen ready, waiting to retry, or failed has no first attempt left to count" {
-    // Its flags were made new while it ran, as a sign-in check does, or it joined a shared owner that ran it.
+    // As when it joined a shared owner that ran it.
     for ([_]engine.Phase{ .ready, .backoff, .failed }) |seen| {
         var first: FirstConnect = .not_started;
         try std.testing.expect(!noteFirstConnect(&first, seen));
@@ -4905,6 +4922,28 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     try testing.expectEqual(@as(?Error, error.Stopped), got);
 }
 
+test "a call cancelled before it is queued never reaches its server, and ends cancelled with nothing run" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const cancelled = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"slow\"}", &cancel, null);
+    try testing.expectEqual(engine.Outcome.cancelled, cancelled.ended.outcome);
+    try testing.expect(!cancelled.ended.maybe_ran);
+    // The server reads its lines in turn, so once a later call is answered,
+    // a slow call sent before it would have been counted.
+    const after = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null);
+    try testing.expect(std.mem.find(u8, after.result.content, "hi") != null);
+    try testing.expectEqual(@as(usize, 0), f.slowCalls());
+}
+
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
     // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
@@ -5899,11 +5938,16 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
     };
     try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
     defer r.engine.deinit();
-    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
+    // No owner runs here, so the progress callback, which comes after the call
+    // is queued and before its cancel is read, cancels it and ends the wait,
+    // and the cancel is tried once. A call cancelled before it is queued is
+    // never queued, so its cancel is never sent.
     const Finish = struct {
         req: *Request,
+        cancel: *std.atomic.Value(bool),
         fn note(context: *anyopaque, _: mcp_contract.Progress) void {
             const self: *@This() = @ptrCast(@alignCast(context));
+            self.cancel.store(true, .release);
             self.req.done.set(testing.io);
         }
     };
@@ -5914,8 +5958,8 @@ test "cancel not sent out of memory: the trace names the drop, and the call stil
         .progress = .{ .context = &finish, .callback = Finish.note },
         .note = .{ .progress = 0 },
     };
-    finish = .{ .req = &req };
-    var cancel: std.atomic.Value(bool) = .init(true);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    finish = .{ .req = &req, .cancel = &cancel };
     try r.submit(&req, &cancel);
     try testing.expectEqual(@as(usize, 1), r.queue.items.len);
 

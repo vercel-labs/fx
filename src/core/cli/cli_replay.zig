@@ -13,6 +13,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const vt_emulator = @import("../terminal/engine.zig");
+const terminal_contracts = @import("../terminal/contracts.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -108,7 +109,10 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     var summary: std.Io.Writer.Allocating = .init(alloc);
     defer summary.deinit();
 
-    var grid = try vt_emulator.Grid.init(alloc, parser.header.cols, parser.header.rows);
+    var grid = vt_emulator.Grid.init(alloc, parser.header.cols, parser.header.rows) catch |err| switch (err) {
+        error.InvalidGridSize => return replyUnreplayableSize(alloc, output, opts.json, parser.header.cols, parser.header.rows, null),
+        else => return err,
+    };
     defer grid.deinit();
     // A tape holds what fx wrote to a terminal: an older fx, or a program in
     // a hosted terminal, can write a link longer than the engine reads, which
@@ -159,7 +163,10 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
                 if (frame.payload.len >= 4) {
                     const cols = std.mem.readInt(u16, frame.payload[0..2], .little);
                     const rows = std.mem.readInt(u16, frame.payload[2..4], .little);
-                    try grid.resize(cols, rows);
+                    grid.resize(cols, rows) catch |err| switch (err) {
+                        error.InvalidGridSize => return replyUnreplayableSize(alloc, output, opts.json, cols, rows, frame_count),
+                        else => return err,
+                    };
                     resize_count += 1;
                 }
             },
@@ -410,6 +417,20 @@ fn replyFormattedError(
     var buf: [buffer_len]u8 = undefined;
     const msg = std.mem.print(&buf, fmt, args) catch fallback;
     return replyError(alloc, output, json, code, msg);
+}
+
+/// Refuses a tape that names a terminal no grid holds. fx records only sizes
+/// its grids hold, so fx did not write such a tape whole. `frame` is the
+/// resize frame that names the size, or null for the tape's header.
+fn replyUnreplayableSize(alloc: Allocator, output: anytype, json: bool, cols: u16, rows: u16, frame: ?usize) !u8 {
+    const empty = cols == 0 or rows == 0;
+    const code = if (empty) "InvalidGridSize" else "TerminalTooLarge";
+    const limits = if (empty) "at least 1 row and 1 column" else terminal_contracts.grid_limits_text;
+    const fallback = "fx replay: bad tape: its terminal size\n";
+    if (frame) |index| {
+        return replyFormattedError(alloc, output, json, code, 512, "fx replay: bad tape: frame {d} resizes its terminal to {d} columns by {d} rows, and fx replays {s}.\n", .{ index, cols, rows, limits }, fallback);
+    }
+    return replyFormattedError(alloc, output, json, code, 512, "fx replay: bad tape: its terminal is {d} columns by {d} rows, and fx replays {s}.\n", .{ cols, rows, limits }, fallback);
 }
 
 fn replyError(
@@ -990,6 +1011,81 @@ test "run malformed tape returns bad tape stderr" {
     const exit_code = try runCaptured(alloc, &.{tape_arg}, &capture);
     try testing.expectEqual(@as(u8, 1), exit_code);
     try testing.expect(std.mem.startsWith(u8, capture.stderr.written(), "fx replay: bad tape"));
+}
+
+test "a tape whose terminal no grid holds is refused in a plain sentence" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "size.fxtape");
+    defer alloc.free(tape_path);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    const limits = "at most 262144 cells, rows times columns, and at most 65534 rows or columns";
+    const resize_past = resizePayload(4, 65535);
+    const Case = struct { cols: u16, rows: u16, frames: []const TestFrame, stderr: []const u8, code: []const u8 };
+    const cases = [_]Case{
+        .{ .cols = 4, .rows = 65535, .frames = &.{}, .stderr = "fx replay: bad tape: its terminal is 4 columns by 65535 rows, and fx replays " ++ limits ++ ".\n", .code = "TerminalTooLarge" },
+        .{ .cols = 65535, .rows = 4, .frames = &.{}, .stderr = "fx replay: bad tape: its terminal is 65535 columns by 4 rows, and fx replays " ++ limits ++ ".\n", .code = "TerminalTooLarge" },
+        .{ .cols = 52429, .rows = 5, .frames = &.{}, .stderr = "fx replay: bad tape: its terminal is 52429 columns by 5 rows, and fx replays " ++ limits ++ ".\n", .code = "TerminalTooLarge" },
+        .{ .cols = 0, .rows = 5, .frames = &.{}, .stderr = "fx replay: bad tape: its terminal is 0 columns by 5 rows, and fx replays at least 1 row and 1 column.\n", .code = "InvalidGridSize" },
+        .{
+            .cols = 80,
+            .rows = 24,
+            .frames = &.{
+                .{ .delta_ms = 0, .kind = .stdout, .payload = "hi" },
+                .{ .delta_ms = 0, .kind = .resize, .payload = &resize_past },
+            },
+            .stderr = "fx replay: bad tape: frame 2 resizes its terminal to 4 columns by 65535 rows, and fx replays " ++ limits ++ ".\n",
+            .code = "TerminalTooLarge",
+        },
+    };
+    for (cases) |case| {
+        const tape = try buildTape(alloc, case.cols, case.rows, "vtest", case.frames);
+        defer alloc.free(tape);
+        try writeTestFile(tape_path, tape);
+
+        var text = CaptureOutput.init(alloc);
+        defer text.deinit();
+        try testing.expectEqual(@as(u8, 1), try runCaptured(alloc, &.{tape_arg}, &text));
+        try testing.expectEqualStrings(case.stderr, text.stderr.written());
+        try testing.expectEqualStrings("", text.stdout.written());
+
+        var json = CaptureOutput.init(alloc);
+        defer json.deinit();
+        try testing.expectEqual(@as(u8, 1), try runCaptured(alloc, &.{ tape_arg, "--json" }, &json));
+        try testing.expectEqualStrings("", json.stderr.written());
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, json.stdout.written(), " \t\r\n"), .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(case.code, parsed.value.object.get("code").?.string);
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, case.stderr, "\n"), parsed.value.object.get("error").?.string);
+    }
+}
+
+test "a tape at the widest size fx draws replays a wide character at its last column" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "widest.fxtape");
+    defer alloc.free(tape_path);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+    const tape = try buildTape(alloc, 65534, 4, "vtest", &.{
+        .{ .delta_ms = 0, .kind = .stdout, .payload = "\x1b[1;65534H\u{754C}" },
+    });
+    defer alloc.free(tape);
+    try writeTestFile(tape_path, tape);
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    try testing.expectEqual(@as(u8, 0), try runCaptured(alloc, &.{tape_arg}, &capture));
+    try testing.expectEqualStrings("", capture.stderr.written());
+    var rows = std.mem.splitScalar(u8, capture.stdout.written(), '\n');
+    const first = rows.next().?;
+    try testing.expectEqual(@as(usize, 65534 + 2), first.len);
+    try testing.expect(std.mem.trim(u8, first, "| ").len == 0);
+    try testing.expect(std.mem.startsWith(u8, rows.next().?, "|\u{754C}"));
 }
 
 test "argsContainJson uses cli_flags and skips --golden values and operands after --" {

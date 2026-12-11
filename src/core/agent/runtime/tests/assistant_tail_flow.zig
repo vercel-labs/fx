@@ -10,7 +10,6 @@ const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
 
 const TailCapture = struct {
     alloc: std.mem.Allocator,
-    paced_steps: bool = true,
     calls: usize = 0,
     rules: usize = 0,
     last_events: usize = 0,
@@ -30,7 +29,6 @@ const TailCapture = struct {
             .code_block = unexpectedCodeBlock,
             .thematic_rule = unexpectedRule,
             .assistant_tail = capture,
-            .paced_steps = self.paced_steps,
         };
     }
 
@@ -199,7 +197,7 @@ test "a sink with no tail consumer gets no tail and builds no preview" {
     };
     defer consuming_ctx.deinit();
     runtime_assistant_stream.onStreamContentChunk(&consuming_ctx, "Plain **bo");
-    try std.testing.expectEqual(@as(usize, 2), consuming_ctx.tail_previews_built);
+    try std.testing.expectEqual(@as(usize, 1), consuming_ctx.tail_previews_built);
 
     var no_tail_owner: u8 = 0;
     var silent_ctx = StreamChunkContext{
@@ -252,7 +250,7 @@ fn expectTailSentAgainAfterCommit(chunk: []const u8, expected_rules: usize) !voi
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var deps = hooks.deps();
-    var capture_state = TailCapture{ .alloc = alloc, .paced_steps = false };
+    var capture_state = TailCapture{ .alloc = alloc };
     defer capture_state.deinit();
     var stream_ctx = StreamChunkContext{
         .hooks = &deps,

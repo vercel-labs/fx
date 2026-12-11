@@ -1542,8 +1542,8 @@ pub fn Handlers(comptime App: type) type {
         /// the draft back (`giveBackModelPickerDraftOf`). What the composer
         /// still holds is the picker's query, or a Ctrl+P stage once its
         /// catalog closed, so it is dropped, with a trace when there is any.
-        /// A worker's Gemini API key prompt leaves its key field, as Esc on it
-        /// does.
+        /// A worker's Gemini API key prompt closes as Esc closes it, and leaves
+        /// its key field (`provider_picker_runtime.closeGoogleApiKeyPrompt`).
         /// False when no picker holds a draft.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !hasModelPickerDraft()) return false;
@@ -1552,7 +1552,7 @@ pub fn Handlers(comptime App: type) type {
             if (query_bytes > 0) {
                 debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            if (picker == .google_api_key) provider_picker_runtime.Runtime(App).abandon(app);
+            if (picker == .google_api_key) return provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app);
             return giveBackModelPickerDraftOf(app, picker);
         }
 
@@ -1666,9 +1666,16 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes the menus that hold `agent`'s composer but those that keep
         /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening and an agent switch do.
+        /// picker opening does.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+        }
+
+        /// Closes every menu that holds `agent`'s composer but the agent
+        /// list, before `agent` leaves the screen, so each gives the draft it
+        /// set aside back to `agent` (`composer_menu.agent_switch_keeps`).
+        pub fn closeComposerMenusForSwitch(app: *App, agent: anytype) void {
+            _ = closeComposerMenus(app, agent, "agent_switched", composer_menu.agent_switch_keeps);
         }
 
         fn inputRuntimeHas(comptime field: []const u8) bool {

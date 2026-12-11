@@ -183,11 +183,70 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer secret_wipe.zeroAndFree(alloc, detail);
-    const encoded = try std.json.Stringify.valueAlloc(wiped, credential, .{});
+    try maskCredential(alloc, detail, credential);
+    return detail;
+}
+
+/// Masks `credential` in `detail` in place, in both forms a server can quote
+/// it: as sent and JSON-escaped.
+fn maskCredential(alloc: Allocator, detail: []u8, credential: []const u8) Allocator.Error!void {
+    if (credential.len == 0) return;
+    // Built through Wiping: the growing writer gives back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const encoded = try std.json.Stringify.valueAlloc(wiping.allocator(), credential, .{});
     defer secret_wipe.zeroAndFree(alloc, encoded);
     text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
     text_utils.maskLiteral(detail, credential);
-    return detail;
+}
+
+/// The longest a JSON-escaped byte can grow: `\u00XX`.
+const max_json_escape_bytes = 6;
+
+/// A copy of the start of `text` that a cut to `keep_bytes` can take, with
+/// each of `secrets` masked as `redact_error_detail` masks a credential. A
+/// cut made before the mask could split a secret and leave its first bytes
+/// in the text; a cut of this copy shows only asterisks of it. The copy runs
+/// past `keep_bytes` by the longest form of a secret, so a secret that starts
+/// before the cut is masked whole, and by one byte more, so the cut still
+/// sees that the text goes on. The caller cuts it and frees it with
+/// `zeroAndFree`.
+pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8, keep_bytes: usize) Allocator.Error![]u8 {
+    var longest: usize = 0;
+    for (secrets) |value| longest = @max(longest, value.len * max_json_escape_bytes);
+    const copy = try alloc.dupe(u8, text[0..@min(text.len, keep_bytes + longest + 1)]);
+    errdefer secret_wipe.zeroAndFree(alloc, copy);
+    for (secrets) |value| try maskCredential(alloc, copy, value);
+    return copy;
+}
+
+/// `key` as a list of one secret, held in `slot`, or no secrets without a key.
+pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
+    slot[0] = key orelse return &.{};
+    return slot;
+}
+
+test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
+    const alloc = std.testing.allocator;
+    const filler: [20]u8 = @splat('x');
+    const text: []const u8 = &filler ++ " refused SECRET_MARK, then more";
+    // The key starts at byte 29, so a cut at 33 lands in it: the copy masks
+    // it whole, and the cut shows no byte of it.
+    const masked = try maskedForCut(alloc, text, &.{"SECRET_MARK"}, 33);
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expectEqualStrings(&filler ++ " refused ****", masked[0..33]);
+    try std.testing.expectEqualStrings(&filler ++ " refused ***********", masked[0..40]);
+    // A rendered JSON value quotes the key JSON-escaped.
+    const escaped = try maskedForCut(alloc, "refused \"SECRET\\\\MARK\"", &.{"SECRET\\MARK"}, 12);
+    defer secret_wipe.zeroAndFree(alloc, escaped);
+    try std.testing.expectEqualStrings("refused \"************\"", escaped);
+    // With no secret near the cut, the cut of the copy is the cut of the text.
+    const plain = try maskedForCut(alloc, text, &.{"OTHER_KEY"}, 24);
+    defer secret_wipe.zeroAndFree(alloc, plain);
+    try std.testing.expectEqualStrings(text[0..24], plain[0..24]);
+    try std.testing.expect(plain.len > 24);
+    const none = try maskedForCut(alloc, text, &.{}, 24);
+    defer secret_wipe.zeroAndFree(alloc, none);
+    try std.testing.expectEqualStrings(text[0..25], none);
 }
 
 test "chat completions error masking survives JSON and recovery decoding" {
@@ -1206,9 +1265,11 @@ fn test_finish(reducer: *Reducer, terminal: []const u8) Error!stream_provider.Re
 test "chat completions reasoning fields survive a completed response" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "reasoning", "reasoning_content" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
+            errdefer std.debug.print("failed case: {s}\n", .{fragment});
             const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":\"{s}\"}}}}]}}", .{ field, fragment });
             defer alloc.free(chunk);
             try test_accept(&reducer, chunk);
@@ -1347,6 +1408,7 @@ test "chat completions stripped replay-only rows are omitted without changing ca
         .{ .provider = changed, .model = replay.source.model },
         .{ .provider = provider, .model = "another-model" },
     }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        errdefer std.debug.print("failed case: model={s} with_instructions={}\n", .{ target.model, with_instructions });
         var request = test_request();
         request.model = target.model;
         if (!with_instructions) request.instructions = &.{};
@@ -1438,7 +1500,8 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     try std.testing.expect(std.mem.find(u8, body, "\"number\":0.12345678901234567890,\"large\":18446744073709551616") != null);
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
-    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
+    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }, [_][]const u8{ "changed binding", "unbound local", "gateway" }) |other, name| {
+        errdefer std.debug.print("failed case: {s}\n", .{name});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
@@ -1485,6 +1548,7 @@ test "chat completions recovered replay rejects injection malformed associations
         "{\"reasoning\":null,\"_tool_call_ids\":[\"x\",\"x\"]}",        "{\"reasoning\":null,\"_tool_call_ids\":[\"\"]}",                          "{\"reasoning\":\"one\",\"reasoning\":\"two\",\"_tool_call_ids\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"role\":\"system\"}",
         "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_calls\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_choice\":\"required\"}",
     }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         var request = test_request();
         const replay: types.ProviderReplay = .{ .source = .{ .provider = provider, .model = request.model }, .parts_json = raw };
         request.messages = &.{.{ .role = .assistant, .content = "answer", .provider_replay = replay }};
@@ -1519,6 +1583,7 @@ test "chat completions replay accepts exactly the byte and nesting limits" {
 test "chat completions reasoning rejects malformed deltas and enforces aggregate and final bounds" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "\"reasoning\":{}", "\"reasoning_content\":1", "\"reasoning_details\":{}", "\"reasoning_details\":[null]", "\"reasoning_details\":[[]]" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{{s}}}}}]}}", .{field});
@@ -1533,6 +1598,7 @@ test "chat completions reasoning rejects malformed deltas and enforces aggregate
     defer result.deinit(alloc);
     const size = result.completed.completion.provider_state_json.?.len;
     for ([_]usize{ size, size - 1 }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var reducer = try Reducer.init(alloc, test_request(), .{ .reasoning_bytes = limit });
         defer reducer.deinit();
         try test_accept(&reducer, test_reasoning);
@@ -1598,6 +1664,7 @@ test "chat completions reasoning presentation checks cancellation before content
     };
     const wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\\n\",\"content\":\"answer\"}}]}\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n\n";
     for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("failed case: {}\n", .{cancel});
         var flag = std.atomic.Value(bool).init(false);
         var observer: Observer = .{ .flag = &flag, .cancel_on_reasoning = cancel };
         var source = std.Io.Reader.fixed(wire);
@@ -1701,6 +1768,7 @@ test "chat completions final usage allows optional total metadata in either orde
     const counts = "{\"prompt_tokens\":10,\"completion_tokens\":3}";
     const with_total = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}";
     for ([_]bool{ false, true }) |total_first| {
+        errdefer std.debug.print("failed case: {}\n", .{total_first});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{if (total_first) with_total else counts});
@@ -1721,6 +1789,7 @@ test "chat completions final usage allows optional total metadata in either orde
 test "chat completions partial usage snapshots enrich without erasing known counters" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {}\n", .{final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (final) try test_accept(&reducer, test_stop);
@@ -1777,6 +1846,7 @@ test "chat completions partial final fields do not freeze carried progress obser
         "{}",
         "{\"prompt_tokens\":null,\"completion_tokens\":null,\"total_tokens\":null}",
     }) |initial_final| {
+        errdefer std.debug.print("failed case: {s}\n", .{initial_final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_usage_snapshot(&reducer, "{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}");
@@ -1926,6 +1996,7 @@ test "chat completions partial usage rejects conflicts against merged observatio
 test "chat completions opaque number preservation does not relax index or usage validation" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"", "null" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":{s},\"delta\":{{}}}}]}}", .{number});
@@ -1933,6 +2004,7 @@ test "chat completions opaque number preservation does not relax index or usage 
         try std.testing.expectError(error.InvalidChunk, reducer.accept(chunk, false));
     }
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2033,6 +2105,7 @@ test "chat completions history correlation preserves canonical IDs and JSON stri
 test "chat completions tool choice controls and deliberate basic option mapping" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -2300,6 +2373,7 @@ test "chat completions rejects unmatched native malformed and duplicate history 
 test "chat completions accepts matching empty terminal usage choices" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2346,7 +2420,9 @@ test "chat completions terminal usage cannot introduce content tools or a differ
 test "chat completions usage trailers may omit the repeated finish reason" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
+            errdefer std.debug.print("failed case: {s}\n", .{reason});
             var reducer = try Reducer.init(alloc, test_tool_request(), .{});
             defer reducer.deinit();
             try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2371,6 +2447,7 @@ test "chat completions usage trailers may omit the repeated finish reason" {
         "{\"choices\":[{\"index\":0,\"delta\":{}}]}",
         "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}",
     }) |trailer| {
+        errdefer std.debug.print("failed case: {s}\n", .{trailer});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2388,6 +2465,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":null,\"arguments\":null}",
         "{\"name\":\"\"}",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}");
@@ -2417,6 +2495,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "\"function_call\":[]",
         "\"audio\":{}",
     }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2429,6 +2508,7 @@ test "chat completions treats an empty legacy function_call as absent" {
         "{\"name\":\"\",\"arguments\":\"{}\"}",
         "\"\"",
     }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -2499,6 +2579,7 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         .{ .name = "read_file", .arguments = "{\"x\":1,\"x\":2}" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: tool {s}, arguments {s}\n", .{ case.name, case.arguments });
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2548,6 +2629,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
     // for the agent loop to resend; the loop never runs its calls.
     const test_length = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}";
     for ([_]?[]const u8{ test_call, null }) |call| {
+        errdefer std.debug.print("failed case: {?s}\n", .{call});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (call) |chunk| try test_accept(&reducer, chunk);
@@ -2645,6 +2727,7 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     const wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
     const cancelled = std.atomic.Value(bool).init(false);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(wire);
@@ -2718,6 +2801,7 @@ test "chat completions consume_stream wipes the framing of an error event that q
         "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
         "data: \"code\":\"invalid_api_key\"}}\n";
     for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var buffer: [64]u8 = undefined;
         var fixed = std.Io.Reader.fixed(wire);
@@ -2735,7 +2819,9 @@ test "chat completions consume_stream wipes the parse of an error chunk that quo
         "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
         "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         for ([_]usize{ 1, 7, 64 }) |size| {
+            errdefer std.debug.print("failed case: {d}\n", .{size});
             var wire: std.ArrayList(u8) = .empty;
             defer wire.deinit(std.testing.allocator);
             try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
@@ -3004,6 +3090,7 @@ test "chat completions accepts empty name fragments without losing arguments" {
 test "chat completions empty models carry no identity" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_model| {
+        errdefer std.debug.print("failed case: {}\n", .{with_model});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}");
@@ -3088,6 +3175,7 @@ test "chat completions model bounds and serializer ignore external cancellation 
     const alloc = std.testing.allocator;
     var request = test_request();
     for ([_][]const u8{ " leading", "trailing ", "bad\xff", text_utils.repeat("m", configured_provider.max_model_bytes + 1) }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         request.model = invalid;
         try std.testing.expectError(error.InvalidModel, build_request(alloc, request, .{}));
     }

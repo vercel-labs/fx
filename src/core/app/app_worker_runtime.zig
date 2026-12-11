@@ -1899,14 +1899,22 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) {
+                syncSkillList(app);
+                app.shell.render_requests.request(.footer);
+            }
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
             }
             try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
             app.input_runtime.composer_history.resetNavigation(app.alloc);
+            syncSkillList(app);
             app.shell.render_requests.request(.footer);
+        }
+
+        fn syncSkillList(app: *App) void {
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Puts a hidden agent's failed prompt into the draft it keeps off
@@ -6880,7 +6888,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
     // of the next work does, before the loop looks at turn 41's notice.
     try std.testing.expect(agent.worker.beginDirectProcessing(42));
-    agent.worker.noteDurableCancel();
+    _ = agent.worker.stopTurn(42, .kept_in_log);
     noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
