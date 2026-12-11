@@ -5197,48 +5197,100 @@ const TestThread = struct {
     }
 };
 
-/// Tests only: a host whose subagents' works wait until the test ends them,
+/// Tests only: a host whose subagent's work waits until the test ends it,
 /// for tests outside this file, such as ACP's wake when the tree goes quiet.
+/// It holds one work at a time, and waits only through the worker's own
+/// waits, so it needs none of the fixtures of this file's tests.
 pub const HeldWorksForTest = struct {
-    fixture: MailboxFixture,
     parent: child_state.TestParent,
     arena: std.heap.ArenaAllocator,
     runtime: *Runtime,
-    started: usize,
+    /// With `fail`, a work fails once the test ends it.
+    fail: bool,
+    mutex: std.Io.Mutex = .init,
+    /// Broadcast under `mutex` when a work starts to hold or stops.
+    changed: std.Io.Condition = .init,
+    /// The worker of the work that holds now, which `release` wakes.
+    holding: ?*worker_runtime.WorkerRuntime = null,
+    released: bool = false,
 
-    /// With `fail`, the first work fails once the test ends it.
     pub fn init(self: *HeldWorksForTest, fail: bool) !void {
         comptime std.debug.assert(@import("builtin").is_test);
         const alloc = std.testing.allocator;
-        self.fixture = .{ .hold = true, .fail_first = fail };
-        errdefer self.fixture.deinit();
+        self.* = .{ .parent = undefined, .arena = .init(alloc), .runtime = undefined, .fail = fail };
+        errdefer self.arena.deinit();
         try self.parent.init(alloc);
         errdefer self.parent.deinit();
-        self.arena = .init(alloc);
-        errdefer self.arena.deinit();
-        self.runtime = try mailboxRuntime(alloc, &self.fixture, &self.parent);
-        self.started = 0;
+        self.runtime = try Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = resolveNothing }, .{ .context = self, .run_fn = run });
+        self.runtime.report_sink = .{ .context = self, .post_fn = dropReport };
     }
 
     pub fn deinit(self: *HeldWorksForTest) void {
         // A held work ends before the host joins it.
-        self.fixture.release.set(io_mod.getIo());
+        self.release();
         self.runtime.deinit();
         self.arena.deinit();
-        self.fixture.deinit();
         self.parent.deinit();
     }
 
-    /// Sends `agent` a work, and waits until it runs.
+    /// Sends `agent` a work, and waits until it holds.
     pub fn startWork(self: *HeldWorksForTest, agent: []const u8) !void {
-        self.started += 1;
         _ = try callTool(self.runtime, self.arena.allocator(), .{ .message = .{ .agent = agent, .message = "work" } }, "call-held", null);
-        try waitForRuns(&self.fixture, self.started);
+        const io = io_mod.getIo();
+        const deadline = test_wait_limit.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.holding == null) try self.changed.waitTimeout(io, &self.mutex, deadline);
     }
 
-    /// Lets the held works end: completed, or failed with `fail`.
+    /// Lets the held work end: completed, or failed with `fail`.
     pub fn release(self: *HeldWorksForTest) void {
-        self.fixture.release.set(io_mod.getIo());
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.released = true;
+        // A nudge sent before the work's wait starts still ends it.
+        if (self.holding) |worker| worker.nudgeWaiter();
+    }
+
+    fn isReleased(self: *HeldWorksForTest) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.released;
+    }
+
+    fn resolveNothing(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn dropReport(_: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {}
+
+    /// Holds until `release` or the work's cancel, which a stop sets and
+    /// wakes the worker for, for at most `test_hold_limit`.
+    fn run(raw: ?*anyopaque, turn: *execution.TurnContext, message: domain.QueuedMessage, _: domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+        const self: *HeldWorksForTest = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        const worker = turn.workerRuntime();
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.holding = worker;
+            self.changed.broadcast(io);
+        }
+        defer {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.holding = null;
+            self.changed.broadcast(io);
+        }
+        while (!self.isReleased() and !cancel.load(.seq_cst)) {
+            _ = worker.waitForPostOrNudgeTimeout(test_hold_limit) orelse return error.ProviderFailed;
+        }
+        if (cancel.load(.seq_cst)) return error.Cancelled;
+        if (self.fail) return error.ProviderFailed;
+        turn.commit(turn.active_work_id.?, .{ .assistant = .{ .user = .{ .text = message.content }, .assistant = @constCast("DONE") } }) catch return error.ProviderFailed;
+        return .completed;
     }
 
     /// Stops `agent`'s work, as its parent's stop does.
