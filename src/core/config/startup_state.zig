@@ -1779,9 +1779,10 @@ test "a run that reads its credential beside its start leaves a Keychain fx logi
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
 
     var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .deferred, &.{});

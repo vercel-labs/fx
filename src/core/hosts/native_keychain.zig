@@ -537,6 +537,55 @@ pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
     return deleteMcpValueMac(alloc, effectiveServiceName(oauth_session_service_name));
 }
 
+/// One fx login per login key, each its own item: this prefix, then the key
+/// (`src/core/auth/login_store.zig` `validKey`). Old fx reads only
+/// `oauth_session_service_name`, so it never sees or overwrites these.
+pub const login_entry_service_prefix = "FX_OAUTH_LOGIN_V2.";
+const test_login_entry_service_prefix = "FX_TEST_OAUTH_LOGIN_V2.";
+/// The prefix and the longest key (`login_store.max_key_bytes`).
+const max_login_entry_service_bytes = 32 + 2 * 128 + 1;
+
+const LoginEntryService = struct {
+    bytes: [max_login_entry_service_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn of(key: []const u8) Error!LoginEntryService {
+        const prefix = if (builtin.is_test) test_login_entry_service_prefix else login_entry_service_prefix;
+        var service: LoginEntryService = .{};
+        if (key.len == 0 or prefix.len + key.len > service.bytes.len) return error.KeychainWriteFailed;
+        @memcpy(service.bytes[0..prefix.len], prefix);
+        @memcpy(service.bytes[prefix.len..][0..key.len], key);
+        service.len = prefix.len + key.len;
+        return service;
+    }
+
+    fn slice(self: *const LoginEntryService) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub fn loadLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!?[]u8 {
+    const service = try LoginEntryService.of(key);
+    return loadMcpValueMacControlled(alloc, service.slice(), null);
+}
+
+pub fn storeLoginEntry(key: []const u8, value: []const u8) Error!void {
+    try requireKeychainAllowed();
+    if (value.len == 0 or value.len > max_oauth_session_bytes) return error.KeychainWriteFailed;
+    const service = try LoginEntryService.of(key);
+    return storeMcpValueMac(service.slice(), value);
+}
+
+pub fn deleteLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!bool {
+    const service = try LoginEntryService.of(key);
+    return deleteMcpValueMac(alloc, service.slice());
+}
+
+pub fn loginEntryPresence(key: []const u8) Error!host.SecretStorePresence {
+    const service = try LoginEntryService.of(key);
+    return containsService(service.slice());
+}
+
 pub fn storeGoogleSession(value: []const u8) Error!void {
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_google_session_bytes) {

@@ -569,7 +569,7 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            if (app.auth.preparedCredentialChange(refreshed) == .authority) {
+            if (app.auth.storedCredentialChange(refreshed) == .authority) {
                 return error.CredentialAuthorityChanged;
             }
 
@@ -1906,7 +1906,7 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
-            if (app.auth.preparedCredentialChange(owned) == .authority) {
+            if (app.auth.storedCredentialChange(owned) == .authority) {
                 return error.CredentialAuthorityChanged;
             }
             _ = app.auth.adoptPreparedCredential(app.alloc, &owned);

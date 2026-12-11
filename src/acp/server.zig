@@ -6760,9 +6760,10 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
 
@@ -6808,15 +6809,17 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expectEqual(reads_before_login_read + 1, keychain.load_calls);
 
     // After a logout deletes it, the next read finds none.
-    var logout = (try oauth_session.beginExistingMutation()).?;
+    var logout = (try oauth_session.beginExistingMutation(alloc)).?;
     _ = try logout.delete(alloc);
     logout.deinit();
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    // The login store's index answers that no login is left, so the read
+    // asks the Keychain nothing.
+    try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
 }
 
 /// Tests only: a server whose run starts with its fx login in a fake Keychain
@@ -6844,8 +6847,9 @@ const HeldKeychainFixture = struct {
         const alloc = std.testing.allocator;
         try self.home.install(alloc);
         errdefer self.home.deinit();
-        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+        self.keychain = .{ .alloc = alloc, .hold_loads = true };
         self.keychain.install();
+        try oauth_session.seedLoginForTest(alloc, &self.keychain, oauth_session.test_keychain_login_json);
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         self.input_open = true;
@@ -7147,9 +7151,10 @@ test "with no request after initialize, the ACP request loop takes the fx login 
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = true };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = true };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
     // A failed `serve` must not leave the read held for the hold limit.
@@ -7300,8 +7305,7 @@ test "ACP initialize with no saved credential answers that it is missing without
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    if (fixture.keychain.value) |value| secret.zeroAndFree(std.testing.allocator, value);
-    fixture.keychain.value = null;
+    fixture.keychain.forgetAll();
 
     try fixture.request(initialize_line);
     try fixture.expectErrorReply(1, ErrorCode.invalid_request, missingCredentialMessage(.gateway));
@@ -7649,9 +7653,10 @@ test "ACP initialize reads the fx login once when settings prefer a sign-in of a
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
 

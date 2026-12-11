@@ -59,6 +59,8 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
+const credentials = @import("../auth/credentials.zig");
 const resume_folder = @import("../session/resume_folder.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("../session/session_store.zig");
@@ -2987,6 +2989,7 @@ pub fn Runtime(comptime App: type) type {
             setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
+            try bindResumedLoginKey(app, v2);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
@@ -2996,6 +2999,45 @@ pub fn Runtime(comptime App: type) type {
                     try schedulePendingAcceptedInputsRestore(agent, v2);
                 }
             }
+        }
+
+        /// A resumed session, or a fork of one, goes on with the fx login key
+        /// its turns named (`Session.savedLoginKey`). A session that named
+        /// none, as each one saved before login keys, keeps the key this fx
+        /// uses. A key with no login is not swapped for another: the next
+        /// prompt asks for a sign-in (`LoginPerTeam.tla` `NoSilentMove`).
+        fn bindResumedLoginKey(app: *App, v2: *session_adapter.Session) !void {
+            if (comptime host_target.is_wasm or !@hasDecl(App, "reloadFxLoginForBoundKey")) return;
+            const key = (v2.savedLoginKey(app.alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    debug_trace.logf("session", "event=login_key_unread session={s} err={s} kept=process_key", .{ v2.id(), @errorName(err) });
+                    return;
+                },
+            }) orelse return;
+            defer app.alloc.free(key);
+            oauth_session.bindKey(key) catch |err| {
+                debug_trace.logf("session", "event=login_key_refused session={s} err={s} kept=process_key", .{ v2.id(), @errorName(err) });
+                return;
+            };
+            try app.reloadFxLoginForBoundKey();
+        }
+
+        /// Names the fx login key `agent`'s next turn sends with in its
+        /// session log, so a resume keeps the chat on it
+        /// (`Session.noteLoginKey`). Only an fx login has a key.
+        pub fn noteSessionLoginKey(app: *App, agent: *AppAgent, source: credentials.Source) void {
+            if (comptime host_target.is_wasm) return;
+            if (source != .fx_login) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            const key = (oauth_session.processKey(app.alloc) catch |err| {
+                debug_trace.logf("session", "event=login_key_unnamed session={s} err={s} dropped=login_item", .{ v2.id(), @errorName(err) });
+                return;
+            }) orelse return;
+            defer app.alloc.free(key);
+            v2.noteLoginKey(key) catch |err| {
+                debug_trace.logf("session", "event=login_key_unnamed session={s} err={s} dropped=login_item", .{ v2.id(), @errorName(err) });
+            };
         }
 
         fn schedulePendingAcceptedInputsRestore(agent: *AppAgent, v2: *session_adapter.Session) !void {

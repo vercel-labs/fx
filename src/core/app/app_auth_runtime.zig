@@ -1172,6 +1172,7 @@ pub fn Runtime(comptime App: type) type {
             const provider = if (comptime provider_runtime.supported(App)) provider_runtime.provider(app) else .gateway;
             try writeStartupCredentialFailure(app, provider, resolution.failure);
 
+            if (app.auth.takeFxLoginRebound() and adopted) try reloadFxLoginForBoundKey(app);
             // Model cache warmup waited for this credential (see startModelCacheWarmup).
             if (adopted) {
                 applyCredentialChange(app, true);
@@ -3175,11 +3176,28 @@ pub fn Runtime(comptime App: type) type {
             applyCredentialRefreshChange(app, change);
         }
 
+        /// A resumed session bound its own fx login key: the selection reads
+        /// that key's login, or drops when the key has none
+        /// (`auth_runtime.reloadBoundFxLogin`).
+        pub fn reloadFxLoginForBoundKey(app: *App) !void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "reloadBoundFxLogin")) return;
+            const change = app.auth.reloadBoundFxLogin(app.alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    // The next prompt reads the store again and shows its error.
+                    debug_trace.logf("auth", "fx login reload for the resumed key failed err={s}", .{@errorName(err)});
+                    return;
+                },
+            };
+            applyCredentialRefreshChange(app, change);
+            app.shell.render_requests.request(.footer);
+        }
+
         /// Adopts a credential a background task renewed off the input loop.
         /// A renewal that switched account authority is dropped; the next
         /// prompt's own check then reports the change.
         pub fn adoptRenewedCredential(app: *App, renewed: *const credentials.Credential) !void {
-            if (app.auth.preparedCredentialChange(renewed.*) == .authority) {
+            if (app.auth.storedCredentialChange(renewed.*) == .authority) {
                 debug_trace.logf("auth", "renewed credential dropped reason=authority_changed source={t}", .{renewed.source});
                 return;
             }

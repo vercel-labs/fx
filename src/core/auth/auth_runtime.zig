@@ -3054,6 +3054,10 @@ pub const Runtime = struct {
     startup_credential_task: ?*StartupCredentialTask = null,
     /// The launch source inventory waits for the first frame.
     startup_inventory_deferred: bool = false,
+    /// A resume bound the session's own fx login key while the launch read
+    /// ran (`reloadBoundFxLogin`), so the login that read finds is read
+    /// again for that key once it lands.
+    fx_login_rebound: bool = false,
     google_plan_label_buf: [288]u8 = undefined,
     google_plan_label_len: usize = 0,
     google_plan_current_label_buf: [304]u8 = undefined,
@@ -3100,7 +3104,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 47) {
+            if (@typeInfo(Self).@"struct".field_names.len != 48) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3148,6 +3152,7 @@ pub const Runtime = struct {
         storage.provider_preparation = null;
         storage.startup_credential_task = null;
         storage.startup_inventory_deferred = false;
+        storage.fx_login_rebound = false;
         storage.google_plan_label_buf = undefined;
         storage.google_plan_label_len = 0;
         storage.google_plan_current_label_buf = undefined;
@@ -4531,6 +4536,27 @@ pub const Runtime = struct {
             .authority;
     }
 
+    /// How a login read again from the store differs from the selected one.
+    /// The login store gives each fx process only its own key's fx login
+    /// (`oauth_session.processKey`), so a team that reads differently there
+    /// is still that key's team, such as an old login saved with only the
+    /// slug that a sign-in saved again with the team id. Only a change of
+    /// provider, source or account is a change of authority.
+    pub fn storedCredentialChange(
+        self: *const Self,
+        credential: credentials.Credential,
+    ) auth_transition.CredentialChange {
+        const change = self.preparedCredentialChange(credential);
+        if (change != .authority) return change;
+        const selected = self.selected_credential orelse return change;
+        if (selected.source != .fx_login or credential.source != .fx_login) return change;
+        var current = credentialAuthorityFacts(selected);
+        var candidate = credentialAuthorityFacts(credential);
+        current.team = null;
+        candidate.team = null;
+        return auth_transition.decideCredentialChange(current, candidate, true);
+    }
+
     fn selectSourceWithLoader(
         self: *Self,
         alloc: Allocator,
@@ -4792,6 +4818,32 @@ pub const Runtime = struct {
         var credential = loaded;
         defer credential.deinit(alloc);
         return self.adoptPreparedCredential(alloc, &credential);
+    }
+
+    /// Reads the selected fx login again after a resume bound the session's
+    /// own login key (`oauth_session.bindKey`). When that key holds no
+    /// login, the selection drops, so the next prompt asks for a sign-in and
+    /// never sends another key's login (`LoginPerTeam.tla` `NoSilentMove`).
+    /// A launch read still running is read again once it lands
+    /// (`takeFxLoginRebound`).
+    pub fn reloadBoundFxLogin(self: *Self, alloc: Allocator) !auth_transition.CredentialChange {
+        if (self.startupCredentialPending()) self.fx_login_rebound = true;
+        if (self.credentialSource() != .fx_login) return .none;
+        const loaded = (try credentials.loadSource(alloc, self.oauth_transport, self.secret_store, .fx_login)) orelse {
+            debug_trace.logf("auth", "fx login dropped reason=bound_key_has_no_login", .{});
+            self.dropSelectedCredential(alloc);
+            return .authority;
+        };
+        var credential = loaded;
+        defer credential.deinit(alloc);
+        return self.adoptPreparedCredential(alloc, &credential);
+    }
+
+    /// True once after `reloadBoundFxLogin` ran while the launch read did.
+    pub fn takeFxLoginRebound(self: *Self) bool {
+        const rebound = self.fx_login_rebound;
+        self.fx_login_rebound = false;
+        return rebound;
     }
 
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
@@ -5673,6 +5725,27 @@ test "auth runtime adoption distinguishes secret rotation from authority change"
         auth_transition.CredentialChange.authority,
         runtime.adoptPreparedCredential(alloc, &moved_team),
     );
+}
+
+test "a login read again from the store keeps its key when only how its team reads changed, and nothing else" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // An old login saved with only the team slug.
+    var old = try makeTestCredential(alloc, "token-a", .fx_login, null, "example-team");
+    defer old.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &old);
+
+    // The same key read again after a sign-in saved the team id too.
+    var same_key = try makeTestCredential(alloc, "token-b", .fx_login, "team_123", "example-team");
+    defer same_key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.preparedCredentialChange(same_key));
+    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(same_key));
+
+    // Another source is still a change of authority.
+    var key = try makeTestCredential(alloc, "token-c", .stored_key, null, null);
+    defer key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(key));
 }
 
 test "auth runtime exposes one current Gateway credential for prompt admission" {

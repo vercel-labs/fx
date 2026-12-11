@@ -166,6 +166,7 @@ test {
     _ = @import("core/auth/js_host_auth.zig");
     _ = @import("core/auth/jwt_claims.zig");
     _ = @import("core/auth/login_flow.zig");
+    _ = @import("core/auth/login_store.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/oauth_session.zig");
     _ = @import("core/auth/oauth_transport.zig");

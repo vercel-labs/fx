@@ -933,9 +933,11 @@ test "run sends the stored token of a shared sign-in, and replays a 401 only wit
     try std.testing.expectEqualStrings("unauthorized", unavailable.unavailable.detail);
     try std.testing.expectEqual(@as(usize, 1), revoked.sends);
 
-    // Another fx process signed in to another team: its token is never sent.
+    // Another fx process signed in to another team: its login is kept
+    // beside this team's, which the title still reads, and its token is
+    // never sent.
     try home.store("team-b-token", "team-b", stored_login_testing.far_future_ms);
-    var other_team: SharedLoginGateway = .{ .home = &home, .accepted = "launch-token" };
+    var other_team: SharedLoginGateway = .{ .home = &home, .accepted = "revoked-token" };
     try expectTitle(try run(alloc, other_team.titleRequest(&cancelled, "team-a")));
     try std.testing.expectEqual(@as(usize, 1), other_team.sends);
 }
