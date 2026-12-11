@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import {
   analyzeRun,
+  OBSERVABILITY_TOOL_MARKER,
   readQuiescence,
 } from "./render-lab/analyzer";
 import { freshFxExitPath, fxExitWritten } from "./render-lab/fx-exit";
@@ -645,7 +646,7 @@ test("render-lab analyzer rejects reordered observability scrollback", () => {
     const scrollback = [
       ...markers,
       ...transcript,
-      "OBSERVABILITY_TOOL_OUTPUT",
+      `● ${OBSERVABILITY_TOOL_MARKER} ✓`,
       "OBSERVABILITY_FINAL_RESPONSE",
     ].join("\n");
     const manifest = writeAnalyzerFixture(

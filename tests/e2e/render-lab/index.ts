@@ -31,6 +31,7 @@ import {
   commandMoreCount,
   findFooters,
   readQuiescence,
+  OBSERVABILITY_TOOL_MARKER,
   TERMINAL_TOOL_MARKER,
   PROMPT_TEXT,
   traceCountersFromTrace,
@@ -823,7 +824,7 @@ async function runTuiObservabilityGauntlet(
         "Run /help for commands",
         OBSERVABILITY_TRANSCRIPT_HEAD,
         OBSERVABILITY_TRANSCRIPT_TAIL,
-        "OBSERVABILITY_TOOL_OUTPUT",
+        OBSERVABILITY_TOOL_MARKER,
         OBSERVABILITY_FINAL_MARKER,
       ],
     },
@@ -896,7 +897,7 @@ async function runTuiObservabilityGauntlet(
       20_000,
     );
     await session.waitForPane(
-      (pane) => pane.includes("OBSERVABILITY_TOOL_OUTPUT"),
+      (pane) => pane.includes(OBSERVABILITY_TOOL_MARKER),
       10_000,
     );
     await capture(context, session, "observability-tool-completed");
