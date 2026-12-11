@@ -37,7 +37,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
-from scripts.pgso.runner import CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -1206,6 +1206,10 @@ def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
     return False
 
 
+def _cancelled(scenario: Scenario, error: BaseException, started: float) -> ControlCheck:
+    return ControlCheck(scenario.name, "cancelled", "control check cancelled", time.monotonic() - started, str(error))
+
+
 def _not_run(scenario: Scenario, reason: BaseException | str, started: float) -> ControlCheck:
     error = reason if isinstance(reason, str) else error_with_notes(reason)
     return ControlCheck(
@@ -1228,8 +1232,10 @@ def _check_on_control(
 ) -> ControlCheck:
     """Runs `scenario` once on `control_binary`, with the scenario's own time
     limit and no retry, its logs and trace in `output_dir`. Only a run of the
-    scenario that ends in its failure counts as a failure on the control: a
-    control that cannot start is `not_run`, and a cancel is `cancelled`."""
+    scenario that ends in its own failure, a CommandFailed, counts as a
+    failure on the control; any other error, such as a control that cannot
+    start or a fault in the runner, is `not_run`, and a cancel is
+    `cancelled`."""
     started = time.monotonic()
     try:
         runnable = checked_is_file(control_binary) and os.access(control_binary, os.X_OK)
@@ -1247,16 +1253,15 @@ def _check_on_control(
             command_runner=command_runner,
             retry_failed_tmux=False,
         )
-    except PgsoError as control_error:
-        # PipelineCancelled is a PgsoError, and _run_scenarios wraps each
-        # scenario's error, a cancel's too, in a CorpusRunError.
+    except (PgsoError, OSError) as control_error:
+        # _run_scenarios wraps each scenario's error, whatever its type, a
+        # cancel's too, in a CorpusRunError raised from it.
         if _caused_by(control_error, PipelineCancelled):
-            return ControlCheck(scenario.name, "cancelled", "control check cancelled", time.monotonic() - started, str(control_error))
-        if not isinstance(control_error, CorpusRunError) or _caused_by(control_error, OSError):
-            return _not_run(scenario, control_error, started)
-        return ControlCheck(scenario.name, "failed", CONTROL_FAILED, time.monotonic() - started, error_with_notes(control_error))
-    except OSError as not_run:
-        return _not_run(scenario, not_run, started)
+            return _cancelled(scenario, control_error, started)
+        scenario_error = control_error.__cause__ if isinstance(control_error, CorpusRunError) else control_error
+        if isinstance(scenario_error, CommandFailed):
+            return ControlCheck(scenario.name, "failed", CONTROL_FAILED, time.monotonic() - started, error_with_notes(control_error))
+        return _not_run(scenario, control_error, started)
     return ControlCheck(scenario.name, "passed", CONTROL_PASSED, time.monotonic() - started)
 
 
@@ -1302,9 +1307,13 @@ def run_behavior_corpus(
             )
         except Exception as unexpected:
             # The control run only explains the failure, so an error of its
-            # own, such as a bug in its setup, must not replace the
-            # candidate's error and the shard's failure records with it.
-            check = _not_run(scenario, unexpected, started)
+            # own, such as a bug in its setup or a cancel before its run,
+            # must not replace the candidate's error and the shard's failure
+            # records with it.
+            if _caused_by(unexpected, PipelineCancelled):
+                check = _cancelled(scenario, unexpected, started)
+            else:
+                check = _not_run(scenario, unexpected, started)
         error.control_check = check
         error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
         raise

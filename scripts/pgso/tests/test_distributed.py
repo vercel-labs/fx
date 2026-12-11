@@ -43,7 +43,7 @@ from scripts.pgso.distributed import (
     validate_seed_identity,
 )
 from scripts.pgso.model import BuildIdentity, PgsoError
-from scripts.pgso.runner import PipelineCancelled
+from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
 
 
@@ -853,7 +853,7 @@ class BehaviorControlCheckTests(unittest.TestCase):
 
             def command_runner(argv, **kwargs):
                 runs.append(((root / "zig-out" / "bin" / "fx").read_bytes().decode(), kwargs["timeout_s"]))
-                raise PgsoError("a failed")
+                raise CommandFailed("a failed")
 
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
                 run_shard_scenarios(

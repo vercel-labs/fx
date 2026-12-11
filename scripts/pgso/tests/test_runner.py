@@ -995,6 +995,32 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual("spawn_failed", log["status"])
             self.assertIsNone(log["returncode"])
 
+    def test_a_failed_command_stays_a_command_failure_when_its_log_cannot_be_written(self) -> None:
+        # The PGSO control check counts only a CommandFailed as a scenario's
+        # own failure (scripts/pgso/corpus.py `_check_on_control`).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with mock.patch.object(runner, "_write_log", side_effect=OSError(28, "No space left on device")), \
+                    self.assertRaises(runner.CommandFailed) as caught:
+                run_checked(["/bin/sh", "-c", "exit 3"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json")
+
+        self.assertEqual("command failed with exit code 3: /bin/sh", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertIn("its log could not be written", "\n".join(caught.exception.__notes__))
+
+    def test_only_a_command_that_ran_and_failed_is_a_command_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for argv, failed in (
+                (["/bin/sh", "-c", "exit 3"], True),
+                (["/bin/sh", "-c", "echo noise >&2"], True),
+                ([str(root / "missing-program")], False),
+            ):
+                with self.subTest(argv=argv):
+                    with self.assertRaises(PgsoError) as caught:
+                        run_checked(argv, cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json", require_empty_stderr=True)
+                    self.assertEqual(failed, isinstance(caught.exception, runner.CommandFailed))
+
     def test_timeout_terminates_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
