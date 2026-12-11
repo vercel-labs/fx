@@ -2342,6 +2342,9 @@ pub const Session = struct {
     /// The login key the host's next turn uses (`noteLoginKey`), owned. The
     /// turn's first write names it when the log does not yet.
     login_next: ?[]u8 = null,
+    /// The login key a resume found this chat on while the host's other
+    /// chats ran on another one (`pinLoginKey`), owned; null when none.
+    login_pinned: ?[]u8 = null,
     /// The token of the current capture turn (`CaptureTurn`), drawn from
     /// `capture_turns`; 0 when no capture turn is open.
     capture_turn: u64 = 0,
@@ -2898,6 +2901,7 @@ pub const Session = struct {
         self.captures.deinit(alloc);
         if (self.login_named) |key| alloc.free(key);
         if (self.login_next) |key| alloc.free(key);
+        if (self.login_pinned) |key| alloc.free(key);
         self.clearContinuation();
         self.turn_numbers.deinit(alloc);
         if (self.language) |value| alloc.free(value);
@@ -4567,6 +4571,45 @@ pub const Session = struct {
         const copy = try self.alloc.dupe(u8, key);
         if (self.login_next) |next| self.alloc.free(next);
         self.login_next = copy;
+    }
+
+    /// Holds this chat's turns on `key`, the key its log names, while the
+    /// host's other chats run on another one: a resume of one chat never
+    /// moves the others (`LoginPerTeam.tla` `NoSilentMove`). The host sends
+    /// none of its turns until its key is the host's again.
+    pub fn pinLoginKey(self: *Session, key: []const u8) !void {
+        if (key.len == 0 or key.len > max_login_key_bytes) return error.InvalidArgument;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const copy = try self.alloc.dupe(u8, key);
+        if (self.login_pinned) |pinned| self.alloc.free(pinned);
+        self.login_pinned = copy;
+    }
+
+    /// The key `pinLoginKey` holds this chat on, or null. Caller owns it.
+    pub fn pinnedLoginKey(self: *Session, alloc: Allocator) !?[]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const key = self.login_pinned orelse return null;
+        return try alloc.dupe(u8, key);
+    }
+
+    /// Lets this chat's turns go on with the host's key again.
+    pub fn unpinLoginKey(self: *Session) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.login_pinned) |pinned| self.alloc.free(pinned);
+        self.login_pinned = null;
+    }
+
+    /// Whether this chat's turns run on an fx login key: the host named one
+    /// for its next turn, or its log names one.
+    pub fn namesLoginKey(self: *Session) !bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.login_next != null) return true;
+        try self.readLoginNamedLocked();
+        return self.login_named != null;
     }
 
     /// The login key the log names last, or null when no turn named one, as
@@ -26568,6 +26611,36 @@ test "a turn names its login key once, a resume reads the newest, and a compacti
     const forked = (try copy.savedLoginKey(testing.allocator)).?;
     defer testing.allocator.free(forked);
     try testing.expectEqualStrings("acct_x.team_a", forked);
+}
+
+test "a chat names its login key once a turn ran on one, and a pin holds its own key until it is let go" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try testing.expect(!try s.namesLoginKey());
+    try s.noteLoginKey("acct_x.team_a");
+    try testing.expect(try s.namesLoginKey());
+    try commitPlainTurn(s, "one");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The log names the key, with no turn of this resume yet.
+    try testing.expect(try r.namesLoginKey());
+    try testing.expectEqual(@as(?[]u8, null), try r.pinnedLoginKey(testing.allocator));
+    try r.pinLoginKey("acct_x.team_a");
+    {
+        const pinned = (try r.pinnedLoginKey(testing.allocator)).?;
+        defer testing.allocator.free(pinned);
+        try testing.expectEqualStrings("acct_x.team_a", pinned);
+    }
+    try testing.expectError(error.InvalidArgument, r.pinLoginKey(""));
+    r.unpinLoginKey();
+    try testing.expectEqual(@as(?[]u8, null), try r.pinnedLoginKey(testing.allocator));
 }
 
 test "a turn that names its login key reads back as the same turn with no key, and a write that fails names it again" {

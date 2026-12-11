@@ -39,7 +39,7 @@ cfg() {
         echo "    WithLegacy = $legacy"
         for m in ReplaceWholeStore KeyLockSharedItem StaleIndex WatchOneKey CopyLegacy \
                  KeyedInOldItem UnreadableIsEnded SwitchAllEveryChat TeamPickCopies SignInWritesOther \
-                 LegacyFallbackAnyKey; do
+                 LegacyFallbackAnyKey ResumeMovesProcess; do
             case " $mutants " in *" $m "*) v=TRUE ;; *) v=FALSE ;; esac
             echo "    $m = $v"
         done
@@ -62,7 +62,9 @@ cfg current-lost current MCStartAll MCAcctOne none 3 1 FALSE FALSE -- NoLostLogi
 cfg current-move current MCStartAll MCAcctOne none 3 1 FALSE FALSE -- NoSilentMove
 cfg current-lines current MCStartAll MCAcctOne none 3 1 FALSE FALSE -- OneLinePerProblem
 
-# The designs: every rule holds. design-b has a team on each account, so a
+# The designs: every rule holds. In design B each process starts on one key
+# (MCStartProc); a chat on another key comes from a resume. design-b has a
+# team on each account, so a
 # sign-in of one account must leave the other's alone; design-b-limit has
 # both teams on one account, so they share one credential, with team picks
 # and a limit per team; design-b-legacy moves old records into credentials of
@@ -70,24 +72,27 @@ cfg current-lines current MCStartAll MCAcctOne none 3 1 FALSE FALSE -- OneLinePe
 cfg design-a A MCStartMixed MCAcctOne none 3 1 FALSE FALSE -- $ALL -- $LIVE
 cfg design-a-limit A MCStartMixed MCAcctOne none 3 1 TRUE FALSE -- $ALL -- $LIVE
 cfg design-a-legacy A MCStartMixed MCAcctOne none 3 1 FALSE TRUE -- $ALL -- $LIVE
-cfg design-b B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE -- $ALL -- $LIVE
-cfg design-b-limit B MCStartMixed MCAcctOne none 3 1 TRUE FALSE -- $ALL -- $LIVE
-cfg design-b-legacy B MCStartMixed MCAcctOne two 3 1 FALSE TRUE -- $ALL -- $LIVE
+cfg design-b B MCStartProc MCAcctTwo none 3 1 FALSE FALSE -- $ALL -- $LIVE
+cfg design-b-limit B MCStartProc MCAcctOne none 3 1 TRUE FALSE -- $ALL -- $LIVE
+cfg design-b-legacy B MCStartProc MCAcctOne two 3 1 FALSE TRUE -- $ALL -- $LIVE
 
-# Planted bugs: each must break the rule it names.
+# Planted bugs: each must break the rule it names. The watch-one-key bugs need
+# two keys among the chats one process lets send, which in design B only a
+# per-chat switch gives (WithLimit, still design).
 cfg mutant-a-replace-store A MCStartMixed MCAcctOne none 3 1 FALSE FALSE ReplaceWholeStore -- NoLostLogin
 cfg mutant-a-key-lock A MCStartMixed MCAcctOne none 3 1 FALSE FALSE KeyLockSharedItem -- NoLostLogin
 cfg mutant-a-keyed-in-old-item A MCStartMixed MCAcctOne none 3 1 FALSE TRUE KeyedInOldItem -- NoLostLogin
-cfg mutant-b-stale-index B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE StaleIndex -- NoLostLogin
-cfg mutant-b-watch-one-key B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE WatchOneKey -- NoStuckChat
-cfg mutant-b-watch-one-key-live B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE WatchOneKey -- -- SignInReachesAll
-cfg mutant-b-copy-legacy B MCStartMixed MCAcctOne two 3 1 FALSE TRUE CopyLegacy -- NoSpentRefresh
-cfg mutant-b-unreadable-ended B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE UnreadableIsEnded -- NoFalseEnded
-cfg mutant-b-switch-all-every-chat B MCStartMixed MCAcctOne none 3 1 TRUE FALSE SwitchAllEveryChat -- NoSilentMove
-cfg mutant-b-team-pick-copies-token B MCStartMixed MCAcctOne two 3 1 FALSE FALSE TeamPickCopies -- NoSpentRefresh
-cfg mutant-b-sign-in-writes-other-account B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE SignInWritesOther -- NoLostLogin
-cfg mutant-b-legacy-fallback-any-key B MCStartMixed MCAcctOne two 3 1 FALSE TRUE LegacyFallbackAnyKey -- NoSilentMove
+cfg mutant-b-stale-index B MCStartProc MCAcctTwo none 3 1 FALSE FALSE StaleIndex -- NoLostLogin
+cfg mutant-b-watch-one-key B MCStartProc MCAcctTwo none 3 1 TRUE FALSE WatchOneKey -- NoStuckChat
+cfg mutant-b-watch-one-key-live B MCStartProc MCAcctTwo none 4 1 TRUE FALSE WatchOneKey -- -- SignInReachesAll
+cfg mutant-b-copy-legacy B MCStartProc MCAcctOne two 3 1 FALSE TRUE CopyLegacy -- NoSpentRefresh
+cfg mutant-b-unreadable-ended B MCStartProc MCAcctTwo none 3 1 FALSE FALSE UnreadableIsEnded -- NoFalseEnded
+cfg mutant-b-switch-all-every-chat B MCStartProc MCAcctOne none 3 1 TRUE FALSE SwitchAllEveryChat -- NoSilentMove
+cfg mutant-b-team-pick-copies-token B MCStartProc MCAcctOne two 3 1 FALSE FALSE TeamPickCopies -- NoSpentRefresh
+cfg mutant-b-sign-in-writes-other-account B MCStartProc MCAcctTwo none 3 1 FALSE FALSE SignInWritesOther -- NoLostLogin
+cfg mutant-b-legacy-fallback-any-key B MCStartProc MCAcctOne two 3 1 FALSE TRUE LegacyFallbackAnyKey -- NoSilentMove
+cfg mutant-b-resume-moves-process B MCStartProc MCAcctTwo none 3 1 FALSE FALSE ResumeMovesProcess -- NoSilentMove
 
 # Random runs, longer and with more events than the exhaustive configs.
-cfg simulate-ideal B MCStartMixed MCAcctOne two 4 2 TRUE TRUE -- $ALL
-cfg simulate-nonideal B MCStartMixed MCAcctTwo two 8 3 TRUE TRUE -- $ALL
+cfg simulate-ideal B MCStartProc MCAcctOne two 4 2 TRUE TRUE -- $ALL
+cfg simulate-nonideal B MCStartProc MCAcctTwo two 8 3 TRUE TRUE -- $ALL

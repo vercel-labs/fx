@@ -136,12 +136,14 @@ M == INSTANCE LoginPerTeam WITH
     WatchOneKey <- FALSE, CopyLegacy <- FALSE, KeyedInOldItem <- FALSE,
     UnreadableIsEnded <- FALSE, SwitchAllEveryChat <- FALSE,
     TeamPickCopies <- FALSE, SignInWritesOther <- FALSE, LegacyFallbackAnyKey <- FALSE,
+    ResumeMovesProcess <- FALSE,
     store <- [k \in ObsKeys |-> Absent], entry <- MEntry, cred <- MCred,
     famAcct <- famAcct, index <- MIndex, legacy <- legacy,
     lock <- [l \in ObsKeys \cup {"auth"} \cup ObsCreds |-> None],
     wop <- [w \in MWriters |-> [kind |-> "none", k |-> None, by |-> None, c |-> None]],
     snap <- [w \in MWriters |-> [k \in ObsKeys |-> Absent]], snapIndex <- [w \in MWriters |-> MIndex],
     ckey <- ckey, chosen <- chosen, cst <- cst, lines <- [c \in ObsProcs |-> 0],
+    pkey <- ckey, pinned <- [c \in ObsProcs |-> FALSE],
     busy <- {}, nextFam <- 0, spent <- spent, wanted <- wanted, needs <- needs,
     acts <- acts, reused <- reused, falseEnded <- FALSE, envUsed <- 0
 

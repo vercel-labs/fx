@@ -1827,6 +1827,10 @@ const App = struct {
         try AuthAppRuntime.reloadFxLoginForBoundKey(self);
     }
 
+    pub fn chatRefusesProcessKey(self: *App, agent: *agents.Agent, source: credentials.Source) bool {
+        return SessionAppRuntime.chatRefusesProcessKey(self, agent, source);
+    }
+
     pub fn noteSessionLoginKey(self: *App, agent: *agents.Agent, source: credentials.Source) void {
         SessionAppRuntime.noteSessionLoginKey(self, agent, source);
     }
@@ -2543,6 +2547,9 @@ const App = struct {
                 .team_slug = credential.team_slug,
             };
         } else self.auth.queuedPromptCredential() orelse return error.MissingApiKey;
+        // A chat held on another fx login key never sends with this one
+        // (`chatRefusesProcessKey`); admission tells the person first.
+        if (self.chatRefusesProcessKey(agent, gateway_credential.source)) return error.CredentialAuthorityChanged;
         self.noteSessionLoginKey(agent, gateway_credential.source);
         const api_key_copy = if (gateway_credential.api_key) |api_key|
             try std.heap.c_allocator.dupe(u8, api_key)

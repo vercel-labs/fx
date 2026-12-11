@@ -2831,6 +2831,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
                 try app.restoreSessionCredential(previous_provider);
             }
+            // A session opened from the picker keeps its own login key, as a
+            // launch's resume does.
+            try bindResumedLoginKey(app, agent, v2);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             noteInterruptedRequest(agent, v2);
@@ -3025,7 +3028,7 @@ pub fn Runtime(comptime App: type) type {
             setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
-            try bindResumedLoginKey(app, v2);
+            try bindResumedLoginKey(app, agent, v2);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
@@ -3042,7 +3045,11 @@ pub fn Runtime(comptime App: type) type {
         /// none, as each one saved before login keys, keeps the key this fx
         /// uses. A key with no login is not swapped for another: the next
         /// prompt asks for a sign-in (`LoginPerTeam.tla` `NoSilentMove`).
-        fn bindResumedLoginKey(app: *App, v2: *session_adapter.Session) !void {
+        /// This fx's chats share one key, so while another of its open chats
+        /// runs on a key, the resume moves none of them: the resumed chat is
+        /// held on its own key (`Session.pinLoginKey`), and sends nothing
+        /// until this fx's key is that one again (`chatRefusesProcessKey`).
+        fn bindResumedLoginKey(app: *App, agent: *AppAgent, v2: *session_adapter.Session) !void {
             if (comptime host_target.is_wasm or !@hasDecl(App, "reloadFxLoginForBoundKey")) return;
             const key = (v2.savedLoginKey(app.alloc) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -3052,11 +3059,64 @@ pub fn Runtime(comptime App: type) type {
                 },
             }) orelse return;
             defer app.alloc.free(key);
+            if (try isProcessKey(app, key)) return;
+            if (anotherChatNamesKey(app, agent)) {
+                try v2.pinLoginKey(key);
+                debug_trace.logf("session", "event=login_key_pinned session={s} reason=other_chats_open kept=process_key", .{v2.id()});
+                return;
+            }
             oauth_session.bindKey(key) catch |err| {
                 debug_trace.logf("session", "event=login_key_refused session={s} err={s} kept=process_key", .{ v2.id(), @errorName(err) });
                 return;
             };
             try app.reloadFxLoginForBoundKey();
+        }
+
+        fn isProcessKey(app: *App, key: []const u8) !bool {
+            const process = (try oauth_session.processKey(app.alloc)) orelse return false;
+            defer app.alloc.free(process);
+            return std.mem.eql(u8, process, key);
+        }
+
+        /// Whether an open chat of this fx other than `agent` runs on an fx
+        /// login key, so moving this fx's key would move it. A chat whose
+        /// log fx cannot read counts as one that does.
+        fn anotherChatNamesKey(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(App, "child_agents")) return false;
+            const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
+            if (first_open and &app.main_agent != agent and chatNamesKey(&app.main_agent)) return true;
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent or child.agent.role != .instance) continue;
+                if (chatNamesKey(&child.agent)) return true;
+            }
+            return false;
+        }
+
+        fn chatNamesKey(agent: *AppAgent) bool {
+            const v2 = agent.session_persistence.v2 orelse return false;
+            return v2.namesLoginKey() catch |err| {
+                debug_trace.logf("session", "event=login_key_unread session={s} err={s} counted=names_key", .{ v2.id(), @errorName(err) });
+                return true;
+            };
+        }
+
+        /// Whether `agent`'s chat, held on its own fx login key by a resume
+        /// (`bindResumedLoginKey`), must not send with this fx's key now:
+        /// its key is another one. Once this fx's key is its key again, as
+        /// after a sign-in to that team, the hold ends. Only an fx login has
+        /// a key.
+        pub fn chatRefusesProcessKey(app: *App, agent: *AppAgent, source: credentials.Source) bool {
+            if (comptime host_target.is_wasm) return false;
+            if (source != .fx_login) return false;
+            const v2 = agent.session_persistence.v2 orelse return false;
+            const pinned = (v2.pinnedLoginKey(app.alloc) catch return true) orelse return false;
+            defer app.alloc.free(pinned);
+            if (isProcessKey(app, pinned) catch return true) {
+                v2.unpinLoginKey();
+                debug_trace.logf("session", "event=login_key_unpinned session={s} reason=process_key_matches", .{v2.id()});
+                return false;
+            }
+            return true;
         }
 
         /// Names the fx login key `agent`'s next turn sends with in its

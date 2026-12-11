@@ -509,8 +509,27 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (app.auth.credentialSource() != null) return true;
+            if (app.auth.credentialSource()) |source| {
+                if (try refuseOtherChatLogin(app, agent, source)) return false;
+                return true;
+            }
             return missingPromptCredential(app, agent, .gateway);
+        }
+
+        /// A chat a resume held on its own fx login key while this fx's other
+        /// chats run on another one sends nothing with theirs
+        /// (`chatRefusesProcessKey`, `LoginPerTeam.tla` `NoSilentMove`).
+        fn refuseOtherChatLogin(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
+            if (comptime !@hasDecl(App, "chatRefusesProcessKey")) return false;
+            if (!app.chatRefusesProcessKey(agent, source)) return false;
+            debug_trace.logf("auth", "prompt refused reason=chat_on_other_login_key", .{});
+            if (compactionOwnsCredentialFeedback(app, agent)) return true;
+            try writeAuthNotice(app, .{
+                .topic = "auth",
+                .tone = .@"error",
+                .body = "This chat uses another Vercel team's login than the other chats in this window, so it sends nothing here. Open it in a new fx window with fx --resume to keep both teams.",
+            });
+            return true;
         }
 
         fn selectProviderCredential(app: *App, provider: model_provider.ProviderId) !auth_runtime.ProviderCredentialSelection {

@@ -23,6 +23,16 @@
 \* place, but only for a chat whose own key the record is (LegacyServe;
 \* planted bug LegacyFallbackAnyKey: a team-A chat replays with team B's
 \* old record).
+\* In "B" one fx process holds one login key for all its chats (pkey, the
+\* shared app.auth): a sign-in or a team pick in a window moves it for every
+\* chat of that window, by the person's choice for the window (the PR A
+\* limit). A resume of a session saved on another key (Resume) moves the
+\* process key only when no other chat of the process has run on a key;
+\* otherwise it pins the resumed chat to its saved key and the process key
+\* stays, and a pinned chat whose key is not the process key is refused at
+\* admission (Admitted: it sends nothing) until the process key is its key
+\* again (planted bug ResumeMovesProcess: the resume rebinds the process, and
+\* its other chats send their next turn on the resumed key).
 \* Design "current" is fx before that store; design "A" is the rejected
 \* alternative, kept as it was compared. Still design, not landed: the
 \* "ended" fact (a refused renewal still removes the key's entry), renewal
@@ -105,7 +115,8 @@ CONSTANTS
     SwitchAllEveryChat, \* switch-all moves every chat on the key
     TeamPickCopies,     \* B: a team pick copies the token into a credential of its own
     SignInWritesOther,  \* B: a sign-in of account Y writes account X's credential
-    LegacyFallbackAnyKey  \* B: the old record read in place serves a chat on any key
+    LegacyFallbackAnyKey, \* B: the old record read in place serves a chat on any key
+    ResumeMovesProcess    \* B: a resume rebinds the process while another of its chats has a key
 
 None == "none"
 Shell == "shell"
@@ -150,6 +161,8 @@ VARIABLES
     chosen,     \* chat -> the key the person chose for it (ghost)
     cst,        \* chat -> "run" | "wait_ended" | "wait_limit"
     lines,      \* chat -> lines it shows for its problem
+    pkey,       \* B: process -> the login key all its chats use (the shared app.auth)
+    pinned,     \* B: chat -> a resume pinned it to its own saved key
     busy,       \* items whose next read fails (Keychain timeout; StoreItem: the store cannot open)
     nextFam,    \* the next login family a sign-in creates
     spent,      \* redeemed refresh tokens
@@ -161,7 +174,7 @@ VARIABLES
     envUsed
 
 vars == <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-          chosen, cst, lines, busy, nextFam, spent, wanted, needs, acts, reused,
+          chosen, cst, lines, pkey, pinned, busy, nextFam, spent, wanted, needs, acts, reused,
           falseEnded, envUsed>>
 
 \* What a chat on key k reads: in "B" its entry, then its credential.
@@ -183,6 +196,19 @@ Watched(p) ==
       ELSE {ckey[c] : c \in ChatsOf(p)}
 Waiting(c) == cst[c] # "run"
 EnvOk == envUsed < MaxEnv
+\* "B": a chat sends only when it is not pinned to another key than its
+\* process's; a refused chat shows a notice and sends nothing.
+Admitted(c) == Design # "B" \/ ~pinned[c] \/ ckey[c] = pkey[ProcOf[c]]
+\* "B": a sign-in or a team pick in chat c's window moves its process to key
+\* k: c and every chat of the process that is not pinned to another key move
+\* with it, by the person's choice for the window, and a chat pinned to k
+\* is pinned no more.
+MoveWindow(c, k) ==
+    LET moves(d) == ProcOf[d] = ProcOf[c] /\ (d = c \/ ~pinned[d] \/ ckey[d] = k)
+    IN /\ pkey' = [pkey EXCEPT ![ProcOf[c]] = k]
+       /\ ckey' = [d \in Chats |-> IF moves(d) THEN k ELSE ckey[d]]
+       /\ chosen' = [d \in Chats |-> IF moves(d) THEN k ELSE chosen[d]]
+       /\ pinned' = [d \in Chats |-> IF moves(d) THEN FALSE ELSE pinned[d]]
 \* The Keychain item a chat on k reads.
 ItemOf(k) == IF Design = "B" THEN entry[k].cred ELSE AllItem
 \* B: credential ids of their own that no entry or op in flight uses.
@@ -201,6 +227,8 @@ TypeOK ==
     /\ ckey \in [Chats -> Keys]
     /\ cst \in [Chats -> {"run", "wait_ended", "wait_limit"}]
     /\ lines \in [Chats -> 0..2]
+    /\ pkey \in [Procs -> Keys]
+    /\ pinned \in [Chats -> BOOLEAN]
     /\ busy \subseteq Items
 
 StartKeys == {k \in Keys : \E c \in Chats : StartKey[c] = k}
@@ -239,6 +267,9 @@ Init ==
     /\ chosen = StartKey
     /\ cst = [c \in Chats |-> "run"]
     /\ lines = [c \in Chats |-> 0]
+    /\ pkey = [p \in Procs |-> StartKey[CHOOSE c \in ChatsOf(p) : TRUE]]
+    \* A chat that starts on another key than its process's was resumed there.
+    /\ pinned = [c \in Chats |-> Design = "B" /\ StartKey[c] # StartKey[CHOOSE d \in ChatsOf(ProcOf[c]) : TRUE]]
     /\ busy = {}
     /\ nextFam = 2
     /\ spent = {}
@@ -294,7 +325,7 @@ Begin(w, op) ==
     /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
                  THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
-                   nextFam, spent, wanted, needs, reused, falseEnded, envUsed>>
+                   nextFam, spent, wanted, needs, reused, falseEnded, envUsed, pkey, pinned>>
 
 \* An environment or person event: Begin, counted.
 BeginEnv(w, op) ==
@@ -304,7 +335,7 @@ BeginEnv(w, op) ==
     /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
                  THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
-                   nextFam, spent, wanted, needs, reused, falseEnded>>
+                   nextFam, spent, wanted, needs, reused, falseEnded, pkey, pinned>>
 
 \* Person: sign in for key k, in a chat or in a shell.
 PersonSignInAction(k, by) ==
@@ -315,13 +346,13 @@ PersonSignInAction(k, by) ==
 StartRenew(p, k) ==
     /\ View(k).st = "live"
     /\ View(k).gen < MaxGen
-    /\ \E c \in ChatsOf(p) : ckey[c] = k
+    /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
     /\ Begin(p, [kind |-> "renew", k |-> k, by |-> None, c |-> CredOf(k)])
 
 \* The issuer refuses a renewal (an environment event).
 StartRefusedRenewAction(p, k) ==
     /\ View(k).st = "live"
-    /\ \E c \in ChatsOf(p) : ckey[c] = k
+    /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
     /\ BeginEnv(p, [kind |-> "fail", k |-> k, by |-> None, c |-> CredOf(k)])
 
 \* Person: `fx logout` or `/logout` removes one key's login.
@@ -334,7 +365,7 @@ PersonLogout(w, k) ==
 StartLimit(p, k) ==
     /\ WithLimit
     /\ LiveFor(k)
-    /\ \E c \in ChatsOf(p) : ckey[c] = k
+    /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
     /\ BeginEnv(p, [kind |-> "limit", k |-> k, by |-> None, c |-> None])
 
 \* A new fx finds a login in the old record and moves it, in "B" into a
@@ -457,7 +488,9 @@ CommitKeyed(w) ==
               /\ famAcct' = [famAcct EXCEPT ![nextFam] = AcctOf[k]]
               /\ nextFam' = nextFam + 1
               /\ wanted' = wanted \cup {k}
-              /\ UNCHANGED <<legacy, ckey, chosen, spent, needs, reused>>
+              \* A sign-in in a chat moves that chat's window to the key.
+              /\ IF op.by \in Chats THEN MoveWindow(op.by, k) ELSE UNCHANGED <<ckey, chosen, pkey, pinned>>
+              /\ UNCHANGED <<legacy, spent, needs, reused>>
          [] op.kind = "renew" ->
               \* A renewal writes only the credential.
               LET e == cred[c]
@@ -467,14 +500,14 @@ CommitKeyed(w) ==
                            /\ spent' = r.spent
                            /\ reused' = (reused \/ r.reuse)
                       ELSE UNCHANGED <<cred, spent, reused>>
-                 /\ UNCHANGED <<entry, index, famAcct, legacy, nextFam, wanted, ckey, chosen, needs>>
+                 /\ UNCHANGED <<entry, index, famAcct, legacy, nextFam, wanted, ckey, chosen, needs, pkey, pinned>>
          [] op.kind = "fail" ->
               \* The credential's login ended: every team on it needs the person.
               /\ IF cred[c].st = "live"
                    THEN /\ cred' = [cred EXCEPT ![c].st = "ended"]
                         /\ needs' = [j \in Keys |-> IF entry[j].cred = c THEN needs[j] + 1 ELSE needs[j]]
                    ELSE UNCHANGED <<cred, needs>>
-              /\ UNCHANGED <<entry, index, famAcct, legacy, nextFam, wanted, ckey, chosen, spent, reused>>
+              /\ UNCHANGED <<entry, index, famAcct, legacy, nextFam, wanted, ckey, chosen, spent, reused, pkey, pinned>>
          [] op.kind = "logout" ->
               \* Only this key's entry and index line go, and the credential
               \* once no listed entry uses it.
@@ -484,10 +517,10 @@ CommitKeyed(w) ==
                            THEN cred ELSE [cred EXCEPT ![c] = Absent]
               /\ wanted' = wanted \ {k}
               /\ needs' = [needs EXCEPT ![k] = @ + 1]
-              /\ UNCHANGED <<famAcct, legacy, nextFam, ckey, chosen, spent, reused>>
+              /\ UNCHANGED <<famAcct, legacy, nextFam, ckey, chosen, spent, reused, pkey, pinned>>
          [] op.kind = "limit" ->
               /\ entry' = IF View(k).st = "live" THEN [entry EXCEPT ![k].limited = TRUE] ELSE entry
-              /\ UNCHANGED <<cred, index, famAcct, legacy, nextFam, wanted, ckey, chosen, needs, spent, reused>>
+              /\ UNCHANGED <<cred, index, famAcct, legacy, nextFam, wanted, ckey, chosen, needs, spent, reused, pkey, pinned>>
          [] op.kind = "migrate" ->
               /\ IF legacy.k = k /\ k # None
                    THEN /\ cred' = [cred EXCEPT ![c] = [st |-> "live", fam |-> legacy.fam, gen |-> legacy.gen]]
@@ -496,11 +529,11 @@ CommitKeyed(w) ==
                         /\ wanted' = wanted \cup {k}
                         /\ legacy' = IF CopyLegacy THEN legacy ELSE NoRecord
                    ELSE UNCHANGED <<cred, entry, index, wanted, legacy>>
-              /\ UNCHANGED <<famAcct, nextFam, ckey, chosen, needs, spent, reused>>
+              /\ UNCHANGED <<famAcct, nextFam, ckey, chosen, needs, spent, reused, pkey, pinned>>
          [] op.kind = "oldsignin" ->
               /\ legacy' = [k |-> k, fam |-> nextFam, gen |-> 0]
               /\ nextFam' = nextFam + 1
-              /\ UNCHANGED <<cred, entry, index, famAcct, wanted, ckey, chosen, needs, spent, reused>>
+              /\ UNCHANGED <<cred, entry, index, famAcct, wanted, ckey, chosen, needs, spent, reused, pkey, pinned>>
          [] op.kind = "oldrefresh" ->
               /\ IF legacy.k # None /\ legacy.gen < MaxGen
                    THEN LET r == Redeem(legacy.k, legacy.fam, legacy.gen)
@@ -508,13 +541,13 @@ CommitKeyed(w) ==
                            /\ spent' = r.spent
                            /\ reused' = (reused \/ r.reuse)
                    ELSE UNCHANGED <<legacy, spent, reused>>
-              /\ UNCHANGED <<cred, entry, index, famAcct, nextFam, wanted, ckey, chosen, needs>>
+              /\ UNCHANGED <<cred, entry, index, famAcct, nextFam, wanted, ckey, chosen, needs, pkey, pinned>>
 
 Commit(w) ==
     /\ wop[w].kind # "none"
     /\ IF Design = "B"
          THEN CommitKeyed(w) /\ UNCHANGED store
-         ELSE CommitStore(w) /\ UNCHANGED <<entry, cred, famAcct>>
+         ELSE CommitStore(w) /\ UNCHANGED <<entry, cred, famAcct, pkey, pinned>>
     /\ lock' = Release(w)
     /\ wop' = [wop EXCEPT ![w] = NoOp]
     /\ UNCHANGED <<snap, snapIndex, cst, lines, busy, acts, falseEnded, envUsed>>
@@ -525,12 +558,13 @@ Commit(w) ==
 \* today with two (the error and the wait).
 Stop(c) ==
     /\ cst[c] = "run"
+    /\ Admitted(c)
     /\ ~LiveFor(ckey[c])
     /\ ItemOf(ckey[c]) \notin busy
     /\ cst' = [cst EXCEPT ![c] = WaitFor(ckey[c])]
     /\ lines' = [lines EXCEPT ![c] = IF Design = "current" THEN 2 ELSE 1]
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-                   chosen, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed>>
+                   chosen, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, pinned>>
 
 \* A process's watch reads the keys its waiting chats wait on. It wakes each
 \* chat whose login is live, and moves a chat's line to its key's current
@@ -558,7 +592,7 @@ Watch(p) ==
                        /\ falseEnded' = TRUE
                ELSE UNCHANGED <<store, cred, falseEnded>>
     /\ UNCHANGED <<entry, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey, chosen, busy,
-                   nextFam, spent, wanted, needs, acts, reused, envUsed>>
+                   nextFam, spent, wanted, needs, acts, reused, envUsed, pkey, pinned>>
 
 \* The limit's reset time comes.
 Reset(k) ==
@@ -570,7 +604,7 @@ Reset(k) ==
          ELSE /\ store' = [store EXCEPT ![k].st = "live"]
               /\ UNCHANGED entry
     /\ UNCHANGED <<cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey, chosen, cst,
-                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed>>
+                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, pinned>>
 
 \* Person: switch this chat (s) to another key.
 SwitchOne(c, k) ==
@@ -584,7 +618,7 @@ SwitchOne(c, k) ==
     /\ lines' = [lines EXCEPT ![c] = 0]
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, busy,
-                   nextFam, spent, wanted, needs, acts, reused, falseEnded>>
+                   nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, pinned>>
 
 \* Person: switch every chat that waits on this limit (a), in every process.
 SwitchAll(from, k) ==
@@ -600,17 +634,20 @@ SwitchAll(from, k) ==
           /\ lines' = [c \in Chats |-> IF moves(c) THEN 0 ELSE lines[c]]
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, busy,
-                   nextFam, spent, wanted, needs, acts, reused, falseEnded>>
+                   nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, pinned>>
 
 \* Person: pick another team for a chat that is not waiting (/setup).
 Setup(c, k) ==
     /\ EnvOk
     /\ cst[c] = "run"
     /\ k # ckey[c]
-    /\ ckey' = IF Design = "current"
-                 THEN [d \in Chats |-> IF ProcOf[d] = ProcOf[c] THEN k ELSE ckey[d]]
-                 ELSE [ckey EXCEPT ![c] = k]
-    /\ chosen' = [chosen EXCEPT ![c] = k]
+    /\ IF Design = "B"
+         THEN MoveWindow(c, k)
+         ELSE /\ ckey' = IF Design = "current"
+                          THEN [d \in Chats |-> IF ProcOf[d] = ProcOf[c] THEN k ELSE ckey[d]]
+                          ELSE [ckey EXCEPT ![c] = k]
+              /\ chosen' = [chosen EXCEPT ![c] = k]
+              /\ UNCHANGED <<pkey, pinned>>
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, cst,
                    lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded>>
@@ -625,6 +662,7 @@ TeamPick(c, k) ==
     /\ cst[c] = "run"
     /\ k # ckey[c]
     /\ AcctOf[k] = AcctOf[ckey[c]]
+    /\ Admitted(c)
     /\ LiveFor(ckey[c])
     /\ LET src == entry[ckey[c]].cred
        IN IF TeamPickCopies
@@ -634,12 +672,39 @@ TeamPick(c, k) ==
             ELSE /\ entry' = [entry EXCEPT ![k] = [cred |-> src, limited |-> FALSE]]
                  /\ UNCHANGED cred
     /\ index' = index \cup {k}
-    /\ ckey' = [ckey EXCEPT ![c] = k]
-    /\ chosen' = [chosen EXCEPT ![c] = k]
+    /\ MoveWindow(c, k)
     /\ wanted' = wanted \cup {k}
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, famAcct, legacy, lock, wop, snap, snapIndex, cst, lines, busy, nextFam,
                    spent, needs, acts, reused, falseEnded>>
+
+\* Person, "B": resume in chat c a session saved on key k. With no other chat
+\* in its process, the process moves to k. Otherwise c is pinned to k and the
+\* process key stays, so c is refused until the process key is k (Admitted).
+\* With the planted bug the process moves anyway, and its other chats, which
+\* follow the shared app.auth, now send on k.
+Resume(c, k) ==
+    /\ Design = "B"
+    /\ EnvOk
+    /\ cst[c] = "run"
+    /\ k # ckey[c]
+    /\ LET p == ProcOf[c]
+       IN IF ChatsOf(p) = {c}
+            THEN /\ pkey' = [pkey EXCEPT ![p] = k]
+                 /\ ckey' = [ckey EXCEPT ![c] = k]
+                 /\ pinned' = [pinned EXCEPT ![c] = FALSE]
+            ELSE IF ResumeMovesProcess
+            THEN LET moves(d) == ProcOf[d] = p /\ (d = c \/ ~pinned[d])
+                 IN /\ pkey' = [pkey EXCEPT ![p] = k]
+                    /\ ckey' = [d \in Chats |-> IF moves(d) THEN k ELSE ckey[d]]
+                    /\ pinned' = [pinned EXCEPT ![c] = FALSE]
+            ELSE /\ ckey' = [ckey EXCEPT ![c] = k]
+                 /\ pinned' = [pinned EXCEPT ![c] = k # pkey[p]]
+                 /\ UNCHANGED pkey
+    /\ chosen' = [chosen EXCEPT ![c] = k]
+    /\ envUsed' = envUsed + 1
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, cst,
+                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded>>
 
 \* "B": the store cannot open, or the old record's move failed, so a new fx
 \* reads the old record in place. It serves chat c only when the record's key
@@ -651,12 +716,13 @@ LegacyServe(c) ==
     /\ StoreItem \in busy
     /\ legacy.k # None
     /\ LegacyFallbackAnyKey \/ legacy.k = ckey[c]
+    /\ Admitted(c)
     /\ ckey[c] # legacy.k \/ cst[c] # "run"
     /\ ckey' = [ckey EXCEPT ![c] = legacy.k]
     /\ cst' = [cst EXCEPT ![c] = "run"]
     /\ lines' = [lines EXCEPT ![c] = 0]
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, chosen,
-                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed>>
+                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, pinned>>
 
 \* The Keychain times out one read of an item, and later answers again. In
 \* "B" only a credential some entry uses is read, and the store itself can
@@ -668,14 +734,14 @@ KeychainBusy(i) ==
     /\ busy' = busy \cup {i}
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded>>
+                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, pinned>>
 
 KeychainBack(i) ==
     /\ i \in busy
     /\ busy' = busy \ {i}
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
                    chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded,
-                   envUsed>>
+                   envUsed, pkey, pinned>>
 
 Next ==
     \/ \E k \in Keys, by \in Chats \cup {Shell} : PersonSignInAction(k, by)
@@ -686,7 +752,7 @@ Next ==
     \/ StartOld("oldrefresh", None)
     \/ \E w \in Writers : Commit(w)
     \/ \E c \in Chats : Stop(c) \/ LegacyServe(c)
-    \/ \E c \in Chats, k \in Keys : SwitchOne(c, k) \/ Setup(c, k) \/ TeamPick(c, k)
+    \/ \E c \in Chats, k \in Keys : SwitchOne(c, k) \/ Setup(c, k) \/ TeamPick(c, k) \/ Resume(c, k)
     \/ \E k \in Keys : \E from \in Keys : SwitchAll(from, k)
     \/ \E i \in Items : KeychainBusy(i) \/ KeychainBack(i)
     \/ UNCHANGED vars

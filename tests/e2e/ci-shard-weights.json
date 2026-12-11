@@ -103,6 +103,6 @@
   { "file": "sandbox-provider.test.ts", "weight": 2 },
   { "file": "runner.test.ts", "weight": 136 },
   { "file": "agent-profile-escalation.test.ts", "weight": 1 },
-  { "file": "login-per-team.test.ts", "weight": 60 },
+  { "file": "login-per-team.test.ts", "weight": 90 },
   { "file": "file-wait-helpers.test.ts", "weight": 1 }
 ]

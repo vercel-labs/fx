@@ -20,7 +20,7 @@
   { "file": "hooks-ask.test.ts", "weight": 2 },
   { "file": "hooks-cli.test.ts", "weight": 1 },
   { "file": "host-managed-auth.test.ts", "weight": 2 },
-  { "file": "login-per-team.test.ts", "weight": 90 },
+  { "file": "login-per-team.test.ts", "weight": 130 },
   { "file": "mcp-auth.test.ts", "weight": 501 },
   { "file": "mcp-http.test.ts", "weight": 15 },
   { "file": "mcp-legacy-remote.test.ts", "weight": 92 },

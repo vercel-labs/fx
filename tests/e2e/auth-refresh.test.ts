@@ -2459,9 +2459,8 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
       });
       afterTest.push(() => issuer.stop(true));
       const issuerUrl = `http://127.0.0.1:${issuer.port}`;
-      writeFxLogin(home, issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const seeded = readFileSync(authPath, "utf8");
+      writeKeyedFxLogin(home, issuerUrl);
+      const seeded = JSON.stringify(fxLoginStoreSnapshot(home));
       const tracePath = join(home, "trace.log");
       writeFileSync(tracePath, "");
       // Unused: keeps fx away from the real gateway.
@@ -2494,11 +2493,11 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
       expect(gateway.requests).toHaveLength(0);
       const trace = readFileSync(tracePath, "utf8");
       if (keeps) {
-        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+        expect(JSON.stringify(fxLoginStoreSnapshot(home))).toBe(seeded);
         expect(trace).not.toContain("retiring terminal");
         expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
       } else {
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(trace).toContain("retiring terminal");
       }
     },
