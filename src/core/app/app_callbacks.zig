@@ -1796,9 +1796,12 @@ pub fn Bindings(comptime App: type) type {
                 app.pacer.tailCleared();
                 return;
             }
-            const words = assistant_presentation.wordCount(events);
+            const shape: assistant_pacer.TailShape = .{
+                .words = assistant_presentation.wordCount(events),
+                .bytes = assistant_presentation.textBytes(events),
+            };
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, queued_ns, words);
+            try app.pacer.setTailAt(app.alloc, id, queued_ns, shape);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
@@ -2169,7 +2172,7 @@ const FakePacer = struct {
 
     pub fn tailCleared(_: *FakePacer) void {}
 
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: usize) !void {
+    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: assistant_pacer.TailShape) !void {
         _ = alloc;
         self.tail_id = id;
     }

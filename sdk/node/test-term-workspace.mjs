@@ -207,8 +207,9 @@ const fetch = async (_url, init = {}) => {
     return textResponse("timeout mapping checked");
   }
   if (toolResult(body, "workspace-abort")) {
-    requireResult(body, "workspace-abort", ["cancelled"]);
-    return textResponse("abort mapping checked");
+    // Ctrl+C cancels the turn, as in the native terminal, so the model never
+    // gets the aborted call's result in that turn.
+    throw new Error(`cancelled turn sent its aborted call to the model: ${JSON.stringify(body)}`);
   }
   if (toolResult(body, "workspace-oversized")) {
     requireResult(body, "workspace-oversized", ["exceeds 65536 bytes"]);
@@ -296,11 +297,14 @@ await waitFor(() => grid().includes("𝒇x"), "startup");
 await prompt("workspace success", "success record checked");
 await prompt("workspace truncation", "truncation record checked");
 await prompt("workspace timeout", "timeout mapping checked");
+// A reply's text can show before its turn ends. Until it ends, fx holds the
+// next turn's events, and a Ctrl+C read then finds no running turn to cancel.
+await waitFor(() => !grid().split("\n").some((line) => line.startsWith("•")), "workspace timeout turn end");
 runtime.write("workspace abort\r");
 await waitFor(() => abortStarted, "workspace exec start");
 runtime.write("\x03");
 await waitFor(() => abortObserved, "workspace exec abort signal");
-await waitFor(() => grid().includes("abort mapping checked"), "workspace abort mapping");
+await waitFor(() => grid().includes("Cancelled"), "workspace abort cancels the turn");
 await prompt("workspace invalid boundaries", "invalid boundaries checked");
 await prompt("workspace intake repair", "intake repair checked");
 await prompt("unsupported web request", "cannot access the public web");

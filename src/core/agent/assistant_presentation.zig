@@ -138,6 +138,16 @@ pub fn wordCount(events: []const Event) usize {
     return count;
 }
 
+/// The bytes of the text `events` show.
+pub fn textBytes(events: []const Event) usize {
+    var bytes: usize = 0;
+    for (events) |event| switch (event) {
+        .text, .attempt_restart => |text| bytes += text.len,
+        else => {},
+    };
+    return bytes;
+}
+
 fn eventWordCount(event: Event) usize {
     return switch (event) {
         .text, .attempt_restart => |text| textWordCount(text),
