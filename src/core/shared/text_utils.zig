@@ -3103,9 +3103,12 @@ fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
                 }
                 // A key's or token's value, or a cookie's, which runs to its
                 // line's end, holds nothing that ends later, so it is stepped
-                // over. A password value ends at its quote or word, and a
-                // flag inside it can take a longer value, so it is searched.
-                if (!found.structured or std.mem.eql(u8, found.kind, "cookie")) skip_to = inner_end;
+                // over, as is a password value that no quote opens: a shell
+                // word, whose inner values end where it ends, so stepping over
+                // it keeps a run of continued lines, each with a flag, linear.
+                // A quoted value can hold a flag whose quoted value runs past
+                // its closing quote, so it is searched.
+                if (!found.structured or std.mem.eql(u8, found.kind, "cookie") or found.quote == null) skip_to = inner_end;
             }
         }
         const unit = seg.unitAt(at);
@@ -5082,6 +5085,32 @@ test "nested flags with unclosed quoted values inside a password field mask in l
     const letters_ms = t0.durationTo(t1).toMilliseconds();
     const nested_ms = t1.durationTo(t2).toMilliseconds();
     try std.testing.expect(nested_ms <= 20 * letters_ms + 500);
+}
+
+test "many continued lines that each run a MySQL client with a password mask in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    // Each line ends in a line continuation and has no space a shell reads,
+    // so every `-p` value is one word that runs to the end of the text, also
+    // with an escaped quote in it, which a shell reads as a letter.
+    for ([_][]const u8{ "mysql\\ -pa\\\n", "mysql\\ -pa\\'\\\n" }) |line| {
+        var lines: std.ArrayList(u8) = .empty;
+        for (0..8000) |_| try lines.appendSlice(arena, line);
+        const letters = try arena.alloc(u8, lines.items.len);
+        @memset(letters, 'a');
+
+        const t0 = std.Io.Clock.awake.now(io);
+        _ = try maskSecrets(arena, letters);
+        const t1 = std.Io.Clock.awake.now(io);
+        const masked = try maskSecrets(arena, lines.items);
+        const t2 = std.Io.Clock.awake.now(io);
+        try std.testing.expectEqualStrings("mysql\\ -p[redacted]", masked);
+        const letters_ms = t0.durationTo(t1).toMilliseconds();
+        const lines_ms = t1.durationTo(t2).toMilliseconds();
+        try std.testing.expect(lines_ms <= 20 * letters_ms + 500);
+    }
 }
 
 test "a shell operator ends a password flag's value, and one right after the flag leaves no value" {
