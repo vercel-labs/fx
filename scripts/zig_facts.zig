@@ -359,15 +359,15 @@ fn multilineText(source: *const Source, node: Ast.Node.Index) Allocator.Error![]
 
 /// Declares each `const` or `var` that the destructuring statement `node`
 /// names, in scope up to token `last`, with the element of the value it
-/// takes: the one at its place in a list `.{ a, b }`, in parentheses or
-/// not, that has one element for each, and none otherwise, which reads as
-/// other.
+/// takes: the one at its place in a list `.{ a, b }`, through parentheses
+/// and `comptime`, that has one element for each, and none otherwise, which
+/// reads as other.
 fn declareDestructure(source: *Source, node: Ast.Node.Index, last: Ast.TokenIndex) Allocator.Error!void {
     const tree = &source.tree;
     const destructure = tree.assignDestructure(node);
     const variables = destructure.ast.variables;
     var buffer: [2]Ast.Node.Index = undefined;
-    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, ungrouped(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
+    const elements: []const Ast.Node.Index = if (tree.fullArrayInit(&buffer, withoutComptime(tree, destructure.ast.value_expr))) |list| list.ast.elements else &.{};
     for (variables, 0..) |variable, index| {
         const decl = tree.fullVarDecl(variable) orelse continue;
         const value: Ast.Node.OptionalIndex = if (elements.len == variables.len) elements[index].toOptional() else .none;
