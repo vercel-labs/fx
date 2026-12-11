@@ -84,29 +84,46 @@ pub fn serversLeftForExit() usize {
 }
 
 /// Retired runtimes, in the whole program, from when they were replaced until
-/// their servers are gone and the host that holds them is freed: still in use by
-/// calls that began on them, or stopping on a thread of their own (`Host.stop`).
-/// Until then, no other runtime takes a request that could start a server, so one
-/// never runs twice.
+/// their servers are gone: still in use by calls that began on them, or stopping
+/// on a thread of their own (`Host.stop`). Until then, no other runtime takes a
+/// request that could start a server, so one never runs twice.
 var retiring: std.atomic.Value(u32) = .init(0);
+/// Retired runtimes from when they were replaced until the host that holds them
+/// is freed, after their servers are gone and their store cleanups have ended
+/// (`waitRetired`).
+var retired_unfreed: std.atomic.Value(u32) = .init(0);
 /// How often a held runtime looks again.
 const retiring_wait_ms: u32 = 50;
 
 fn retireStarted() void {
     _ = retiring.fetchAdd(1, .acq_rel);
+    _ = retired_unfreed.fetchAdd(1, .acq_rel);
 }
 
-/// A retired runtime's servers are gone and its memory is freed: the others may start theirs.
-pub fn retireEnded() void {
+/// A retired runtime's servers are gone: the others may start theirs. Its store
+/// cleanups may still run, and its host is not freed yet.
+fn retiredServersGone() void {
     _ = retiring.fetchSub(1, .acq_rel);
+}
+
+/// The host that held a retired runtime is freed, after `teardown` counted its
+/// servers as gone.
+pub fn retiredHostFreed() void {
+    _ = retired_unfreed.fetchSub(1, .acq_rel);
+}
+
+/// A retired runtime's servers are gone and its host is freed, in one step.
+fn retireEnded() void {
+    retiredServersGone();
+    retiredHostFreed();
 }
 
 /// How often a wait for the retired runtimes looks again, in milliseconds.
 const retire_poll_ms: u32 = 5;
 
-/// Waits until every retired runtime's servers are gone and its host is freed.
+/// Waits until every retired runtime's servers are gone, its store cleanups have ended, and its host is freed.
 pub fn waitRetired() void {
-    while (retiring.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
+    while (retired_unfreed.load(.acquire) != 0) io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
 }
 
 /// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
@@ -114,7 +131,7 @@ pub fn waitRetired() void {
 pub fn retiredGoneWithin(limit_ms: u32) bool {
     if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
     var waited: u32 = 0;
-    while (retiring.load(.acquire) != 0) : (waited += retire_poll_ms) {
+    while (retired_unfreed.load(.acquire) != 0) : (waited += retire_poll_ms) {
         if (waited >= limit_ms) return false;
         io_mod.sleep(@as(u64, retire_poll_ms) * std.time.ns_per_ms);
     }
@@ -1094,7 +1111,7 @@ pub const Runtime = struct {
         if (owner_thread) r.thread = try std.Thread.spawn(.{}, run, .{r});
     }
 
-    /// Replaced: from now until the end of the retired count (`retireEnded`), no other runtime starts a server.
+    /// Replaced: from now until `teardown` counts its servers as gone, no other runtime starts a server.
     /// This one still takes every request, so calls that began here finish.
     pub fn retire(r: *Runtime) void {
         if (!r.retired.swap(true, .acq_rel)) retireStarted();
@@ -1109,13 +1126,14 @@ pub const Runtime = struct {
     /// `teardown`, then the end of the retired count, for a runtime that does not live inside something that is
     /// freed after it.
     pub fn deinit(r: *Runtime) void {
-        if (r.teardown()) retireEnded();
+        if (r.teardown()) retiredHostFreed();
     }
 
     /// Ends every waiting request, stops the servers, joins the owner, and awaits the store cleanups it started.
-    /// Returns whether the runtime was retired:
-    /// then the caller frees the memory it lives in and calls `retireEnded`, so that nothing counts it as gone while
-    /// that memory is still allocated.
+    /// A retired runtime's servers count as gone before that wait, so a cleanup that waits on another fx's store lock
+    /// never holds back another runtime's servers. Returns whether the runtime was retired: then the caller frees the
+    /// memory it lives in and calls `retiredHostFreed`, so that nothing counts it as freed while that memory is still
+    /// allocated.
     pub fn teardown(r: *Runtime) bool {
         r.mutex.lockUncancelable(r.io);
         r.stopping = true;
@@ -1126,9 +1144,12 @@ pub const Runtime = struct {
         if (r.thread) |t| t.join() else if (builtin.is_test) r.shutdown();
         // The owner ended every request; let their callers leave first.
         while (r.active.load(.acquire) != 0) std.Io.sleep(r.io, .fromMilliseconds(1), .awake) catch {};
-        // The owner started its store cleanups and has ended, so no more start: once they end, nothing of this
-        // runtime still runs. fx's own exit never tears a runtime down (`signalServersForExit`), so this wait is
-        // not part of its exit budget.
+        // The owner stopped the servers and has ended: other runtimes may start theirs now, while the store cleanups
+        // the owner started still run (`tests/tla/mcp_host/HostSwap.tla` `NoServerBesideRetired`).
+        const was_retired = r.retired.load(.acquire);
+        if (was_retired) retiredServersGone();
+        // No more cleanups start: once they end, nothing of this runtime still runs. fx's own exit never tears a
+        // runtime down (`signalServersForExit`), so this wait is not part of its exit budget.
         r.pin_tracker.awaitCleanups(r.io);
         r.queue.deinit(r.gpa);
         r.calls.deinit(r.gpa);
@@ -1149,7 +1170,6 @@ pub const Runtime = struct {
         r.snapshot_arena.deinit();
         r.arena.deinit();
         r.pin_tracker.deinit(r.gpa);
-        const was_retired = r.retired.load(.acquire);
         r.* = undefined;
         return was_retired;
     }
