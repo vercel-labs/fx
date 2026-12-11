@@ -3862,17 +3862,16 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
 /// Where the shell word that goes on at `start` ends: at whitespace, a shell
 /// operator, or the segment's end. A backslash escapes the unit after it
 /// (`shellEscapeEnd`), and a part in quotes goes on to its closing quote, so
-/// `"pre"suf'x'` is one word.
+/// `"pre"suf'x'` is one word. A word that goes on past `max_field_line_bytes`
+/// from `start` is read no further: it runs to the segment's end, `inexact`,
+/// so a run of flags joined into one word costs linear time and masking still
+/// hides the whole word. The end is not kept in `WordEnds`, since a start
+/// inside a quoted part of this word reads its quotes the other way round.
 fn shellWordEnd(seg: Segment, start: usize) ValueEnd {
-    if (seg.knownWordEnd(.shell_word, start)) |known| return known;
-    const end = readShellWordEnd(seg, start);
-    seg.noteWordEnd(.shell_word, start, end);
-    return end;
-}
-
-fn readShellWordEnd(seg: Segment, start: usize) ValueEnd {
+    const limit = @min(seg.end, start + max_field_line_bytes);
     var i = start;
     while (i < seg.end) {
+        if (i >= limit) return .{ .end = seg.end, .inexact = true };
         const unit = seg.unitAt(i);
         if (unit.byte == '\\') {
             i = shellEscapeEnd(seg, i);
@@ -3930,11 +3929,11 @@ fn quotedValueEnd(seg: Segment, quote: QuoteAt) ValueEnd {
     return .{ .end = first_break orelse seg.end, .inexact = true };
 }
 
-/// The kinds of word scan whose ends `WordEnds` keeps. Each reads a word the
-/// same way from any unit in it that a rule can start a value at, so a scan
-/// that starts inside a word an earlier scan of its kind read ends where that
-/// one ended.
-const WordScan = enum { shell_value, shell_value_in_escaped_string, plain_value, plain_value_in_escaped_string, shell_word, joined_word };
+/// The kinds of word scan whose ends `WordEnds` keeps. None of them opens a
+/// quoted part, so each reads a word the same way from any unit in it that a
+/// rule can start a value at, and a scan that starts inside a word an earlier
+/// scan of its kind read ends where that one ended.
+const WordScan = enum { shell_value, shell_value_in_escaped_string, plain_value, plain_value_in_escaped_string, joined_word };
 
 /// The last word that each kind of scan read in one segment: where it
 /// started and where it ended. `coverSecrets` keeps one while it reads a
@@ -5176,6 +5175,22 @@ test "a key inside a continued password word still masks the quoted value after 
     // key, which must still take the quoted value after it.
     try expectMaskedEverywhere(arena, "mysql -pa\\\nmysql\\ -pTOKEN=\"S3cretOpaque99\" db", "mysql -p[redacted]\" db");
     try expectMaskedEverywhere(arena, "mysql -pa\\\nmysql\\ -pAPI_KEY='S3cretOpaque99' db", "mysql -p[redacted]' db");
+}
+
+test "a flag inside a quoted part of a joined password word masks the word it reads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A later flag sits inside a quoted part of an earlier flag's word, so
+    // for it the quote that closes that part opens one, and its word ends
+    // later than the earlier word.
+    for ([_][2][]const u8{
+        .{ "mysql --password \\\" --password 'S3S3  --password ''\"' S3cretTail end", "mysql --password \\\"[redacted]" },
+        .{ "mysql -p'\nmysql  -p'  -p -p'''  'S3cretTail end", "mysql -p'[redacted] end" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], try maskSecrets(arena, case[0]));
+        try std.testing.expectEqualStrings(case[1], try maskToolSecrets(arena, case[0]));
+    }
 }
 
 test "a shell operator ends a password flag's value, and one right after the flag leaves no value" {
