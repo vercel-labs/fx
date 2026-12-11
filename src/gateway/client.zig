@@ -3860,6 +3860,7 @@ fn spawn_gateway_cancel_watcher(
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
 ) !std.Io.Future(void) {
+    // `zig build check-single-threaded-watcher` checks this refusal.
     if (comptime builtin.single_threaded) {
         @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
     }

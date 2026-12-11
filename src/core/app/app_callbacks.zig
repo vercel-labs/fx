@@ -1440,7 +1440,9 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                // The notice before it shows as a block of its own.
+                // Every reply ends with an answer break. The TUI ends a reply's
+                // open line with the `.assistant_rendered` "\n" that comes with
+                // it, and shows each reply as a block of its own.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.

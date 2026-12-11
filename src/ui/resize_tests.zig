@@ -4537,6 +4537,7 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
         .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
         .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
+        .{ .cell = "\x1b[1\u{e4}mK", .drawn = "\\x1b[1\u{e4}mK" },
         .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
         .{ .cell = "\x1b]8;;https://a\x9cb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x9cb\\x1b\\K" },
         // A link whose address holds UTF-8 text stays a link.

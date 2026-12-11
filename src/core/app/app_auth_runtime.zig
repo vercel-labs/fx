@@ -1267,6 +1267,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyPickerChoice(app: *App, agent: *AppAgent, choice: auth_runtime.Choice) !void {
+            noteProviderChoice(app);
             if (try rejectPendingPreparation(app)) return;
             if (comptime !oauthAuthEnabled(App)) {
                 try app.writeDomainNotice(.{
@@ -1635,7 +1636,7 @@ pub fn Runtime(comptime App: type) type {
         fn submitApiKeyEntry(app: *App) !void {
             const view = app.auth.pickerView();
             if (view.api_key_mask_count == 0) return;
-            switch (app.auth.beginApiKeySave(app.alloc, keySaveSwitchGeneration(app, view.api_key_target))) {
+            switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
                 .busy => try app.writeDomainNotice(.{
@@ -1646,33 +1647,45 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// The provider choice generation when the person asks a key save to
-        /// switch to its provider once it lands, or null when the save only
-        /// stores the key. A Gemini key always switches to Google. A Gateway
-        /// key switches only from the inline `/provider vercel api-key` field:
-        /// the person named the provider on the way in, and adding a key in
-        /// the staged hub is not a request to switch.
-        fn keySaveSwitchGeneration(app: *App, target: auth_runtime.ApiKeyTarget) ?u64 {
+        /// The provider choice generation when the person pressed Enter on a
+        /// key, so the save makes the key live and switches only while no
+        /// newer choice came (`noteProviderChoice`). A Gemini key always
+        /// switches to Google. A Gateway key switches only from the inline
+        /// `/provider vercel api-key` field: the person named the provider on
+        /// the way in, and adding a key in the staged hub is not a request to
+        /// switch.
+        fn keySaveTicket(app: *App, target: auth_runtime.ApiKeyTarget) ?auth_runtime.ApiKeySaveTicket {
             if (comptime !@hasField(App, "provider_selection")) return null;
-            switch (target) {
-                .google => {},
-                .gateway => {
-                    if (comptime !provider_picker_runtime.supported(App)) return null;
-                    if (!app.input_runtime.picker.key_field_open) return null;
-                },
-            }
+            const switch_provider = switch (target) {
+                .google => true,
+                .gateway => if (comptime provider_picker_runtime.supported(App)) app.input_runtime.picker.key_field_open else false,
+            };
+            return .{ .choice_generation = app.provider_selection.choice_generation, .switch_provider = switch_provider };
+        }
+
+        fn choiceGeneration(app: *App) ?u64 {
+            if (comptime !@hasField(App, "provider_selection")) return null;
             return app.provider_selection.choice_generation;
         }
 
-        /// A save switches only while no provider choice and no change of the
-        /// selection came after the person asked for the switch: a later one,
-        /// such as a pick of a local provider or a resumed session, is the
-        /// newer choice, and the save must not move its history elsewhere.
+        /// Every choice of a provider, a credential, a team, or a sign-in
+        /// advances the generation, even one fx refuses: a key save that was
+        /// started before it only stores its key (`keySaveTicket`).
+        fn noteProviderChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
         fn keySaveSwitchesTo(app: *App, agent: *AppAgent, saved: auth_runtime.SavedApiKey, target: model_provider.ProviderId) bool {
-            if (comptime !@hasField(App, "provider_selection")) return false;
-            const asked = saved.switch_generation orelse return false;
-            if (asked != app.provider_selection.choice_generation) return false;
-            return !provider_runtime.providerOf(app, agent).eql(target);
+            if (comptime !provider_runtime.supported(App)) return false;
+            return saved.switch_provider and !provider_runtime.providerOf(app, agent).eql(target);
+        }
+
+        /// A key save that a newer provider choice replaced: the key is
+        /// stored, and that choice keeps its provider and credential.
+        fn writeKeyStoredOnlyNotice(app: *App, comptime saved_where: []const u8, backend: []const u8) !void {
+            const body = try app.alloc.print(saved_where ++ " Your later choice stays in use.", .{backend});
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = body }, true);
         }
 
         /// Polled from the event loop so a save that blocks on a locked key store
@@ -1681,7 +1694,7 @@ pub fn Runtime(comptime App: type) type {
             // Runs every tick: the key column has to retire whenever its entry
             // ended, whether it was saved, cancelled, or replaced.
             defer provider_picker_runtime.Runtime(App).closeKeyColumn(app);
-            const result = app.auth.takeApiKeySaveResult(app.alloc) orelse return;
+            const result = app.auth.takeApiKeySaveResult(app.alloc, choiceGeneration(app)) orelse return;
             try applyApiKeySaveResult(app, agent, result);
         }
 
@@ -1689,6 +1702,7 @@ pub fn Runtime(comptime App: type) type {
             switch (result) {
                 .empty => return,
                 .saved => |saved| {
+                    if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the API key to {s}.", credentials.storedKeyBackendLabel());
                     applyCredentialChange(app, saved.changed);
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
@@ -1745,6 +1759,7 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                 },
                 .gemini_saved => |saved| {
+                    if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the Gemini API key to {s}.", gemini_api_key.backendLabel());
                     try app.writeDomainNotice(.{
                         .topic = "auth",
                         .tone = .neutral,
@@ -1835,6 +1850,7 @@ pub fn Runtime(comptime App: type) type {
         };
 
         pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !SourceChoice {
+            noteProviderChoice(app);
             if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return .busy;
             if (try rejectPendingPreparation(app)) return .busy;
             const body = try app.alloc.print(
@@ -2027,6 +2043,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (comptime provider_runtime.supported(App)) {
                 if (!renewsWaitingRequest(app, agent, .google)) {
                     const decision = decideProviderSwitch(.{
@@ -2092,7 +2109,7 @@ pub fn Runtime(comptime App: type) type {
             fallback: ?model_provider.ProviderId,
             explicit_preferred_source: ?credentials.Source,
         ) !void {
-            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+            noteProviderChoice(app);
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
                 !@hasDecl(@TypeOf(app.auth), "beginProviderPreparation") or host_target.is_wasm)
@@ -2733,6 +2750,7 @@ pub fn Runtime(comptime App: type) type {
         /// its own sign-in starts it (`tests/tla/team_readiness/TeamPick.tla`
         /// RefusedNeverCommitted, SsoPickStartsSignIn).
         pub fn chooseTeam(app: *App, agent: *AppAgent, index: usize) !TeamPickOutcome {
+            noteProviderChoice(app);
             const plan = teamPickPlan(app, index) orelse return .not_switched;
             switch (plan) {
                 .switch_now, .switch_with_warning, .check_first => {
@@ -2818,6 +2836,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyTeamChoice(app: *App, agent: *AppAgent, index: usize) !bool {
+            noteProviderChoice(app);
             if (pendingPromptBlocksPreparation(app, agent)) {
                 try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
                 return false;
@@ -3050,6 +3069,7 @@ pub fn Runtime(comptime App: type) type {
         /// the sign-in surface entirely; the legacy staged hub is not the
         /// screen the user came from.
         pub fn beginSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             try beginSignIn(app, agent, false);
         }
 
@@ -4303,7 +4323,7 @@ const TestAuth = struct {
         };
     }
 
-    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator, _: ?u64) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator, _: ?auth_runtime.ApiKeySaveTicket) auth_runtime.ApiKeySaveStart {
         self.api_key_save_count += 1;
         return .empty;
     }
@@ -6189,7 +6209,7 @@ test "gemini API key save switches to Google and persists preference despite dam
 
     try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{
         .changed = true,
-        .switch_generation = app.provider_selection.choice_generation,
+        .switch_provider = true,
     } });
     var waited_ms: usize = 0;
     while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
@@ -6261,7 +6281,7 @@ test "gemini API key save switches to Google and persists preference despite dam
     try app2.provider_selection.replaceSelection(.gateway, "grok-4.7");
     try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = .{
         .changed = true,
-        .switch_generation = app2.provider_selection.choice_generation,
+        .switch_provider = true,
     } });
     var waited2_ms: usize = 0;
     while (app2.auth.provider_preparation) |task| : (waited2_ms += 1) {
@@ -6415,7 +6435,50 @@ test "a configured switch with a gateway credential leaves the configured creden
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
 }
 
-test "a key save switches to its provider only while no later provider choice came" {
+test "every provider, credential, team, and sign-in choice advances the provider choice generation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+        .{ "FX_NO_OPEN_BROWSER", "1" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const rt = Runtime(ConfiguredSwitchApp);
+    const local = try bindConfiguredTest(&app, "local");
+
+    // A key save started before any of these only stores its key
+    // (`auth_runtime.Runtime.takeApiKeySaveResult`).
+    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in, selection };
+    var missed: usize = 0;
+    for (std.enums.values(Choice)) |choice| {
+        const before = app.provider_selection.choice_generation;
+        switch (choice) {
+            .provider, .same_provider => try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local }),
+            .source => _ = try rt.applySourceChoice(&app, app.agent(), .ai_gateway_api_key),
+            .team => _ = try rt.chooseTeam(&app, app.agent(), 0),
+            .team_apply => _ = try rt.applyTeamChoice(&app, app.agent(), 0),
+            .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
+            .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
+            .selection => try app.provider_selection.replaceSelection(local, "local-model"),
+        }
+        if (app.provider_selection.choice_generation == before) {
+            std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });
+            missed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missed);
+    // The pick of the provider already in use is refused with a notice, and still counts.
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
+}
+
+test "a key save that a newer choice replaced keeps the provider, credential, and preferences, and says so" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6430,33 +6493,28 @@ test "a key save switches to its provider only while no later provider choice ca
     defer app.deinit();
     const rt = Runtime(ConfiguredSwitchApp);
     const local = try bindConfiguredTest(&app, "local");
+    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
+    const source_before = app.auth.credentialSource();
+    const resets_before = app.model_cache.resets;
     // The test app has no Gateway catalog, so a switch to it says so.
     const switch_attempt = "The target provider catalog is unavailable.";
 
-    // A pick of a local provider after the person asked the save to switch.
-    const asked_before_pick = app.provider_selection.choice_generation;
-    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
-    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
-    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = asked_before_pick } });
-    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .adopted = false } });
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{ .adopted = false } });
 
-    // A pick of the provider already in use is a newer choice too.
-    const asked_before_same_pick = app.provider_selection.choice_generation;
-    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
-    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{ .changed = true, .switch_generation = asked_before_same_pick } });
     try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expectEqual(source_before, app.auth.credentialSource());
+    try std.testing.expectEqual(resets_before, app.model_cache.resets);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "made it active") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Saved the API key to profile file. Your later choice stays in use.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Saved the Gemini API key to") != null);
+    var settings = try config_runtime.loadMergedSettings(alloc, home);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(@as(?credentials.Source, null), settings.credential_source);
 
-    // So is a change of the selection with no pick, as a resumed session makes.
-    const asked_before_resume = app.provider_selection.choice_generation;
-    try app.provider_selection.replaceSelection(local, "local-model");
-    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = asked_before_resume } });
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
-
-    // With no choice since, the save still switches.
-    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_generation = app.provider_selection.choice_generation } });
+    // A save no newer choice replaced still switches.
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_provider = true } });
     try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) != null);
 }
 

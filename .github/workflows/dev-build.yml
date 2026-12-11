@@ -1,0 +1,120 @@
+name: Dev build
+
+# One dev build of a commit for Dev Release: the four binaries and the web
+# artifacts. Dev Release calls it for main's head beside the dev gate, and
+# again for main's newest green commit only when the gate fails. Each call's
+# artifacts start with its prefix, so the publish job downloads one set.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build
+        type: string
+        required: true
+      artifact-prefix:
+        description: The start of each artifact name, such as dev-head
+        type: string
+        required: true
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET:
+        description: fx's Google OAuth client secret, built into the binary for plan sign-in
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            target: x86_64-linux
+          - name: linux-aarch64
+            target: aarch64-linux
+          - name: macos-x86_64
+            target: x86_64-macos
+          - name: macos-aarch64
+            target: aarch64-macos
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          # The build number counts main's history (build.zig readBuildNumber).
+          fetch-depth: 0
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Build dev binary
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
+
+      - name: Package
+        run: |
+          package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
+          mkdir -p "$package_dir"
+          cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-fx-${{ matrix.name }}
+          path: |
+            fx-${{ matrix.name }}.tar.gz
+            fx-${{ matrix.name }}.tar.gz.sha256
+
+  web:
+    name: Build web artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Build terminal WASM
+        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+
+      - name: Package web artifacts
+        run: |
+          cp sdk/fx-sdk.js fx-sdk.js
+          cp sdk/core-output.js core-output.js
+          cp sdk/tool-observation.js tool-observation.js
+          cp sdk/wasm-module.js wasm-module.js
+          cp zig-out/bin/fx-term.wasm fx-term.wasm
+          sha256sum fx-sdk.js > fx-sdk.js.sha256
+          sha256sum core-output.js > core-output.js.sha256
+          sha256sum tool-observation.js > tool-observation.js.sha256
+          sha256sum wasm-module.js > wasm-module.js.sha256
+          sha256sum fx-term.wasm > fx-term.wasm.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-fx-web
+          path: |
+            fx-sdk.js
+            fx-sdk.js.sha256
+            core-output.js
+            core-output.js.sha256
+            tool-observation.js
+            tool-observation.js.sha256
+            wasm-module.js
+            wasm-module.js.sha256
+            fx-term.wasm
+            fx-term.wasm.sha256
