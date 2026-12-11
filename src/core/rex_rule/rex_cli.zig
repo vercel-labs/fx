@@ -1,8 +1,11 @@
 //! The real Rex for the resume rule: runs the `rex` command. Every call has a
 //! deadline and a cancel flag. Each child leads its own process group, and every
-//! exit path kills that group and reaps the child before the call returns.
+//! exit path kills that group and reaps the child before the call returns. While
+//! the kernel collects fx's children itself, it reaps the child, and the group is
+//! killed only while the child runs (`killGroup`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -117,6 +120,11 @@ pub const Cli = struct {
 
         killGroup(pid);
         const captured = bytes orelse return null;
+        if (process_tree.kernelCollectsExitedChildren()) {
+            // The kernel collected the child, and its exit code with it.
+            debug_trace.logf(trace_scope, "rex call failed step=exit reason=kernel_collects_children", .{});
+            return null;
+        }
         const term = child.wait(io) catch |err| {
             traceFailure("wait", err);
             return null;
@@ -162,8 +170,17 @@ fn waitForLeader(pid: std.process.Child.Id) void {
 }
 
 /// Kills every process in the group that the child leads. The child was spawned
-/// with `pgid = 0`, so the group id is the child's pid. ESRCH means the group is gone.
+/// with `pgid = 0`, so the group id is the child's pid, but only while fx holds
+/// the child or the child still runs. Once the kernel has collected an exited
+/// child itself (an inherited ignored SIGCHLD) and its group is empty, the pid
+/// can name another program's group, which fx cannot tell from this one, so
+/// the group is left alone. ESRCH means the group is gone.
 fn killGroup(pid: std.process.Child.Id) void {
+    if (!process_tree.childHeldUntilCollected(pid) and !process_tree.childIsRunning(pid)) {
+        debug_trace.logf(trace_scope, "rex group kill skipped pid={d} reason=leader_not_held", .{pid});
+        return;
+    }
+    if (builtin.is_test) if (test_signal_sent) |hook| hook(.group, pid);
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // macOS returns EPERM for a group whose only member has exited but is not reaped yet.
         error.ProcessNotFound, error.PermissionDenied => {},
@@ -173,10 +190,42 @@ fn killGroup(pid: std.process.Child.Id) void {
 
 /// Ends the call's process group, then reaps the child. A child that was already
 /// waited for has no id, so the group is not signalled after its pid is free.
+/// While the kernel collects fx's children, std's `kill` and `wait` find no
+/// child, and `kill` sends SIGTERM to a pid that may be free, so the child is
+/// only given up.
 fn reap(io: std.Io, child: *std.process.Child) void {
-    if (child.id) |pid| killGroup(pid);
+    const pid = child.id orelse return;
+    killGroup(pid);
+    if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
+    if (builtin.is_test) if (test_signal_sent) |hook| hook(.leader, pid);
     child.kill(io);
 }
+
+/// Gives up a child that the kernel collects itself: closes its pipes and drops
+/// its id, so nothing waits for its pid or signals it later.
+fn forget(io: std.Io, child: *std.process.Child) void {
+    debug_trace.logf(trace_scope, "rex child given up pid={d} reason=kernel_collects_children", .{child.id.?});
+    if (child.stdin) |file| file.close(io);
+    if (child.stdout) |file| file.close(io);
+    if (child.stderr) |file| file.close(io);
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = null;
+    child.id = null;
+}
+
+/// What `test_signal_sent` reports.
+const Sent = enum {
+    /// SIGKILL to the child's process group.
+    group,
+    /// std's `Child.kill`, which sends SIGTERM to the child's pid.
+    leader,
+};
+
+/// Test builds only: a test sets it to see each signal a call sends, with the
+/// child's pid.
+var test_signal_sent: if (builtin.is_test) ?*const fn (Sent, std.process.Child.Id) void else void =
+    if (builtin.is_test) null else {};
 
 /// Reads at most `out.len` bytes. Null when the answer is longer, or on a read error.
 fn readBounded(io: std.Io, file: std.Io.File, out: []u8) ?[]const u8 {
@@ -359,6 +408,127 @@ test "rex resume cli kills background children of the call at its deadline" {
     const started = io_mod.awakeMilliTimestamp();
     try testing.expect(r.records(r.ctx, &buf) == null);
     try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
+
+    try expectGone(try fake.readPid("child.pid"));
+    try expectGone(try fake.readPid("bg.pid"));
+}
+
+/// Ignores SIGCHLD, as a parent that ignores it leaves fx, until `restore`. The
+/// kernel then collects each exited child itself.
+const IgnoredChildSignal = struct {
+    previous: std.posix.Sigaction,
+
+    fn begin() IgnoredChildSignal {
+        const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        var previous: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.CHLD, &ignore, &previous);
+        return .{ .previous = previous };
+    }
+
+    fn restore(self: *const IgnoredChildSignal) void {
+        std.posix.sigaction(std.posix.SIG.CHLD, &self.previous, null);
+    }
+};
+
+/// Counts the signals that calls send, by kind, while armed.
+const SentSignals = struct {
+    var group: std.atomic.Value(usize) = .init(0);
+    var leader: std.atomic.Value(usize) = .init(0);
+
+    fn arm() void {
+        group.store(0, .seq_cst);
+        leader.store(0, .seq_cst);
+        test_signal_sent = &record;
+    }
+
+    fn disarm() void {
+        test_signal_sent = null;
+    }
+
+    fn record(sent: Sent, _: std.process.Child.Id) void {
+        switch (sent) {
+            .group => _ = group.fetchAdd(1, .seq_cst),
+            .leader => _ = leader.fetchAdd(1, .seq_cst),
+        }
+    }
+};
+
+test "rex resume cli ends what a rex that exits left running in its group" {
+    var fake = try Fake.create("");
+    defer fake.deinit();
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\nsleep 10 >/dev/null 2>&1 & echo $! > \"{s}\"\nexit 0\n",
+        .{try fake.join("bg.pid")},
+    );
+    try fake.writeRex(script);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    var r = cli.rex();
+    try testing.expect(r.reload(r.ctx));
+    try expectGone(try fake.readPid("bg.pid"));
+}
+
+test "rex resume cli never signals the group once the kernel collected its leader" {
+    var fake = try Fake.create(answer_script);
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    SentSignals.arm();
+    defer SentSignals.disarm();
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    // The exit code went with the leader, so the call has no answer.
+    try testing.expect(r.records(r.ctx, &buf) == null);
+    try testing.expectEqual(@as(usize, 0), SentSignals.group.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 0), SentSignals.leader.load(.seq_cst));
+}
+
+test "rex resume cli sends no signal to the leader's pid once the kernel collected the leader" {
+    // An answer over the cap ends the call before it collects the leader.
+    var fake = try Fake.create(
+        \\#!/bin/sh
+        \\head -c 70000 /dev/zero
+        \\exit 0
+        \\
+    );
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    SentSignals.arm();
+    defer SentSignals.disarm();
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    try testing.expect(r.records(r.ctx, &buf) == null);
+    try testing.expectEqual(@as(usize, 0), SentSignals.leader.load(.seq_cst));
+}
+
+test "rex resume cli kills a hung rex and its group at its deadline while the kernel collects fx's children" {
+    var fake = try Fake.create("");
+    defer fake.deinit();
+    const script = try fake.arena.allocator().print(
+        "#!/bin/sh\necho $$ > \"{s}\"\nsleep 10 & echo $! > \"{s}\"\nexec sleep 10\n",
+        .{ try fake.join("child.pid"), try fake.join("bg.pid") },
+    );
+    try fake.writeRex(script);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 300;
+    var r = cli.rex();
+    var buf: [records.max_answer_bytes]u8 = undefined;
+    SentSignals.arm();
+    defer SentSignals.disarm();
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    const started = io_mod.awakeMilliTimestamp();
+    try testing.expect(r.records(r.ctx, &buf) == null);
+    try testing.expect(io_mod.awakeMilliTimestamp() - started < 2000);
+    try testing.expect(SentSignals.group.load(.seq_cst) >= 1);
 
     try expectGone(try fake.readPid("child.pid"));
     try expectGone(try fake.readPid("bg.pid"));

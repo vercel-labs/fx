@@ -1798,9 +1798,57 @@ test "a child is held until it is collected, and no other pid is" {
 test "the kernel collects exited children itself only while SIGCHLD is ignored or SA_NOCLDWAIT is set" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const empty = std.posix.sigemptyset();
-    try std.testing.expect(!kernelCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = 0 }));
-    try std.testing.expect(kernelCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = empty, .flags = 0 }));
-    try std.testing.expect(kernelCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = std.posix.SA.NOCLDWAIT }));
+    try std.testing.expect(!actionCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = 0 }));
+    try std.testing.expect(actionCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = empty, .flags = 0 }));
+    try std.testing.expect(actionCollectsExitedChildren(.{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = empty, .flags = std.posix.SA.NOCLDWAIT }));
+}
+
+test "a child is running until it exits, whatever fx does with SIGCHLD, and no other pid is" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    // `cat` ends when its input does.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{"cat"},
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) child.kill(io);
+    const pid = child.id.?;
+    try std.testing.expect(childIsRunning(pid));
+
+    // As a parent that ignores SIGCHLD leaves fx. The child is still running,
+    // and the action is back at its default before it exits, so the kernel
+    // keeps it for the wait below.
+    const ignore: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.CHLD, &ignore, &previous);
+    const collects_while_ignored = kernelCollectsExitedChildren();
+    const running_while_ignored = childIsRunning(pid);
+    const held_while_ignored = childHeldUntilCollected(pid);
+    std.posix.sigaction(std.posix.SIG.CHLD, &previous, null);
+    try std.testing.expect(collects_while_ignored);
+    try std.testing.expect(running_while_ignored);
+    try std.testing.expect(!held_while_ignored);
+
+    child.stdin.?.close(io);
+    child.stdin = null;
+    _ = try waitUntilExitedUncollected(pid);
+    try std.testing.expect(!childIsRunning(pid));
+    try std.testing.expect(exitedChildIsUncollected(pid));
+
+    _ = try child.wait(io);
+    try std.testing.expect(!childIsRunning(pid));
+    try std.testing.expect(!childIsRunning(std.c.getpid()));
+    try std.testing.expect(!childIsRunning(1));
+    try std.testing.expect(!childIsRunning(0));
+    try std.testing.expect(!childIsRunning(-1));
+}
+
+test "no pid of 0 or less is an exited child" {
+    try std.testing.expect(!exitedChildIsUncollected(0));
+    try std.testing.expect(!exitedChildIsUncollected(-1));
 }
 
 /// A macOS token for a process that started `started_us` microseconds after the epoch.
@@ -1864,26 +1912,25 @@ pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
 /// It collects nothing.
 pub fn childHeldUntilCollected(pid: std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
-    if (pid <= 0) return false;
+    if (kernelCollectsExitedChildren()) return false;
+    return peekChild(pid) != .none;
+}
+
+/// Whether the kernel collects this process's exited children itself instead
+/// of keeping each for this process: while SIGCHLD is ignored or SA_NOCLDWAIT
+/// is set, which fx keeps from a parent that set it. An exited child's pid is
+/// then free at once, and `std.process.Child.wait` and `kill`, which collect
+/// the child, find none.
+pub fn kernelCollectsExitedChildren() bool {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
     var current: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.CHLD, null, &current);
-    if (kernelCollectsExitedChildren(current)) return false;
-    var info: std.c.siginfo_t = undefined;
-    while (true) {
-        @memset(std.mem.asBytes(&info), 0);
-        const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable | wait_no_hang);
-        switch (std.c.errno(result)) {
-            // With nothing to report the child still runs or exits.
-            .SUCCESS => return true,
-            .INTR => continue,
-            else => return false,
-        }
-    }
+    return actionCollectsExitedChildren(current);
 }
 
 /// Whether, under the SIGCHLD action `action`, the kernel collects an exited
 /// child itself instead of keeping it for its parent.
-fn kernelCollectsExitedChildren(action: std.posix.Sigaction) bool {
+fn actionCollectsExitedChildren(action: std.posix.Sigaction) bool {
     if (action.handler.handler == std.posix.SIG.IGN) return true;
     return action.flags & std.posix.SA.NOCLDWAIT != 0;
 }
@@ -1891,21 +1938,53 @@ fn kernelCollectsExitedChildren(action: std.posix.Sigaction) bool {
 /// Whether `pid` is a child of this process that has ended and is not
 /// collected yet. It collects nothing.
 pub fn exitedChildIsUncollected(pid: std.posix.pid_t) bool {
-    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
+    return peekChild(pid) == .exited;
+}
+
+/// Whether `pid` is a child of this process that has not exited. A running
+/// process keeps its pid, so while it runs `pid`, and the process group it
+/// leads, name it whatever fx does with SIGCHLD. The answer holds only until
+/// the child exits, which can be as soon as this returns. It is false for an
+/// exited child, collected or not, and for a pid that is no child of this
+/// process. It collects nothing.
+pub fn childIsRunning(pid: std.posix.pid_t) bool {
+    return peekChild(pid) == .running;
+}
+
+/// What waitid tells about `pid` without waiting, and without collecting it.
+const ChildPeek = enum {
+    /// A child of this process that has not exited.
+    running,
+    /// A child of this process that has exited and is not collected.
+    exited,
+    /// No child of this process: a pid of 0 or less, another process, or a
+    /// child that this process or the kernel has collected.
+    none,
+};
+
+/// The one waitid call that `childHeldUntilCollected`, `exitedChildIsUncollected`
+/// and `childIsRunning` read, so that they cannot drift apart.
+fn peekChild(pid: std.posix.pid_t) ChildPeek {
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return .none;
+    if (pid <= 0) return .none;
     var info: std.c.siginfo_t = undefined;
-    @memset(std.mem.asBytes(&info), 0);
-    const result = waitid(
-        wait_for_pid,
-        @intCast(pid),
-        &info,
-        wait_exited | wait_leave_waitable | wait_no_hang,
-    );
-    if (result != 0) return false;
+    while (true) {
+        // A child with nothing to report leaves the pid at 0.
+        @memset(std.mem.asBytes(&info), 0);
+        const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable | wait_no_hang);
+        switch (std.c.errno(result)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return .none,
+        }
+    }
     const reported = switch (builtin.target.os.tag) {
         .linux => info.fields.common.first.piduid.pid,
         else => info.pid,
     };
-    return reported == pid;
+    if (reported == pid) return .exited;
+    if (reported == 0) return .running;
+    return .none;
 }
 
 test "Linux proc helpers treat missing process data as vanished" {
