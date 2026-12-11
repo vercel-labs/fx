@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
@@ -36,7 +37,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
-from scripts.pgso.runner import CommandResult, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -135,10 +136,30 @@ class CorpusResult:
     results: tuple[ScenarioResult, ...]
 
 
+CONTROL_PASSED = "passes on control: possible PGSO fault"
+CONTROL_FAILED = "fails on control too: not a PGSO fault"
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlCheck:
+    """One more run, on the ReleaseSafe control binary, of the scenario that
+    failed on the candidate, to tell a PGSO fault from a plain failure. It
+    only explains the failure: the scenario has failed either way."""
+
+    scenario: str
+    # "passed" or "failed" on the control; "not_run" when the run could not
+    # start, such as a missing control binary; "cancelled" by a signal.
+    status: str
+    verdict: str
+    elapsed_seconds: float
+    error: str | None = None
+
+
 class CorpusRunError(PgsoError):
     def __init__(self, message: str, result: CorpusResult) -> None:
         super().__init__(message)
         self.result = result
+        self.control_check: ControlCheck | None = None
 
 
 def _mapping(value: object, label: str) -> Mapping[str, object]:
@@ -945,6 +966,7 @@ def _run_scenarios(
     failure_label: str,
     command_runner: Callable[..., CommandResult],
     repeat_profile_runs: bool = False,
+    retry_failed_tmux: bool = True,
 ) -> CorpusResult:
     results: list[ScenarioResult] = []
     merged_raw_profiles = 0
@@ -958,6 +980,7 @@ def _run_scenarios(
                 run_count = scenario.profile_runs if repeat_profile_runs else 1
                 for run_index in range(run_count):
                     attempts = 2 if (
+                        retry_failed_tmux and
                         scenario.test_file is not None and
                         scenario.requires_tmux and
                         run_count == 1
@@ -1125,13 +1148,15 @@ def run_corpus(
     )
 
 
-def run_behavior_corpus(
+def _run_behavior_scenarios(
     corpus: Corpus,
     binary: pathlib.Path,
+    scenarios: Sequence[Scenario],
     output_dir: pathlib.Path,
     *,
-    bun: pathlib.Path | str = "bun",
-    command_runner: Callable[..., CommandResult] = run_checked,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+    retry_failed_tmux: bool,
 ) -> CorpusResult:
     log_dir = output_dir / "logs"
     make_folder(log_dir, "behavior corpus log folder")
@@ -1155,7 +1180,7 @@ def run_behavior_corpus(
     return _run_scenarios(
         corpus,
         binary,
-        corpus.candidate_scenarios,
+        scenarios,
         bun=bun,
         runtime_home=runtime_home,
         log_dir=log_dir,
@@ -1163,7 +1188,91 @@ def run_behavior_corpus(
         finish=finish,
         failure_label="behavior corpus",
         command_runner=command_runner,
+        retry_failed_tmux=retry_failed_tmux,
     )
+
+
+def _check_on_control(
+    corpus: Corpus,
+    error: CorpusRunError,
+    control_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+) -> ControlCheck | None:
+    """Runs the scenario that failed in `error` once on `control_binary`,
+    with the scenario's own time limit and no retry, its logs and trace in
+    `output_dir`. None when no scenario failed, such as an error before the
+    first one ran."""
+    failed = next((item.name for item in error.result.results if item.status == "failed"), None)
+    scenario = next((item for item in corpus.candidate_scenarios if item.name == failed), None)
+    if scenario is None:
+        return None
+    started = time.monotonic()
+
+    def elapsed() -> float:
+        return time.monotonic() - started
+
+    try:
+        _run_behavior_scenarios(
+            corpus,
+            control_binary,
+            (scenario,),
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=False,
+        )
+    except CorpusRunError as control_error:
+        return ControlCheck(scenario.name, "failed", CONTROL_FAILED, elapsed(), error_with_notes(control_error))
+    except PipelineCancelled as cancelled:
+        # The candidate's failure still goes out as the error; the signal
+        # already stopped the control run and its process group.
+        return ControlCheck(scenario.name, "cancelled", "control check cancelled", elapsed(), str(cancelled))
+    except (PgsoError, OSError) as not_run:
+        return ControlCheck(scenario.name, "not_run", f"control check could not run: {not_run}", elapsed(), error_with_notes(not_run))
+    return ControlCheck(scenario.name, "passed", CONTROL_PASSED, elapsed())
+
+
+def run_behavior_corpus(
+    corpus: Corpus,
+    binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str = "bun",
+    command_runner: Callable[..., CommandResult] = run_checked,
+    control_binary: pathlib.Path | None = None,
+) -> CorpusResult:
+    """Runs the candidate scenarios on `binary`. With a `control_binary`, a
+    scenario that fails, after its retry, runs once more on the control
+    (`_check_on_control`), and the error that fails the run carries what
+    that run found as `control_check` and a note. The error is raised either
+    way: the control run never turns a failure into a pass."""
+    try:
+        return _run_behavior_scenarios(
+            corpus,
+            binary,
+            corpus.candidate_scenarios,
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=True,
+        )
+    except CorpusRunError as error:
+        if control_binary is not None:
+            check = _check_on_control(
+                corpus,
+                error,
+                control_binary,
+                output_dir / "control-check",
+                bun=bun,
+                command_runner=command_runner,
+            )
+            if check is not None:
+                error.control_check = check
+                error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
+        raise
 
 
 def _list_line(*fields: str) -> str:

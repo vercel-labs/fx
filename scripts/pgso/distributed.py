@@ -1280,6 +1280,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             candidate_paths.candidate_binary,
             output / "behavior",
             bun=bun,
+            control_binary=candidate_paths.control_binary,
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1303,10 +1304,30 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
         }
+        if error.control_check is not None:
+            payload["control_check"] = dataclasses.asdict(error.control_check)
+            _write_step_summary(
+                f"### {arguments.shard_id}: {error.control_check.scenario} failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {error.control_check.verdict}.\n"
+            )
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
+
+
+def _write_step_summary(text: str) -> None:
+    """Appends `text` to the GitHub Actions job summary, when there is one.
+    The summary only explains; a summary that cannot be written is said on
+    stderr and changes nothing else."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as error:
+        show(sys.stderr, f"Distributed PGSO could not write the job summary: {entry_text(str(error))}\n")
 
 
 def _measure_one(

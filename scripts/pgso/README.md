@@ -285,6 +285,16 @@ scenarios are never retried.
 
 Candidate behavior qualification records each scenario's debug trace under `candidate-behavior/traces/` without restricting its trace scopes. A failed tmux case therefore preserves its internal startup subtype and cleanup evidence instead of retaining only the public protocol error, while tests that select their own trace path or scopes keep their intended behavior.
 
+When a scenario fails in a behavior job, after its retry, the job runs that
+scenario once more on the seed's ReleaseSafe control binary, with the same
+time limit and no retry, to tell whether PGSO caused the failure. The job
+records the run's result as `control_check` in its manifest, puts the run's
+logs and trace under `behavior/control-check/`, and writes one line in the
+job summary: "fails on control too: not a PGSO fault" or "passes on control:
+possible PGSO fault". The scenario has failed either way: its shard and the
+aggregate fail as they would without the control run. A training job never
+runs the control.
+
 ## Qualification policy
 
 Startup compares `help`, `--version`, `status --json`, and `sessions --json`. `doctor --all --json` is not timed, because it waits on network checks and exits 1 when a check fails. It first copies each verified immutable artifact into the measurement directory and checks that the copy's SHA-256 matches, so both binaries start from the same page-cache state: on Linux a binary whose pages were read back from disk can start 10 to 15 percent slower than one written moments ago. It then executes each copy once to require successful output and empty stderr. Timing then uses pinned Hyperfine with no intermediate shell, ten warmups per artifact in each of at least 100 alternating rounds, and at least 1,000 measured samples per artifact. No contiguous block exceeds ten measured runs, so short machine-noise bursts are distributed between control and candidate while p95 retains 50 tail observations. Startup measurement sets `FX_DISABLE_KEYCHAIN=1` so the compiler comparison cannot be dominated by host-global macOS Keychain subprocess latency; the deterministic behavior corpus remains responsible for exercising Keychain integration. No per-sample Python process management or evidence-file write is included in the timed boundary, and measurement never replaces `zig-out/bin/fx`. Heavy qualification compares file indexing at 100,000 paths, UI activity, and approval transcript, diff, combined, and large-payload workloads.

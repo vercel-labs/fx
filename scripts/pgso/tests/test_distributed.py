@@ -14,7 +14,7 @@ import pathlib
 import dataclasses
 import re
 
-from scripts.pgso.corpus import Corpus, Scenario
+from scripts.pgso.corpus import CONTROL_FAILED, CONTROL_PASSED, ControlCheck, Corpus, CorpusResult, CorpusRunError, Scenario, ScenarioResult
 from scripts.pgso import linux, macos
 from scripts.pgso import distributed
 from scripts.pgso.corpus import load_corpus
@@ -719,6 +719,112 @@ class MeasurementShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(PgsoError, "no assigned measurements"):
                 run_measurement_shard(self.arguments(pathlib.Path(tmp) / "out", "", ""))
+
+
+class BehaviorControlCheckTests(unittest.TestCase):
+    def run_failed_shard(self, check: ControlCheck | None, summary: pathlib.Path | None):
+        """run_behavior_shard on a shard whose scenario `a` fails on the
+        candidate, with `check` as what its control run found. Returns the
+        raised error, the manifest, and the run_behavior_corpus call."""
+        import argparse
+        import contextlib
+        import io
+
+        identity = BuildIdentity(
+            source_sha="s", target="aarch64-linux", host_arch="aarch64", zig_version="0.17.1", llvm_version="22.1.8",
+            bitcode_sha256="b" * 64, corpus_sha256="c" * 64, update_channel="stable", generation_flags=(),
+        )
+        failed = CorpusRunError(
+            "behavior corpus scenario failed: a: boom",
+            CorpusResult(passed=0, skipped=0, failed=1, merged_raw_profiles=0,
+                         results=(ScenarioResult(name="a", status="failed", elapsed_seconds=2.0, raw_profiles=0, error="boom"),)),
+        )
+        failed.control_check = check
+        paths = unittest.mock.Mock(candidate_binary=pathlib.Path("/c/candidate/fx"), control_binary=pathlib.Path("/c/control/bin/fx"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "out"
+            arguments = argparse.Namespace(
+                output_dir=output, corpus=pathlib.Path(tmp) / "corpus.json", candidate_dir=pathlib.Path("/c"),
+                bun="bun", scenarios="a", shard_id="behavior-03",
+            )
+            environment = {"GITHUB_STEP_SUMMARY": str(summary)} if summary is not None else {}
+            stderr = io.StringIO()
+            with unittest.mock.patch.object(distributed, "load_corpus"), \
+                    unittest.mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")), \
+                    unittest.mock.patch.object(distributed, "select_corpus"), \
+                    unittest.mock.patch.object(distributed, "_load_candidate", return_value=(paths, {}, identity, "h" * 64)), \
+                    unittest.mock.patch.object(distributed, "run_behavior_corpus", side_effect=failed) as run, \
+                    unittest.mock.patch.dict(os.environ, environment, clear=False), \
+                    contextlib.redirect_stderr(stderr):
+                if summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                with self.assertRaises(CorpusRunError) as caught:
+                    distributed.run_behavior_shard(arguments)
+                manifest = json.loads((output / "manifest.json").read_text())
+        return caught.exception, manifest, run.call_args, stderr.getvalue()
+
+    def test_the_failed_shard_records_what_the_control_run_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            check = ControlCheck("a", "failed", CONTROL_FAILED, 1.5, "a failed on control")
+            error, manifest, call, _stderr = self.run_failed_shard(check, summary)
+
+            self.assertEqual(pathlib.Path("/c/control/bin/fx"), call.kwargs["control_binary"])
+            self.assertEqual(pathlib.Path("/c/candidate/fx"), call.args[1])
+            # The shard fails exactly as before.
+            self.assertEqual("behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual("failed", manifest["status"])
+            self.assertEqual(
+                {"scenario": "a", "status": "failed", "verdict": CONTROL_FAILED, "elapsed_seconds": 1.5, "error": "a failed on control"},
+                manifest["control_check"],
+            )
+            self.assertEqual(
+                "### behavior-03: a failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {CONTROL_FAILED}.\n",
+                summary.read_text(),
+            )
+
+    def test_a_possible_pgso_fault_is_named_in_the_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), summary)
+
+            self.assertEqual("failed", manifest["status"])
+            self.assertIn(CONTROL_PASSED, summary.read_text())
+
+    def test_a_summary_that_cannot_be_written_changes_nothing_else(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            error, manifest, _call, stderr = self.run_failed_shard(
+                ControlCheck("a", "failed", CONTROL_FAILED, 1.0), pathlib.Path(tmp)
+            )
+
+            self.assertEqual("behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual(CONTROL_FAILED, manifest["control_check"]["verdict"])
+            self.assertIn("could not write the job summary", stderr)
+
+    def test_no_control_check_leaves_the_manifest_as_it_was(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(None, None)
+
+        self.assertNotIn("control_check", manifest)
+
+    def test_a_failed_shard_with_a_control_check_never_aggregates(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), None)
+        identity = distributed.identity_from_mapping(manifest["identity"])
+
+        with self.assertRaisesRegex(PgsoError, "behavior shard did not pass"):
+            aggregate_scenario_shards(
+                [manifest], phase="behavior", expected_names=("a",), expected_identity=identity, expected_artifact_sha256="h" * 64,
+            )
+
+    def test_every_behavior_job_uploads_the_control_runs_logs_and_traces(self) -> None:
+        workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
+        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            behavior = _job((workflows / name).read_text(), "behavior")
+            upload = behavior.split("uses: actions/upload-artifact@", 1)[1]
+            with self.subTest(workflow=name):
+                self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
+                for folder in ("logs", "traces"):
+                    self.assertIn(f"fx-pgso-behavior-${{{{ matrix.id }}}}/behavior/control-check/{folder}\n", upload)
 
 
 class CorpusSelectionTests(unittest.TestCase):
