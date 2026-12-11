@@ -12013,7 +12013,12 @@ pub const TranscriptRuntime = struct {
         activity_overlay_active: bool,
     ) !TransitionTarget {
         var target = TransitionTarget.init(prepared, scroll_facts);
-        switch (self.transcript_commit_state) {
+        // A frame that resets the terminal writes the whole retained flow,
+        // so its own target owns the history and the debts: the anchor's or
+        // a receipt's count rows the terminal held before the reset, also
+        // when an earlier try of the reset got no byte and left a receipt
+        // (`tests/tla/flow_ledger/FlowLedger.tla` Replay, ReplayRefused).
+        if (!self.terminal_reset_pending) switch (self.transcript_commit_state) {
             .stable => |anchor| {
                 target.history_visual_offset = writtenAfterAcceptedRows(
                     anchor.history_visual_offset,
@@ -12277,7 +12282,7 @@ pub const TranscriptRuntime = struct {
                     accepted_semantic_progress_rows,
                 );
             },
-        }
+        };
         if (self.installedFlowStartsUnwritten()) {
             target.history_visual_offset = 0;
             target.history_catchup_pending = target.visual_offset > 0;
