@@ -1175,12 +1175,17 @@ pub fn Runtime(comptime App: type) type {
         /// goes through, and for a scrollback handoff: a hidden agent's
         /// transcript must not be swapped onto the screen its rows still
         /// own, as `tickChildren` waits (`ClipboardRead.tla`
-        /// NoSwapDuringHandoff).
+        /// NoSwapDuringHandoff). A read that ends while a masked key field
+        /// takes keys is dropped with a notice, never held: held, Ctrl+V
+        /// would read the clipboard text once the field closes, when it may
+        /// hold the key just pasted there (`ClipboardRead.tla`
+        /// KeyFieldUntouched).
         pub fn collectClipboardImageFacts(app: *App) !void {
             if (comptime !@hasField(App, "clipboard_read")) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return dropClipboardOverKeyField(app);
             if (paste_rt.composerBorrowedAsQuery(app)) return;
             if (app.input_runtime.paste.owner != .none) return;
-            if (app.shell.sessionScrollbackHandoffPending()) return;
             var finished = app.clipboard_read.take() orelse return;
             defer finished.outcome.deinit(app.alloc);
             const images = image_commands.Commands(App);
@@ -1188,6 +1193,17 @@ pub fn Runtime(comptime App: type) type {
             if (!try app_agents_runtime.Runtime(App).withAgentDraft(app, requester, &finished, finishClipboardIn)) {
                 try images.dropClipboard(app, &finished.outcome);
             }
+        }
+
+        fn dropClipboardOverKeyField(app: *App) !void {
+            var finished = app.clipboard_read.take() orelse return;
+            defer finished.outcome.deinit(app.alloc);
+            debug_trace.logf("images", "event=clipboard_read_dropped reason=key_field_takes_keys outcome={s}", .{@tagName(finished.outcome)});
+            try app.writeDomainNotice(.{
+                .topic = "images",
+                .tone = .neutral,
+                .body = if (finished.outcome == .image) input_paste_runtime.key_field_image_notice else input_paste_runtime.key_field_paste_notice,
+            }, true);
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
@@ -2226,13 +2242,15 @@ pub fn Runtime(comptime App: type) type {
         /// pending images or quitting; Ctrl+X does too before the agent list
         /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
-        /// back once the query is gone (`settleModelChoiceTarget`).
+        /// back once the query is gone (`settleModelChoiceTarget`). A worker's
+        /// Gemini key field that still takes keys stays open, and the key goes
+        /// on to it: false then.
         fn exitModelPickerShortcutIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (app.input_runtime.modelPickerHoldingDraft() == null) return false;
             // The picker's query, or a Ctrl+P stage's, is traced once, and
             // the draft comes back.
-            _ = app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{});
+            if (!app_commands.Handlers(App).closeComposerMenus(app, agent, reason, .{})) return false;
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -6519,6 +6537,25 @@ test "a skill picked from a typed /skills over a draft goes after the draft" {
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
+}
+
+test "the model picker's shortcut exit returns false over a worker's Gemini key field that takes keys and leaves the field open" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    try provider_picker_runtime.Runtime(RoutingFakeApp).openGoogleApiKeyPrompt(&app);
+    try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).keyFieldTakesKeys(&app));
+    app.shell.render_requests.clearReason(.footer);
+
+    try std.testing.expect(!Runtime(RoutingFakeApp).exitModelPickerShortcutIfActive(&app, (&app).agent(), "ctrl_c"));
+
+    try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).keyFieldTakesKeys(&app));
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+    try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .google_api_key);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 }
 
 test "app_input_runtime session picker uses the expanded responsive window before scrolling" {

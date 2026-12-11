@@ -39,8 +39,11 @@ function words(prefix: string, start: number, count: number): string {
   return Array.from({ length: count }, (_, i) => `${prefix}${String(start + i).padStart(2, "0")}`).join(" ");
 }
 
-// An SGR, a cursor move, or any other control sequence, or an OSC.
-const CONTROL_SEQUENCE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+// An SGR, a cursor move, or any other control sequence, an OSC, or any other
+// escape: ESC, bytes 0x20 to 0x2F, and a final byte 0x30 to 0x7E (ECMA-35),
+// such as the cursor probe's ESC 7 and ESC 8, the reset's ESC c, and the
+// exit's ESC >.
+const CONTROL_SEQUENCE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g;
 
 type TapeFrame = { payload: Uint8Array };
 
@@ -115,6 +118,28 @@ function newWordsPerFrame(frames: TapeFrame[], pattern: RegExp): { deltas: numbe
     if (added > 0) deltas.push(added);
   }
   return { deltas, seen };
+}
+
+/// The words matching `pattern` that fx wrote outside a synchronized update.
+/// There each write is a paint of its own (`paintsOf`), so a paint that a
+/// write cut counts as two, and a burst too large for one frame can pass. fx
+/// writes all its words there with `FX_SYNC_UPDATES=0` or `TERM=dumb`
+/// (`shell_runtime.zig` `syncUpdatesEnabledForValues`). An update with no end
+/// yet is the paint fx was writing when the tape was read.
+function wordsOutsideSyncUpdates(frames: TapeFrame[], pattern: RegExp): string[] {
+  const stream = Buffer.concat(frames.map((frame) => frame.payload));
+  const decoder = new TextDecoder();
+  const outside: string[] = [];
+  let at = 0;
+  for (;;) {
+    const begin = stream.indexOf(SYNC_BEGIN, at, "latin1");
+    outside.push(decoder.decode(stream.subarray(at, begin < 0 ? stream.length : begin)).replace(CONTROL_SEQUENCE, " "));
+    if (begin < 0) break;
+    const end = stream.indexOf(SYNC_END, begin + SYNC_BEGIN.length, "latin1");
+    if (end < 0) break;
+    at = end + SYNC_END.length;
+  }
+  return [...outside.join(" ").matchAll(pattern)].map((match) => match[0]);
 }
 
 function parsePacerTrace(raw: string): PacerEvent[] {
@@ -298,6 +323,9 @@ async function runFixtureInTui(
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "pacer",
         FX_RECORD: tapePath,
+        // The words per paint need fx's synchronized updates
+        // (`wordsOutsideSyncUpdates`), whatever the shell holds.
+        FX_SYNC_UPDATES: "1",
         NO_COLOR: "1",
       },
       width: 140,
@@ -329,6 +357,12 @@ async function runFixtureInTui(
 
     // fx is still running, so the last frame on the tape can be half written.
     const frames: TapeFrame[] = await readWholeStdoutFrames(tapePath, TIMEOUT_MS);
+    const unbracketed = options.frameWords ? wordsOutsideSyncUpdates(frames, options.frameWords) : [];
+    if (unbracketed.length > 0) {
+      throw new Error(
+        `fixture ${name}: fx wrote ${unbracketed.length} words outside a synchronized update (${unbracketed.slice(0, 5).join(" ")}), so a paint that a write cut would count as two`,
+      );
+    }
     const { deltas: wordDeltas, seen: wordsSeen } = options.frameWords ? newWordsPerFrame(frames, options.frameWords) : { deltas: [], seen: new Set<string>() };
     const maxNewWordsPerFrame = Math.max(0, ...wordDeltas);
     const traceRaw = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
@@ -352,6 +386,35 @@ async function runFixtureInTui(
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+// FXC-3978: with no synchronized updates, as with FX_SYNC_UPDATES=0, the
+// counts read each write as a paint and could not fail.
+describe("wordsOutsideSyncUpdates", () => {
+  const frame = (text: string): TapeFrame => ({ payload: Buffer.from(text, "utf8") });
+  const update = (text: string): string => `${SYNC_BEGIN}\x1b[?25l${text}${SYNC_END}\x1b[?25h`;
+
+  test("a 13-word paint with no synchronized update, cut in two, passes the counts and is refused here", () => {
+    const burst = `${words("pa", 1, 13)}\x1b[1;1H`;
+    const cut = burst.indexOf("pa08");
+    const frames = [frame(burst.slice(0, cut)), frame(burst.slice(cut))];
+    expect(newWordsPerFrame(frames, FIXTURE_A_WORDS).deltas).toEqual([7, 6]);
+    expect(wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS)).toHaveLength(13);
+  });
+
+  test("words between two updates are found wherever a write cut the markers", () => {
+    const stream = `${update("pa01 pa02")}pa03\x1b[2K${update("pa04")}`;
+    for (let cut = 1; cut < stream.length; cut += 1) {
+      const frames = [frame(stream.slice(0, cut)), frame(stream.slice(cut))];
+      expect({ cut, outside: wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS) }).toEqual({ cut, outside: ["pa03"] });
+    }
+  });
+
+  test("words inside updates, and in an update with no end yet, are not outside one", () => {
+    const frames = [frame(update("pa01")), frame(`${SYNC_BEGIN}pa02 pa03`)];
+    expect(wordsOutsideSyncUpdates(frames, FIXTURE_A_WORDS)).toEqual([]);
+    expect(wordsOutsideSyncUpdates([], FIXTURE_A_WORDS)).toEqual([]);
+  });
+});
 
 describe("paced TUI trace against StreamTailTrace", () => {
   test("fixture (a): 24-word burst then single words reveals smoothly and passes TLC", async () => {
@@ -470,10 +533,29 @@ describe("newWordsPerFrame", () => {
     expect(seen.size).toBe(0);
   });
 
-  test("a CSI, an OSC, or a two-byte escape between two words keeps them apart", () => {
-    for (const between of ["\x1b[1C", "\x1b[38;5;1m", "\x1b]8;;https://x.example\x1b\\", "\x1b]0;title\x07", "\x1bM"]) {
-      const { deltas, seen } = newWordsPerFrame([frame(`pa01${between}pa02`)], FIXTURE_A_WORDS);
-      expect({ between, deltas, seen: [...seen] }).toEqual({ between, deltas: [2], seen: ["pa01", "pa02"] });
+  // The escapes below `@` and above `_`, and one with an intermediate byte.
+  const OTHER_ESCAPES = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B"];
+
+  test("a CSI, an OSC, or any other escape between two words keeps them apart", () => {
+    for (const between of ["\x1b[1C", "\x1b[38;5;1m", "\x1b]8;;https://x.example\x1b\\", "\x1b]0;title\x07", "\x1bM", ...OTHER_ESCAPES]) {
+      for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+        const { deltas, seen } = newWordsPerFrame([frame(`pa01${between}pa02`)], pattern);
+        expect({ between, pattern: pattern.source, deltas, seen: [...seen] }).toEqual({ between, pattern: pattern.source, deltas: [2], seen: ["pa01", "pa02"] });
+      }
+    }
+  });
+
+  test("a write cut inside an escape outside a paint leaves the escape whole", () => {
+    // FXC-3978: ESC 7 was no escape to the counter, so the `7` began the
+    // next paint and hid the word after it.
+    for (const escape of OTHER_ESCAPES) {
+      for (let cut = 1; cut < escape.length; cut += 1) {
+        const frames = [frame(`pa01 ${escape.slice(0, cut)}`), frame(`${escape.slice(cut)}pa02`)];
+        for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
+          const { deltas, seen } = newWordsPerFrame(frames, pattern);
+          expect({ escape, cut, pattern: pattern.source, deltas, seen: [...seen] }).toEqual({ escape, cut, pattern: pattern.source, deltas: [1, 1], seen: ["pa01", "pa02"] });
+        }
+      }
     }
   });
 
