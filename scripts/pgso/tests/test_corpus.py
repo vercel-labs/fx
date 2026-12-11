@@ -131,6 +131,7 @@ EXCLUDED_E2E_TESTS = (
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
     "tmux-helpers.test.ts",
+    "trace-report.test.ts",
     "tui-agent.test.ts",
     "tui-command-permissions.test.ts",
     "tui-direct-write-audit.test.ts",
