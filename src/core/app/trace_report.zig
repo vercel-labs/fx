@@ -3496,6 +3496,8 @@ noinline fn writeRendererState(
         // mask the pieces that a wrap leaves in a row.
         if (secrets.overflow) {
             masking.log(.visible_rows_overflow, "visible rows redacted: more than {d} secret values, so every row is [redacted]", .{text_utils.SecretValues.max_values});
+        } else if (secrets.inexact) {
+            masking.log(.visible_rows_inexact, "visible rows redacted: a secret value's edges are not known, so every row is [redacted]", .{});
         }
         try r.beginArray("visible_rows");
         var row: u16 = 1;
@@ -3509,10 +3511,10 @@ noinline fn writeRendererState(
             if (trimmed.len == 0) continue;
             try r.beginItem();
             try r.number("row", row);
-            if (secrets.overflow or budget_spent) {
+            if (secrets.overflow or secrets.inexact or budget_spent) {
                 try r.text("text", "[redacted]");
             } else if (try maskVisibleRow(r.arena, trimmed, secrets.values.items, masking, row)) |masked| {
-                try r.masked("text", masked);
+                try r.text("text", masked);
             } else {
                 budget_spent = true;
                 try r.text("text", "[redacted]");
@@ -3525,8 +3527,9 @@ noinline fn writeRendererState(
     try r.end();
 }
 
-/// Masks the pieces of one visible row with the trace's shared budget. Null when
-/// the budget is spent, so the row, and every row after it, reads `[redacted]`.
+/// Masks the secrets of one visible row and the pieces of `values` in it, with
+/// the trace's shared budget. Null when the budget is spent, so the row, and
+/// every row after it, reads `[redacted]`.
 fn maskVisibleRow(
     arena: std.mem.Allocator,
     text: []const u8,
@@ -3534,7 +3537,9 @@ fn maskVisibleRow(
     masking: *PieceMasking,
     row: u16,
 ) !?[]const u8 {
-    const masked = text_utils.maskSecretPieces(arena, text, values, &masking.budget) catch |err| {
+    // The row's secrets and its pieces of `values` are both found in the row
+    // itself (`maskSecretsAndPieces`).
+    const masked = text_utils.maskSecretsAndPieces(arena, text, values, &masking.budget, null) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at visible row {d}: it and the rows after it read [redacted]", .{row});
         return null;
@@ -3574,7 +3579,7 @@ const PieceMasking = struct {
     budget: usize = text_utils.max_piece_compare_bytes,
     logged: std.EnumSet(Drop) = .empty,
 
-    const Drop = enum { no_line, own_values_overflow, budget_spent, visible_rows_overflow };
+    const Drop = enum { no_line, own_values_overflow, own_values_inexact, budget_spent, visible_rows_overflow, visible_rows_inexact };
 
     /// Writes `detail` to the trace log the first time `reason` happens.
     fn log(self: *PieceMasking, reason: Drop, comptime detail: []const u8, args: anytype) void {
@@ -3749,15 +3754,31 @@ fn commandOutputBody(
         masking.log(.no_line, "command output entry {d} written as [redacted]: no shown or folded block keeps its line", .{id});
         return "[redacted]";
     };
+    // The lines are read as one text, since a password can run on past a
+    // line break, as after a shell line continuation. Escape codes go first:
+    // a key right after one has a token byte before it, so findSecretSpan
+    // would not match it.
+    // Each line's own values are kept too: a password across lines can hold
+    // a key's value, which a wrapped row can show a piece of.
+    var joined: std.ArrayList(u8) = .empty;
     var own: text_utils.SecretValues = .{};
-    for (lines.items) |line| {
-        // Escape codes go first: a key right after one has a token byte before it, so findSecretSpan would not match it.
+    for (lines.items, 0..) |line, index| {
         const stripped = try stripAnsiEscapes(arena, line);
+        if (index > 0) try joined.append(arena, '\n');
+        try joined.appendSlice(arena, stripped);
         try own.collect(arena, stripped);
         try secrets.collect(arena, stripped);
     }
+    try own.collect(arena, joined.items);
+    try secrets.collect(arena, joined.items);
     if (own.overflow) {
         masking.log(.own_values_overflow, "command output entry {d} written as [redacted]: its line holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    // A value whose edges are not known can leave a piece in a wrapped row
+    // that matches no edge of it.
+    if (own.inexact) {
+        masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the edges of a secret value in its line are not known", .{id});
         return "[redacted]";
     }
     const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
@@ -3793,6 +3814,10 @@ fn entryBody(
         masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
         return "[redacted]";
     }
+    if (own.inexact) {
+        masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the edges of a secret value in it are not known", .{id});
+        return "[redacted]";
+    }
     return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
         if (err != error.SecretPieceBudgetSpent) return err;
         masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
@@ -3811,9 +3836,9 @@ const RowPieces = struct {
 /// with obvious secrets masked, joined by line breaks. The secret values that
 /// are masked are collected in `secrets`. When `pieces` is given, which is only
 /// for the rows of a command output entry, the pieces of its values are masked
-/// first: a wrap splits a secret, so only those rows can hold a piece of one.
-/// The pieces go first so that no `[redacted]` marker is ever split by a piece
-/// match. A piece mask that runs out of budget returns
+/// too: a wrap splits a secret, so only those rows can hold a piece of one.
+/// The pieces and the secrets are found in the same text and masked at once
+/// (`maskSecretsAndPieces`). A piece mask that runs out of budget returns
 /// `error.SecretPieceBudgetSpent`.
 fn timelineText(
     arena: std.mem.Allocator,
@@ -3822,20 +3847,26 @@ fn timelineText(
     pieces: ?RowPieces,
 ) ![]const u8 {
     const stripped = try stripAnsiEscapes(arena, text);
-    var out: std.ArrayList(u8) = .empty;
+    var kept: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, stripped, '\n');
     while (it.next()) |line| {
         const trimmed = std.mem.trimEnd(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         if (isBannerNoiseLine(trimmed)) continue;
-        if (out.items.len > 0) try out.append(arena, '\n');
-        const piece_masked = if (pieces) |p|
-            try text_utils.maskSecretPieces(arena, trimmed, p.values, &p.masking.budget)
-        else
-            trimmed;
-        try out.appendSlice(arena, try text_utils.maskSecretsCutShortCollect(arena, piece_masked, secrets));
+        if (kept.items.len > 0) try kept.append(arena, '\n');
+        try kept.appendSlice(arena, trimmed);
     }
-    return out.items;
+    // The kept lines are masked as one text, once: a password can run on past
+    // a line break, as after a shell line continuation or inside quotes, and
+    // a line masked alone would show its rest. Each line's own values are
+    // collected too, since such a password can hold a key's value, which a
+    // wrapped visible row can show a piece of.
+    var lines_of_kept = std.mem.splitScalar(u8, kept.items, '\n');
+    while (lines_of_kept.next()) |line| try secrets.collect(arena, line);
+    // The pieces and the secrets are both found in the kept text itself, so
+    // a piece's mask never takes away the start a secret's rule reads.
+    if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, &p.masking.budget, secrets);
+    return text_utils.maskSecretsCutShortCollect(arena, kept.items, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -5380,6 +5411,101 @@ test "trace transcript masks whole secrets in answered questions of any length" 
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
 }
 
+test "trace masks a password that runs on after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell line continuation, and a line break inside a quoted password,
+    // keep the password going on the next line.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 3, "mysql -uroot -pabcS3c\\");
+    try putCommandLine(arena, &command_lines, 3, "retSuffixC prod");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran mysql -uroot -pabcS3c\\\nretSuffixA prod" } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Run:\nmysql -p\"ReplySecretLine1\nReplySecretLine2\" db\nML_DONE" } },
+        .{ .raw_bytes = .{
+            .id = 3,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -uroot -pabcS3c\\\n│ retSuffixC prod",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    for (0..3) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        for ([_][]const u8{ "S3c", "retSuffix", "ReplySecret" }) |piece| {
+            try std.testing.expect(std.mem.find(u8, text, piece) == null);
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 1), "text"), "ML_DONE") != null);
+}
+
+test "trace keeps each line's own secret values beside a password that runs across lines" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The quoted password runs over three lines and holds a key's value of
+    // its own, which a wrapped visible row can show a piece of.
+    const key_value = "S3cretApiKeyValue12345";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 2, "mysql -p\"abc");
+    try putCommandLine(arena, &command_lines, 2, "API_KEY=" ++ key_value);
+    try putCommandLine(arena, &command_lines, 2, "xyz\" db");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "mysql -p\"abc\nAPI_KEY=" ++ key_value ++ "\nxyz\" db" } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -p\"abc\n│ API_KEY=" ++ key_value ++ "\n│ xyz\" db",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var found = false;
+    for (secrets.values.items) |value| {
+        if (std.mem.eql(u8, value, key_value)) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "trace masks a password whose context a piece of another value would hide" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // `API_KEY=mysql` makes `mysql` a secret value, and a piece of it is the
+    // client name that makes the first line's `-p` a password.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 4, "mysql -p\"pw word");
+    try putCommandLine(arena, &command_lines, 4, "API_KEY=mysql");
+    try putCommandLine(arena, &command_lines, 4, "[x\" db");
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 4,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ mysql -p\"pw word\n│ API_KEY=mysql\n│ [x\" db",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "pw word") == null);
+    try std.testing.expect(std.mem.find(u8, text, "word") == null);
+}
+
 test "trace transcript masks a secret that a line break splits" {
     // The person typed a line break inside each secret, so no line holds one whole.
     const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
@@ -5597,6 +5723,68 @@ test "trace command output entry is written as redacted when its own line holds 
     defer trace.deinit();
     try std.testing.expectEqualStrings("[redacted]", try testString(try trace.one("transcript_entry"), "text"));
     try std.testing.expect(masking.logged.contains(.own_values_overflow));
+}
+
+test "trace command output entry shows no piece of a quoted password joined to the rest of its word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell joins the quoted part and the text after it into one word, so
+    // the value holds a quote. The second row starts with the quoted part's
+    // tail, the quote, and the rest of the word, which match no edge of it.
+    const line = "psql --password \"S3cretPre\"FixSuf9 -h db.example -U app";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 16, line);
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 16,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ psql --password \"S3\n│ cretPre\"FixSuf9 -h db.example\n│ -U app",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "cretPre") == null);
+    try std.testing.expect(std.mem.find(u8, text, "FixSuf9") == null);
+    try std.testing.expect(secrets.inexact);
+}
+
+test "trace command output entry shows no piece of a quoted password longer than the closing-quote search" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The closing quote is past the bound that masking looks for it in, so the
+    // value it reads runs on into the arguments after the password.
+    const head = "S3cret" ++ text_utils.repeat("q", 600);
+    const tail = text_utils.repeat("w", 494) ++ "PwTail9z";
+    const line = "psql --password \"" ++ head ++ tail ++ "\" -h db.example -U app";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 15, line);
+    // The second row holds the password's tail and the arguments after it,
+    // and the line goes on in the third row.
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 15,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ psql --password \"" ++ head ++ "\n│ " ++ tail ++ "\" -h db.example\n│ -U app",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "PwTail9z") == null);
+    try std.testing.expect(std.mem.find(u8, text, "qqqq") == null);
+    try std.testing.expect(std.mem.find(u8, text, "wwww") == null);
+    try std.testing.expect(masking.logged.contains(.own_values_inexact));
 }
 
 test "trace command output entry is written as redacted once the piece compare budget is spent" {

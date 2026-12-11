@@ -243,7 +243,7 @@ class PgsoRunnerTests(unittest.TestCase):
         manifest = str(pathlib.Path(__file__).resolve().parents[1] / "corpus.json")
         commands = {
             "corpus --list": lambda: corpus.main(["--manifest", manifest, "--list"]),
-            "distributed plan": lambda: distributed.main(["plan", "--phase", "startup"]),
+            "distributed plan": lambda: distributed.main(["plan", "--phase", "measure", "--target", "aarch64-macos"]),
         }
         for name, command in commands.items():
             with self.subTest(command=name):
@@ -995,6 +995,57 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual("spawn_failed", log["status"])
             self.assertIsNone(log["returncode"])
 
+    def test_a_failed_command_stays_a_command_failure_when_its_log_cannot_be_written(self) -> None:
+        # The PGSO control check counts only a CommandFailed as a scenario's
+        # own failure (scripts/pgso/corpus.py `_check_on_control`). A log
+        # path that is a folder makes the real log write fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "log.json"
+            log_path.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(runner.CommandFailed) as caught:
+                run_checked(["/bin/sh", "-c", "exit 3"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=log_path)
+
+        self.assertEqual("command failed with exit code 3: /bin/sh", str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, PgsoError)
+        self.assertIn("could not write command log", str(caught.exception.__cause__))
+        self.assertIn("its log could not be written", "\n".join(caught.exception.__notes__))
+
+    def test_a_cancel_while_a_failure_is_logged_stays_a_cancel(self) -> None:
+        # The signal handler raises PipelineCancelled wherever the main
+        # thread is, here in the failure's log write.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with mock.patch.object(runner, "_write_log", side_effect=runner.PipelineCancelled("pipeline cancelled by SIGTERM")), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(runner.PipelineCancelled):
+                run_checked(["/bin/sh", "-c", "exit 3"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json")
+
+    def test_a_passing_command_whose_log_cannot_be_written_still_fails(self) -> None:
+        # Only a command's own failure keeps its error; a pass that cannot be
+        # logged fails as it did before.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            log_path = root / "log.json"
+            log_path.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(PgsoError) as caught:
+                run_checked(["/bin/sh", "-c", "exit 0"], cwd=root, env=os.environ.copy(), timeout_s=30, log_path=log_path)
+
+        self.assertNotIsInstance(caught.exception, runner.CommandFailed)
+        self.assertIn("could not write command log", str(caught.exception))
+
+    def test_only_a_command_that_ran_and_failed_is_a_command_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for argv, failed in (
+                (["/bin/sh", "-c", "exit 3"], True),
+                (["/bin/sh", "-c", "echo noise >&2"], True),
+                ([str(root / "missing-program")], False),
+            ):
+                with self.subTest(argv=argv):
+                    with self.assertRaises(PgsoError) as caught:
+                        run_checked(argv, cwd=root, env=os.environ.copy(), timeout_s=30, log_path=root / "log.json", require_empty_stderr=True)
+                    self.assertEqual(failed, isinstance(caught.exception, runner.CommandFailed))
+
     def test_timeout_terminates_the_whole_process_group(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
@@ -1059,7 +1110,7 @@ class ErrorTextTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(forged)), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=PgsoError(forged)), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
         )
         for label, patch, run in cases:
             with self.subTest(label=label):

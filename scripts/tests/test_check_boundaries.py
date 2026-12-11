@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts
+from scripts import check_boundaries, zig_facts, zig_text
 from scripts.tests.git_env import PlainGitModule
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -87,6 +87,17 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
+)
+# The files and folders the reach rules ban, each of which must be in the
+# tree; a folder gets a placeholder file.
+NO_REACH_PLACES = tuple(
+    dict.fromkeys(
+        place
+        for rules in check_boundaries.RULES.values()
+        for rule in rules
+        if isinstance(rule, check_boundaries.NoReach)
+        for place in (*rule.banned, *rule.step_banned)
+    )
 )
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
@@ -183,6 +194,9 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+        self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
+        # The toolbox rule's constant, which its module must declare.
+        self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})
 
     def write(self, files: dict[str, str | bytes]) -> None:
         """Writes each file; a name the file system refuses skips the case."""
@@ -368,8 +382,9 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # mods-store reads the files it names without git, so it has no git
-        # error to show.
-        for name in ("agents", "recovery", "toolbox"):
+        # error to show. The #5561 deep review: the reach, door and start
+        # rules needed their named files before git was asked.
+        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
@@ -422,6 +437,18 @@ class BoundaryCheckTests(unittest.TestCase):
         result = self.repo.check("mods-store")
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+    def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
+        # The #5542 deep review: a banned file or folder that moved left the
+        # rule nothing to guard, and it passed.
+        for name, gone in (("agents", "src/core/terminal"), ("agents", "src/main.zig"), ("session-store", "src/core/session/libfx_journal.zig")):
+            with self.subTest(name, gone=gone):
+                repo = Repo(self)
+                target = repo.path / gone
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                result = repo.check(name)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
 
     def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
         # The test-review of #4220: a rule about a module that moved checked
@@ -1489,6 +1516,9 @@ class SessionStoreTests(unittest.TestCase):
                     "        inline else => |x| break :blk x,\n"
                     "    }\n"
                     "}\n"
+                    # The store picks named by a string, which @field takes.
+                    'const by_field = @field(runtime_profile.host, "durable_sessions");\n'
+                    'const by_name = @field(server, "has_v2_session_store");\n'
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1507,7 +1537,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95, 99, 100):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
@@ -2288,6 +2318,35 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertEqual(code, result.returncode, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_the_rule_needs_the_constant_it_names(self) -> None:
+        # The #5542 deep review: a renamed constant left the rule nothing to
+        # match, and it passed.
+        # The #5561 deep review: a function of that name, or the constant
+        # with another text, passed too.
+        for text in (
+            'pub const name = "toolbox";\n',
+            'const tool_name = "toolbox";\n',
+            'test "tool_name" {}\n',
+            'pub fn tool_name() []const u8 {\n    return "toolbox";\n}\n',
+            'export fn tool_name() void {}\n',
+            'pub const tool_name = "other";\n',
+            'pub var tool_name = "toolbox";\n',
+        ):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b'src/core/tooling/toolbox.zig does not declare pub const tool_name = "toolbox" that a boundary rule names', result.stderr)
+
+    def test_the_rule_takes_the_constant_with_a_type_or_over_lines(self) -> None:
+        for text in ('pub const tool_name: []const u8 = "toolbox";\n', 'pub const tool_name =\n    "toolbox";\n'):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(0, result.returncode, result.stderr)
+
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
         (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
@@ -2464,10 +2523,12 @@ class ConstantWalkTests(unittest.TestCase):
             + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
             + '    _ = @field(w, "agent_turn_settings");\n'
             + "}\n"
-            # Two names that double their length at each step, past it.
-            + 'const d0 = if (c) "a" else "b";\n'
-            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 17))
-            + "fn g(w: anytype) void {\n    _ = @field(w, d16);\n}\n"
+            # 256 names of 600 bytes joined to each other: 65536 names too long
+            # to keep, each of which costs one byte of the budget.
+            + "const half = "
+            + " ++ ".join([f'(if (c) "{"a" * 75}" else "{"b" * 75}")'] * 8)
+            + ";\n"
+            + "fn g(w: anytype) void {\n    _ = @field(w, half ++ half);\n}\n"
         )
         repo = Repo(self)
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
@@ -2476,12 +2537,12 @@ class ConstantWalkTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
 
     def test_a_file_whose_joins_build_too_much_is_an_error(self) -> None:
-        # Each part doubles the names, up to max_joined, so each step builds
-        # 256 names one byte longer than the step before.
+        # Eight two-way parts give 256 names, and each "a" after them makes
+        # all 256 one byte longer, so each step builds more than the last.
         text = (
             "const c = true;\n"
             "fn f(w: anytype) void {\n"
-            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 1000) + ");\n"
+            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 8 + ['"a"'] * 1000) + ");\n"
             + "}\n"
         )
         repo = Repo(self)
@@ -2489,6 +2550,141 @@ class ConstantWalkTests(unittest.TestCase):
         result = repo.check("turn-settings")
         self.assertNotEqual(0, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
+
+def decoys(count: int, last: str) -> str:
+    """An `if` chain of `count` other names, then `last` in its final else."""
+    return " else ".join(f'if (flag) "d{i}"' for i in range(count)) + f" else {last}"
+
+
+class CappedJoinTests(unittest.TestCase):
+    """A ++ that could give more names than zig_facts keeps fails the check
+    (vercel-labs/fx/85, RULES.md R4.2): the names past the cap could hold the
+    one a rule looks for, so a capped result never reads as whole."""
+
+    def cyclic_decoys(self, name: str) -> str:
+        # n fills with 256 decoys before t, later in the file, gives the name:
+        # flag picks t, so Zig reads no cycle.
+        return (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "{name}" else n) ++ "";\n'
+        )
+
+    def assert_capped(self, result: subprocess.CompletedProcess[bytes], path: str) -> None:
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(f"{path}: a ++ in its @field names can give more than 256 names".encode(), result.stderr)
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_turn_settings_check(self) -> None:
+        text = self.cyclic_decoys("agent_turn_settings") + "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_session_store_check(self) -> None:
+        text = self.cyclic_decoys("v2") + "fn f(s: anytype) void {\n    _ = @field(s, n);\n}\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        self.assert_capped(repo.check("session-store"), "src/acp/new.zig")
+
+    def test_a_full_cycle_member_is_read_again_when_a_later_one_gives_a_name(self) -> None:
+        # t gives only the field name: its way back to n joins n's names to
+        # one too long to keep. So n, full after the first pass, must be
+        # read again, and it then has 257 names.
+        text = (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "agent_turn_settings" else (n ++ "{"x" * 1100}")) ++ "";\n'
+            "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_join_with_more_names_than_the_cap_fails_the_check(self) -> None:
+        text = (
+            "const flag = true;\n"
+            + "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, (" + decoys(300, '"agent_turn_settings"') + ') ++ "");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_every_field_name_a_rule_looks_for_is_shorter_than_a_dropped_join(self) -> None:
+        # zig_facts drops a joined name longer than max_name_bytes, which is
+        # safe only while no rule looks for a name that long.
+        source = zig_text.read(ROOT / "scripts" / "zig_facts.zig")
+        limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
+        names = [
+            name
+            for rules in check_boundaries.RULES.values()
+            for rule in rules
+            if isinstance(rule, check_boundaries.FieldSwitchScan)
+            for name in rule.fields
+        ]
+        self.assertTrue(names)
+        for name in names:
+            self.assertLess(len(name.encode()), limit, name)
+
+
+class ResolveWalkTests(unittest.TestCase):
+    """zig_facts reads a name through the constants in scope in a loop, each
+    node once (#5169's review, follow-up 1): a chain of any length is read
+    whole, `comptime` is read through, and a name that names itself ends."""
+
+    def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
+        text = (
+            'const std = comptime @import("std");\n'
+            "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 70))
+            + "const loop = loop.spawn;\n"
+            + "fn start(io: std.Io) !void {\n"
+            + '    _ = try p69.spawn(io, .{ .argv = &.{"x"} });\n'
+            + '    _ = try std.process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+            + "    _ = try loop(io);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        first = text.splitlines().index("fn start(io: std.Io) !void {") + 2
+        self.assertIn(f'src/tools/run.zig:{first}: _ = try p69.spawn(io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertIn(f'src/tools/run.zig:{first + 1}: _ = try std.process.run(gpa, io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
+
+
+class QuotedNameTests(unittest.TestCase):
+    """zig_facts reads a quoted name as the name it spells, as Zig does, so a
+    constant declared one way and named the other is the same constant."""
+
+    def test_a_quoted_constant_named_plain_and_a_plain_one_named_quoted_are_found(self) -> None:
+        text = (
+            'const @"quoted_alias" = "agent_turn_settings";\n'
+            'const plain_alias = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, quoted_alias);\n"
+            '    _ = @field(w, @"plain_alias");\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (4, 5):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

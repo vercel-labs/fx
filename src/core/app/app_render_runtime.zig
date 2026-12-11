@@ -655,8 +655,9 @@ pub fn Runtime(comptime App: type) type {
         /// Whether the next frame keeps the terminal's background, since a read
         /// of the terminal's own waits to ask: a frame that gave it fx's first
         /// would make the read find fx's color, so fx would settle on a guess
-        /// (`theme_monitor.Monitor.keepsTerminalBackground`).
-        fn keepsTerminalBackground(app: *App) bool {
+        /// (`theme_monitor.Monitor.keepsTerminalBackground`). Every frame asks
+        /// it, also the `/new` scrollback handoff's (`App.keepsTerminalBackground`).
+        pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             if (!monitor.keepsTerminalBackground()) return false;

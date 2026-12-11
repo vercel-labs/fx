@@ -948,7 +948,7 @@ fn writeMaskedSecrets(
     var modified = false;
     while (spans.next()) |span| {
         modified = true;
-        if (values) |collected| try collected.put(arena, text[span.prefix_end..][0..span.value_len]);
+        if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.writeAll(text[written..span.prefix_end]);
         try writer.writeAll(redaction_marker);
         debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
@@ -1249,6 +1249,21 @@ pub const SecretValues = struct {
     values: std.ArrayList([]const u8) = .empty,
     seen: std.array_hash_map.String(void) = .empty,
     overflow: bool = false,
+    /// Set when a value's edges may not be the password's own, as when the
+    /// closing quote of a long quoted password was past the search's bound,
+    /// so the value runs on into the text after it, or when a value joins a
+    /// quoted part and the rest of its shell word, with the quote between
+    /// them. A wrapped row can then hold a piece of the password that matches
+    /// no edge of the value, so a caller that masks pieces cannot trust the
+    /// set and hides the text instead.
+    inexact: bool = false,
+
+    /// `put` for the value of `span` in `text`, which also notes an
+    /// `inexact` span.
+    fn putSpan(self: *SecretValues, arena: std.mem.Allocator, text: []const u8, span: SecretSpan) !void {
+        if (span.inexact) self.inexact = true;
+        try self.put(arena, text[span.prefix_end..][0..span.value_len]);
+    }
 
     /// Keeps `value` once. A distinct value past `max_values` sets `overflow`
     /// and is not kept. A `Bearer` value also keeps its token, the part after
@@ -1282,7 +1297,7 @@ pub const SecretValues = struct {
     /// `text`.
     pub fn collect(self: *SecretValues, arena: std.mem.Allocator, text: []const u8) !void {
         var spans: SecretSpans = .{ .text = text };
-        while (spans.next()) |span| try self.put(arena, text[span.prefix_end..][0..span.value_len]);
+        while (spans.next()) |span| try self.putSpan(arena, text, span);
     }
 };
 
@@ -1349,6 +1364,53 @@ pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []con
         index = end;
     }
     return out.items;
+}
+
+/// `text`, each line of it a row, with the secrets that `maskSecretsCutShort`
+/// masks and the pieces of `values` that `maskSecretPieces` finds both
+/// masked, each run of masked bytes as one `[redacted]`. Both are found in
+/// `text` itself, so a piece's mask never takes away the start a secret's
+/// rule reads, as a value `mysql` would take away the client that makes a
+/// line's `-p` a password. Each secret value it masks is put in `collect`
+/// when one is given. Comparisons are charged to `budget`, as in
+/// `maskSecretPieces`, and `error.SecretPieceBudgetSpent` masks nothing.
+/// Returns `text` itself when nothing is masked; otherwise the result is
+/// allocated in `arena`.
+pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: []const []const u8, budget: *usize, collect: ?*SecretValues) ![]const u8 {
+    var marks: ?[]bool = null;
+    if (values.len > 0) {
+        var line_start: usize = 0;
+        while (line_start <= text.len) {
+            const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
+            var segments: RowSegments = .{ .row = text[line_start..line_end] };
+            while (segments.next()) |segment| {
+                try markSegmentPieces(arena, text, line_start + segment.start, line_start + segment.end, values, &marks, budget);
+            }
+            line_start = line_end + 1;
+        }
+    }
+    var spans: SecretSpans = .{ .text = text };
+    while (spans.next()) |span| {
+        if (collect) |collected| try collected.putSpan(arena, text, span);
+        const found = marks orelse blk: {
+            const fresh = try arena.alloc(bool, text.len);
+            @memset(fresh, false);
+            marks = fresh;
+            break :blk fresh;
+        };
+        @memset(found[span.prefix_end..][0..span.value_len], true);
+    }
+    const masked = marks orelse return maskCutShortMarkers(arena, text);
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < text.len) {
+        const is_masked = masked[index];
+        var end = index + 1;
+        while (end < text.len and masked[end] == is_masked) end += 1;
+        try out.appendSlice(arena, if (is_masked) redaction_marker else text[index..end]);
+        index = end;
+    }
+    return maskCutShortMarkers(arena, out.items);
 }
 
 /// Whether `byte` ends a segment for `maskSecretPieces`. A byte that is not
@@ -1638,15 +1700,15 @@ pub fn secretSafeSuffixStart(value: []const u8, start: usize) usize {
 /// `secretSafeSuffixStart`'s rules, applied once.
 fn suffixStartStep(value: []const u8, start: usize) usize {
     if (start == 0 or start >= value.len) return start;
-    // Read the start's line as `maskSecrets` reads it, from at most
-    // `max_secret_lookback` bytes back: a start inside a secret it finds in
-    // the whole value moves past that secret, because the tail alone lacks
-    // the start the mask matches on, such as an assignment's key, a quoted
-    // value's opening quote, or a cookie's header name after a JSON `\n`.
-    // No secret crosses a real line break.
+    // Read the value as `maskSecrets` reads it, from `max_secret_lookback`
+    // bytes back: a start inside a secret it finds in the whole value moves
+    // past that secret, because the tail alone lacks the start the mask
+    // matches on, such as an assignment's key, a quoted value's opening
+    // quote, or a cookie's header name after a JSON `\n`. The read starts
+    // before the start's line, since a password can run on past a line
+    // break, as after a shell line continuation or inside quotes.
     const window = start -| max_secret_lookback;
-    const line_begin = if (std.mem.findScalarLast(u8, value[window..start], '\n')) |line_break| window + line_break + 1 else window;
-    var spans: SecretSpans = .{ .text = value, .at = line_begin };
+    var spans: SecretSpans = .{ .text = value, .at = window };
     while (spans.nextBefore(start)) |span| {
         const span_end = span.prefix_end + span.value_len;
         if (span_end > start) return @min(span_end, value.len);
@@ -2900,6 +2962,13 @@ const SecretSpan = struct {
     /// that is still open where the value ends, as `abc` in
     /// `sh -c "mysql -pabc`, whose string can go on on the next line.
     in_string: bool = false,
+    /// Whether the search for a quoted value's closing quote stopped at its
+    /// bound (`quotedValueEnd`), so the span covers the value but its end may
+    /// not be the value's own end, or the value joins a quoted part and the
+    /// rest of its shell word, as `"pre"suf` does, so it holds the quote
+    /// between them. Either way a wrapped row can hold a piece of it that
+    /// matches no edge of the value.
+    inexact: bool = false,
 };
 
 const TerminalSafeToken = struct {
@@ -3008,6 +3077,103 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+/// The format characters, general category Cf in Unicode 17.0's
+/// DerivedGeneralCategory.txt, such as the soft hyphen (U+00AD) and the
+/// Mongolian vowel separator (U+180E). Most draw nothing. Some, such as the
+/// right-to-left override, also turn text around.
+fn isFormatCodepoint(codepoint: u21) bool {
+    return switch (codepoint) {
+        0x00ad,
+        0x0600...0x0605,
+        0x061c,
+        0x06dd,
+        0x070f,
+        0x0890...0x0891,
+        0x08e2,
+        0x180e,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfeff,
+        0xfff9...0xfffb,
+        0x110bd,
+        0x110cd,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0001,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+/// Whether `text` can be a link's address as fx writes it: UTF-8 with no
+/// control byte, no code point that `isNonPrintingCodepoint` names, and no
+/// format character (`isFormatCodepoint`), such as a right-to-left override,
+/// a zero-width space, or a soft hyphen. The reader sees only a link's text,
+/// so no part of its address may turn around or hide (FXC-3745). The markdown
+/// parser makes a link only of such an address, and a table keeps only such
+/// a link. Only an address refuses every format character: the terminal-safe
+/// escapes show only what `isNonPrintingCodepoint` names, and other text
+/// keeps the rest, such as a soft hyphen.
+pub fn isLinkAddressText(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte < 0x20 or byte == 0x7f) return false;
+        if (byte < 0x80) {
+            index += 1;
+            continue;
+        }
+        const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch return false;
+        if (index + sequence_len > text.len) return false;
+        const codepoint = display_width.decodeUtf8Sequence(text[index .. index + sequence_len]) catch return false;
+        if (isNonPrintingCodepoint(codepoint) or isFormatCodepoint(codepoint)) return false;
+        index += sequence_len;
+    }
+    return true;
+}
+
+test "a link's address is UTF-8 text with no control and no character that draws nothing or turns text around" {
+    for ([_][]const u8{ "https://example.com/a?b=c#d", "https://例え.jp/Zürich", "https://example.com/\u{1f600}", "mailto:dev@example.com", "" }) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(isLinkAddressText(address));
+    }
+    const refused = [_][]const u8{
+        "https://a/\x00",      "https://a/\x1b",      "https://a/\x7f",     "https://a/\u{85}",   "https://a/\u{9b}",
+        "https://a/\xff",      "https://a/\xc3",      "https://a/\u{61c}",  "https://a/\u{200b}", "https://a/\u{200d}",
+        "https://a/\u{200f}",  "https://a/\u{2028}",  "https://a/\u{202e}", "https://a/\u{2066}", "https://a/\u{feff}",
+        "https://a/\u{e0001}", "https://a/\u{e0100}",
+    };
+    for (refused) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(!isLinkAddressText(address));
+    }
+}
+
+// #5443's gate: a soft hyphen and the Mongolian vowel separator still made
+// links, as the escapes' list lacks them.
+test "a link's address holds no format character, such as a soft hyphen" {
+    const refused = [_]u21{
+        0x00ad, 0x0600,  0x0605,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,  0x180e,  0xfff9,
+        0xfffb, 0x110bd, 0x110cd, 0x13430, 0x1343f, 0x1bca0, 0x1bca3, 0x1d173, 0x1d17a,
+    };
+    // The assigned code points beside each range are not format characters,
+    // so they stay.
+    const kept = [_]u21{ 0x00ac, 0x00ae, 0x0606, 0x06de, 0x0710, 0x08e3, 0x180d, 0x180f, 0xfffc, 0x110be, 0x13440, 0x1bc9f, 0x1d172, 0x1d17b };
+    var buf: [32]u8 = undefined;
+    for (refused) |codepoint| {
+        errdefer std.debug.print("refused U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(!isLinkAddressText(try std.mem.print(&buf, "https://a/x{u}y", .{codepoint})));
+    }
+    for (kept) |codepoint| {
+        errdefer std.debug.print("kept U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(isLinkAddressText(try std.mem.print(&buf, "https://a/x{u}y", .{codepoint})));
+    }
+}
+
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
     // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
@@ -3052,6 +3218,12 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     return null;
 }
 
+/// The read budget of one span's cover (`Segment.takeWork`): this many
+/// units for each unit from the span's start to its segment's end, and a floor
+/// for short segments. A cover of ordinary text reads far less.
+const cover_work_per_unit = 16;
+const cover_work_floor = 64 * 1024;
+
 /// `span`, a password or cookie value in `seg`, grown to the end of each
 /// secret that starts inside it and runs past it: a key or token
 /// (`findKnownSecretSpan`) or another password or cookie field
@@ -3059,34 +3231,47 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 /// a span that ends inside `API_TOKEN="x y"`, or a quoted value that runs
 /// into the next line and ends at the next field's opening quote, would hide
 /// that field's key and show its value. It reads the span's units once; a
-/// line inside it starts after each line break it reads, and an inner secret
-/// it finds is stepped over, not searched again, so a run such as
-/// `TOKEN=TOKEN=...` costs time in proportion to its length.
-fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
+/// line inside it starts after each line break it reads, and an inner key,
+/// token, or cookie it finds is stepped over, not searched again, so a run
+/// such as `TOKEN=TOKEN=...` costs time in proportion to its length. An inner
+/// password value is searched, since a flag inside it can take a longer
+/// value.
+fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
+    var work: usize = cover_work_per_unit * (span_seg.end -| span.prefix_end) + cover_work_floor;
+    var seg = span_seg;
+    seg.work = &work;
     var covered = span;
     var at = span.prefix_end;
     var prev: ?u8 = null;
     var line_start: ?usize = null;
+    var command: CommandStart = .{ .start = null };
     var skip_to = at;
     while (at < covered.prefix_end + covered.value_len and at < seg.end) {
         if (at >= skip_to) {
             // As `SegmentReader.ruleAt` does, a line start more than
             // max_field_line_bytes back is not known.
             const near_start = if (line_start) |start| (if (at - start <= max_field_line_bytes) start else null) else null;
-            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start };
+            const rule: RuleAt = .{ .seg = seg, .at = at, .prev = prev, .line_start = near_start, .command_start = command.near(at) };
             const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
             if (inner) |found| {
                 const inner_end = found.prefix_end + found.value_len;
                 if (inner_end > covered.prefix_end + covered.value_len) {
                     covered.value_len = inner_end - covered.prefix_end;
                     covered.quote = found.quote;
+                    covered.inexact = covered.inexact or found.inexact;
                 }
-                skip_to = inner_end;
+                // A key's or token's value, or a cookie's, which runs to its
+                // line's end, holds nothing that ends later, so it is stepped
+                // over. A password value ends at its quote or word, and a
+                // flag or key inside it can take a longer value, so it is
+                // searched, within the read budget (`Segment.takeWork`).
+                if (!found.structured or std.mem.eql(u8, found.kind, "cookie")) skip_to = inner_end;
             }
         }
         const unit = seg.unitAt(at);
         prev = unit.byte;
         if (unit.byte == '\n') line_start = at + unit.len;
+        command.read(unit, at + unit.len);
         at += unit.len;
     }
     return covered;
@@ -3210,6 +3395,25 @@ const Segment = struct {
     begin: usize,
     end: usize,
     json: bool,
+    /// The units that reads of a value's word may still take, set only while
+    /// `coverSecrets` reads a span (`takeWork`).
+    work: ?*usize = null,
+
+    /// Takes `units` from the segment's read budget, when it has one. False
+    /// when the budget cannot pay: the read stops there and its value runs
+    /// to the segment's end, `inexact`, so it fails closed. Values that start
+    /// inside one long word each read it again, as on a run of continued
+    /// lines that each run a MySQL client with a password, so the budget keeps
+    /// a span's cover linear.
+    fn takeWork(self: Segment, units: usize) bool {
+        const left = self.work orelse return true;
+        if (left.* < units) {
+            left.* = 0;
+            return false;
+        }
+        left.* -= units;
+        return true;
+    }
 
     fn plain(text: []const u8) Segment {
         return .{ .text = text, .begin = 0, .end = text.len, .json = false };
@@ -3320,15 +3524,54 @@ const RuleAt = struct {
     at: usize,
     prev: ?u8,
     line_start: ?usize,
+    /// Where the shell command of the line starts: the start of the first
+    /// line that line continuations join to this one (`CommandStart`), or
+    /// null when that is not known within `max_field_line_bytes`.
+    command_start: ?usize = null,
 
     fn plain(text: []const u8, at: usize) RuleAt {
-        return .{ .seg = .plain(text), .at = at, .prev = plainPrev(text, at), .line_start = plainLineStart(text, at) };
+        const line_start = plainLineStart(text, at);
+        return .{ .seg = .plain(text), .at = at, .prev = plainPrev(text, at), .line_start = line_start, .command_start = line_start };
     }
 
     /// The string open at `at` on its line, if the line start is known.
     fn openQuote(self: RuleAt) ?OpenQuote {
         const line_start = self.line_start orelse return null;
         return openQuoteAt(self.seg, line_start, self.at);
+    }
+};
+
+/// Where the shell command of the next unit starts, kept by a walk over a
+/// segment's units: the start of its line, unless a line continuation, a
+/// break right after an odd run of backslashes, joined that line to the one
+/// before, as in `mysql -u root \` and then `-pS3cret` on the next line.
+const CommandStart = struct {
+    start: ?usize,
+    /// Whether the units read since the last other unit are an odd run of
+    /// backslashes, or such a run and a `\r`.
+    odd: bool = false,
+    odd_then_cr: bool = false,
+
+    /// Notes `unit`, read just before `next`.
+    fn read(self: *CommandStart, unit: Unit, next: usize) void {
+        const odd = self.odd;
+        const odd_then_cr = self.odd_then_cr;
+        self.odd = false;
+        self.odd_then_cr = false;
+        switch (unit.byte) {
+            '\\' => self.odd = !odd,
+            '\r' => self.odd_then_cr = odd,
+            '\n' => if (!odd and !odd_then_cr) {
+                self.start = next;
+            },
+            else => {},
+        }
+    }
+
+    /// The start, when it is at most `max_field_line_bytes` before `at`.
+    fn near(self: CommandStart, at: usize) ?usize {
+        const start = self.start orelse return null;
+        return if (at - start <= max_field_line_bytes) start else null;
     }
 };
 
@@ -3380,8 +3623,9 @@ fn matchesPasswordOrCookie(rule: RuleAt) ?SecretSpan {
 }
 
 /// The value after `--password` or `--passwd` and a space, as in
-/// `psql --password hunter2`. A next word that starts with `-` is the next
-/// flag, so the flag takes no value there.
+/// `psql --password hunter2`, also on the next line after a shell line
+/// continuation (`skipShellSpace`). A next word that starts with `-` is the
+/// next flag, so the flag takes no value there.
 fn matchesPasswordFlag(rule: RuleAt) ?SecretSpan {
     const seg = rule.seg;
     if (rule.prev) |prev| {
@@ -3389,10 +3633,34 @@ fn matchesPasswordFlag(rule: RuleAt) ?SecretSpan {
     }
     const flag_end = seg.matchWord(rule.at, "--password", false) orelse
         seg.matchWord(rule.at, "--passwd", false) orelse return null;
-    if (flag_end >= seg.end or !isLineSpace(seg.unitAt(flag_end).byte)) return null;
-    const value_start = seg.skipLineSpace(flag_end);
+    const value_start = skipShellSpace(seg, flag_end);
+    if (value_start == flag_end) return null;
     if (value_start < seg.end and seg.unitAt(value_start).byte == '-') return null;
     return valueSpan(seg, value_start, rule.openQuote(), "password_flag", true);
+}
+
+/// Where the spaces and tabs at `at` end, with the shell line continuations
+/// among them: a backslash right before a line break, which a shell takes
+/// out, so the next word is on the next line.
+fn skipShellSpace(seg: Segment, at: usize) usize {
+    var i = at;
+    while (i < seg.end) {
+        const unit = seg.unitAt(i);
+        if (isLineSpace(unit.byte)) {
+            i += unit.len;
+            continue;
+        }
+        if (unit.byte != '\\' or i + unit.len >= seg.end) break;
+        var next = i + unit.len;
+        var after = seg.unitAt(next);
+        if (after.byte == '\r' and next + after.len < seg.end) {
+            next += after.len;
+            after = seg.unitAt(next);
+        }
+        if (after.byte != '\n') break;
+        i = next + after.len;
+    }
+    return i;
 }
 
 /// The words that start a MySQL or MariaDB client, whose `-p` takes the
@@ -3410,7 +3678,9 @@ fn matchesMysqlPassword(rule: RuleAt) ?SecretSpan {
     if (value_start >= seg.end or std.ascii.isWhitespace(seg.unitAt(value_start).byte)) return null;
     const line_start = rule.line_start orelse return null;
     var buf: [max_field_line_bytes]u8 = undefined;
-    if (!lineRunsMysqlClient(seg.decode(line_start, rule.at, &buf))) return null;
+    // A line that a line continuation joined to the one before it is part of
+    // that line's command.
+    if (!lineRunsMysqlClient(seg.decode(rule.command_start orelse line_start, rule.at, &buf))) return null;
     return valueSpan(seg, value_start, openQuoteAt(seg, line_start, rule.at), "mysql_password", true);
 }
 
@@ -3700,75 +3970,239 @@ fn decodedValue(seg: Segment, span: SecretSpan, buf: []u8) DecodedValue {
     return value;
 }
 
-/// The value that starts at `start`. A value that a quote opens is the text
-/// up to the quote that closes it: the same quote after as many backslashes,
-/// where inside a bare `"` a backslash escapes the unit after it, as a shell
-/// reads `"abc\"def"`. Any other value is the run up to whitespace or a quote,
-/// where a backslash run and the quote after it are part of the word, as in
-/// a shell, unless `open` is itself a string inside a string, whose escaped
-/// quote ends the word. A `shell_word` value, a command's argument, also ends
-/// at a shell operator such as `;`, unless an odd run of backslashes escapes
-/// it (`shellEscapeEnd`). A quote that ends `open` right at `start` leaves the
-/// field with no value, as the `"` after `-p` in `sh -c "mysql -p"` does,
-/// unless a word goes on right after it, which a shell joins to the field,
-/// as in `sh -c "mysql -p"S3cret` or `'psql --passwd '\''S3cret'\'''`. A
-/// quoted value with no closing quote, as when a cut ends the text inside it,
-/// runs to the end of its line or segment. Each run of backslashes is read
-/// once, so a long run costs time in proportion to its length.
+/// The value that starts at `start`. A command's argument (`shell_word`) is
+/// its whole shell word (`shellWordSpan`). Any other value that a quote opens
+/// is the text up to the quote that closes it: the same quote after as many
+/// backslashes, where inside a bare `"` a backslash escapes the unit after
+/// it, as a shell reads `"abc\"def"`. Any other value is the run up to
+/// whitespace or a quote, where a backslash run and the quote after it are
+/// part of the word, unless `open` is itself a string inside a string, whose
+/// escaped quote ends the word. A quote that ends `open` right at `start`
+/// leaves the field with no value, unless a word goes on right after it,
+/// which a shell joins to the field, as in `sh -c "mysql -p"S3cret`. A quoted
+/// value with no closing quote, as when a cut ends the text inside it, runs
+/// to the end of its line or segment. Each run of backslashes is read once,
+/// so a long run costs time in proportion to its length.
 fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, shell_word: bool) ?SecretSpan {
     if (start >= seg.end) return null;
     if (quoteAt(seg, start)) |quote| {
         if (open) |string| {
-            if (endsString(string, quote)) return joinedWordSpan(seg, quote.end, kind);
+            if (endsString(string, quote)) return wordAfterStringSpan(seg, quote.end, quote.char, kind);
         }
-        const end = quotedValueEnd(seg, quote);
-        if (end == quote.end) return null;
-        return .{ .prefix_end = quote.end, .value_len = end - quote.end, .kind = kind, .quote = quote.char, .structured = true };
+        // An escaped quote opens a value too, as text that holds escaped
+        // JSON, such as a server's error, writes a string's quote. A
+        // command's argument goes on with the word right after its closing
+        // quote, which a shell joins to it.
+        if (!shell_word or quote.escapes > 0) {
+            const end = quotedValueEnd(seg, quote);
+            if (shell_word and !end.inexact and end.end < seg.end) {
+                if (quoteAt(seg, end.end)) |close| {
+                    const rest = readShellWord(seg, close.end, open, null);
+                    if (close.char == quote.char and rest.end > close.end) {
+                        return .{ .prefix_end = quote.end, .value_len = rest.end - quote.end, .kind = kind, .quote = rest.unclosed, .structured = true, .in_string = open != null and !rest.closes_open and rest.unclosed == null, .inexact = true };
+                    }
+                }
+            }
+            if (end.end == quote.end) return null;
+            return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .kind = kind, .quote = quote.char, .structured = true, .inexact = end.inexact };
+        }
     }
+    if (shell_word) return shellWordSpan(seg, start, readJoinedShellWord(seg, start, open), kind, open != null);
     const escaped_string = if (open) |string| string.escapes > 0 else false;
+    const end = unquotedValueEnd(seg, start, escaped_string);
+    if (end.end == start) return null;
+    return .{ .prefix_end = start, .value_len = end.end - start, .kind = kind, .structured = true, .in_string = open != null, .inexact = end.inexact };
+}
+
+/// The value right after the quote that closed the string a field was in,
+/// at `start`: the shell word that goes on there, which a shell joins to the
+/// field, as `S3cret` in `sh -c "mysql -p"S3cret`; `string_quote` is that
+/// string's quote (`readShellWord`'s `reopens`). Null when no word goes on
+/// there, as when a space, a list's `,`, or a shell operator comes there.
+fn wordAfterStringSpan(seg: Segment, start: usize, string_quote: u8, kind: []const u8) ?SecretSpan {
+    if (start >= seg.end) return null;
+    const first = seg.unitAt(start).byte;
+    if (first == ',' or first == ']' or first == '}') return null;
+    const word = readShellWord(seg, start, null, string_quote);
+    if (word.end == start) return null;
+    return shellWordSpan(seg, start, word, kind, false);
+}
+
+/// How a shell word ends, as `readShellWord` reads it.
+const ShellWord = struct {
+    end: usize,
+    /// The quote of the part that the word ends inside, when no quote
+    /// closes it, as when a cut ends the text there.
+    unclosed: ?u8 = null,
+    /// Where the closing quote of the word's last quoted part is.
+    last_close: usize = 0,
+    /// How many quoted parts the word holds, and whether it holds text
+    /// outside them.
+    quoted_parts: usize = 0,
+    unquoted_text: bool = false,
+    /// Whether a closing-quote search stopped at its bound, or the read
+    /// budget ran out, so the end is a guess.
+    inexact: bool = false,
+    /// Whether the word ended at the quote that closes the string it is in.
+    closes_open: bool = false,
+    /// Whether the word holds a quote that goes back into the string it
+    /// came out of (`readShellWord`'s `reopens`).
+    reopened: bool = false,
+
+    /// Whether the word is one quoted part with nothing joined to it.
+    fn onlyQuotedPart(self: ShellWord) bool {
+        return self.quoted_parts == 1 and !self.unquoted_text and self.unclosed == null;
+    }
+
+    /// Whether the word joins a quoted part and other text, as `"pre"suf`.
+    fn joined(self: ShellWord) bool {
+        return self.reopened or self.quoted_parts > 1 or (self.quoted_parts == 1 and self.unquoted_text);
+    }
+};
+
+/// The shell word that starts at `start`, read as a shell reads one: up to
+/// whitespace or a shell operator outside quotes, where a backslash escapes
+/// the unit after it, a line break too, which a shell takes out
+/// (`shellEscapeEnd`), and a part in quotes runs to its closing quote, so
+/// `pre"mid"suf` and `"a"'b'` are one word each. A quote that closes `open`,
+/// the string the word is in, ends it, as the last `"` of
+/// `sh -c "psql --password 'x'"` does. An escaped quote is a letter of the
+/// word, unless `open` is a string that escaped quotes write and the quote is
+/// its own kind, which can end it. A part with no closing quote ends the word.
+/// `reopens` is the quote of the string the word came out of, as the `'`
+/// before `S3cret` in `bash -c 'psql --passwd '\''S3cret'\'' -h db'`: such a
+/// quote only goes back into that string, where the command's own word goes
+/// on to whitespace, so it is stepped over.
+fn readShellWord(seg: Segment, start: usize, open: ?OpenQuote, reopens: ?u8) ShellWord {
+    const escaped_string = if (open) |string| string.escapes > 0 else false;
+    var word: ShellWord = .{ .end = start };
     var i = start;
     while (i < seg.end) {
+        if (!seg.takeWork(1)) return .{ .end = seg.end, .inexact = true, .quoted_parts = word.quoted_parts, .unquoted_text = word.unquoted_text };
+        const unit = seg.unitAt(i);
+        if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
+            if (quoteAt(seg, i)) |quote| {
+                if (open) |string| {
+                    if (endsString(string, quote)) {
+                        word.closes_open = true;
+                        break;
+                    }
+                }
+                if (quote.escapes > 0) {
+                    if (escaped_string and quote.char == open.?.char) break;
+                    word.unquoted_text = true;
+                    i = quote.end;
+                    continue;
+                }
+                if (reopens == quote.char) {
+                    word.reopened = true;
+                    i = quote.end;
+                    continue;
+                }
+                word.quoted_parts += 1;
+                const part_end = quotedValueEnd(seg, quote);
+                if (!seg.takeWork(part_end.end - quote.end)) return .{ .end = seg.end, .inexact = true, .quoted_parts = word.quoted_parts, .unquoted_text = word.unquoted_text };
+                // The closing quote can come after backslashes, as inside
+                // single quotes, where a backslash is a letter.
+                const close = if (part_end.inexact or part_end.end >= seg.end) null else quoteAt(seg, part_end.end);
+                if (close == null or close.?.char != quote.char) {
+                    word.end = part_end.end;
+                    word.unclosed = quote.char;
+                    word.inexact = part_end.inexact;
+                    return word;
+                }
+                word.last_close = part_end.end;
+                i = close.?.end;
+                continue;
+            }
+            word.unquoted_text = true;
+            i = shellEscapeEnd(seg, i);
+            continue;
+        }
+        if (std.ascii.isWhitespace(unit.byte) or isShellOperator(unit.byte)) break;
+        word.unquoted_text = true;
+        i += unit.len;
+    }
+    word.end = i;
+    return word;
+}
+
+/// `readShellWord` from `start` in `open`, and when the word ends at the
+/// quote that closes `open`, on through the word that goes on right after
+/// that quote, which a shell joins to it, as `S3cret` in `'-pab'S3cret`.
+fn readJoinedShellWord(seg: Segment, start: usize, open: ?OpenQuote) ShellWord {
+    const word = readShellWord(seg, start, open, null);
+    const string = open orelse return word;
+    if (!word.closes_open or word.end >= seg.end) return word;
+    const close = quoteAt(seg, word.end) orelse return word;
+    const after = readShellWord(seg, close.end, null, string.char);
+    if (after.end == close.end) return word;
+    return .{
+        .end = after.end,
+        .unclosed = after.unclosed,
+        .last_close = after.last_close,
+        .quoted_parts = word.quoted_parts + after.quoted_parts,
+        .unquoted_text = true,
+        .inexact = word.inexact or after.inexact,
+        .reopened = true,
+    };
+}
+
+/// The span of a command's argument `word`, which starts at `start`. A word
+/// that a quote opens is masked from after that quote, and a word that is one
+/// closed quoted part up to its closing quote, as `'[redacted]'` shows. The
+/// span keeps a quote only when the word ends inside that quote's part, so
+/// the next line can still be its rest (`secretEndsLine`). A joined value
+/// holds the quote between its parts, so a wrap can leave a piece that
+/// matches no edge of it (`inexact`).
+fn shellWordSpan(seg: Segment, start: usize, word: ShellWord, kind: []const u8, in_open: bool) ?SecretSpan {
+    if (word.end <= start) return null;
+    var prefix_end = start;
+    var end = word.end;
+    var quote = word.unclosed;
+    if (seg.unitAt(start).byte == '\'' or seg.unitAt(start).byte == '"') {
+        prefix_end = start + seg.unitAt(start).len;
+        if (word.onlyQuotedPart()) {
+            end = word.last_close;
+            quote = seg.unitAt(start).byte;
+        }
+    }
+    if (end <= prefix_end) return null;
+    return .{
+        .prefix_end = prefix_end,
+        .value_len = end - prefix_end,
+        .kind = kind,
+        .quote = quote,
+        .structured = true,
+        .in_string = in_open and !word.closes_open and quote == null,
+        .inexact = word.inexact or word.joined(),
+    };
+}
+
+/// Where the unquoted value that starts at `start` ends, as `valueSpan` reads
+/// one that is not a command's argument.
+fn unquotedValueEnd(seg: Segment, start: usize, escaped_string: bool) ValueEnd {
+    var i = start;
+    while (i < seg.end) {
+        if (!seg.takeWork(1)) return .{ .end = seg.end, .inexact = true };
         const unit = seg.unitAt(i);
         if (unit.byte == '\\') {
             if (quoteAt(seg, i)) |quote| {
                 if (escaped_string) break;
                 i = quote.end;
-            } else i = if (shell_word) shellEscapeEnd(seg, i) else backslashRunEnd(seg, i);
+            } else i = backslashRunEnd(seg, i);
             continue;
         }
         if (std.ascii.isWhitespace(unit.byte) or unit.byte == '\'' or unit.byte == '"') break;
-        if (shell_word and isShellOperator(unit.byte)) break;
         i += unit.len;
     }
-    if (i == start) return null;
-    return .{ .prefix_end = start, .value_len = i - start, .kind = kind, .structured = true, .in_string = open != null };
+    return .{ .end = i };
 }
 
 /// Whether `byte` is a shell operator, which ends an unquoted word, as the
 /// `;` in `mysql -p; echo` does.
 fn isShellOperator(byte: u8) bool {
     return std.mem.findScalar(u8, ";&|<>()", byte) != null;
-}
-
-/// The word that goes on right at `start`, after the quote that closed the
-/// string a field was in, up to whitespace, a shell operator, or the
-/// segment's end; null when none does, as when a space, a list's `,`, or a
-/// `;` comes there.
-fn joinedWordSpan(seg: Segment, start: usize, kind: []const u8) ?SecretSpan {
-    if (start >= seg.end) return null;
-    const first = seg.unitAt(start).byte;
-    if (std.ascii.isWhitespace(first) or first == ',' or first == ']' or first == '}' or isShellOperator(first)) return null;
-    var i = start;
-    while (i < seg.end) {
-        const unit = seg.unitAt(i);
-        if (unit.byte == '\\') {
-            i = shellEscapeEnd(seg, i);
-            continue;
-        }
-        if (std.ascii.isWhitespace(unit.byte) or isShellOperator(unit.byte)) break;
-        i += unit.len;
-    }
-    return .{ .prefix_end = start, .value_len = i - start, .kind = kind, .structured = true };
 }
 
 /// Where the run of backslashes at `at` in an unquoted shell word ends, with
@@ -3786,33 +4220,40 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
     }
     if (!odd or i >= seg.end) return i;
     const escaped = seg.unitAt(i);
-    if (escaped.byte == '\n' or escaped.byte == '\r') return i;
+    // An escaped line break is a line continuation: the word goes on after it.
+    if (escaped.byte == '\r' and i + escaped.len < seg.end and seg.unitAt(i + escaped.len).byte == '\n') {
+        return i + escaped.len + seg.unitAt(i + escaped.len).len;
+    }
     return i + escaped.len;
 }
 
 /// Where a value that `quote` opens ends: before the quote that closes it
 /// (`endsString`), also on a later line, since a shell's quote can span
 /// lines, as in a password with a line break in it. A closing quote is looked
-/// for at most `max_field_line_bytes` past the first line break, so text full
-/// of unclosed quotes costs linear time. With none there, it ends at its
-/// first line break, or at the segment's end when that comes within the
-/// bound, as when a cut ends the text inside the value. A backslash run and
-/// the quote after it that does not close it are part of the value.
-fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
+/// for at most `max_field_line_bytes` past the opening quote, and as far past
+/// the first line break, so text full of unclosed quotes costs linear time,
+/// also when a span's cover reads a value inside a value. With none there,
+/// it ends at its first line break, or at the segment's end when that comes
+/// within the bound or the value has no line break, as when a cut ends the
+/// text inside the value. A backslash run and the quote after it that does
+/// not close it are part of the value. The end is `inexact` when the search
+/// stopped at its bound before the segment's end.
+fn quotedValueEnd(seg: Segment, quote: QuoteAt) ValueEnd {
     const string: OpenQuote = .{ .begin = quote.end, .char = quote.char, .escapes = quote.escapes };
-    // Past the first line break, every read stops at `view.end`.
+    // Every read stops at `view.end`.
     var view = seg;
+    view.end = @min(seg.end, quote.end + max_field_line_bytes);
     var first_break: ?usize = null;
     var i = quote.end;
     while (i < view.end) {
         const unit = view.unitAt(i);
         if ((unit.byte == '\n' or unit.byte == '\r') and first_break == null) {
             first_break = i;
-            view.end = @min(seg.end, i + max_field_line_bytes);
+            view.end = @min(seg.end, @max(view.end, i + max_field_line_bytes));
         }
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
             if (quoteAt(view, i)) |inner| {
-                if (endsString(string, inner)) return i;
+                if (endsString(string, inner)) return .{ .end = i };
                 i = inner.end;
             } else i = backslashRunEnd(view, i);
             continue;
@@ -3821,9 +4262,13 @@ fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
     }
     // With no closing quote, the value runs to the segment's end when that
     // comes within the bound, as in text that a cut ends inside the value.
-    const line_end = first_break orelse return seg.end;
-    return if (view.end == seg.end) seg.end else line_end;
+    if (view.end == seg.end) return .{ .end = seg.end };
+    return .{ .end = first_break orelse seg.end, .inexact = true };
 }
+
+/// Where a value or word ends, and whether a closing-quote search in it
+/// stopped at its bound, so that the end is a guess (`quotedValueEnd`).
+const ValueEnd = struct { end: usize, inexact: bool = false };
 
 /// In a JSON document, the value of an object member whose key names a
 /// password, as `"db_password": "x"` does, or a cookie, as
@@ -3899,6 +4344,8 @@ const SegmentReader = struct {
     prev: ?u8 = null,
     /// Where the line of the next unit starts in `seg`, if known.
     line_start: ?usize = 0,
+    /// Where the shell command of the next unit starts in `seg`.
+    command: CommandStart = .{ .start = 0 },
     /// The bytes of a JSON number or literal still to read.
     skip_to: usize = 0,
     /// The last JSON string read, when nothing but space has come after it.
@@ -3925,6 +4372,7 @@ const SegmentReader = struct {
             .unit_next = at,
             .prev = plainPrev(text, at),
             .line_start = plainLineStart(text, at),
+            .command = .{ .start = plainLineStart(text, at) },
         };
     }
 
@@ -3951,6 +4399,7 @@ const SegmentReader = struct {
                 self.unit_next = at + unit.len;
                 self.prev = unit.byte;
                 if (unit.byte == '\n') self.line_start = self.unit_next;
+                self.command.read(unit, self.unit_next);
             }
             return true;
         }
@@ -3966,6 +4415,7 @@ const SegmentReader = struct {
                 self.unit_next = at + 1;
                 self.prev = null;
                 self.line_start = at + 1;
+                self.command = .{ .start = at + 1 };
                 self.member_key = self.colon_key;
                 self.colon_key = null;
             },
@@ -4021,7 +4471,7 @@ const SegmentReader = struct {
             (if (self.pos - start <= max_field_line_bytes) start else null)
         else
             null;
-        return .{ .seg = self.seg, .at = self.pos, .prev = self.prev, .line_start = line_start };
+        return .{ .seg = self.seg, .at = self.pos, .prev = self.prev, .line_start = line_start, .command_start = self.command.near(self.pos) };
     }
 };
 
@@ -4964,6 +5414,175 @@ test "a password joined to the quote that closes its string is masked, as a shel
     }
 }
 
+test "a password flag's value is its whole shell word, across a line continuation and joined quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "mysql -uroot -pabcS3c\\\nretSuffix prod",
+        "psql --password abcS3c\\\nretSuffix -h db",
+        "docker login \\\n  --password \"preS3c\"retSuffix registry.example",
+        "docker login \\\n  --password 'preS3c'\"mid\"retSuffix registry.example",
+        "{\"command\":\"mysql -uroot -pabcS3c\\\\\\nretSuffix prod\"}",
+        "{\"command\":\"docker login \\\\\\n  --password \\\"preS3c\\\"retSuffix registry.example\"}",
+        // A flag inside a field inside the joined word keeps its own value.
+        "--password \"{\"password\":\"--passwd \"-pS3cretSuffix",
+    }) |input| {
+        for ([_][]const u8{ try maskSecrets(arena, input), try maskToolSecrets(arena, input) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "S3c") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "retSuffix") == null);
+            if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
+        }
+    }
+    // The word after the value stays.
+    try std.testing.expectEqualStrings("psql --password \"[redacted] -h db", try maskSecrets(arena, "psql --password \"pre\"suf -h db"));
+}
+
+test "nested flags with unclosed quoted values inside a password field mask in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    // Each flag's value opens with a quote after a different number of
+    // backslashes, so no later quote closes it.
+    var nested: std.ArrayList(u8) = .empty;
+    try nested.appendSlice(arena, "\"password\":\"");
+    for (1..600) |escapes| {
+        try nested.appendSlice(arena, "--password ");
+        try nested.appendNTimes(arena, '\\', escapes);
+        try nested.appendSlice(arena, "'x ");
+    }
+    const letters = try arena.alloc(u8, nested.items.len);
+    @memset(letters, 'a');
+    @memcpy(letters[0.."\"password\":\"".len], "\"password\":\"");
+
+    const t0 = std.Io.Clock.awake.now(io);
+    _ = try maskSecrets(arena, letters);
+    const t1 = std.Io.Clock.awake.now(io);
+    const masked = try maskSecrets(arena, nested.items);
+    const t2 = std.Io.Clock.awake.now(io);
+    try std.testing.expect(std.mem.startsWith(u8, masked, "\"password\":\"[redacted]"));
+    const letters_ms = t0.durationTo(t1).toMilliseconds();
+    const nested_ms = t1.durationTo(t2).toMilliseconds();
+    try std.testing.expect(nested_ms <= 20 * letters_ms + 500);
+}
+
+test "many continued lines that each run a MySQL client with a password mask in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    // Each line ends in a line continuation and has no space a shell reads,
+    // so every `-p` value is one word that runs to the end of the text, also
+    // with an escaped quote in it, which a shell reads as a letter.
+    for ([_][]const u8{ "mysql\\ -pa\\\n", "mysql\\ -pa\\'\\\n" }) |line| {
+        var lines: std.ArrayList(u8) = .empty;
+        for (0..8000) |_| try lines.appendSlice(arena, line);
+        const letters = try arena.alloc(u8, lines.items.len);
+        @memset(letters, 'a');
+
+        const t0 = std.Io.Clock.awake.now(io);
+        _ = try maskSecrets(arena, letters);
+        const t1 = std.Io.Clock.awake.now(io);
+        const masked = try maskSecrets(arena, lines.items);
+        const t2 = std.Io.Clock.awake.now(io);
+        try std.testing.expectEqualStrings("mysql\\ -p[redacted]", masked);
+        const letters_ms = t0.durationTo(t1).toMilliseconds();
+        const lines_ms = t1.durationTo(t2).toMilliseconds();
+        try std.testing.expect(lines_ms <= 20 * letters_ms + 500);
+    }
+}
+
+test "a key inside a continued password word still masks the quoted value after it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The second line's `-p` value stops at the quote, and holds only the
+    // key, which must still take the quoted value after it.
+    try expectMaskedEverywhere(arena, "mysql -pa\\\nmysql\\ -pTOKEN=\"S3cretOpaque99\" db", "mysql -p[redacted] db");
+    try expectMaskedEverywhere(arena, "mysql -pa\\\nmysql\\ -pAPI_KEY='S3cretOpaque99' db", "mysql -p[redacted] db");
+}
+
+test "a flag inside a quoted part of a joined password word masks the word it reads" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A later flag sits inside a quoted part of an earlier flag's word, so
+    // for it the quote that closes that part opens one, and its word ends
+    // later than the earlier word.
+    for ([_][2][]const u8{
+        .{ "mysql --password \\\" --password 'S3S3  --password ''\"' S3cretTail end", "mysql --password \\\"[redacted]" },
+        .{ "mysql -p'\nmysql  -p'  -p -p'''  'S3cretTail end", "mysql -p'[redacted] end" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], try maskSecrets(arena, case[0]));
+        try std.testing.expectEqualStrings(case[1], try maskToolSecrets(arena, case[0]));
+    }
+}
+
+test "a password flag's value is its whole shell word, also when it starts unquoted or after a line continuation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell joins every part of a word: an unquoted start and a quoted part
+    // after it, and parts after a backslash line break, which it takes out.
+    for ([_][2][]const u8{
+        .{ "psql --password pre\"S3cretTail\" -h db", "psql --password [redacted] -h db" },
+        .{ "mysql -ppre'S3cretTail' db", "mysql -p[redacted] db" },
+        .{ "docker login --password pre\"mid\"S3cretSuf registry.example", "docker login --password [redacted] registry.example" },
+        .{ "psql --password \\\n\"S3cretTail\" -h db", "psql --password \\\n\"[redacted]\" -h db" },
+        .{ "psql --password \\\n  S3cretTail -h db", "psql --password \\\n  [redacted] -h db" },
+        // A line continuation keeps the MySQL client's command going.
+        .{ "mysql -u root \\\n  -pS3cretTail db", "mysql -u root \\\n  -p[redacted] db" },
+        .{ "mysql -h db.example \\\n  -u root \\\n  -pS3cretTail prod", "mysql -h db.example \\\n  -u root \\\n  -p[redacted] prod" },
+    }) |case| {
+        for ([_][]const u8{ try maskSecrets(arena, case[0]), try maskToolSecrets(arena, case[0]) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
+            try std.testing.expectEqualStrings(case[1], masked);
+        }
+    }
+}
+
+test "a quoted password inside a quoted shell command ends at its own quote" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The quote after the password closes it, and the next one closes the
+    // command's own string, so the text after it stays.
+    try expectMaskedEverywhere(arena, "sh -c \"psql --password 'S3cret'\" && echo done", "sh -c \"psql --password '[redacted]'\" && echo done");
+    try expectMaskedEverywhere(arena, "bash -c 'psql --password \"S3cret\"' && echo done", "bash -c 'psql --password \"[redacted]\"' && echo done");
+    try expectMaskedEverywhere(arena, "{\"command\":\"sh -c \\\"psql --password 'S3cret'\\\" && echo done\"}", "{\"command\":\"sh -c \\\"psql --password '[redacted]'\\\" && echo done\"}");
+    const long = "sh -c \"psql --password 'S3cret'\" && echo " ++ repeat("a", 1200);
+    var values: SecretValues = .{};
+    try values.collect(arena, long);
+    try std.testing.expect(!values.inexact);
+    try std.testing.expectEqualStrings("sh -c \"psql --password '[redacted]'\" && echo " ++ repeat("a", 1200), try maskSecrets(arena, long));
+}
+
+test "a closed joined password at a line's end leaves the next line alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "psql --password \"pre\"suf\nNORMALWORD1234 " ++ repeat("a", 1200);
+    const masked = try maskToolSecrets(arena, text);
+    try std.testing.expect(std.mem.startsWith(u8, masked, "psql --password \"[redacted]\nNORMALWORD1234 aaaa"));
+}
+
+test "a tail cut on a password's next line starts past the password" {
+    // The password goes on after a line continuation, or inside its quotes
+    // after a line break, so a cut on the next line is inside it.
+    for ([_][2][]const u8{
+        .{ "mysql -uroot -pabcS3c\\\nretSuffix prod", "retSuffix" },
+        .{ "psql --password \"line1S3c\nline2S3c\" -h db", "line2S3c" },
+    }) |case| {
+        const text = case[0];
+        // The cut is right after the line break, so the tail starts with the
+        // rest of the password, which it no longer holds the start of.
+        const cut = std.mem.find(u8, text, case[1]).?;
+        const start = secretSafeSuffixStart(text, cut);
+        try std.testing.expect(std.mem.find(u8, text[start..], case[1]) == null);
+    }
+}
+
 test "a shell operator ends a password flag's value, and one right after the flag leaves no value" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -5623,6 +6242,31 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
     try std.testing.expectEqualStrings(assignment, values.values.items[1]);
     try std.testing.expectEqualStrings(bearer, values.values.items[2]);
     try std.testing.expectEqualStrings(repeat("B", 20), values.values.items[3]);
+}
+
+test "SecretValues notes a quoted value whose closing quote is past the search's bound" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "psql --password \"" ++ repeat("q", max_field_line_bytes + 100) ++ "\" -h db";
+    var far: SecretValues = .{};
+    try far.collect(arena, long);
+    try std.testing.expect(far.inexact);
+    var masked: SecretValues = .{};
+    _ = try maskSecretsCutShortCollect(arena, long, &masked);
+    try std.testing.expect(masked.inexact);
+    // A closing quote within the bound, and a value that a cut ends within
+    // it, leave the set exact.
+    for ([_][]const u8{
+        "psql --password \"" ++ repeat("q", max_field_line_bytes - 100) ++ "\" -h db",
+        "psql --password \"" ++ repeat("q", 100),
+        "psql --password S3cretValue -h db",
+    }) |input| {
+        var near: SecretValues = .{};
+        try near.collect(arena, input);
+        try std.testing.expect(near.values.items.len > 0);
+        try std.testing.expect(!near.inexact);
+    }
 }
 
 test "SecretValues keeps a repeated value once" {

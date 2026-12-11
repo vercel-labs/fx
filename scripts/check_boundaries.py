@@ -926,8 +926,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         FieldSwitchScan(
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink and no @field of its session log's case, `v2` (RULES.md R6.6). Call the sink:",
-            fields=("v2",),
+            "over the sink, no @field of its session log's case, `v2`, and no @field that picks the store by the "
+            "build target (RULES.md R6.6). Call the sink:",
+            # The store picks the Scan above finds as names, named by a string.
+            fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
         ),
     ),
@@ -1226,7 +1228,11 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
+    # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.folder)
+    # A banned file or folder that moved would leave the rule nothing to guard.
+    for place in (*rule.banned, *rule.step_banned):
+        tree.need(place, folder=not place.endswith(".zig"))
     own = set(sources)
     tree.load(sources)
     direct, steps = [], []
@@ -1359,11 +1365,13 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     # scan of all of src/ in time and memory (#5335's review).
     code = bool(patterns) or rule.alias is not None
     found = []
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
     for path, _ in (*rule.allowed_in, *rule.allowed_decls):
         tree.need(path)
-    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=code, calls=True)
     for source in sources:
         facts = tree.facts_of(source, code=code, calls=True)
@@ -1396,9 +1404,11 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
 
 def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
     for place in rule.allowed:
         tree.need(place, folder=not place.endswith(".zig"))
-    sources = [source for source in tree.sources(rule.sources) if not any(inside(source, place) for place in rule.allowed)]
+    sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources)
     for source in sources:
         facts = tree.facts_of(source)
@@ -1429,7 +1439,16 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
-    tree.load(sources)
+    tree.load([*sources, rule.module])
+    # A constant that the module renamed, made a function, or gave another
+    # text would leave the rule matching the wrong name.
+    lines = zig_text.lines(tree.text(rule.module))
+    declared = re.compile(rf'pub\s+const\s+{re.escape(rule.constant)}\s*(?::[^=]*)?=\s*"{re.escape(rule.value)}"\s*;')
+    if not any(
+        not is_test and public and name == rule.constant and declared.match("\n".join(lines[first - 1 : last]).strip())
+        for first, last, is_test, public, name in tree.facts_of(rule.module).decls
+    ):
+        raise CheckError(f'{rule.module} does not declare pub const {rule.constant} = "{rule.value}" that a boundary rule names')
     found = []
     for source in sources:
         # An import path that names no file fails the check here too.
@@ -1443,13 +1462,15 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
 
 
 def start_door(tree: Tree, rule: StartDoor) -> list[str]:
+    # git is asked first, so outside a repository its error is the one shown.
+    every = tree.sources(rule.sources)
     for place in rule.allowed:
         tree.need(place)
     excepted: dict[str, set[str]] = {}
     for path, function, _reason in rule.exceptions:
         tree.need(path)
         excepted.setdefault(path, set()).add(function)
-    sources = [source for source in tree.sources(rule.sources) if source not in rule.allowed]
+    sources = [source for source in every if source not in rule.allowed]
     tree.load(sources)
     found = []
     for source in sources:

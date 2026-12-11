@@ -17,7 +17,7 @@ from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, make_folder, write_text, require_empty_stderr as ensure_empty_stderr
+from scripts.pgso.model import PgsoError, make_folder, write_text
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -235,10 +235,21 @@ def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
     return environment
 
 
+class CommandFailed(PgsoError):
+    """A command that ran and failed on its own: an exit code it may not
+    return, a timeout, or stderr where none may be. Its run was real, unlike
+    a command that could not start or was cancelled."""
+
+
+class PipelineCancelled(PgsoError):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
+    on past one failed item, such as a measure job, stops for this one."""
+
+
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
-    """Turns SIGINT and SIGTERM on the main thread into PgsoError for the
-    block. The handler tells each command that runs off the main thread
+    """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
+    PgsoError, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own
@@ -247,7 +258,7 @@ def cancellation_guard() -> Iterator[None]:
     def cancel(signum: int, _frame: object) -> None:
         child_process.pass_on(signum)
         handlers.restore()
-        raise PgsoError(f"pipeline cancelled by {signal.Signals(signum).name}")
+        raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
 
     handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
     with handlers:
@@ -454,14 +465,27 @@ def run_checked(
         # The script's handler of the signal did not raise.
         raise PgsoError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
 
+    def fail(status: str, message: str) -> CommandFailed:
+        """The CommandFailed to raise after its status is logged. A log that
+        cannot be written, which `_write_log` reports as a PgsoError, is the
+        cause of the error, not a replacement for it, so the command's
+        failure is never lost. The run fails either way."""
+        failure = CommandFailed(message)
+        try:
+            write_status(status)
+        except PipelineCancelled:
+            raise
+        except (OSError, PgsoError) as log_error:
+            failure.add_note(f"its log could not be written: {log_error}")
+            failure.__cause__ = log_error
+        return failure
+
     if timed_out:
-        write_status("timed_out")
+        failure = fail("timed_out", f"command timed out after {timeout_s:g} seconds: {argv_tuple[0]}")
         emit_progress(
             f"command timed out in {elapsed_seconds:.3f}s: {command_display}"
         )
-        raise PgsoError(
-            f"command timed out after {timeout_s:g} seconds: {argv_tuple[0]}"
-        )
+        raise failure
 
     result = CommandResult(
         argv=argv_tuple,
@@ -475,21 +499,19 @@ def run_checked(
         stderr_truncated=stderr_capture.truncated,
     )
     if result.returncode not in allowed_returncodes:
-        write_status("failed")
+        failure = fail("failed", f"command failed with exit code {result.returncode}: {argv_tuple[0]}")
         emit_progress(
             f"command failed in {elapsed_seconds:.3f}s: {command_display} "
             f"(exit: {result.returncode})"
         )
-        raise PgsoError(
-            f"command failed with exit code {result.returncode}: {argv_tuple[0]}"
-        )
+        raise failure
 
     if require_empty_stderr and stderr:
-        write_status("unexpected_stderr")
+        failure = fail("unexpected_stderr", f"command wrote unexpected stderr: {stderr}")
         emit_progress(
             f"command rejected stderr in {elapsed_seconds:.3f}s: {command_display}"
         )
-        ensure_empty_stderr("command", stderr)
+        raise failure
 
     write_status("passed")
     emit_progress(f"command passed in {elapsed_seconds:.3f}s: {command_display}")

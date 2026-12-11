@@ -83,12 +83,31 @@ function braceDelta(code: string): number {
 // `extern` and its library name, `inline` or `noinline`.
 const functionStart = /^\s*(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
-// A brace that opens a type, such as `error{`, `struct {` or `union(enum) {`.
-const typeBraceOpener = /\b(?:error|struct|union|enum|opaque)\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*$/;
+const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
+
+/**
+ * Whether `before`, the code before a brace, makes it a brace that opens a
+ * type, such as `error{`, `struct {`, `union(enum) {` or
+ * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`: a type's
+ * keyword, then its parentheses at any depth.
+ */
+function opensType(before: string): boolean {
+  let end = before.trimEnd().length;
+  if (before[end - 1] === ")") {
+    let depth = 0;
+    let index = end - 1;
+    for (; index >= 0; index -= 1) {
+      if (before[index] === ")") depth += 1;
+      else if (before[index] === "(" && --depth === 0) break;
+    }
+    if (index < 0) return false;
+    end = before.slice(0, index).trimEnd().length;
+  }
+  return typeKeywordAtEnd.test(before.slice(0, end));
+}
 
 /** The part of a function signature read so far, from its name on. */
 type Signature = {
-  name: string;
   /** How deep the parentheses are, of the parameters and of `callconv(...)`. */
   parens: number;
   paramsClosed: boolean;
@@ -116,7 +135,7 @@ function readSignature(signature: Signature, code: string, from: number): number
     } else if (signature.parens > 0) {
       continue;
     } else if (character === "{") {
-      if (signature.typeBraces === 0 && !typeBraceOpener.test(signature.afterParams.slice(0, -1))) return index;
+      if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return index;
       signature.typeBraces += 1;
     } else if (character === "}") {
       signature.typeBraces = Math.max(0, signature.typeBraces - 1);
@@ -124,8 +143,26 @@ function readSignature(signature: Signature, code: string, from: number): number
       return "prototype";
     }
   }
+  // A line break parts two words as a space does, such as `packed` at the end
+  // of a line and `struct` at the start of the next.
+  if (signature.paramsClosed) signature.afterParams += " ";
   return null;
 }
+
+/**
+ * A function being read: its signature up to the brace that opens its body,
+ * then its body. A method of a struct in a parameter's type or in the return
+ * type is a frame above its enclosing signature, which reads on past the
+ * method as past any type's braces.
+ */
+type Frame = {
+  name: string;
+  /** The signature read so far, or null once the body is open. */
+  signature: Signature | null;
+  /** The brace depth just outside the body, once the body is open. */
+  depth: number;
+  provenance: StdioProvenance;
+};
 
 function assignment(line: string): { target: string; expression: string } | null {
   const match = /\b(?:const|var)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*:[^=;]+)?\s*=\s*([^;]+);/.exec(line);
@@ -258,9 +295,9 @@ function scanFile(root: string, path: string): Site[] {
   const sites: Site[] = [];
   let depth = 0;
   let testDepth: number | null = null;
-  let signature: Signature | null = null;
   const topLevel: StdioProvenance = { acquirers: new Set(), handles: new Set() };
-  let activeFunction: { name: string; depth: number; provenance: StdioProvenance } | null = null;
+  /** The functions being read, the innermost last. */
+  let frames: Frame[] = [];
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index]!;
@@ -275,26 +312,33 @@ function scanFile(root: string, path: string): Site[] {
     }
 
     // A function starts at the brace that opens its body, which can be lines
-    // after its name.
+    // after its name. Every signature still open reads the whole line, so an
+    // enclosing one counts the parentheses and braces of a method in its types.
     const functionMatch = functionStart.exec(code);
+    let started: Frame | null = null;
     if (functionMatch) {
-      signature = { name: functionMatch[1]!, parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" };
+      // Only a type in a signature can hold a function, so a signature left
+      // open outside one was misread, and the new function replaces it.
+      const open = frames.at(-1)?.signature;
+      if (open && open.parens === 0 && open.typeBraces === 0) frames.pop();
+      started = {
+        name: functionMatch[1]!,
+        signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
+        depth: 0,
+        provenance: { acquirers: new Set(), handles: new Set() },
+      };
+      frames.push(started);
     }
-    if (signature) {
-      const body = readSignature(signature, code, functionMatch ? functionMatch[0].length : 0);
-      if (body === "prototype") {
-        signature = null;
-      } else if (body !== null) {
-        activeFunction = {
-          name: signature.name,
-          depth: depth + braceDelta(code.slice(0, body)),
-          provenance: { acquirers: new Set(), handles: new Set() },
-        };
-        signature = null;
-      }
-    }
-    const functionName = activeFunction?.name ?? "<top-level>";
-    const provenance = activeFunction?.provenance ?? topLevel;
+    frames = frames.flatMap((frame) => {
+      if (frame.signature === null) return [frame];
+      const body = readSignature(frame.signature, code, frame === started ? functionMatch![0].length : 0);
+      if (body === "prototype") return [];
+      if (body === null) return [frame];
+      return [{ ...frame, signature: null, depth: depth + braceDelta(code.slice(0, body)) }];
+    });
+    // A line of a signature belongs to its function, never to the top level.
+    const functionName = frames.at(-1)?.name ?? "<top-level>";
+    const provenance = frames.at(-1)?.provenance ?? topLevel;
     const aliasedAcquisition = recordStdioProvenance(line, provenance, topLevel);
     const isStdioAcquirer = (name: string) =>
       hasVisibleName(provenance.acquirers, topLevel.acquirers, name);
@@ -321,7 +365,7 @@ function scanFile(root: string, path: string): Site[] {
     }
 
     depth += braceDelta(code);
-    if (activeFunction && depth <= activeFunction.depth) activeFunction = null;
+    frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
   }
   return sites;
 }
