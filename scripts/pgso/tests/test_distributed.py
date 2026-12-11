@@ -9,12 +9,13 @@ import shlex
 import subprocess
 import tempfile
 import textwrap
+import time
 
 import pathlib
 import dataclasses
 import re
 
-from scripts.pgso.corpus import Corpus, Scenario
+from scripts.pgso.corpus import Corpus, CorpusResult, CorpusRunError, Scenario, run_behavior_corpus
 from scripts.pgso import linux, macos
 from scripts.pgso import distributed
 from scripts.pgso.corpus import load_corpus
@@ -35,6 +36,8 @@ from scripts.pgso.distributed import (
     require_exact_weights,
     run_measurement_shard,
     run_plan,
+    run_shard_scenarios,
+    scenario_time_limit,
     select_corpus,
     shard_startup_scenarios,
     validate_seed_identity,
@@ -719,6 +722,103 @@ class MeasurementShardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(PgsoError, "no assigned measurements"):
                 run_measurement_shard(self.arguments(pathlib.Path(tmp) / "out", "", ""))
+
+
+class ShardTimeLimitTests(unittest.TestCase):
+    def test_a_hung_scenario_fails_at_its_limit_naming_the_shard_and_scenario(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            pid_file = root / "hung.pid"
+            binary = root / "candidate-fx"
+            binary.write_text(f"#!/bin/sh\necho $$ > {shlex.quote(str(pid_file))}\nexec sleep 600\n")
+            binary.chmod(0o755)
+            hung = dataclasses.replace(scenario("hung-scenario", 1800.0), env_set=(("FX_SOUND", "0"),))
+            corpus = Corpus(
+                repo_root=root,
+                manifest_path=root / "corpus.json",
+                manifest_sha256="a" * 64,
+                scenarios=(hung,),
+                intentional_exclusions=(),
+            )
+            started = time.monotonic()
+            with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
+                    unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
+                    self.assertRaises(CorpusRunError) as caught:
+                run_shard_scenarios(
+                    "behavior-03",
+                    corpus,
+                    {"hung-scenario": 1},
+                    lambda limited: run_behavior_corpus(limited, binary, root / "out"),
+                )
+            elapsed = time.monotonic() - started
+
+            # It failed at its 1 s limit, not at its 1800 s corpus timeout.
+            self.assertLess(elapsed, 60)
+            error = caught.exception
+            self.assertEqual(
+                "behavior-03: behavior corpus scenario failed: hung-scenario: "
+                "command timed out after 1 seconds: " + str(root / "zig-out" / "bin" / "fx"),
+                str(error),
+            )
+            self.assertIn(
+                "hung-scenario has a time limit of 1 s in behavior-03: 1 times its 1 s "
+                "in scripts/pgso/shard-weights.json",
+                "\n".join(error.__notes__),
+            )
+            self.assertEqual((0, 0, 1), (error.result.passed, error.result.skipped, error.result.failed))
+            self.assertEqual("failed", error.result.results[0].status)
+            # The hung process ended with its scenario.
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+
+    def test_each_scenario_runs_with_its_limit_as_its_timeout(self) -> None:
+        corpus = Corpus(
+            repo_root=pathlib.Path("/tmp/repo"),
+            manifest_path=pathlib.Path("/tmp/repo/scripts/pgso/corpus.json"),
+            manifest_sha256="c" * 64,
+            scenarios=(scenario("quick", 1800.0), scenario("long", 1800.0)),
+            intentional_exclusions=(),
+            verification_scenarios=(scenario("capped", 1000.0),),
+        )
+        seen: dict[str, float] = {}
+
+        def run(limited: Corpus) -> CorpusResult:
+            seen.update((item.name, item.timeout_seconds) for item in limited.candidate_scenarios)
+            return CorpusResult(passed=3, skipped=0, failed=0, merged_raw_profiles=0, results=())
+
+        run_shard_scenarios("behavior-01", corpus, {"quick": 5, "long": 400, "capped": 900}, run)
+
+        # The floor, three times the weight, and the corpus timeout as the ceiling.
+        self.assertEqual({"quick": 120, "long": 1200, "capped": 1000}, seen)
+
+    def test_a_scenario_without_a_weight_fails_before_any_runs(self) -> None:
+        corpus = Corpus(
+            repo_root=pathlib.Path("/tmp/repo"),
+            manifest_path=pathlib.Path("/tmp/repo/scripts/pgso/corpus.json"),
+            manifest_sha256="c" * 64,
+            scenarios=(scenario("weighed", 1800.0), scenario("unweighed", 1800.0)),
+            intentional_exclusions=(),
+        )
+        runs: list[Corpus] = []
+        with self.assertRaisesRegex(PgsoError, "training-02: scenario without a weight .*: unweighed"):
+            run_shard_scenarios("training-02", corpus, {"weighed": 1}, runs.append)
+        self.assertEqual([], runs)
+
+    def test_no_corpus_scenario_gets_longer_than_its_corpus_timeout(self) -> None:
+        weights = load_shard_weights(DEFAULT_WEIGHTS).scenarios
+        corpus = load_corpus(DEFAULT_CORPUS, repo_root=REPO_ROOT)
+        for item in corpus.candidate_scenarios:
+            with self.subTest(scenario=item.name):
+                limit = scenario_time_limit(item, weights[item.name])
+                self.assertLessEqual(limit, item.timeout_seconds)
+                self.assertGreaterEqual(limit, min(item.timeout_seconds, 3 * weights[item.name], 120))
+
+    def test_both_scenario_shards_run_under_the_limits(self) -> None:
+        import inspect
+
+        for shard in (distributed.run_training_shard, distributed.run_behavior_shard):
+            with self.subTest(shard=shard.__name__):
+                self.assertIn("run_shard_scenarios(", inspect.getsource(shard))
 
 
 class CorpusSelectionTests(unittest.TestCase):

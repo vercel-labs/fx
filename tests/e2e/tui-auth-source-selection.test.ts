@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test } from "./e2e-part";
 import { createHash } from "node:crypto";
 import {
   chmodSync,

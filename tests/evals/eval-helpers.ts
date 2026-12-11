@@ -773,12 +773,14 @@ export function refuseCopiedEnv(
 /// The key that marks the object fxChildEnv returns. It is an enumerable
 /// symbol key, so a spread such as `{ ...fxChildEnv(...), NAME: value }` and
 /// Object.assign keep it, while Object.keys, Object.entries, for...in, and
-/// JSON ignore it. Object.fromEntries and structuredClone drop it. A child
-/// process does not ignore it: Bun.spawn and Bun.spawnSync, and on some Bun
-/// versions node:child_process's spawnSync and execFileSync, give the child a
-/// variable named by the symbol's description, `fxChildEnv=true`. So each
-/// process start that gets fxChildEnv's output passes `plainEnv(env)`: the
-/// fx-spawn.ts doors, TmuxSession's tmux client, and the tests' other spawns.
+/// JSON ignore it. It is writable and configurable like any other key, so
+/// Object.assign can copy one marked env onto another. Object.fromEntries and
+/// structuredClone drop it. A child process does not ignore it: Bun.spawn and
+/// Bun.spawnSync, and on some Bun versions node:child_process's spawnSync and
+/// execFileSync, give the child a variable named by the symbol's description,
+/// `fxChildEnv=true`. So each process start that gets fxChildEnv's output
+/// passes `plainEnv(env)`: the fx-spawn.ts doors, TmuxSession's tmux client,
+/// and the tests' other spawns.
 const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
 
 /// `env` with only its string keys, for a process start: no fxChildEnv mark
@@ -825,7 +827,9 @@ function envChanges(
   options: { keepCredentials?: boolean },
   inherited: Record<string, string | undefined>,
 ): { unset: string[]; set: Record<string, string> } {
-  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
+  const advice = "Pass only the names the test sets on top of the environment that fx inherits.";
+  refuseCopiedEnv(door, own, inherited, advice);
+  refuseFxChildEnv(door, own, advice);
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -852,7 +856,7 @@ export function fxChildEnv(
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
   const built: Record<string, string | undefined> = { ...env, ...changes.set };
-  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true });
+  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true, writable: true, configurable: true });
   return built;
 }
 

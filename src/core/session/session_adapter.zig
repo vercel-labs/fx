@@ -549,7 +549,7 @@ pub const Store = struct {
             fn summary(_: *@This(), _: []const u8) !void {}
         };
         var sink: Sink = .{ .alloc = alloc, .history = &history };
-        try replay(.{ .store = store, .id = child_id }, alloc, alloc, .start, null, ReplaySink.init(&sink));
+        try replay(.{ .store = store, .id = child_id }, alloc, .start, null, ReplaySink.init(&sink));
         return history.toOwnedSlice(alloc);
     }
 
@@ -4945,6 +4945,16 @@ pub const Session = struct {
             // An open `extends` continuation is its chain's turn, numbered by its first turn (RULES R1.8).
             keep_from = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
             cut_turn = true;
+        } else if (keep_from == null and active_prefix and !self.turn_open) {
+            // A continuation whose turn is not on disk yet is its chain's turn
+            // too: the log holds the stopped turn's pieces under its number,
+            // and fx's cut counts from fx's view of it. A turn the
+            // continuation then writes extends it, or is a copy of fx's view
+            // after this cut, which a reload keeps whole (`restoreFrom`).
+            if (self.markedContinuation()) |continuation| if (continuation.from) |from| {
+                keep_from = from;
+                cut_turn = true;
+            };
         }
         // A cut inside a turn counts from where fx's view of that turn starts,
         // past what an earlier compaction inside it covered (D87).
@@ -4964,6 +4974,11 @@ pub const Session = struct {
             .keep_tool_steps = trim.tool_steps,
             .keep_steering = trim.steering,
         };
+        // The checkpoint keeps a turn in progress whose text only its part
+        // records hold. An fx that knows only the first format would save
+        // that turn from the line alone, so from this line on the session
+        // opens read-only there (R3.5).
+        if (summary.open_turn_in_parts) self.handle.raiseVersion(sm.open_turn_version);
         _ = self.write(&.{.{ .compacted = try jsonValue(arena.allocator(), data) }}) catch |err| {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
@@ -5238,7 +5253,7 @@ pub const Session = struct {
     /// does to read a command replay's side file while it draws a turn.
     pub fn visitHistory(self: *Session, alloc: Allocator, visitor: anytype) !void {
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
-        try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
+        try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
     }
 
     /// A `turn_started` line that a history page can begin at.
@@ -5317,8 +5332,9 @@ pub const Session = struct {
     /// `historyPageStart` to the next one, they are the turns `visitHistory`
     /// hands on between them. Returns whether a damaged line stopped the read
     /// first. Takes no lock, as `visitHistory`. The turns are built in
-    /// `alloc`; the lines read for them are freed when the read ends, so a
-    /// caller that reads many ranges in one arena keeps none of their pages.
+    /// `alloc`; each page of lines read for them is freed before the next,
+    /// so a caller that reads many ranges in one arena keeps none of their
+    /// pages, and a long range holds one page at a time.
     pub fn visitHistoryRange(self: *Session, alloc: Allocator, from: ?LogCursor, stop_offset: ?u64, visitor: anytype) !bool {
         var damaged = false;
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
@@ -5326,9 +5342,7 @@ pub const Session = struct {
         replay_sink.damaged = &damaged;
         replay_sink.stop_offset = stop_offset;
         const start: sm.From = if (from) |cursor| .{ .at = cursor } else .start;
-        var pages = std.heap.ArenaAllocator.init(self.alloc);
-        defer pages.deinit();
-        try replay(self.source(), alloc, pages.allocator(), start, null, replay_sink);
+        try replay(self.source(), alloc, start, null, replay_sink);
         return damaged;
     }
 
@@ -5343,14 +5357,14 @@ pub const Session = struct {
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         var replay_sink = ReplaySink.init(&sink);
         replay_sink.damaged = &damaged;
-        var pages = std.heap.ArenaAllocator.init(self.alloc);
-        defer pages.deinit();
-        try replay(self.source(), alloc, pages.allocator(), .start, null, replay_sink);
+        try replay(self.source(), alloc, .start, null, replay_sink);
         if (!damaged) return false;
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
         const numbers = blk: {
             self.mutex.lockUncancelable(io_mod.getIo());
             defer self.mutex.unlock(io_mod.getIo());
-            break :blk try pages.allocator().dupe(?u64, self.turn_numbers.items);
+            break :blk try scratch.allocator().dupe(?u64, self.turn_numbers.items);
         };
         if (numbers.len != held.len) {
             // Without the numbers, a held turn can't be told from one the
@@ -5444,14 +5458,14 @@ pub const Session = struct {
         const state = try self.handle.state(scratch.allocator());
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         const offset = state.compaction_offset orelse {
-            try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
+            try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
             return false;
         };
         const compaction: sm.Cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat };
         // A damaged line can hide where a turn the compaction splits starts:
         // the window shows the turns after that turn.
         const newest = try self.source().cycleStart(compaction);
-        if (newest.at) |at| try replay(self.source(), alloc, alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
+        if (newest.at) |at| try replay(self.source(), alloc, .{ .at = at }, offset, ReplaySink.init(&sink));
         if (sink.turns > 0) return false;
         // The newest cycle has no turn yet: the cycle before it, read across
         // the newest compaction line, whose summary this sink ignores. A
@@ -5468,7 +5482,7 @@ pub const Session = struct {
             if (start.hidden) return false;
             break :blk .{ .at = start.at.? };
         } else .start;
-        try replay(self.source(), alloc, alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
+        try replay(self.source(), alloc, from, if (previous) |cursor| cursor.offset else null, ReplaySink.init(&sink));
         return sink.turns > 0;
     }
 
@@ -5688,7 +5702,7 @@ pub const Session = struct {
             for (sink.points.items) |point| alloc.free(point.prompt);
             sink.points.deinit(alloc);
         }
-        try replay(self.source(), alloc, alloc, .start, null, ReplaySink.init(&sink));
+        try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
         return sink.points.toOwnedSlice(alloc);
     }
 
@@ -6212,18 +6226,23 @@ const Source = struct {
     /// superseded and writes it again as a copy that opens with the marker
     /// (D106), so the
     /// read follows that copy to the turn that ends the continuation, as
-    /// `replay` joins it.
-    fn givenUpStart(src: Source, sa: Allocator, line: sm.Cursor, turn: u64) !?HistoryStart {
+    /// `replay` joins it. It holds one page, and one superseded item's data,
+    /// at a time, as `replay` does.
+    fn givenUpStart(src: Source, line: sm.Cursor, turn: u64) !?HistoryStart {
         var current = turn;
         // `current` closed as superseded with no start; the next turn
         // carries the continuation on only when it opens with the marker.
         var closed_without_start = false;
         var next_turn: ?u64 = null;
         var from: sm.From = .{ .at = line };
+        var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
+        defer piece_arena.deinit();
         while (true) {
-            var page = try src.read(sa, from, replay_page_lines);
+            var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
+                _ = piece_arena.reset(.retain_capacity);
+                const sa = piece_arena.allocator();
                 const body = entry.body orelse continue;
                 switch (body) {
                     .item => |piece| {
@@ -6463,7 +6482,7 @@ fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype
     const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
     var replay_sink = ReplaySink.init(&sink);
     replay_sink.damaged = &damaged;
-    replay(src, alloc, alloc, from, skip_offset, replay_sink) catch |err| switch (err) {
+    replay(src, alloc, from, skip_offset, replay_sink) catch |err| switch (err) {
         error.CycleEnd => {},
         else => |other| return other,
     };
@@ -7655,7 +7674,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         // A continuation fx gave up after this compaction inside it moved the
         // history start, and the superseded item that closed it says where
         // (`Session.givenUpStart`).
-        if (line_turn) |turn| if (try src.givenUpStart(sa, cursor, turn)) |start| {
+        if (line_turn) |turn| if (try src.givenUpStart(cursor, turn)) |start| {
             debug_trace.logf("session", "event=sessions_v2_given_up_start_read session={s} turn={d} keep_from={?d} tool_steps={d} steering={d}", .{ src.id, turn, start.keep_from_turn, start.keep_tool_steps, start.keep_steering });
             keep_from_turn = start.keep_from_turn;
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
@@ -7666,7 +7685,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
     var replay_sink = ReplaySink.init(&sink);
     var kept: KeptTurns = .{ .keep_from_turn = keep_from_turn, .keep_tool_steps = covered.tool_steps };
     replay_sink.kept = &kept;
-    try replay(src, alloc, sa, from, skip_offset, replay_sink);
+    try replay(src, alloc, from, skip_offset, replay_sink);
     if (skip_offset != null) history.items[0].compacted_summary.kept_turns = kept.count;
     if (numbers) |n| n.trim.* = .{};
     // The cut covers steps of the turn the compaction names. A turn
@@ -7730,7 +7749,7 @@ fn detailHistory(src: Source, alloc: Allocator) ![]types.HistoryTurn {
         history.deinit(alloc);
     }
     var sink: DetailSink = .{ .alloc = alloc, .history = &history };
-    try replay(src, alloc, alloc, .start, null, ReplaySink.init(&sink));
+    try replay(src, alloc, .start, null, ReplaySink.init(&sink));
     return history.toOwnedSlice(alloc);
 }
 
@@ -8147,8 +8166,9 @@ fn joinedList(comptime T: type, alloc: Allocator, first: []T, second: []T) ![]T 
 /// One turn from `earlier`, the turn that a yield, a crash, or a closed window stopped,
 /// and `later`, the turn that continued it. The user message is `earlier`'s,
 /// every other field is `later`'s, and the execution memory is both turns' in
-/// order. `later`'s steering and context notes count their steps from its own
-/// first step, so they move past `earlier`'s steps. Takes both turns; on error
+/// order. `later`'s steering, context notes and call records count their
+/// steps from its own first step, so they move past `earlier`'s steps, and
+/// its call records past `earlier`'s steering too. Takes both turns; on error
 /// it frees both.
 fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.HistoryTurn) !types.HistoryTurn {
     var first = earlier;
@@ -8183,6 +8203,10 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     // Nothing below can fail: the lists are moved, and the inputs' lists freed.
     for (steering[head.execution.steering.len..]) |*entry| entry.after_tool_step_count += head_steps;
     for (context_notes[head.execution.context_notes.len..]) |*note| note.after_tool_step_count += head_steps;
+    for (model_calls[head.execution.model_calls.len..]) |*record| {
+        record.after_tool_step_count += head_steps;
+        record.after_steering_count += head.execution.steering.len;
+    }
     freeMovedList(types.ToolExecutionStep, alloc, head.execution.tool_steps);
     freeMovedList(types.FileEvidence, alloc, head.execution.files);
     freeMovedList(types.PersistedSteering, alloc, head.execution.steering);
@@ -8305,10 +8329,13 @@ fn classifyForPageStart(entry: sm.Entry) PageStartLine {
     }
 }
 
+/// It reads every page with the store's allocator and frees it before the
+/// next, so a replay over a long log holds one page at a time whatever
+/// `alloc` is. A page owns its arena (`sm.Page`): one more arena around it
+/// would keep the largest page's blocks until the replay ends.
 noinline fn replay(
     src: Source,
     alloc: Allocator,
-    sa: Allocator,
     start: sm.From,
     skip_offset: ?u64,
     /// Takes each finished turn, even when it fails: `turn(value, number)`,
@@ -8360,7 +8387,7 @@ noinline fn replay(
     var running_text: ?[]const u8 = null;
     var from = start;
     reading: while (true) {
-        var page = try src.read(sa, from, replay_page_lines);
+        var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
         defer page.deinit();
         for (page.entries) |entry| {
             if (sink.stop_offset) |stop| if (entry.offset >= stop) break :reading;
@@ -11436,6 +11463,123 @@ test "the report lines keep only the reports in the caller's arena, not the log 
     try testing.expect(counted.peak - live_before < 2 * 1024 * 1024);
 }
 
+/// The most bytes a resume's `restore` and a whole-log `visitHistoryRange`
+/// hold at once over a log with `lines` settings lines after a compaction
+/// inside the open turn, so the restore also reads the tail for a given-up
+/// continuation's start (`Source.givenUpStart`). The store and the session
+/// share one counted allocator, so every page either reads is counted.
+fn historyReadPeaks(lines: usize) !struct { restore: usize, range: usize } {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home);
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const counted = live.allocator();
+    var store = try Store.open(counted, home);
+    defer store.deinit(counted);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var model = "m".*;
+    var summary = "summary".*;
+    const s = try Session.create(counted, &store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 3) }, .{});
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 2 });
+    // About 1 KB a line; the state keeps only the newest.
+    var name: [1024]u8 = @splat('m');
+    for (0..lines) |line| {
+        name[0] = if (line % 2 == 0) 'a' else 'b';
+        try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
+    }
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(counted, &store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const restore_before = live.live;
+    live.peak = restore_before;
+    var restored = try r.restore(counted);
+    const restore_peak = live.peak - restore_before;
+    defer restored.deinit(counted);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    try testing.expect(restored.history[0] == .compacted_summary);
+
+    const Visitor = struct {
+        turns: usize = 0,
+        pub fn append(visitor: *@This(), _: types.HistoryTurn) !void {
+            visitor.turns += 1;
+        }
+    };
+    var visitor: Visitor = .{};
+    const range_before = live.live;
+    live.peak = range_before;
+    try testing.expect(!try r.visitHistoryRange(counted, null, null, &visitor));
+    try testing.expectEqual(@as(usize, 2), visitor.turns);
+    return .{ .restore = restore_peak, .range = live.peak - range_before };
+}
+
+/// The most bytes a resume's `restore` holds at once over a log that opens
+/// with one page of about 1 KB settings lines, when `big_page`, and then
+/// `turns` short turns, whose history the restore keeps. Each page of the
+/// turns is far smaller than the settings page. The store and the session
+/// share one counted allocator.
+fn restorePeakAfterBigPage(big_page: bool, turns: usize) !usize {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(home);
+    var live: testing_allocator.LiveBytes = .{ .child = testing.allocator };
+    const counted = live.allocator();
+    var store = try Store.open(counted, home);
+    defer store.deinit(counted);
+    var model = "m".*;
+    const s = try Session.create(counted, &store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    if (big_page) {
+        var name: [1024]u8 = @splat('m');
+        for (0..replay_page_lines) |line| {
+            name[0] = if (line % 2 == 0) 'a' else 'b';
+            try s.setPreferences(.{ .model = &name, .effort = .auto, .fast_mode = false });
+        }
+    }
+    var reply: [256]u8 = @splat('r');
+    for (0..turns) |_| try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = &reply } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(counted, &store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    const before = live.live;
+    live.peak = before;
+    var restored = try r.restore(counted);
+    const peak = live.peak - before;
+    defer restored.deinit(counted);
+    try testing.expectEqual(turns + 1, restored.history.len);
+    return peak;
+}
+
+test "a resume frees a big page of the log before it keeps the turns after it" {
+    // The big page alone, the turns alone, then both. The page's memory is
+    // free before the turns' history grows past it, so the page adds next
+    // to nothing to the turns' peak. A read that keeps the blocks of the
+    // largest page until the end adds about half the page's own peak.
+    const page_only = try restorePeakAfterBigPage(true, 0);
+    const turns_only = try restorePeakAfterBigPage(false, 1500);
+    const both = try restorePeakAfterBigPage(true, 1500);
+    try testing.expect(both -| turns_only < page_only / 4);
+}
+
+test "a resume and a history range hold one page of the log at a time, however long the log is" {
+    // Two pages of settings lines, then eight: a read that keeps the pages
+    // it read holds four times as much for the longer log.
+    const short = try historyReadPeaks(2 * replay_page_lines);
+    const long = try historyReadPeaks(8 * replay_page_lines);
+    try testing.expect(long.restore < short.restore + short.restore / 2);
+    try testing.expect(long.range < short.range + short.range / 2);
+}
+
 test "a report taken into a turn is marked once, and the report lines read it back in log order" {
     var t: TestHome = undefined;
     try t.init();
@@ -12436,9 +12580,9 @@ test "a damaged line that hides the marker of the copy a given-up continuation w
     try importTurn(&t, id, &.{ .turn_started, try userItem(a), closed, .{ .turn_interrupted = .failed }, .turn_started, marker, given_up, .{ .turn_interrupted = .failed } });
     const src: Source = .{ .store = &t.store, .id = id };
     const line_one: sm.Cursor = .{ .offset = 0, .seq = 1 };
-    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(a, line_one, 1)).?.keep_from_turn);
+    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(line_one, 1)).?.keep_from_turn);
     try damageLineWith(&t, id, "DAMAGE_ME");
-    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(a, line_one, 1));
+    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(line_one, 1));
 }
 
 test "a damaged line before a given-up continuation's superseded item fails the read of its history start" {
@@ -12455,10 +12599,10 @@ test "a damaged line before a given-up continuation's superseded item fails the 
     const src: Source = .{ .store = &t.store, .id = id };
     const line_one: sm.Cursor = .{ .offset = 0, .seq = 1 };
     // Readable, the superseded item names the start.
-    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(a, line_one, 1)).?.keep_from_turn);
+    try testing.expectEqual(@as(?u64, 1), (try src.givenUpStart(line_one, 1)).?.keep_from_turn);
     // A damaged line before it hides it: the history start is unknown.
     try damageLineWith(&t, id, "DAMAGE_ME");
-    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(a, line_one, 1));
+    try testing.expectError(error.InvalidSessionFormat, src.givenUpStart(line_one, 1));
 }
 
 test "a damaged line behind the snapshot fails the read of the report lines, so no report is posted twice or lost unseen" {
@@ -14643,6 +14787,90 @@ test "a closed turn continued twice replays as one turn" {
     try testing.expectEqualStrings("work", final.history[0].assistant.user.text);
 }
 
+test "a join moves the continuation's call records past the stopped turn's steps and steering" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const steps = try stepsUpTo(a, 3);
+    var steering = [_]types.PersistedSteering{
+        .{ .text = try a.dupe(u8, "first note"), .after_tool_step_count = 1 },
+        .{ .text = try a.dupe(u8, "second note"), .after_tool_step_count = 2 },
+    };
+    const stopped: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = try a.dupe(u8, "work") },
+        .execution = .{ .tool_steps = steps[0..2], .steering = &steering },
+    } };
+    var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "p", .model = "m", .after_tool_step_count = 1, .after_steering_count = 0 }};
+    const continued: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = try a.dupe(u8, "work") },
+        .assistant = try a.dupe(u8, "done"),
+        .execution = .{ .tool_steps = steps[2..3], .model_calls = &calls },
+    } };
+    const joined = try mergeContinued(testing.allocator, try types.dupeHistoryTurn(testing.allocator, stopped), try types.dupeHistoryTurn(testing.allocator, continued));
+    defer types.freeHistoryTurn(testing.allocator, joined);
+    const record = joined.assistant.execution.model_calls[0];
+    try testing.expectEqual(@as(usize, 3), record.after_tool_step_count);
+    try testing.expectEqual(@as(usize, 2), record.after_steering_count);
+}
+
+test "a compaction before a continuation's turn is on disk keeps the steps it kept, after a crash then and after one later" {
+    const Case = enum { crash_before_write, crash_after_write };
+    for ([_]Case{ .crash_before_write, .crash_after_write }) |case| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        var summary = "summary".*;
+        const user: types.UserTurn = .{ .text = @constCast("work") };
+        const steps = try stepsUpTo(a, 6);
+        // A compaction inside the turn covers its first three steps, and fx
+        // dies with steps 4 to 6 in its view and a request made after step 5.
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try s.appendProgress(user, .{ .tool_steps = steps[0..4] }, .{});
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 3 });
+        var first_calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 5 }};
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps[3..6] }, .{ .tool_steps = steps, .model_calls = &first_calls }, .{}, .keep);
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        crashSession(s);
+
+        // The resume takes the stopped turn to continue it, and compacts
+        // before the continuation writes anything: the cut covers steps 4
+        // and 5, and keeps 6.
+        const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        var restored = try c.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        const stopped = restored.history[restored.history.len - 1].interrupted;
+        c.setContinuesYielded(&stopped.execution, 1);
+        try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 2 }, true, .{ .turns = 0, .tool_steps = 2 });
+        // The continuation's first write holds the turn as its process has
+        // it, so it extends the stopped turn, and the compaction's request,
+        // which that process counts from its own first step.
+        var later_calls = [_]types.ModelCallRecord{.{ .at_ms = 2, .provider = "gateway", .model = "m", .purpose = .compaction, .after_tool_step_count = 3 }};
+        if (case == .crash_after_write) try c.appendProgressWithRecord(user, .{ .tool_steps = steps[5..6] }, .{ .tool_steps = steps[3..6], .model_calls = &later_calls }, .{}, .keep);
+        crashSession(c);
+
+        const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+        defer r.close();
+        var reread = try r.restore(testing.allocator);
+        defer reread.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 2), reread.history.len);
+        try testing.expect(reread.history[0] == .compacted_summary);
+        const kept = reread.history[1].interrupted.execution;
+        try testing.expectEqual(@as(usize, 1), kept.tool_steps.len);
+        try testing.expectEqualStrings("call_6", kept.tool_steps[0].tool_calls[0].id);
+        // Each request stays where the log holds it: the first after step 5,
+        // the compaction's after step 6, counted from the cut.
+        const calls: usize = if (case == .crash_after_write) 2 else 1;
+        try testing.expectEqual(calls, kept.model_calls.len);
+        try testing.expectEqual(@as(usize, 0), kept.model_calls[0].after_tool_step_count);
+        if (case == .crash_after_write) try testing.expectEqual(@as(usize, 1), kept.model_calls[1].after_tool_step_count);
+    }
+}
+
 test "a cut inside a closed turn, then a continuation, restores the turn from the cut" {
     var t: TestHome = undefined;
     try t.init();
@@ -14670,6 +14898,50 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     const reference_id = try writeCutReference(&t, a, user);
     defer testing.allocator.free(reference_id);
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
+}
+
+test "a compaction whose checkpoint keeps a turn in progress in part records raises the session's format version from its line on, even one that cuts no turn (R3.5)" {
+    const Case = enum { whole_turns, inside_turn, no_open_turn };
+    for ([_]Case{ .whole_turns, .inside_turn, .no_open_turn }) |case| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var model = "m".*;
+        const user: types.UserTurn = .{ .text = @constCast("work") };
+        var summary = "summary".*;
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        try commitPlainTurn(s, "first");
+        const steps = try stepsUpTo(a, 2);
+        try s.appendProgress(user, .{ .tool_steps = steps }, .{});
+        // The compactor says whether its checkpoint keeps the turn in
+        // progress in part records; the session's own cut does not.
+        const parts = case != .no_open_turn;
+        const cut: types.ContextHistoryCut = switch (case) {
+            .whole_turns, .no_open_turn => .{ .turns = 1 },
+            .inside_turn => .{ .turns = 1, .tool_steps = 1 },
+        };
+        try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1, .open_turn_in_parts = parts }, true, cut);
+        try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
+        const id = try testing.allocator.dupe(u8, s.id());
+        defer testing.allocator.free(id);
+        s.close();
+        // Every line from that compaction on has the raised version, so an
+        // fx that knows only the first one opens the session read-only.
+        const io = io_mod.getIo();
+        const log_path = try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+        const bytes = try t.tmp.dir.readFileAlloc(io, log_path, a, .limited(1 << 20));
+        var raised = false;
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, bytes, "\n"), '\n');
+        while (lines.next()) |line| {
+            const is_raised = std.mem.startsWith(u8, line, "{\"v\":2,");
+            if (parts and std.mem.find(u8, line, "\"kind\":\"compacted\"") != null) raised = true;
+            try testing.expectEqual(raised, is_raised);
+        }
+        try testing.expectEqual(parts, raised);
+    }
 }
 
 test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {

@@ -15,7 +15,9 @@
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
 //! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
-//! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
+//! `reason` naming the refusal. The format is pure, with no I/O, so it is
+//! tested on bytes. One function here does I/O: `openLiveFile`, the open of
+//! the bridge's live file that the socket sweep and the client share.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");

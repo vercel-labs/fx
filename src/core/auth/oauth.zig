@@ -211,7 +211,7 @@ pub fn discover(
 ) !Metadata {
     const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
-    const bytes = try fetchJson(alloc, transport, .get, url, null, .{});
+    const bytes = try fetchMetadata(alloc, transport, url);
     defer alloc.free(bytes);
     var metadata = try parseMetadata(alloc, bytes);
     errdefer metadata.deinit(alloc);
@@ -491,6 +491,17 @@ fn fetchJson(
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
     return OAuthError.OAuthRequestFailed;
+}
+
+/// Fetches the discovery document at `url`; the caller owns the bytes.
+/// Discovery answers only with metadata, never with an OAuth error, so any
+/// answer but a 200 is a failed request whatever its body says. A 429 or a
+/// 5xx proxy page that quotes `invalid_grant` must not refuse a login.
+fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []const u8) ![]u8 {
+    var response = try transport.execute(alloc, .{ .method = .get, .url = url });
+    defer response.deinit(alloc);
+    if (response.redirected() or response.disposition != .accepted) return OAuthError.OAuthRequestFailed;
+    return response.takeBody();
 }
 
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
@@ -1008,8 +1019,8 @@ test "oauth polling forwards bounds and preserves pending responses" {
     try std.testing.expectEqual(PollResult.pending, result);
 }
 
-/// An issuer that answers every request with a redirect whose body is `body`,
-/// and counts the requests it gets.
+/// An issuer that answers every request with a refusal, such as a redirect,
+/// of status `status` and body `body`, and counts the requests it gets.
 const RedirectingIssuer = struct {
     status: u16,
     body: []const u8,
@@ -1060,6 +1071,26 @@ test "a device code start or a refresh that gets a redirect fails without readin
     var refresh: RedirectingIssuer = .{ .status = 302, .body = "{\"error\":\"invalid_grant\"}" };
     try std.testing.expectError(OAuthError.OAuthRequestFailed, refreshToken(std.testing.allocator, refresh.provider(), redirect_test_metadata, "client", "refresh"));
     try std.testing.expectEqual(@as(usize, 1), refresh.requests);
+}
+
+test "a discovery that is not answered with a 200 is a failed request, whatever its body says" {
+    // A 429 or a 5xx proxy page that quotes invalid_grant used to make an fx
+    // login refresh say the login was refused. Discovery never answers an
+    // OAuth error.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_client\"}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"expired_token\"}",
+        "{\"error\":\"slow_down\"}",
+    };
+    for ([_]u16{ 307, 400, 401, 404, 429, 500, 502, 503 }) |status| {
+        for (bodies) |body| {
+            var issuer: RedirectingIssuer = .{ .status = status, .body = body };
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, discover(std.testing.allocator, issuer.provider(), "https://vercel.test"));
+            try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+        }
+    }
 }
 
 test "a reduced grant names the scope the issuer withheld" {
