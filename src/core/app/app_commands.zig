@@ -1675,6 +1675,9 @@ pub fn Handlers(comptime App: type) type {
             }
             if (giveBackModelPickerDraft(app, reason)) closed = true;
             if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
+            // Before the surface that replaces them acts, such as
+            // `closeFooterMenus` closing the `$` list for a panel.
+            if (comptime @hasDecl(App, "syncSkillListToGivenBackDraft")) app.syncSkillListToGivenBackDraft();
             return closed;
         }
 

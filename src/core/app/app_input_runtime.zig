@@ -3192,8 +3192,11 @@ pub fn Runtime(comptime App: type) type {
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
         /// from submitting. A worker's Gemini API key prompt holds it while
         /// its line does; an edit that removes the line closes the prompt
-        /// (`provider_picker_runtime.closeGoogleApiKeyPrompt`).
+        /// (`provider_picker_runtime.closeGoogleApiKeyPrompt`). Runs after
+        /// every key and paste, so a draft any menu gave back on the way,
+        /// here or before, shows its `$` list too.
         pub fn settleModelPickerDraft(app: *App) void {
+            defer syncSkillListToGivenBackDraft(app);
             settleQueryMenuDraft(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
             switch (picker) {
@@ -3960,12 +3963,29 @@ pub fn Runtime(comptime App: type) type {
         /// searches with the composer. A `/skills` list is left to its own
         /// close.
         pub fn syncSkillListToDraft(app: *App) void {
+            // This sync covers a draft a menu gave back too.
+            if (comptime @hasDecl(@TypeOf(app.input_runtime), "takeDraftGivenBack")) _ = app.input_runtime.takeDraftGivenBack();
             if (comptime !@hasField(App, "skills")) return;
             if (app.skills.menu.active) {
                 if (!app.skills.menu.origin.isMention()) return;
                 app.skills.closeMenu();
             }
             _ = openSkillMentionFromText(app);
+        }
+
+        /// A menu that set the person's draft aside gave it back
+        /// (`core_input_runtime.Runtime.takeDraftGivenBack`), so the `$` list
+        /// shows as if the person had typed that draft. fx takes the record
+        /// where menus close for another surface, before that surface closes
+        /// the list (`app_commands.closeComposerMenus`), after each key or
+        /// paste (`settleModelPickerDraft`), and once in each pass of the
+        /// event loop (`App.loopCollectFacts`), so every close of every menu
+        /// agrees.
+        pub fn syncSkillListToGivenBackDraft(app: *App) void {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "takeDraftGivenBack")) return;
+            if (!app.input_runtime.takeDraftGivenBack()) return;
+            syncSkillListToDraft(app);
+            app.shell.render_requests.request(.footer);
         }
 
         /// The `$` word at the cursor shows the skill list, as an `@` path
