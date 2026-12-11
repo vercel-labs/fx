@@ -3755,12 +3755,17 @@ fn commandOutputBody(
     // line break, as after a shell line continuation. Escape codes go first:
     // a key right after one has a token byte before it, so findSecretSpan
     // would not match it.
+    // Each line's own values are kept too: a password across lines can hold
+    // a key's value, which a wrapped row can show a piece of.
     var joined: std.ArrayList(u8) = .empty;
-    for (lines.items, 0..) |line, index| {
-        if (index > 0) try joined.append(arena, '\n');
-        try joined.appendSlice(arena, try stripAnsiEscapes(arena, line));
-    }
     var own: text_utils.SecretValues = .{};
+    for (lines.items, 0..) |line, index| {
+        const stripped = try stripAnsiEscapes(arena, line);
+        if (index > 0) try joined.append(arena, '\n');
+        try joined.appendSlice(arena, stripped);
+        try own.collect(arena, stripped);
+        try secrets.collect(arena, stripped);
+    }
     try own.collect(arena, joined.items);
     try secrets.collect(arena, joined.items);
     if (own.overflow) {
@@ -3854,7 +3859,11 @@ fn timelineText(
     }
     // The kept lines are masked as one text, once: a password can run on past
     // a line break, as after a shell line continuation or inside quotes, and
-    // a line masked alone would show its rest.
+    // a line masked alone would show its rest. Each line's own values are
+    // collected too, since such a password can hold a key's value, which a
+    // wrapped visible row can show a piece of.
+    var lines_of_kept = std.mem.splitScalar(u8, kept.items, '\n');
+    while (lines_of_kept.next()) |line| try secrets.collect(arena, line);
     return text_utils.maskSecretsCutShortCollect(arena, kept.items, secrets);
 }
 
@@ -5433,6 +5442,38 @@ test "trace masks a password that runs on after a line break" {
         }
     }
     try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 1), "text"), "ML_DONE") != null);
+}
+
+test "trace keeps each line's own secret values beside a password that runs across lines" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The quoted password runs over three lines and holds a key's value of
+    // its own, which a wrapped visible row can show a piece of.
+    const key_value = "S3cretApiKeyValue12345";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 2, "mysql -p\"abc");
+    try putCommandLine(arena, &command_lines, 2, "API_KEY=" ++ key_value);
+    try putCommandLine(arena, &command_lines, 2, "xyz\" db");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "mysql -p\"abc\nAPI_KEY=" ++ key_value ++ "\nxyz\" db" } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -p\"abc\n│ API_KEY=" ++ key_value ++ "\n│ xyz\" db",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var found = false;
+    for (secrets.values.items) |value| {
+        if (std.mem.eql(u8, value, key_value)) found = true;
+    }
+    try std.testing.expect(found);
 }
 
 test "trace transcript masks a secret that a line break splits" {
