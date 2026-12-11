@@ -1,13 +1,13 @@
 // Runs one part of an E2E file. tests/e2e/ci-run-files.sh sets
 // FX_E2E_PART=<part>/<parts> for a file that a shard weight manifest splits
-// with "parts", and the file imports describe, expect, and test from here
-// instead of bun:test. A hash of each test's name picks its part, so the split
-// is the same on every run and each test runs in exactly one part. Without
-// FX_E2E_PART every test runs.
+// with "parts", and the file imports afterEach, describe, expect, and test
+// from here instead of bun:test. A hash of each test's name picks its part, so
+// the split is the same on every run and each test runs in exactly one part.
+// Without FX_E2E_PART every test runs.
 import { appendFileSync } from "node:fs";
 import { test as bunTest } from "bun:test";
 
-export { describe, expect } from "bun:test";
+export { afterEach, describe, expect } from "bun:test";
 
 type Register = (name: string, ...rest: any[]) => void;
 
