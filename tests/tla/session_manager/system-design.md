@@ -2789,7 +2789,13 @@ not drop the cached prompt):
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
-  A host with no picker (fx-term.wasm) opens a fresh session, and the prompt
+  A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
+  with Super+R typed early, keeps the prompt for the new session the launch
+  opened: Esc sends it there, a session the person opens gets it in its
+  composer, unsent, and a restart prints it as for another session. A host
+  with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
+  and for a resume it cannot open (a missing id, an empty `last`, or a session
+  it cannot read, which the native TUI refuses at launch), and the prompt
   waits in its composer the same way. A launch prompt waits while any menu
   holds the composer as its search box, such as the agent list Ctrl+X opens
   in place of the picker, so it is never typed into a search; when the menu
