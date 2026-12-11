@@ -2685,8 +2685,8 @@ test "formatToolStatusWithStats accents the +/- counts and falls back to neutral
 
     const neutral = try formatToolStatusWithStats(alloc, "Edited x", 3, 1, .{});
     defer alloc.free(neutral);
-    try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m+3") != null);
-    try std.testing.expect(std.mem.find(u8, neutral, "\x1b[38;5;252m-1") != null);
+    try std.testing.expect(std.mem.find(u8, neutral, shared_theme.fx_dark.diff_added_style ++ "+3") != null);
+    try std.testing.expect(std.mem.find(u8, neutral, shared_theme.fx_dark.diff_removed_style ++ "-1") != null);
 }
 
 test "tool summaries use the light theme's grays in a light terminal" {
@@ -2959,7 +2959,7 @@ test "provisional lifecycle formats labeled and unlabeled eligible tools" {
     }
     switch (capture.events.items[1]) {
         .progress => |event| try std.testing.expectEqualStrings(
-            "● Reading\x1b[0m \x1b[38;5;245msrc/main.zig\x1b[0m",
+            "● Reading\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/main.zig\x1b[0m",
             event.text,
         ),
         else => return error.TestExpectedEqual,
@@ -3397,7 +3397,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
         try statuses.publish(&hooks, alloc, 7, "toolbox_1", toolbox.tool_name, .read, eligibleActionLabel(toolbox.tool_name), "skill:opaque/location", json);
     }
     try std.testing.expectEqualStrings(
-        "● Reading skill resource\x1b[0m \x1b[38;5;245mr/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
+        "● Reading skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "r/é中\"\\x1b[31m\\x0a\\x0d\\x09\\x00\\u{0080}.md\x1b[0m",
         capture.events.items[1].progress.text,
     );
     try std.testing.expectEqualStrings("r/é中\"\x1b[31m\n\r\t\x00\u{0080}.md", statuses.tracked.items[0].label_value.?);
@@ -3405,7 +3405,7 @@ test "provisional toolbox labels decode escaped UTF-8 and encode terminal contro
 
 test "provisional toolbox labels wait for the call when an encoded resource exceeds the progress buffer" {
     const alloc = std.testing.allocator;
-    const max_detail = 512 - "● Reading skill resource\x1b[0m \x1b[38;5;245m\x1b[0m".len;
+    const max_detail = 512 - ("● Reading skill resource\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "\x1b[0m").len;
     for ([_]usize{ max_detail, max_detail + 1, 512, 513, 4096 }) |len| {
         var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
         defer capture.deinit();
@@ -3441,7 +3441,7 @@ test "provisional non-skill labels retain hints regardless of completed argument
         var statuses = ProvisionalToolStatuses{};
         defer statuses.deinit(alloc);
         try statuses.publish(&hooks, alloc, 7, "read_1", "read_file", .read, eligibleActionLabel("read_file"), "original.txt", json);
-        try std.testing.expectEqualStrings("● Reading\x1b[0m \x1b[38;5;245moriginal.txt\x1b[0m", capture.events.items[1].progress.text);
+        try std.testing.expectEqualStrings("● Reading\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "original.txt\x1b[0m", capture.events.items[1].progress.text);
         try std.testing.expectEqualStrings("original.txt", statuses.tracked.items[0].label_value.?);
     }
 }

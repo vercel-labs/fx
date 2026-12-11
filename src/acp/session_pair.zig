@@ -131,34 +131,11 @@ fn chooseModel(in: Inputs, provider: ProviderId, run_provider: ?ProviderId) conf
     }
 }
 
-pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
-
-/// What a new session's speeds come from: the settings', with the
-/// environment's ultrafast mode, and the speed flags of `fx acp` over them.
-pub const SpeedInputs = struct {
-    settings: Speeds,
-    /// `--fast` (true) or `--no-fast` (false); null for neither.
-    fast_flag: ?bool = null,
-    /// `--ultrafast` (true) or `--no-ultrafast` (false); null for neither.
-    ultrafast_flag: ?bool = null,
-};
-
-/// The speeds a new session runs at, as `fx ask` sets them: the settings',
-/// then each flag, and turning one speed on turns the other off. A session
-/// on the Token Pass default (`token_pass_start`) runs at standard speed,
-/// which is all Token Pass credit pays for, unless a flag set the speed.
-pub fn runSpeeds(in: SpeedInputs, token_pass_start: bool) Speeds {
-    var speeds: Speeds = if (token_pass_start) .{ .fast_mode = false, .ultrafast_mode = false } else in.settings;
-    if (in.fast_flag) |on| {
-        speeds.fast_mode = on;
-        if (on) speeds.ultrafast_mode = false;
-    }
-    if (in.ultrafast_flag) |on| {
-        speeds.ultrafast_mode = on;
-        if (on) speeds.fast_mode = false;
-    }
-    return speeds;
-}
+/// The speed rule a new session follows, the same as the terminal's start
+/// model (`token_pass.runSpeeds`).
+pub const Speeds = token_pass.Speeds;
+pub const SpeedInputs = token_pass.SpeedInputs;
+pub const runSpeeds = token_pass.runSpeeds;
 
 /// A session's model and speeds once the team's Token Pass answer is known.
 pub const Finished = struct { model: []const u8, speeds: Speeds };
@@ -263,20 +240,6 @@ fn remote() ProviderId {
 
 fn local() ProviderId {
     return model_provider.parse("local").?;
-}
-
-test "runSpeeds: a flag that turns one speed on turns the other off, also over the settings and a Token Pass start model" {
-    // `fx acp`'s parser sets both flags, so the table never sets one alone.
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, false));
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, false));
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, true));
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, true));
-    // A flag that turns a speed off leaves the other to the settings, or to
-    // the Token Pass start model, which turns it off.
-    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, false));
-    try testing.expectEqual(standard, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, true));
-    try testing.expectEqual(fast, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, false));
-    try testing.expectEqual(standard, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, true));
 }
 
 test "the session pair rule, row by row" {
