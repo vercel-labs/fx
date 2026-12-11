@@ -2880,6 +2880,11 @@ not drop the cached prompt):
     (`snapshot_write_failed`); the open goes on with what it counted, and
     the next open writes it. Only a cut that fails too fails the open. A
     second fx waits on the flock (D38).
+  - **Every snapshot:** the snapshot after an append's or an import's batch
+    writes the same way. A write that fails is cut back and reported, the
+    batch already written stands and is synced, and the next snapshot waits
+    as long as after one that was written. Only a cut that fails too fails
+    the append or the import.
   - **Gave up:** a fold that gives up on the inputs (past the cap, or a
     settle of an id no line accepted) writes `open_inputs_unknown: true`, so
     an open does not count them again for nothing. An older fx ignores the
@@ -2887,7 +2892,8 @@ not drop the cached prompt):
   - **History:** the snapshot line sends nothing and starts no page, as a
     `closed` line, so pages, cursors and the newest-end marker are as before.
   - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay`,
-    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`.
+    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`,
+    over both `OpenWriteFails` and `SnapshotWriteFails`.
 
   **Why:** a long chat opened with three reads of its whole log, two of
   them for fields its snapshot lacked, on every open. **Alternative:** count
