@@ -850,9 +850,10 @@ fn sgrParameterValue(part: []const u8) ?u16 {
 /// mode is read by value, so the `05` of `38;05;0` is a 5, as
 /// `vt_emulator.Grid.extendedColorAt` reads it. A group with a colon is no
 /// semicolon mode or operand, so the 0 of `38;5:1;0` and of `38;2;1:2;0;0`
-/// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, and the
-/// pacer's SGR tracker read colors with this one rule. It reads at most 4
-/// parameters, however long `rest` is.
+/// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, the pacer's
+/// SGR tracker, and `sgrEndsStyles` in src/ui/render_engine/transcript_blocks.zig
+/// read colors with this one rule. It reads at most 4 parameters, however
+/// long `rest` is.
 pub fn semicolonColorOperands(rest: []const u8) usize {
     var parts = std.mem.splitScalar(u8, rest, ';');
     const mode = parts.next() orelse return 0;
