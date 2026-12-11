@@ -44,7 +44,10 @@ class WeightsError(Exception):
 
 
 def _seconds(whole: str, fraction: str | None) -> float:
-    moment = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    try:
+        moment = datetime.strptime(whole, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise WeightsError(f"the log has an impossible time: {whole}") from None
     return moment.timestamp() + (float(fraction) if fraction else 0.0)
 
 
@@ -90,12 +93,27 @@ def unit_seconds(log: str) -> dict[str, float]:
 
 
 def file_seconds(units: dict[str, float]) -> dict[str, float]:
-    """Each file's run time in one run: the sum over its parts."""
+    """Each file's run time in one run, from every unit the run's shards ran:
+    the file's own time, or the sum over its parts. A file that the run ran
+    only some parts of is left out, since part of its time is missing."""
     files: dict[str, float] = {}
+    parts: dict[str, set[str]] = {}
     for unit, seconds in units.items():
-        file = unit.split("#")[0]
+        file, _, part = unit.partition("#")
         files[file] = files.get(file, 0.0) + seconds
-    return files
+        parts.setdefault(file, set()).add(part)
+    complete = {}
+    for file, seen in parts.items():
+        if seen == {""}:
+            complete[file] = files[file]
+            continue
+        totals = {part.partition("/")[2] for part in seen}
+        if "" in seen or len(totals) != 1:
+            continue
+        count = int(totals.pop())
+        if seen == {f"{index}/{count}" for index in range(1, count + 1)}:
+            complete[file] = files[file]
+    return complete
 
 
 def refreshed(manifest: list[dict], runs: list[dict[str, float]]) -> list[dict]:
@@ -125,11 +143,15 @@ def read_runs(folder: pathlib.Path) -> list[dict[str, float]]:
     shard log saved in it."""
     runs = []
     for run in sorted(path for path in folder.iterdir() if path.is_dir()):
-        files: dict[str, float] = {}
+        # The parts of a split file run in different shards, so a run's
+        # units are collected from all its logs before files are counted.
+        units: dict[str, float] = {}
         for log in sorted(run.glob("*.log")):
-            text = log.read_text(encoding="utf-8", errors="replace")
-            for file, seconds in file_seconds(unit_seconds(text)).items():
-                files[file] = files.get(file, 0.0) + seconds
+            for unit, seconds in unit_seconds(log.read_text(encoding="utf-8", errors="replace")).items():
+                if unit in units:
+                    raise WeightsError(f"run {run.name} ran {unit} in two shards")
+                units[unit] = seconds
+        files = file_seconds(units)
         if files:
             runs.append(files)
     return runs

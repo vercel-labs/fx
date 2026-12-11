@@ -66,6 +66,18 @@ class UnitSecondsTests(unittest.TestCase):
     def test_the_parts_of_a_file_add_up(self) -> None:
         self.assertEqual({"a.test.ts": 10.0, "b.test.ts": 22.0}, weights.file_seconds(weights.unit_seconds(LOG)))
 
+    def test_an_impossible_time_is_refused_as_a_log_error(self) -> None:
+        log = LOG.replace("2026-12-10T20:00:03.", "2026-02-30T20:00:03.", 1)
+        self.assertNotEqual(LOG, log)
+        with self.assertRaisesRegex(weights.WeightsError, "impossible time: 2026-02-30T20:00:03"):
+            weights.unit_seconds(log)
+
+    def test_a_file_with_only_some_of_its_parts_is_left_out(self) -> None:
+        self.assertEqual({"a.test.ts": 1.0}, weights.file_seconds({"a.test.ts": 1.0, "b.test.ts#1/3": 2.0, "b.test.ts#3/3": 3.0}))
+        self.assertEqual({}, weights.file_seconds({"b.test.ts#1/2": 2.0, "b.test.ts#2/3": 3.0}))
+        self.assertEqual({}, weights.file_seconds({"b.test.ts": 2.0, "b.test.ts#2/2": 3.0}))
+        self.assertEqual({"b.test.ts": 9.0}, weights.file_seconds({"b.test.ts#1/3": 2.0, "b.test.ts#2/3": 3.0, "b.test.ts#3/3": 4.0}))
+
 
 class RefreshTests(unittest.TestCase):
     MANIFEST = [
@@ -108,6 +120,30 @@ class RefreshTests(unittest.TestCase):
                 '  { "file": "c.test.ts", "weight": 7 }\n]\n',
                 manifest.read_text(encoding="utf-8"),
             )
+
+
+class ReadRunsTests(unittest.TestCase):
+    PART_ONE = shard_log(["b.test.ts#1/2"], [(3, "bun test v1.3.14"), (8, "Ran 1 test across 1 file. [5.00s]"), (9, "Post job cleanup.")])
+    PART_TWO = shard_log(["b.test.ts#2/2"], [(3, "bun test v1.3.14"), (10, "Ran 1 test across 1 file. [7.00s]"), (11, "Post job cleanup.")])
+
+    def run_folder(self, logs: dict[str, str]) -> pathlib.Path:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        run = pathlib.Path(temp.name) / "1"
+        run.mkdir()
+        for name, text in logs.items():
+            (run / name).write_text(text, encoding="utf-8")
+        return pathlib.Path(temp.name)
+
+    def test_the_parts_a_run_ran_in_different_shards_add_up(self) -> None:
+        self.assertEqual([{"b.test.ts": 12.0}], weights.read_runs(self.run_folder({"1.log": self.PART_ONE, "2.log": self.PART_TWO})))
+
+    def test_a_run_with_one_part_missing_does_not_measure_the_file(self) -> None:
+        self.assertEqual([], weights.read_runs(self.run_folder({"1.log": self.PART_ONE})))
+
+    def test_a_unit_that_two_shards_ran_is_refused(self) -> None:
+        with self.assertRaisesRegex(weights.WeightsError, "ran b.test.ts#1/2 in two shards"):
+            weights.read_runs(self.run_folder({"1.log": self.PART_ONE, "2.log": self.PART_ONE}))
 
 
 class CommandTests(unittest.TestCase):
