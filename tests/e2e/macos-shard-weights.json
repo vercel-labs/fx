@@ -14,7 +14,7 @@
   { "file": "file-tool-paths.test.ts", "weight": 1 },
   { "file": "file-tool-permissions.test.ts", "weight": 1 },
   { "file": "file-wait-helpers.test.ts", "weight": 2 },
-  { "file": "gateway-endpoint.test.ts", "weight": 1 },
+  { "file": "gateway-endpoint.test.ts", "weight": 6 },
   { "file": "gateway-stream-lifecycle.test.ts", "weight": 359 },
   { "file": "google-provider.test.ts", "weight": 24 },
   { "file": "google-sign-in.test.ts", "weight": 37 },
