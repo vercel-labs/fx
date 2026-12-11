@@ -56,9 +56,21 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
-    /// Guards each file's `synced` length: a sync on one thread and the cut
-    /// of a failed snapshot on another can note it at once.
+    /// Guards `files` and each file's `synced` length, `writers`, and
+    /// `closed_unsynced`: a sync on one thread and the cut of a failed
+    /// snapshot, a first write, or a close on another can note them at once.
+    /// A note that reads a file's length reads it under the lock, so a cut
+    /// on another thread cannot land between the read and the note.
     synced_lock: Io.Mutex = .init,
+    /// Tests only, one-shot: runs in `noteSync` just before it takes
+    /// `synced_lock`, where another thread can run, so a test can cut the
+    /// file there.
+    before_sync_lock: ?Hook = null,
+
+    pub const Hook = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque) void,
+    };
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -111,6 +123,8 @@ pub const Fault = struct {
     pub fn powerLoss(f: *Fault) usize {
         const random = f.prng.random();
         var damaged: usize = 0;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         for (f.files.items) |tracked| {
             if (cutUnsynced(f.io, random, tracked)) damaged += 1;
         }
@@ -125,6 +139,8 @@ pub const Fault = struct {
 
     /// The machine comes back: everything on disk now counts as durable.
     pub fn reboot(f: *Fault) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         f.forget();
         f.dead = false;
     }
@@ -132,6 +148,8 @@ pub const Fault = struct {
     /// Whether the first `len` bytes of `name` would survive a power loss
     /// now. A file never written since the last reboot is fully durable.
     pub fn isDurable(f: *Fault, dir: storage.Dir, name: []const u8, len: u64) bool {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const st = dir.handle.statFile(f.io, name, .{ .follow_symlinks = false }) catch return false;
         const tracked = f.find(st.inode) orelse return st.size >= len;
         return tracked.synced >= len;
@@ -200,6 +218,8 @@ pub const Fault = struct {
     /// Before the first write to an inode, everything already in it is
     /// durable (it survived the last reboot or was synced).
     pub fn noteBeforeWrite(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) == null) {
             f.writers.append(f.gpa, file.handle.handle) catch return error.Io;
         }
@@ -215,25 +235,33 @@ pub const Fault = struct {
     }
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
-        const st = file.handle.stat(s.io) catch return error.Io;
+        if (f.before_sync_lock) |hook| {
+            f.before_sync_lock = null;
+            hook.run(hook.context);
+        }
         f.synced_lock.lockUncancelable(f.io);
         defer f.synced_lock.unlock(f.io);
+        const st = file.handle.stat(s.io) catch return error.Io;
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
-        const st = file.handle.stat(f.io) catch return;
         f.synced_lock.lockUncancelable(f.io);
         defer f.synced_lock.unlock(f.io);
+        const st = file.handle.stat(f.io) catch return;
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
     }
 
     pub fn forgetWriter(f: *Fault, file: storage.File) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
     }
 
     pub fn noteClose(f: *Fault, s: storage.Storage, file: storage.File) void {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
         const st = file.handle.stat(s.io) catch return;
@@ -467,6 +495,39 @@ test "a failed sync is reported and changes nothing on disk" {
     fault.fail_next_sync = true;
     try testing.expectError(error.Io, s.sync(file));
     try s.sync(file);
+    try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+test "a sync notes the length the file has under the lock, so a cut just before the lock is not undone" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 5);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "0123456789", 0);
+    // Another thread cuts the file back while this sync waits for the lock,
+    // as a failed snapshot's cut-back does.
+    const Cut = struct {
+        s: storage.Storage,
+        file: storage.File,
+        err: ?anyerror = null,
+        fn run(context: *anyopaque) void {
+            const cut: *@This() = @ptrCast(@alignCast(context));
+            cut.s.setLength(cut.file, 4) catch |err| {
+                cut.err = err;
+            };
+        }
+    };
+    var cut: Cut = .{ .s = s, .file = file };
+    fault.before_sync_lock = .{ .context = &cut, .run = Cut.run };
+    try s.sync(file);
+    try testing.expect(fault.before_sync_lock == null);
+    try testing.expectEqual(@as(?anyerror, null), cut.err);
+    try testing.expectEqual(@as(u64, 4), try s.length(file));
+    // The sync covers the 4 bytes left, not the 10 there were.
     try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
 }
 
