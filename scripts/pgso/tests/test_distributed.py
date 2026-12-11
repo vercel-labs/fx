@@ -326,8 +326,8 @@ class WorkflowContractTests(unittest.TestCase):
                 stubs.mkdir()
                 calls = root / "calls.txt"
                 # Each download fails on purpose, so the step stops before it
-                # would unpack or link anything. LLVM checks its digest with
-                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
+                # would unpack or link anything. LLVM and Hyperfine both go
+                # through scripts/download-verified.sh, which checks the digest.
                 workspace = root / "workspace"
                 (workspace / "scripts").mkdir(parents=True)
                 log = shlex.quote(str(calls))
@@ -355,16 +355,14 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"::error::no pinned", result.stdout)
                     self.assertIn(arch, result.stdout)
                     self.assertEqual("", recorded)
-                elif step_id.startswith("hyperfine"):
+                else:
                     archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
+                    project = "llvm/llvm-project" if step_id.startswith("llvm") else "sharkdp/hyperfine"
                     self.assertEqual(
                         ["download-verified.sh",
-                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                         f"https://github.com/{project}/releases/download/{url}", digest, archive],
                         recorded.splitlines(),
                     )
-                else:
-                    self.assertIn(f"/releases/download/{url} ", recorded)
-                    self.assertIn(f"sha256sum {digest}  ", recorded)
 
     def test_behavior_workers_install_pinned_zig_without_llvm(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
