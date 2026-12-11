@@ -33,6 +33,11 @@ const captured_wait_poll_ms: i64 = 10;
 /// Tests set a long poll, so a run that misses its wake-up shows as slow.
 var test_captured_wait_poll_ms: ?i64 = null;
 
+/// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
+/// which another call can drop its last hold on one of them.
+const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
+var test_stop_window_hook: ?StopWindowHook = null;
+
 fn capturedWaitPollMs() i64 {
     if (builtin.is_test) {
         if (test_captured_wait_poll_ms) |ms| return ms;
@@ -1922,12 +1927,19 @@ pub const Runtime = struct {
                 if (mode == .force) entry.force_cancel.store(true, .seq_cst);
                 entry.cancel.store(true, .seq_cst);
                 entry.start_gate.set(zio);
+                // A hold of its own, as `acquireEntry` takes, so the entry outlives the join below: the call that
+                // ran the command can commit its last delivery and release it meanwhile, and the last release of
+                // an entry marked for deletion frees it (`releaseEntry`).
+                entry.active_operations += 1;
                 live[live_len] = entry;
                 live_len += 1;
             }
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        if (builtin.is_test) {
+            if (test_stop_window_hook) |hook| hook.run(hook.context);
+        }
         // After the commands are told to end, so a background stop that
         // waits on one returns soon, and before the joins and the caller's
         // teardown, which the tasks still use.
@@ -1936,7 +1948,10 @@ pub const Runtime = struct {
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
         );
-        for (live[0..live_len]) |entry| self.joinEntry(entry);
+        for (live[0..live_len]) |entry| {
+            self.joinEntry(entry);
+            self.releaseEntry(entry);
+        }
     }
 
     const AdmissionResult = struct {
@@ -3490,6 +3505,70 @@ test "captured stop returns when the command settles without waiting out the pol
         else => return error.TestUnexpectedResult,
     }
     try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+}
+
+test "a shutdown holds each command it stops until it joined it, so a call's last release meanwhile frees nothing it joins" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const OutputSeen = struct {
+        event: std.Io.Event = .unset,
+
+        fn append(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            _: []const u8,
+        ) !void {
+            const seen: *@This() = @ptrCast(@alignCast(raw));
+            seen.event.set(io_mod.getIo());
+        }
+    };
+    var output_seen: OutputSeen = .{};
+    var input = StartCapturedInput{
+        .execution_id = "managed-shutdown-hold",
+        .command = "printf 'ready\\n'; sleep 5",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+        .output_chunk_ctx = &output_seen,
+        .on_output_chunk = OutputSeen.append,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    try output_seen.event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(2_000), .clock = .awake } });
+
+    // The shell call that ran the command still holds it, and its last delivery marked it for deletion, as a
+    // cancelled turn's call does while a close stops the command.
+    const Call = struct {
+        runtime: *Runtime,
+        entry: *Entry,
+        kept_through_release: ?bool = null,
+
+        fn release(raw: *anyopaque) void {
+            const call: *@This() = @ptrCast(@alignCast(raw));
+            call.runtime.releaseEntry(call.entry);
+            call.kept_through_release = call.runtime.acquireEntry("managed-shutdown-hold") != null;
+            if (call.kept_through_release.?) call.runtime.releaseEntry(call.entry);
+        }
+    };
+    var call: Call = .{ .runtime = &runtime, .entry = runtime.acquireEntry("managed-shutdown-hold").? };
+    runtime.markDelete(call.entry);
+    test_stop_window_hook = .{ .context = &call, .run = Call.release };
+    defer test_stop_window_hook = null;
+
+    runtime.shutdown();
+
+    try std.testing.expectEqual(@as(?bool, true), call.kept_through_release);
+    try std.testing.expect(runtime.acquireEntry("managed-shutdown-hold") == null);
 }
 
 test "a cancel takes only the running commands steering detached in its turn" {

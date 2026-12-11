@@ -575,11 +575,12 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch something that takes time. Start a command, and its new output arrives as messages: you never poll it with shell or a subagent. To watch CI checks, logs, deploys or health checks, or to tell the user when something happens, start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+    "Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
     .{ .name = "command", .json_type = .string, .description = "For start: a shell command that prints a line for each event, such as gh pr checks 123 --watch." },
+    .{ .name = "until", .json_type = .string, .description = "For start: a case-sensitive regex for one whole line; the first matching line ends the monitor. Literals, . [...] ^ $ ( ) | * + ? \\d \\w \\s; no (?i), \\b, {n} or lookaround." },
     .{ .name = "label", .json_type = .string, .description = "For start: a short name for its messages." },
     .{ .name = "id", .json_type = .string, .description = "For stop: the id start returned." },
 };
@@ -987,9 +988,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "d924d0646fde4940f5fd973b78d8ee5d01a49d27fbb0ffb1f44f915bfe0364f7"
+            "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
         else
-            "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
+            "fd2291e3bd854bd957df22cd18fa68a494acafe2833cfebb5f1d5a654c1fb21b",
         &actual_hex,
     );
 }
@@ -1883,6 +1884,16 @@ test "every built-in tool but toolbox, the tools it replaces, and vision can mov
         try std.testing.expect(found);
     }
     for (toolbox_core.default_behind) |name| try std.testing.expect(tool_placement.Tool.parse(name) != null);
+}
+
+test "monitor toolbox menu line fits without truncation and names what it watches" {
+    const toolbox_core = @import("../core/tooling/toolbox.zig");
+    const line = toolbox_core.shortLine(monitor.description, (toolbox_core.Limits{}).line_bytes);
+    try std.testing.expect(!line.cut);
+    try std.testing.expect(std.mem.find(u8, line.text, "CI") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "PRs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "logs") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "messages") != null);
 }
 
 /// Runs intake's validate-then-repair on one call of a real built-in tool.

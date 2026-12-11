@@ -17,6 +17,9 @@ const trace_report = @import("trace_report.zig");
 /// The footer's working line while a job runs.
 const status_text = "Preparing trace…";
 
+/// How often the exit's wait for a cancelled job looks again.
+const exit_poll_ms: u64 = 5;
+
 /// What a job does off the terminal's thread, in order: finish the report, write it, and copy the file. `start` takes
 /// it, so a test can pass steps that wait or fail.
 pub const Steps = struct {
@@ -207,6 +210,26 @@ pub const State = struct {
         debug_trace.logf("shutdown", "event=trace_job_cancel", .{});
     }
 
+    /// The process's exit: cancels a running job, waits for it until `deadline_ms` on the awake clock, and frees
+    /// nothing, since the process ends next. A job that ended by then is joined. One that has not, such as one whose
+    /// git does not end, is left to the exit: its git and `ps` stop with every other child (`process_group.stopEvery`),
+    /// and the close latch holds its write, so it never publishes a trace. A `.partial` file it may leave is removed
+    /// by a later `/trace` (R3.9, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+    pub fn leaveForExit(self: *State, deadline_ms: i64) void {
+        const job = self.job orelse return;
+        self.cancel();
+        while (!job.done.load(.acquire)) {
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) {
+                debug_trace.logf("shutdown", "event=trace_job_left reason=exit_deadline", .{});
+                return;
+            }
+            io_mod.sleep(exit_poll_ms * std.time.ns_per_ms);
+        }
+        // The task returned, so its await does not wait.
+        if (job.future) |*future| future.await(io_mod.getIo());
+        job.future = null;
+    }
+
     /// Shutdown: cancels a running job and awaits it. The flag stops the job before its next step and ends the git
     /// command that runs, and the task's cancel ends the wait for `ps`, so exit does not wait for either.
     pub fn deinit(self: *State) void {
@@ -236,6 +259,8 @@ const HeldSteps = struct {
     copies: bool = true,
     write_calls: std.atomic.Value(u32) = .init(0),
     copy_calls: std.atomic.Value(u32) = .init(0),
+    /// When set, `finish` waits for the release alone, as a git that does not end on the cancel.
+    ignores_cancel: bool = false,
     /// When set, `write` writes a real file in this folder and returns its path.
     write_dir: ?[]const u8 = null,
     /// What comes while `write` writes the file, after the job's checks: a cancel of `state`'s job, or a close.
@@ -259,7 +284,7 @@ const HeldSteps = struct {
         const self: *HeldSteps = @ptrCast(@alignCast(context.?));
         self.finish_started.store(true, .release);
         // As git does in a real job: the task's cancel ends the wait.
-        while (self.release.load(.acquire) == 0 and !cancel.load(.acquire)) {
+        while (self.release.load(.acquire) == 0 and (self.ignores_cancel or !cancel.load(.acquire))) {
             io_mod.getIo().futexWait(u32, &self.release.raw, 0) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
             };
@@ -510,4 +535,45 @@ test "a finished trace job publishes the whole file under its final name, and it
     const temp = try std.mem.concat(alloc, u8, &.{ path, ".partial" });
     defer alloc.free(temp);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, temp, .{}));
+}
+
+test "the exit joins a trace job that its cancel ends, and leaves one that does not end by the deadline" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    {
+        var state: State = .{};
+        defer state.deinit();
+        var held: HeldSteps = .{};
+        try state.start(alloc, try trace_report.Snapshot.initForTest(alloc, ""), held.steps());
+        try testing.expect(testing_listener.waitFor(&held.finish_started, 10_000));
+        const job = state.job.?;
+        const exit = try std.Thread.spawn(.{}, State.leaveForExit, .{ &state, io_mod.awakeMilliTimestamp() + 10_000 });
+        // The exit cancelled the job; its step then ends, as git ends on the cancel.
+        try testing.expect(testing_listener.waitFor(&job.cancel, 10_000));
+        held.release.store(1, .release);
+        io_mod.getIo().futexWake(u32, &held.release.raw, std.math.maxInt(u32));
+        exit.join();
+        try testing.expect(job.done.load(.acquire));
+        try testing.expectEqual(Outcome.cancelled, job.outcome);
+        try testing.expect(job.future == null);
+    }
+    {
+        var state: State = .{};
+        var held: HeldSteps = .{ .ignores_cancel = true };
+        // Outside tests fx ends after the exit left the job. The test lets the job go and frees it.
+        defer {
+            held.release.store(1, .release);
+            io_mod.getIo().futexWake(u32, &held.release.raw, std.math.maxInt(u32));
+            state.deinit();
+        }
+        try state.start(alloc, try trace_report.Snapshot.initForTest(alloc, ""), held.steps());
+        try testing.expect(testing_listener.waitFor(&held.finish_started, 10_000));
+        const before = io_mod.awakeMilliTimestamp();
+        state.leaveForExit(before + 30);
+        const waited = io_mod.awakeMilliTimestamp() - before;
+        try testing.expect(waited >= 30);
+        try testing.expect(waited < 5_000);
+        try testing.expect(!state.job.?.done.load(.acquire));
+        try testing.expectEqual(@as(u32, 0), held.write_calls.load(.acquire));
+    }
 }

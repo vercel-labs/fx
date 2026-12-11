@@ -180,6 +180,11 @@ pub const DisplayUnit = struct {
     cell_width: usize,
 };
 
+/// The most cells one unit takes: a wide character or an emoji sequence
+/// takes two, and `displayUnitAt` gives no unit more. So a row this wide or
+/// wider holds every unit.
+pub const max_cell_width: usize = 2;
+
 pub noinline fn visibleWidth(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
@@ -313,6 +318,17 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// Where the zero-width marks at `text[start..]` end: the ones that go with
+/// the character before them when a row draws it as `?` because it is wider
+/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
+/// line break, a tab or a sequence ends them.
+pub fn marksRunEnd(text: []const u8, start: usize) usize {
+    const marks_end = zeroWidthMarksEnd(text, start);
+    var end = start;
+    while (end < marks_end and text[end] >= 0x80) end += 1;
+    return end;
+}
+
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
 /// zero-width marks, such as a combining accent, of the last character it
 /// leaves out, which would join what the caller draws before the kept end.
@@ -377,18 +393,18 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     const rgi_len = matchRgiSequence(text, index);
-    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = 2 };
+    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = max_cell_width };
 
     const first = decodeNextRune(text, index);
     const next_index = index + first.len;
     if (next_index < text.len and isInRanges(first.codepoint, &variation_bases)) {
         const selector = decodeNextRune(text, next_index);
         if (selector.codepoint == 0xfe0e) {
-            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) 2 else 1;
+            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) max_cell_width else 1;
             return .{ .byte_len = first.len + selector.len, .cell_width = cell_width };
         }
         if (selector.codepoint == 0xfe0f) {
-            return .{ .byte_len = first.len + selector.len, .cell_width = 2 };
+            return .{ .byte_len = first.len + selector.len, .cell_width = max_cell_width };
         }
     }
 
@@ -459,7 +475,7 @@ noinline fn runeWidth(codepoint: u21) usize {
     if (codepoint < 32 or (codepoint >= 0x7f and codepoint < 0xa0)) return 0;
     if (isZeroWidthContinuation(codepoint)) return 0;
     if (isInRanges(codepoint, &wide_ranges) or
-        isInRanges(codepoint, &emoji_presentation_ranges)) return 2;
+        isInRanges(codepoint, &emoji_presentation_ranges)) return max_cell_width;
     return 1;
 }
 
@@ -572,7 +588,8 @@ pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
 pub noinline fn statusPrefixEnd(label: []const u8) usize {
     if (label.len == 0) return 0;
     const first = displayUnitAt(label, 0);
-    if (first.byte_len == 0 or first.byte_len >= label.len) return 0;
+    // A unit that draws no cell, such as an escape, is no status mark.
+    if (first.byte_len == 0 or first.byte_len >= label.len or first.cell_width == 0) return 0;
     return if (label[first.byte_len] == ' ') first.byte_len + 1 else 0;
 }
 
@@ -1197,6 +1214,13 @@ test "statusPrefixEnd detects a leading status rune and space" {
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("error text"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("▲"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd(""));
+    // From #5471's deep review (FXC-3797): a first unit that draws no cell,
+    // such as the escape of an `ESC SP` sequence, is no status mark, and
+    // taking it would split the sequence.
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b  bcd"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b ?x yz"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\u{200d} joined"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\t tabbed"));
 }
 
 test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
@@ -1408,6 +1432,17 @@ test "fuzz display unit boundaries" {
             "ab\x1b\t cd",
             "ab\x1b \t cd",
             "ab\x1b[1m\u{0301}",
+            // FXC-3703: a long unit that starts 33 to 40 bytes before the end
+            // of a run of non-ASCII text, so the cuts inside it fall where
+            // `finalUnitsEnd` must hold it back. A forward bound k bytes short
+            // hands it on when it is longer than `max_unit_bytes - k` bytes:
+            // the ZWJ family (25 bytes) finds k from 16, the flag (8) from 33,
+            // the tag flag (28) from 13, and the kiss with skin tones (35),
+            // the longest kind, from 6.
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F1EF}\u{1F1F5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F469}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FC}\u{65e5}\u{e9} tl\n",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }

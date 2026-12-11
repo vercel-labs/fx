@@ -827,7 +827,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
-    if (host) |h| try writeNotes(c, h);
+    if (host) |h| try writeNotes(c, arena, h);
     const p = try paths(c, arena);
     if (json) {
         try writeListJson(c.out, arena, statuses, p);
@@ -1012,11 +1012,8 @@ noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths
 }
 
 /// What loading the config skipped, so a server never vanishes without a reason.
-fn writeNotes(c: Context, host: *Host) !void {
-    // A reload on the UI thread may replace them meanwhile.
-    host.notes_mutex.lockUncancelable(host.runtime.io);
-    defer host.notes_mutex.unlock(host.runtime.io);
-    for (host.notes) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
+fn writeNotes(c: Context, arena: Allocator, host: *Host) !void {
+    for (try host.notesCopy(arena)) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
 }
 
 fn safe(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -1042,7 +1039,7 @@ fn findStatus(statuses: []const Status, name: []const u8) ?Status {
 fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     const host = (try c.hosts.get(c.hosts.context, null)) orelse return missing(c, arena, name);
     defer c.hosts.release(c.hosts.context, host);
-    try writeNotes(c, host);
+    try writeNotes(c, arena, host);
     const server = findServer(host, name) orelse return missing(c, arena, name);
     const tools: []runtime_mod.Tool = switch (host.runtime.tools(arena, name, c.cancel) catch |err| switch (err) {
         error.Held => runtime_mod.ToolsResult{ .tools = &.{} },

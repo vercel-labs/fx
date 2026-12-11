@@ -505,37 +505,30 @@ fn startV2Session(
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
+    // Every check that can refuse the new session runs before the active
+    // prompt stops, so a refused request leaves it running (R2.4, R3.8).
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    defer plan.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
-    try server.awaitTokenPassForNewSession(state);
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    var pair = try server.finishSessionPair(state, alloc, &plan);
+    defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
-    defer alloc.free(run_pair.model);
-    // A `--provider` session keeps the settings' model it runs. Under
-    // FX_MODEL it keeps the settings' model for that provider, as no run
-    // keeps the environment's, or nothing when they name none
-    // (`session_codec.runChoices`).
-    const settings_model: ?[]u8 = if (state.cfg.provider_override != null and state.process_model_override)
-        server.settingsModelFor(state, alloc, workspace_root, run_pair.provider) catch |err|
-            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
-    else
-        null;
-    defer if (settings_model) |model| alloc.free(model);
-    const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
-        .model = state.seed_model,
+        .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = state.turn_settings.fast_mode,
+        .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
-        .provider = .{ .value = state.provider, .source = run_sources.provider },
-        .model = .{ .value = run_pair.model, .source = run_sources.model },
-        .durable_provider_model = durable_provider_model,
+        .provider = .{ .value = pair.provider, .source = run_sources.provider },
+        .model = .{ .value = pair.model, .source = run_sources.model },
+        .durable_provider_model = pair.flag_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -557,7 +550,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, run_pair.model);
+    const model_copy = try alloc.dupe(u8, pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -569,9 +562,9 @@ fn startV2Session(
         .sink = sink,
         .run_sources = run_sources,
         .model = model_copy,
-        .provider = run_pair.provider,
-        .fast_mode = state.turn_settings.fast_mode,
-        .ultrafast_mode = state.turn_settings.ultrafast_mode,
+        .provider = pair.provider,
+        .fast_mode = pair.speeds.fast_mode,
+        .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -591,20 +584,35 @@ fn startV2Session(
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
 }
 
-/// `server.sessionRunPair`, or null once it answered `msg` with the
-/// not-selected refusal, which starts or loads nothing. Caller owns the model.
-fn runPairOrRefuse(
+/// `server.planSessionPair`, or null once it answered `msg` with the
+/// not-selected refusal, which starts or loads nothing. Caller deinits it.
+fn planOrRefuse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     workspace_root: []const u8,
     saved: ?session_codec.ProviderModel,
-) !?session_codec.ProviderModel {
-    return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
+) !?server.PairPlan {
+    return server.planSessionPair(state, alloc, workspace_root, saved) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
         return null;
     };
+}
+
+/// Both steps of a loaded session's pair, which never waits for the team:
+/// a load keeps its saved model or reads its settings, and never takes the
+/// start model. Null once it answered `msg` with the refusal.
+fn loadedPairOrRefuse(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    workspace_root: []const u8,
+    saved: session_codec.ProviderModel,
+) !?server.SessionPair {
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, saved)) orelse return null;
+    defer plan.deinit(alloc);
+    return try server.finishSessionPair(state, alloc, &plan);
 }
 
 fn writeNewSessionResponse(
@@ -696,8 +704,8 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
@@ -910,6 +918,12 @@ fn handleRestoreSession(
         // Loading the active session into another workspace releases it and
         // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
+            // Its pair in the new workspace is checked while it still runs,
+            // so a refusal leaves its prompt running (R2.4, R3.8).
+            var saved = try active.sink.currentPreferences(alloc);
+            defer saved.deinit(alloc);
+            var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            checked.deinit(alloc);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);
@@ -959,8 +973,8 @@ fn handleRestoreSession(
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
     // The refusal comes before the session loads.
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
     // The launch credential read, while it runs, is this session's sign-in:

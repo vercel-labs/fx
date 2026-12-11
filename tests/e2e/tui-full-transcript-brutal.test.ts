@@ -28,7 +28,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames } from "./render-lab/tape";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -482,16 +482,7 @@ async function waitForCommittedFrameAfter(
 }
 
 async function terminalOutputBytes(tapePath: string): Promise<number> {
-  const deadline = Date.now() + TIMEOUT;
-  while (true) {
-    try {
-      return stdoutFrames(tapePath).reduce((bytes, frame) => bytes + frame.payload.length, 0);
-    } catch (error) {
-      if (!(error instanceof Error) ||
-        !error.message.startsWith("truncated tape frame") || Date.now() >= deadline) throw error;
-      await sleep(25);
-    }
-  }
+  return (await readWholeStdoutFrames(tapePath, TIMEOUT)).reduce((bytes, frame) => bytes + frame.payload.length, 0);
 }
 
 async function measurePrimaryResize(

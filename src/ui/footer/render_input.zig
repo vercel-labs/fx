@@ -31,6 +31,7 @@ const core_input_runtime = @import("../../core/input/runtime.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
+const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 
 const activity_overlay = render_engine.activity_overlay;
@@ -478,7 +479,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
     };
 }
 
-const max_static_status_activity_rows: u16 = 3;
+pub const max_static_status_activity_rows: u16 = 3;
 
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
@@ -1031,7 +1032,7 @@ pub fn activityProjectionRows(projection: ActivityProjection, cols: u16) u16 {
         .turn_thinking => |thinking| if (thinking.tone == .thinking)
             1
         else
-            wrappedStatusRowCount(thinking.label, cols, max_static_status_activity_rows),
+            shimmer_runtime.staticActivityLabelRows(thinking.label, cols, max_static_status_activity_rows),
         .none, .tool_slot => 1,
     };
 }
@@ -1335,31 +1336,6 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);
 }
 
-fn wrappedStatusRowCount(label: []const u8, cols: u16, max_rows: u16) u16 {
-    if (max_rows <= 1 or cols == 0) return 1;
-    if (display_width.visibleWidthIgnoringAnsi(label) <= cols) return 1;
-
-    const safe_cols = @max(@as(usize, cols), 1);
-    const prefix_end = display_width.statusPrefixEnd(label);
-    const prefix_width = display_width.visibleWidthIgnoringAnsi(label[0..prefix_end]);
-    var remaining = label[prefix_end..];
-    var row_count: u16 = 0;
-    var first = true;
-    while (remaining.len > 0 and row_count < max_rows) {
-        const indent_width = if (first) prefix_width else @max(prefix_width, 1);
-        const available = if (safe_cols > indent_width) safe_cols - indent_width else 1;
-        var chunk = display_width.wrapCutIgnoringAnsi(remaining, available);
-        if (chunk.len == 0) {
-            const unit = display_width.displayUnitAt(remaining, 0);
-            chunk = remaining[0..unit.byte_len];
-        }
-        remaining = display_width.trimBreakWhitespace(remaining[chunk.len..]);
-        row_count += 1;
-        first = false;
-    }
-    return @max(row_count, 1);
-}
-
 pub fn activityFallbackLabel(buf: []u8, projection: ActivityProjection, ctx: RenderContext) []const u8 {
     return switch (projection) {
         .none => "",
@@ -1537,6 +1513,7 @@ test "a waiting prompt's activity row says what it waits for, with seconds, and 
         .{ .name = .checking_token_pass, .label = "• Checking Token Pass (2s)" },
         .{ .name = .loading_skills, .label = "• Loading skills (2s)" },
         .{ .name = .loading_models, .label = "• Loading models (2s)" },
+        .{ .name = .loading_mcp_config, .label = "• Loading MCP config (2s)" },
     };
     for (cases) |case| {
         ctx.shown_wait = .{ .name = case.name, .started_ms = 18_000 };

@@ -31,6 +31,7 @@ const child_state = @import("../subagent/child_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
@@ -371,7 +372,7 @@ fn appendUnreadableRoots(
         };
         if (kind != .root) continue;
         const changed_ms: i64 = if (sessions.dir.statFile(io_mod.getIo(), id, .{ .follow_symlinks = false })) |stat|
-            std.math.cast(i64, @divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms)) orelse 0
+            io_mod.fileTimeMs(stat.mtime)
         else |err| blk: {
             debug_trace.logf("convert", "action=ListedWithoutTime session={s} err={t}", .{ id, err });
             break :blk 0;
@@ -934,8 +935,7 @@ fn listedTime(dir: *io_mod.VerifiedDir, updated_at_ms: i64, has_history: bool) u
     var listed = updated_at_ms;
     if (has_history) {
         if (dir.dir.statFile(io_mod.getIo(), "events.jsonl", .{ .follow_symlinks = false })) |stat| {
-            const changed = std.math.cast(i64, @divFloor(stat.mtime.nanoseconds, std.time.ns_per_ms)) orelse std.math.maxInt(i64);
-            listed = @max(listed, changed);
+            listed = @max(listed, io_mod.fileTimeMs(stat.mtime));
         } else |_| {}
     }
     return @intCast(@max(listed, 0));
@@ -2182,4 +2182,46 @@ test "listing an unreadable session stops when the caller says so, and says why"
     const trace = try tracedLog(alloc, traced.path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "action=ListUnreadableCancelled session=one") != null);
+}
+
+test "a v1 log with a time far in the past keeps the session's own listing time" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-v1-listed-mtime");
+    defer home.deinit(alloc, io);
+    try home.dir.writeFile(io, .{ .sub_path = "events.jsonl", .data = "" });
+    var dir = io_mod.VerifiedDir{ .dir = home.dir };
+
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_past_ns);
+    try std.testing.expectEqual(@as(u64, 5000), listedTime(&dir, 5000, true));
+    try home.setTimes(io, "events.jsonl", testing_tmpfs.far_future_ns);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(i64)), listedTime(&dir, 5000, true));
+}
+
+test "an unreadable v1 root lists at its folder's time, held at the ends of i64" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-v1-unreadable-mtime");
+    defer home.deinit(alloc, io);
+    const id = "22222222222222222222222222222222";
+    const folder = ".fx/sessions/" ++ id;
+    try home.dir.createDirPath(io, folder);
+    try home.dir.writeFile(io, .{ .sub_path = folder ++ "/session.json", .data = "{", .flags = .{ .permissions = .fromMode(0o600) } });
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home.path, "/");
+    defer store.deinit(alloc);
+
+    const cases = [_]struct { ns: i96, listed_ms: i64 }{
+        .{ .ns = testing_tmpfs.far_past_ns, .listed_ms = std.math.minInt(i64) },
+        .{ .ns = testing_tmpfs.far_future_ns, .listed_ms = std.math.maxInt(i64) },
+    };
+    for (cases) |case| {
+        try home.setTimes(io, folder, case.ns);
+        var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+        defer catalog.deinit(alloc);
+        try catalog.invalid_ids.append(alloc, try alloc.dupe(u8, id));
+        try appendUnreadableRoots(&store, alloc, &catalog, null);
+        try std.testing.expectEqual(@as(usize, 1), catalog.summaries.items.len);
+        try std.testing.expectEqual(case.listed_ms, catalog.summaries.items[0].updated_at_ms);
+        try std.testing.expectEqual(case.listed_ms, catalog.summaries.items[0].created_at_ms);
+    }
 }

@@ -1181,6 +1181,25 @@ pub const RenderCell = struct {
 pub const max_render_cells: usize =
     max_render_snapshot_bytes / @sizeOf(RenderCell);
 
+/// The most rows or columns a terminal grid holds, so the most the TUI draws
+/// and `fx replay` replays. Code that walks a grid counts one past its last
+/// row or column in a `u16`, so neither side may be `maxInt(u16)`.
+pub const max_grid_side: u16 = std.math.maxInt(u16) - 1;
+
+/// Whether a grid of `cols` by `rows` is within the engine's limits: at most
+/// `max_grid_side` rows and columns, and at most `max_render_cells` cells.
+pub fn gridSizeFits(cols: u16, rows: u16) bool {
+    if (cols > max_grid_side or rows > max_grid_side) return false;
+    return @as(usize, cols) * rows <= max_render_cells;
+}
+
+/// The limits `gridSizeFits` keeps, in the words of a message that refuses a
+/// size.
+pub const grid_limits_text = std.fmt.comptimePrint(
+    "at most {d} cells, rows times columns, and at most {d} rows or columns",
+    .{ max_render_cells, max_grid_side },
+);
+
 /// Immutable row-major cell-grid projection. The producer retains ownership
 /// of `cells` and each cell's UTF-8 `text`.
 pub const RenderSnapshot = struct {

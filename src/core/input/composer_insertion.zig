@@ -179,10 +179,10 @@ test "bounded insertion rejects before applying the successful transition" {
 
     var picker: picker_state.State = .{};
     defer picker.deinit(alloc);
-    picker.effort_highlight = .auto;
-    picker.speed_highlight = "fast";
-    picker.file_completion_index = 3;
-    picker.file_completion_window_start = 1;
+    picker.draft.effort_highlight = .auto;
+    picker.draft.speed_highlight = "fast";
+    picker.draft.file_completion_index = 3;
+    picker.draft.file_completion_window_start = 1;
 
     var entities: registered_entities.State = .{};
     defer entities.deinit(alloc);
@@ -213,9 +213,9 @@ test "bounded insertion rejects before applying the successful transition" {
     try std.testing.expectEqualStrings(placeholder, edit.input.items);
     try std.testing.expectEqual(@as(?usize, 7), vertical.preferredColumn());
     try std.testing.expectEqual(text_scalar.Owner.composer, rejection.owner.?);
-    try std.testing.expect(picker.effort_highlight != null);
-    try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
+    try std.testing.expect(picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 3), picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.file_completion_window_start);
 
     try std.testing.expectEqual(
         editor_state.InsertResult.inserted,
@@ -224,9 +224,9 @@ test "bounded insertion rejects before applying the successful transition" {
     try std.testing.expectEqualStrings(placeholder ++ "!", edit.input.items);
     try std.testing.expectEqual(@as(?usize, null), vertical.preferredColumn());
     try std.testing.expect(rejection.owner == null);
-    try std.testing.expect(picker.effort_highlight == null);
-    try std.testing.expectEqual(@as(usize, 3), picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), picker.file_completion_window_start);
+    try std.testing.expect(picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 3), picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(?usize, "expanded!".len), pasted_blocks.expandedLen(
         edit.input.items,
         entities.pasted_blocks.items,

@@ -36,6 +36,31 @@ pub const BackgroundSessionPolicy = enum {
     stop_forget,
 };
 
+/// The id of the session whose log holds a switch's recorded input ids, kept
+/// without an allocation, so it is known whenever the ids are: a session id
+/// has at most 255 bytes (`session_layout.validateSessionId`).
+const SwitchInputsSession = struct {
+    bytes: [255]u8 = undefined,
+    len: u8 = 0,
+
+    /// Keeps `id` when no session is kept yet; a longer one is not kept.
+    pub fn keep(self: *SwitchInputsSession, id: []const u8) void {
+        if (self.len != 0 or id.len == 0 or id.len > self.bytes.len) return;
+        @memcpy(self.bytes[0..id.len], id);
+        self.len = @intCast(id.len);
+    }
+
+    /// Whether a session is kept.
+    pub fn kept(self: *const SwitchInputsSession) bool {
+        return self.len != 0;
+    }
+
+    /// Whether the kept session is `id`.
+    pub fn is(self: *const SwitchInputsSession, id: []const u8) bool {
+        return self.len != 0 and std.mem.eql(u8, self.bytes[0..self.len], id);
+    }
+};
+
 /// A save-failure notice in the transcript: its entry and the save's error.
 pub const WrittenSaveFailure = struct {
     entry_id: u32,
@@ -1264,17 +1289,29 @@ pub const FolderRelaunch = struct {
     /// sends it in the session, as any launch prompt goes in. Owned by the
     /// app allocator; whoever holds the restart frees it with `deinit`.
     launch_prompt: ?[]u8 = null,
-    /// A launch prompt for another session than the one the restart opens:
-    /// fx prints it before the restart instead of sending it. Owned like
-    /// `launch_prompt`.
+    /// A launch prompt for another session than the one the restart opens,
+    /// or for none: fx prints it before the restart instead of sending it.
+    /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
+    unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
-    /// A waiting launch prompt for the restart, and whether it is for the
-    /// session the restart opens.
-    pub const Prompt = struct { text: []u8, sends: bool };
+    /// A waiting launch prompt for the restart, whether it is for the
+    /// session the restart opens, and whether it had a session of its own.
+    pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
+
+    /// Why fx prints `unsent_prompt` and does not send it.
+    pub fn unsentReason(self: *const FolderRelaunch) []const u8 {
+        return if (self.unsent_named_session)
+            "the first prompt of the launch was for another session, so it was not sent"
+        else
+            "the launch named no session, so its first prompt was not sent";
+    }
 
     pub fn init(folder_path: []const u8, session_id_text: []const u8) error{NameTooLong}!FolderRelaunch {
         var relaunch: FolderRelaunch = .{};
@@ -1382,6 +1419,14 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     try std.testing.expectEqualStrings("--resume", with_prompt[2]);
     try std.testing.expectEqualStrings("--", with_prompt[4]);
     try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
+}
+
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
 }
 
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
@@ -2161,6 +2206,19 @@ pub const Persistence = struct {
     /// How many accepted user prompts stayed queued in the previous session
     /// across `/new` or session switch, for its notice in the opened session.
     switch_kept_queued_prompts: usize = 0,
+    /// How many prompts the person typed were queued and not started with no
+    /// record in the previous session's log, from an unsaved session or a
+    /// failed write, which the switch drops for good, for the same notice.
+    switch_unsaved_queued_prompts: usize = 0,
+    /// The session log's input ids of the prompts `switch_kept_queued_prompts`
+    /// counts, from the allocator `deinit` takes, so a switch that fails after
+    /// it cleared the queue withdraws them and they do not come back later.
+    switch_recorded_input_ids: std.ArrayList(u64) = .empty,
+    /// The saved session the switch began in, whose log holds those ids: a
+    /// withdrawal is written there only while the person is still in it, and
+    /// a switch that failed after it closed that session says so, whatever
+    /// the ids.
+    switch_recorded_session: SwitchInputsSession = .{},
     /// How many prompts that had not started the last switch dropped, which
     /// no session log keeps, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2217,7 +2275,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 52) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2251,6 +2309,9 @@ pub const Persistence = struct {
         storage.fork_menu = .{};
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
+        storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_recorded_input_ids = .empty;
+        storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
@@ -2369,6 +2430,7 @@ pub const Persistence = struct {
         // Before the session closes: a start capture still running uses it.
         self.turn_capture.deinit();
         self.tool_identities.deinit(std.heap.c_allocator);
+        self.switch_recorded_input_ids.deinit(alloc);
         if (self.v2) |v2| v2.close();
         for (self.fork_copies.items) |copy| copy.finish();
         self.fork_copies.deinit(alloc);
@@ -2452,6 +2514,31 @@ test "persistence in-place initialization preserves empty ownership" {
     try std.testing.expect(persistence.session_picker_load.task == null);
     try std.testing.expect(!persistence.session_picker_cache.ready);
     try std.testing.expect(persistence.resume_handoff_intent == .none);
+}
+
+test "a switch's recorded input ids that no withdrawal took are freed with the persistence" {
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    defer persistence.deinit(std.testing.allocator);
+    try persistence.switch_recorded_input_ids.appendSlice(std.testing.allocator, &.{ 7, 8 });
+    persistence.switch_recorded_session.keep("session-1");
+}
+
+test "a switch's session is kept once, from 1 to 255 bytes, and the first one stays" {
+    var session: SwitchInputsSession = .{};
+    session.keep("");
+    try std.testing.expect(!session.kept());
+    const longest: [255]u8 = @splat('a');
+    const too_long: [256]u8 = @splat('b');
+    session.keep(&too_long);
+    try std.testing.expect(!session.kept());
+    session.keep(&longest);
+    try std.testing.expect(session.kept());
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is(longest[0..254]));
+    session.keep("another");
+    try std.testing.expect(session.is(&longest));
+    try std.testing.expect(!session.is("another"));
 }
 
 /// A saved session with `turns` turns in one compaction cycle, for the

@@ -38,9 +38,7 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
 const staged_tail_preview_cap_bytes: usize = 4096;
-const staged_tail_preview_stride_words: usize = 16;
-const max_word_steps_per_chunk: usize = 32;
-const max_paced_tail_bytes: usize = 8 * 1024;
+const staged_tail_preview_stride_chunks: usize = 16;
 
 const test_tools = [_]tool_dispatch.Tool{
     test_builtin_tools.read_file,
@@ -62,8 +60,6 @@ pub const SemanticPresentationSink = struct {
     /// is the allocator that made them. Null when the sink shows no tail, so
     /// the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, events: []assistant_presentation.Event) anyerror!void,
-    /// True when the sink's consumer paces revealed text word by word.
-    paced_steps: bool = false,
 };
 
 /// The tool calls a reply started, every tool alike, kept without allocation
@@ -172,6 +168,13 @@ pub const StreamChunkContext = struct {
     alloc: Allocator = std.heap.c_allocator,
     saw_visible_text: bool = false,
     saw_tool_start: bool = false,
+    /// A tool with no row of its own, such as a provider's code execution,
+    /// started after text. That text stays buffered as it was; the next text
+    /// starts a new paragraph after it (`streamAssistantChunk`).
+    answer_after_tool_pending: bool = false,
+    /// The text after such a tool has started, with line breaks only so far;
+    /// the first text after them decides the paragraph break it still needs.
+    paragraph_break_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
@@ -202,9 +205,8 @@ pub const StreamChunkContext = struct {
     staged_saw_visible_text: bool = false,
     staged_initial_line_prefix: std.ArrayList(u8) = .empty,
     staged_shown_bytes: usize = 0,
-    staged_words_since_preview: usize = 0,
+    staged_chunks_since_preview: usize = 0,
     staged_preview_cap_traced: bool = false,
-    paced_tail_fallback_traced: bool = false,
     /// The tail last sent to the sink, to skip a send when nothing changed.
     sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
     /// Set when committed text or a block went out after the last tail. The
@@ -268,7 +270,7 @@ pub const StreamChunkContext = struct {
         self.staged_initial_line_prefix = .empty;
         self.staged_saw_visible_text = false;
         self.staged_shown_bytes = 0;
-        self.staged_words_since_preview = 0;
+        self.staged_chunks_since_preview = 0;
         self.staged_preview_cap_traced = false;
     }
 
@@ -322,6 +324,8 @@ pub const StreamChunkContext = struct {
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
+        self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.tool_starts.clear();
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
@@ -329,7 +333,6 @@ pub const StreamChunkContext = struct {
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
         self.published_phase = null;
-        self.paced_tail_fallback_traced = false;
         try sendAssistantTail(self);
     }
 
@@ -356,14 +359,8 @@ pub const StreamChunkContext = struct {
     pub fn accept_staged_response_language(self: *StreamChunkContext) !void {
         if (!self.response_language_staging()) return;
         self.response_language_accepted = true;
-        const shown_len = @min(self.staged_shown_bytes, self.raw_text.items.len);
         defer self.resetStagedPresentation();
-        if (shown_len > 0) {
-            try publishAssistantChunkResolvedWithMode(self, self.raw_text.items[0..shown_len], .one_shot);
-        }
-        if (shown_len < self.raw_text.items.len) {
-            try publishAssistantChunkResolvedWithMode(self, self.raw_text.items[shown_len..], .split_words);
-        }
+        try publishAssistantChunkResolved(self, self.raw_text.items);
     }
 
     pub fn drop_staged_response_language_candidate(self: *StreamChunkContext) void {
@@ -378,6 +375,8 @@ pub const StreamChunkContext = struct {
         self.raw_text.clearRetainingCapacity();
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
+        self.answer_after_tool_pending = false;
+        self.paragraph_break_pending = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
         self.response_language_next_probe_bytes = 5;
@@ -505,11 +504,22 @@ pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_
     }
 }
 
+/// Text after a tool starts a new answer. A provider-run tool sends no start
+/// of its own before the reply ends, so this is the only place a host learns
+/// of it.
+fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
+    if (!stream_ctx.saw_visible_text) return;
+    stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .answer_break) catch |err| {
+        debug_trace.logf("agent", "dropped the answer break after a tool start: {s}", .{@errorName(err)});
+    };
+}
+
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
     recordStreamToolStart(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
         publishTurnPhase(stream_ctx, .running);
         return;
     };
@@ -519,6 +529,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = "\n" }) catch {};
         stream_ctx.recordTextOutput("\n");
     }
+    startAnswerAfterTool(stream_ctx);
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
         stream_ctx.turn_id != 0 and
@@ -564,8 +575,39 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
     }
 }
 
+/// How many line breaks a run of `\r` and `\n` bytes holds, with `\r\n` as one.
+fn lineBreaksIn(run: []const u8) usize {
+    return std.mem.count(u8, run, "\n");
+}
+
+/// The line breaks the text after a tool with no row needs before it, so it
+/// sits one blank line from the text before the tool, as if the model wrote
+/// the break: none when that text or this chunk already brings them.
+fn paragraphBreakAfterTool(text_before: []const u8, chunk: []const u8) []const u8 {
+    const before = std.mem.trimEnd(u8, text_before, "\r\n");
+    if (std.mem.trim(u8, before, &std.ascii.whitespace).len == 0) return "";
+    const after = std.mem.trimStart(u8, chunk, "\r\n");
+    const have = lineBreaksIn(text_before[before.len..]) + lineBreaksIn(chunk[0 .. chunk.len - after.len]);
+    return "\n\n"[@min(2, have)..];
+}
+
 fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     if (chunk.len == 0) return;
+    if (stream_ctx.answer_after_tool_pending) {
+        stream_ctx.answer_after_tool_pending = false;
+        try flushAssistantStream(stream_ctx);
+        startAnswerAfterTool(stream_ctx);
+        stream_ctx.paragraph_break_pending = true;
+    }
+    // Line breaks alone count for the text after them, so the break waits,
+    // with no flush between them and that text: a `\r\n` split over two
+    // chunks stays one line break.
+    if (stream_ctx.paragraph_break_pending and std.mem.trimStart(u8, chunk, "\r\n").len > 0) {
+        stream_ctx.paragraph_break_pending = false;
+        // The break goes into the reply's own text, so every host shows it
+        // and the saved reply keeps it.
+        try streamAssistantChunk(stream_ctx, paragraphBreakAfterTool(stream_ctx.raw_text.items, chunk));
+    }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
     if (stream_ctx.response_language_staging()) {
@@ -594,20 +636,9 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
     try publishAssistantChunkResolved(stream_ctx, chunk);
 }
 
-const ChunkSplitMode = enum {
-    split_words,
-    one_shot,
-};
-
+/// Publishes one chunk whole, for every sink: the screen that paces text
+/// splits it into words itself.
 fn publishAssistantChunkResolved(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
-    try publishAssistantChunkResolvedWithMode(stream_ctx, chunk, .split_words);
-}
-
-fn publishAssistantChunkResolvedWithMode(
-    stream_ctx: *StreamChunkContext,
-    chunk: []const u8,
-    split_mode: ChunkSplitMode,
-) !void {
     if (chunk.len == 0) return;
     const alloc = stream_ctx.alloc;
     try stream_ctx.start_response();
@@ -665,10 +696,6 @@ fn publishAssistantChunkResolvedWithMode(
         &thematic_rule_completion
     else
         null;
-    const paces_steps = if (stream_ctx.semantic_presentation) |sink|
-        sink.assistant_tail != null and sink.paced_steps
-    else
-        false;
     const EmitState = struct {
         stream_ctx: *StreamChunkContext,
         out: *std.ArrayList(u8),
@@ -707,92 +734,7 @@ fn publishAssistantChunkResolvedWithMode(
         .semantic_code_completion = semantic_code_completion,
         .semantic_thematic_rule_completion = semantic_thematic_rule_completion,
     };
-    try pushPacedMarkdownSteps(
-        stream_ctx,
-        alloc,
-        &stream_ctx.markdown,
-        chunk,
-        start,
-        paces_steps,
-        !paces_steps or split_mode == .one_shot,
-        &emit_state,
-        EmitState.emitSlice,
-    );
-}
-
-fn pushPacedMarkdownSteps(
-    stream_ctx: *StreamChunkContext,
-    alloc: Allocator,
-    md: anytype,
-    chunk: []const u8,
-    start: usize,
-    paces_steps: bool,
-    force_one_shot: bool,
-    emit_ctx: anytype,
-    comptime emit_fn: anytype,
-) !void {
-    const open_tail_bytes = md.openTailByteCount();
-    if (paces_steps and !force_one_shot and open_tail_bytes >= max_paced_tail_bytes) {
-        traceLargeOpenTailFallback(stream_ctx, open_tail_bytes);
-    }
-    if (force_one_shot or open_tail_bytes >= max_paced_tail_bytes) {
-        try emit_fn(emit_ctx, alloc, chunk[start..], chunk.len, true);
-        return;
-    }
-
-    const total_pieces = countWordPieces(chunk, start);
-    var step_index: usize = 0;
-    var pos = start;
-    while (pos < chunk.len) : (step_index += 1) {
-        const current_open_bytes = md.openTailByteCount();
-        if (step_index > 0 and current_open_bytes >= max_paced_tail_bytes) {
-            traceLargeOpenTailFallback(stream_ctx, current_open_bytes);
-            try emit_fn(emit_ctx, alloc, chunk[pos..], chunk.len, true);
-            break;
-        }
-        const piece_end = nextGroupedPieceEnd(chunk, pos, step_index, total_pieces, max_word_steps_per_chunk);
-        try emit_fn(emit_ctx, alloc, chunk[pos..piece_end], piece_end, false);
-        pos = piece_end;
-    }
-}
-
-fn traceLargeOpenTailFallback(stream_ctx: *StreamChunkContext, open_bytes: usize) void {
-    if (stream_ctx.paced_tail_fallback_traced) return;
-    stream_ctx.paced_tail_fallback_traced = true;
-    debug_trace.logf(
-        "agent",
-        "paced tail split skipped kind=open_tail size={d} cap_bytes={d} reason=tail_bytes_limit",
-        .{ open_bytes, max_paced_tail_bytes },
-    );
-}
-
-fn countWordPieces(text: []const u8, start: usize) usize {
-    var count: usize = 0;
-    var pos = start;
-    while (pos < text.len) {
-        pos = display_width.nextWordPieceEnd(text, pos, false);
-        count += 1;
-    }
-    return count;
-}
-
-fn nextGroupedPieceEnd(
-    text: []const u8,
-    pos: usize,
-    step_index: usize,
-    total_pieces: usize,
-    max_steps: usize,
-) usize {
-    if (total_pieces <= max_steps) return display_width.nextWordPieceEnd(text, pos, false);
-    const base = total_pieces / max_steps;
-    const rem = total_pieces % max_steps;
-    const group_count = base + @intFromBool(step_index < rem);
-    var end = pos;
-    var taken: usize = 0;
-    while (taken < group_count and end < text.len) : (taken += 1) {
-        end = display_width.nextWordPieceEnd(text, end, false);
-    }
-    return end;
+    try emit_state.emitSlice(alloc, chunk[start..], chunk.len, true);
 }
 
 fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
@@ -830,64 +772,24 @@ fn pushStagedAssistantTail(stream_ctx: *StreamChunkContext, chunk: []const u8) !
         clear_staged_initial_prefix = true;
     }
 
-    const chunk_raw_start = stream_ctx.raw_text.items.len - chunk.len;
-    const StagedEmitState = struct {
-        stream_ctx: *StreamChunkContext,
-        sink: SemanticPresentationSink,
-        chunk_raw_start: usize,
-
-        fn emitSlice(self: *@This(), alloc_arg: Allocator, slice: []const u8, piece_end: usize, force_deliver: bool) !void {
-            try self.stream_ctx.staged_markdown.pushWithCompletions(
-                alloc_arg,
-                slice,
-                &self.stream_ctx.staged_out,
-                .{},
+    try stream_ctx.staged_markdown.pushWithCompletions(alloc, chunk[start..], &stream_ctx.staged_out, .{});
+    // Past the cap, a preview goes out only every few chunks, so a long held
+    // reply does not copy its whole text for each chunk.
+    if (stream_ctx.staged_out.items.len >= staged_tail_preview_cap_bytes) {
+        if (!stream_ctx.staged_preview_cap_traced) {
+            stream_ctx.staged_preview_cap_traced = true;
+            debug_trace.logf(
+                "agent",
+                "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_chunks={d}",
+                .{ stream_ctx.staged_out.items.len, staged_tail_preview_cap_bytes, staged_tail_preview_stride_chunks },
             );
-            if (force_deliver or self.stream_ctx.staged_out.items.len < staged_tail_preview_cap_bytes) {
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = if (force_deliver)
-                    self.stream_ctx.raw_text.items.len
-                else
-                    self.chunk_raw_start + piece_end;
-                self.stream_ctx.staged_words_since_preview = 0;
-                return;
-            }
-            if (!self.stream_ctx.staged_preview_cap_traced) {
-                self.stream_ctx.staged_preview_cap_traced = true;
-                debug_trace.logf(
-                    "agent",
-                    "staged tail preview throttled staged_bytes={d} cap_bytes={d} stride_words={d}",
-                    .{
-                        self.stream_ctx.staged_out.items.len,
-                        staged_tail_preview_cap_bytes,
-                        staged_tail_preview_stride_words,
-                    },
-                );
-            }
-            self.stream_ctx.staged_words_since_preview += 1;
-            if (self.stream_ctx.staged_words_since_preview >= staged_tail_preview_stride_words) {
-                self.stream_ctx.staged_words_since_preview = 0;
-                try deliverStagedTailSnapshot(self.sink, self.stream_ctx);
-                self.stream_ctx.staged_shown_bytes = self.chunk_raw_start + piece_end;
-            }
         }
-    };
-    var staged_state = StagedEmitState{
-        .stream_ctx = stream_ctx,
-        .sink = sink,
-        .chunk_raw_start = chunk_raw_start,
-    };
-    try pushPacedMarkdownSteps(
-        stream_ctx,
-        alloc,
-        &stream_ctx.staged_markdown,
-        chunk,
-        start,
-        sink.paced_steps,
-        !sink.paced_steps,
-        &staged_state,
-        StagedEmitState.emitSlice,
-    );
+        stream_ctx.staged_chunks_since_preview += 1;
+        if (stream_ctx.staged_chunks_since_preview < staged_tail_preview_stride_chunks) return;
+    }
+    stream_ctx.staged_chunks_since_preview = 0;
+    try deliverStagedTailSnapshot(sink, stream_ctx);
+    stream_ctx.staged_shown_bytes = stream_ctx.raw_text.items.len;
 }
 
 fn deliverStagedTailSnapshot(
@@ -945,7 +847,7 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
             }
             break :blk true;
         },
-        .assistant_tail => |events| eventSlicesEqual(events, b.assistant_tail),
+        .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
     };
 }
 
@@ -2897,7 +2799,31 @@ test "nextWordPieceEnd splits ASCII, spaces, newlines, CJK, emoji, and keeps cut
     }
 }
 
-test "publishAssistantChunkResolved emits word-step tails when tail sink is present" {
+test "a stream with no presentation sink, as fx ask and ACP have, writes each chunk once and whole" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .semantic_presentation = null,
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    const chunks = [_][]const u8{
+        "one two three four five six seven eight nine ten\n",
+        "eleven twelve thirteen fourteen fifteen\n",
+        "sixteen seventeen eighteen nineteen twenty\n",
+    };
+    for (chunks) |chunk| try streamAssistantChunk(&stream_ctx, chunk);
+
+    try std.testing.expectEqual(chunks.len, capture.text_spans.items.len);
+    for (chunks, capture.text_spans.items) |chunk, span| try std.testing.expectEqualStrings(chunk, span);
+}
+
+test "a chunk sends one tail to a sink that shows tails, not one per word" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -2913,7 +2839,6 @@ test "publishAssistantChunkResolved emits word-step tails when tail sink is pres
     var sink = capture.semanticPresentationSink();
     sink.ctx = &tail_calls;
     sink.assistant_tail = TailSink.push;
-    sink.paced_steps = true;
 
     var stream_ctx = StreamChunkContext{
         .hooks = &hook_set,
@@ -2925,7 +2850,7 @@ test "publishAssistantChunkResolved emits word-step tails when tail sink is pres
 
     // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "one two three ");
-    try std.testing.expectEqual(@as(usize, 3), tail_calls);
+    try std.testing.expectEqual(@as(usize, 1), tail_calls);
 }
 
 const StagedTailCapture = struct {
@@ -2980,7 +2905,6 @@ test "staged language gate streams provisional tails without committing before a
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3012,7 +2936,6 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3046,7 +2969,6 @@ test "accepting staged language gate commits identical output and replaces provi
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3067,7 +2989,6 @@ test "accepting staged language gate commits identical output and replaces provi
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3110,7 +3031,6 @@ test "dropping staged language candidate emits empty tail and no committed text"
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3131,7 +3051,7 @@ test "dropping staged language candidate emits empty tail and no committed text"
     try std.testing.expectEqual(@as(usize, 0), tail_cap.last_events);
 }
 
-test "response_language_hold_until_completion streams word-by-word provisional tails" {
+test "response_language_hold_until_completion streams one provisional tail per chunk" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -3147,7 +3067,6 @@ test "response_language_hold_until_completion streams word-by-word provisional t
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3159,11 +3078,11 @@ test "response_language_hold_until_completion streams word-by-word provisional t
     // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-    try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("alpha beta\ngamma", tail_cap.last_text.items);
 }
 
-test "English-gated first chunk accepted immediately emits word-step tails for all unshown words" {
+test "English-gated first chunk accepted immediately emits one tail for the whole chunk" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -3179,7 +3098,6 @@ test "English-gated first chunk accepted immediately emits word-step tails for a
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3193,14 +3111,14 @@ test "English-gated first chunk accepted immediately emits word-step tails for a
         "one two three four five six seven eight nine ten eleven twelve ",
     );
     try std.testing.expect(stream_ctx.response_language_accepted);
-    try std.testing.expectEqual(@as(usize, 12), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings(
         "one two three four five six seven eight nine ten eleven twelve",
         tail_cap.last_text.items,
     );
 }
 
-test "staged language gate throttles previews past byte cap, traces once, and accept publishes unshown bytes word-split" {
+test "staged language gate throttles previews past byte cap by chunks, traces once, and accept publishes the held text" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3227,7 +3145,6 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3236,7 +3153,7 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     };
     defer stream_ctx.deinit();
 
-    // 50-byte line (10 words); 81 lines = 4050 bytes (< staged_tail_preview_cap_bytes).
+    // 50-byte line; 81 lines = 4050 bytes (< staged_tail_preview_cap_bytes).
     const line = "word word word word word word word word word word\n";
     var all_input: std.ArrayList(u8) = .empty;
     defer all_input.deinit(alloc);
@@ -3245,41 +3162,40 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
         try streamAssistantChunk(&stream_ctx, line);
         try all_input.appendSlice(alloc, line);
     }
-    try std.testing.expectEqual(@as(usize, 810), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 81), tail_cap.calls);
     try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
 
-    // Line 82's 10th word pushes staged_out to 4100 >= 4096 and starts throttling.
+    // Line 82 pushes staged_out to 4100 >= 4096 and starts throttling.
     try streamAssistantChunk(&stream_ctx, line);
     try all_input.appendSlice(alloc, line);
     try std.testing.expect(stream_ctx.staged_preview_cap_traced);
-    try std.testing.expectEqual(@as(usize, 819), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 81), tail_cap.calls);
 
-    // 31 more words complete 32 words past cap (2 * staged_tail_preview_stride_words).
-    const two_stride_tail =
-        "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16\n" ++
-        "w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31\n";
-    try streamAssistantChunk(&stream_ctx, two_stride_tail);
-    try all_input.appendSlice(alloc, two_stride_tail);
-    try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
+    // The 16th chunk past the cap sends the next preview.
+    for (0..staged_tail_preview_stride_chunks - 1) |_| {
+        try streamAssistantChunk(&stream_ctx, line);
+        try all_input.appendSlice(alloc, line);
+    }
+    try std.testing.expectEqual(@as(usize, 82), tail_cap.calls);
 
-    // 5 trailing unshown words (< stride): no preview emitted yet, stays unshown until accept.
+    // A chunk after that waits for the stride, and stays unshown until accept.
     const unshown_tail = "tail1 tail2 tail3 tail4 tail5 ";
     try streamAssistantChunk(&stream_ctx, unshown_tail);
     try all_input.appendSlice(alloc, unshown_tail);
-    try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
+    try std.testing.expectEqual(@as(usize, 82), tail_cap.calls);
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
 
-    // Trace fired exactly once across all throttled words.
+    // Trace fired exactly once across all throttled chunks.
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
     defer trace_file.close(std.testing.io);
     const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace_bytes);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace_bytes, "staged tail preview throttled"));
 
-    // Accept flushes shown prefix one-shot (1 tail reset) + 5 unshown words word-split (5 tails).
+    // Accept publishes the held text as one chunk, with one tail.
     const calls_before_accept = tail_cap.calls;
     try stream_ctx.accept_staged_response_language();
-    try std.testing.expectEqual(calls_before_accept + 6, tail_cap.calls);
+    try std.testing.expectEqual(calls_before_accept + 1, tail_cap.calls);
     try flushAssistantStream(&stream_ctx);
 
     var baseline_cap = StreamCapture{};
@@ -3314,7 +3230,7 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
 }
 
-test "sink with paced_steps false keeps one-shot tail emission per chunk" {
+test "a sink that shows tails gets one tail per chunk, however many words it holds" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -3330,7 +3246,6 @@ test "sink with paced_steps false keeps one-shot tail emission per chunk" {
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = false,
         },
         .turn_id = 1,
         .alloc = alloc,
@@ -3341,102 +3256,6 @@ test "sink with paced_steps false keeps one-shot tail emission per chunk" {
     try streamAssistantChunk(&stream_ctx, "one two three four ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("one two three four", tail_cap.last_text.items);
-}
-
-test "paced sink caps a 200-word chunk to at most max_word_steps_per_chunk tails" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-    };
-    defer stream_ctx.deinit();
-
-    var big_chunk: std.ArrayList(u8) = .empty;
-    defer big_chunk.deinit(alloc);
-    for (0..200) |idx| {
-        if (idx > 0) try big_chunk.append(alloc, ' ');
-        try big_chunk.print(alloc, "w{d:0>3}", .{idx});
-    }
-    // A final blank ends the last word, which an open line holds back until then (FXC-2779).
-    try big_chunk.append(alloc, ' ');
-
-    try streamAssistantChunk(&stream_ctx, big_chunk.items);
-    try std.testing.expect(tail_cap.calls > 1);
-    try std.testing.expect(tail_cap.calls <= max_word_steps_per_chunk);
-    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, big_chunk.items, " "), tail_cap.last_text.items);
-}
-
-test "paced sink skips word split when open tail exceeds max_paced_tail_bytes and traces once" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "open-tail-fallback-trace.log" });
-    defer alloc.free(trace_path);
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
-
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-    };
-    defer stream_ctx.deinit();
-
-    const long_open_line = try alloc.alloc(u8, max_paced_tail_bytes + 64);
-    defer alloc.free(long_open_line);
-    @memset(long_open_line, 'a');
-
-    try streamAssistantChunk(&stream_ctx, long_open_line);
-    try std.testing.expect(stream_ctx.markdown.openTailByteCount() >= max_paced_tail_bytes);
-
-    const calls_before_small = tail_cap.calls;
-    try streamAssistantChunk(&stream_ctx, " alpha beta gamma delta");
-    try std.testing.expectEqual(calls_before_small + 1, tail_cap.calls);
-
-    try streamAssistantChunk(&stream_ctx, " epsilon zeta eta");
-    try std.testing.expectEqual(calls_before_small + 2, tail_cap.calls);
-
-    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer trace_file.close(std.testing.io);
-    const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
-    defer alloc.free(trace_bytes);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace_bytes, "paced tail split skipped"));
-    try std.testing.expect(std.mem.find(u8, trace_bytes, "kind=open_tail") != null);
-    try std.testing.expect(std.mem.find(u8, trace_bytes, "reason=tail_bytes_limit") != null);
-    try std.testing.expect(std.mem.find(u8, trace_bytes, "alpha") == null);
 }
 
 test "staged language preview does not advance link_id_counter before accept" {
@@ -3456,7 +3275,6 @@ test "staged language preview does not advance link_id_counter before accept" {
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .markdown = .{ .link_ids = &link_ids },
         .turn_id = 1,
@@ -3497,7 +3315,6 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
             .code_block = StagedTailCapture.nopCodeBlock,
             .thematic_rule = StagedTailCapture.nopRule,
             .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
         },
         .turn_id = 1,
         .alloc = alloc,
