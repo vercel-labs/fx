@@ -188,8 +188,16 @@ pub fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]c
         .config = config,
         .base_url = owned_base,
         .chat_url = chat_url,
-        .unreachable_text = try std.mem.concat(alloc, u8, &.{ text_unreachable_prefix, base_url, text_unreachable_suffix }),
+        .unreachable_text = try std.mem.concat(alloc, u8, &.{ text_unreachable_prefix, originOf(base_url), text_unreachable_suffix }),
     } };
+}
+
+/// The scheme and address of `url`, with no path, query or fragment: what fx
+/// names, since an `FX_GATEWAY_BASE_URL` can carry a secret after its address.
+fn originOf(url: []const u8) []const u8 {
+    const address_start = (std.mem.find(u8, url, "://") orelse return url) + "://".len;
+    const address_end = std.mem.findAnyPos(u8, url, address_start, "/?#") orelse url.len;
+    return url[0..address_end];
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +256,12 @@ pub fn active() ?*const Active {
 pub fn baseUrl() ?[]const u8 {
     const value = active() orelse return null;
     return value.base_url;
+}
+
+/// The address `fx status`, `/status` and `fx doctor` show while the setting
+/// is on: `baseUrl` with no path, query or fragment. Null otherwise.
+pub fn shownBaseUrl() ?[]const u8 {
+    return originOf(baseUrl() orelse return null);
 }
 
 /// The Gateway chat URL while the setting is on, or null.
@@ -417,6 +431,13 @@ test "the profile's setting is read with its addresses, and its absence is off" 
     defer freeSetting(alloc, moved);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001", moved.on.base_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001/v4/ai/language-model", moved.on.chat_url);
+    // An override can carry a secret in its path, query or fragment; the
+    // words fx shows name only its scheme and address.
+    const secret_override = try fromSettings(alloc,
+        \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
+    , "http://127.0.0.1:9001/p/tok_path?token=tok_query#tok_fragment");
+    defer freeSetting(alloc, secret_override);
+    try std.testing.expectEqualStrings("Gateway endpoint at http://127.0.0.1:9001 is not answering", secret_override.on.unreachable_text);
     const refused = try fromSettings(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
     , "https://example.com");
@@ -541,6 +562,11 @@ test "a connection that fails is named as the endpoint's only for the endpoint's
     for ([_][]const u8{ "http://127.0.0.1:8787", "http://127.0.0.1:8787/v4/ai/language-model", "http://127.0.0.1:8787/coding-agent/v1/models" }) |url| {
         try std.testing.expectEqualStrings(text, unreachableText(url).?);
     }
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", shownBaseUrl().?);
+    // An override's path, query and fragment are never shown.
+    test_setting.on.base_url = "http://127.0.0.1:9001/p?token=tok_query#tok_fragment";
+    try std.testing.expectEqualStrings("http://127.0.0.1:9001", shownBaseUrl().?);
+    setForTest("http://127.0.0.1:8787", "a.key");
     // Another port, such as an FX_GATEWAY_CHAT_URL of its own, or the public gateway.
     for ([_][]const u8{ "http://127.0.0.1:87870/v4/ai/language-model", "http://127.0.0.1:9002/chat", "https://ai-gateway.vercel.sh/v4/ai/language-model" }) |url| {
         try std.testing.expect(unreachableText(url) == null);

@@ -644,7 +644,7 @@ pub fn loadStartupStatusWithAuthMode(
         .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition|
             try alloc.dupe(u8, definition.base_url)
         else if (configured_selection.provider == .gateway and auth_mode == .local)
-            if (gateway_endpoint.baseUrl()) |base| try alloc.dupe(u8, base) else null
+            if (gateway_endpoint.shownBaseUrl()) |base| try alloc.dupe(u8, base) else null
         else
             null,
         .auth_help = auth_help,

@@ -723,7 +723,7 @@ fn providerLabel(provider: model_provider.ProviderId) []const u8 {
 /// The name the checks give `provider`: the gateway endpoint, by its
 /// address, while that setting is on.
 fn checkedLabel(buf: []u8, provider: model_provider.ProviderId) []const u8 {
-    if (provider == .gateway) if (gateway_endpoint.baseUrl()) |base| {
+    if (provider == .gateway) if (gateway_endpoint.shownBaseUrl()) |base| {
         return std.mem.print(buf, "the gateway endpoint at {s}", .{base}) catch providerLabel(provider);
     };
     return providerLabel(provider);

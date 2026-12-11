@@ -332,6 +332,27 @@ describe("gateway endpoint setting", () => {
     expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
 
+  test("an FX_GATEWAY_BASE_URL with a secret after its address is shown by its address only", async () => {
+    const closed = await closedLoopbackPort();
+    const { fixture, gateway } = await setUp();
+    gateway.plan();
+    const override = { FX_GATEWAY_BASE_URL: `http://127.0.0.1:${closed}/p/tok_path?token=tok_query#tok_fragment` };
+    const status = await fx(fixture, ["status"], override);
+    expect(status.code, status.stderr).toBe(0);
+    expect(status.stdout).toContain(`[status] provider_endpoint=http://127.0.0.1:${closed}\n`);
+    for (const args of [["models"], ["models", "--json"]]) {
+      const models = await fx(fixture, args, override);
+      expect(models.code).not.toBe(0);
+      expect(models.stdout + models.stderr).toContain(`Gateway endpoint at http://127.0.0.1:${closed} is not answering`);
+      expect(models.stdout + models.stderr).not.toContain("tok_");
+    }
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."], override, 4_000);
+    expect(ask.stderr).toContain(`[notice] Gateway endpoint at http://127.0.0.1:${closed} is not answering · retrying`);
+    expect(ask.stdout + ask.stderr).not.toContain("tok_");
+    expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
   test.skipIf(!ipv6LoopbackAvailable())("an endpoint on [::1] serves models and ask", async () => {
     const { fixture, gateway } = await setUp({ hostname: "::1" });
     gateway.plan(MODELS, CHAT, CREDITS);

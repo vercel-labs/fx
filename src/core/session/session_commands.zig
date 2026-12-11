@@ -41,7 +41,7 @@ const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n   
 
 /// The Gateway endpoint's address for `/status` while the setting is on.
 fn gatewayEndpointBase(provider: model_provider.ProviderId) ?[]const u8 {
-    return if (provider == .gateway) gateway_endpoint.baseUrl() else null;
+    return if (provider == .gateway) gateway_endpoint.shownBaseUrl() else null;
 }
 
 pub fn reportUserSettingsCommit(
