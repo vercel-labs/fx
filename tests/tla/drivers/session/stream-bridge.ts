@@ -49,8 +49,15 @@ const SPECS = ["TurnStream.tla", "TurnStreamTrace.tla"];
 
 const DECISION = /event=sessions_v2_stream session=\S+ phase=(stream|commit) held=(\d+) kept=(\d+) results=(\d+) reparsed=(\d+)/;
 
-/// Each stream and commit decision in fx's session trace, in order.
+/// A save that changed a piece of the open turn the host did not mark: a
+/// Debug build compares every piece and names it (`progressStart`).
+const UNMARKED = "event=sessions_v2_stream_unmarked_rewrite";
+
+/// Each stream and commit decision in fx's session trace, in order. A trace
+/// that names an unmarked rewrite fails the run.
 export function decisions(trace: string): Observation[] {
+  const unmarked = trace.split("\n").find((line) => line.includes(UNMARKED));
+  if (unmarked) throw new Error(`fx saved a turn whose host changed a piece without marking it: ${unmarked}`);
   return trace.split("\n").flatMap((line) => {
     const match = DECISION.exec(line);
     if (!match) return [];

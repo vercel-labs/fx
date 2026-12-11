@@ -433,10 +433,12 @@ pub const SessionSink = union(enum) {
         saved_execution: ?types.ExecutionMemory,
         running: Running,
         record: types.RecoveryRecordWrite,
+        /// `TurnProgress.rewrites`; only the session log reads it.
+        rewrites: u32,
     ) !Unstored {
         switch (self) {
             .none, .snapshot_store => {},
-            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, .{ .calls = running.calls, .assistant = running.assistant }, record),
+            .v2 => |log| try log.appendProgressWithRecord(user, execution, saved_execution, .{ .calls = running.calls, .assistant = running.assistant }, record, rewrites),
             .journal => |journaled| {
                 if (running.calls.len == 0) return .stored;
                 const intent: journal_events.Event = .{ .tool_intent = running.calls };
