@@ -413,11 +413,11 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         }
 
         for (scratch.candidates.items) |*candidate| {
+            if (!outsideReadAllowed(options, candidate.*)) continue;
             // Launch ancestors are found only at the initial gather, so they load at session start.
             const load_reason: context_contract.InstructionLoadReason = if (candidate.class == .ancestor) .session_start else .nested_traversal;
             switch (try loadRuleFrom(arena, files, candidate.source, options.context_limits.project_instruction_file_bytes, null)) {
                 .body => |body| {
-                    if (!try outsideReadAllowed(&scratch, options, candidate.*)) continue;
                     if (!try mayLoadInstruction(arena, &scratch, options, candidate.source, load_reason)) continue;
                     candidate.body = body.text;
                     candidate.observed_bytes = body.observed_bytes;
@@ -542,15 +542,14 @@ fn renderRuleReminders(alloc: Allocator, root: []const u8, sources: []const []co
 }
 
 /// A rule file outside the workspace that a target reaches loads only when the
-/// read policy allows reading it, so the model never gets as rules a file the
-/// person denied reading or wants to be asked about. Without a policy none of
-/// them loads. A "no" records a `read_not_allowed` omission.
-fn outsideReadAllowed(scratch: *SelectionScratch, options: SelectionOptions, candidate: RuleCandidate) !bool {
+/// read policy allows this agent to read it, and the policy is asked before
+/// fx touches the file. A refused file is skipped like a missing one, so
+/// nothing about it, not even whether it exists, reaches the model. Without a
+/// policy none of them loads.
+fn outsideReadAllowed(options: SelectionOptions, candidate: RuleCandidate) bool {
     if (candidate.class != .target or pathing.pathInside(options.workspace_root, candidate.source)) return true;
     const policy = options.outside_read_policy orelse return false;
-    if (policy.allows(policy.context, candidate.source)) return true;
-    try scratch.addOmission(candidate.source, .read_not_allowed);
-    return false;
+    return policy.allows(policy.context, candidate.source);
 }
 
 /// Asks the caller's instruction filter whether `path` may load. A "no" records a `hook_denied`
@@ -1104,7 +1103,6 @@ fn writeOmissionRepair(writer: *std.Io.Writer, reason: context_contract.Omission
         .selection_cap => try writer.writeAll("reduce applicable AGENTS.md files"),
         .host_unreadable => try writer.writeAll("add readFile to the host workspace adapter"),
         .hook_denied => try writer.writeAll("check the hook that left it out"),
-        .read_not_allowed => try writer.writeAll("allow reading it in the permission rules"),
     }
 }
 
@@ -2197,35 +2195,47 @@ fn writeSiblingRepositoryFixture(dir: std.Io.Dir) !void {
     try writeTestFile(dir, "code/front/site/app.ts", "");
 }
 
-test "a rule file in another repository that the read policy denies is left out with a notice" {
+test "a rule file in another repository that the read policy refuses leaves no trace, whatever it holds" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    // A blank file, rules, an invalid UTF-8 file, and a path that is not there
+    // must all look the same once refused: the check runs before fx touches it.
+    const refused_contents = [_]?[]const u8{ "", "RULE_FRONT_SITE", "\xff\xfe not utf-8", null };
+    for (refused_contents) |refused| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
 
-    try writeSiblingRepositoryFixture(tmp.dir);
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
-    defer alloc.free(workspace);
-    const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
-    defer alloc.free(target);
-    var read_policy: TestReadPolicy = .{ .denied_suffix = "front/site/AGENTS.md" };
+        try writeSiblingRepositoryFixture(tmp.dir);
+        if (refused) |content| {
+            try writeTestFile(tmp.dir, "code/front/site/AGENTS.md", content);
+        } else {
+            try tmp.dir.deleteFile(io_mod.getIo(), "code/front/site/AGENTS.md");
+        }
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/api");
+        defer alloc.free(workspace);
+        const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front/site/app.ts");
+        defer alloc.free(target);
+        const front = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "code/front");
+        defer alloc.free(front);
+        var read_policy: TestReadPolicy = .{ .denied_suffix = "front/site/AGENTS.md" };
 
-    var context = try selectApplicableProjectContextWithHome(alloc, .{
-        .workspace_root = workspace,
-        .targets = &.{.{ .path = target, .kind = .file }},
-        .delivered_sources = &.{},
-        .evaluated_endpoints = &.{},
-        .outside_read_policy = read_policy.policy(),
-    }, home);
-    defer context.deinit(alloc);
+        var context = try selectApplicableProjectContextWithHome(alloc, .{
+            .workspace_root = workspace,
+            .targets = &.{.{ .path = target, .kind = .file }},
+            .delivered_sources = &.{},
+            .evaluated_endpoints = &.{},
+            .outside_read_policy = read_policy.policy(),
+        }, home);
+        defer context.deinit(alloc);
 
-    const visible = context.modelVisibleBytes();
-    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_ROOT") != null);
-    try std.testing.expect(std.mem.find(u8, visible, "RULE_FRONT_SITE") == null);
-    try std.testing.expect(std.mem.find(u8, visible, "reason=\"the permission policy does not allow reading it\"") != null);
-    try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
-    try std.testing.expectEqual(@as(usize, 2), read_policy.asked);
+        const expected = try alloc.print("<" ++ scoped_rules_tag ++ " from=\"{s}/AGENTS.md\" scope=\"{s}\">\nRULE_FRONT_ROOT\n</" ++ scoped_rules_tag ++ ">", .{ front, front });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, context.modelVisibleBytes());
+        try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
+        try std.testing.expectEqual(@as(usize, 0), context.notices.len);
+        try std.testing.expectEqual(@as(usize, 2), read_policy.asked);
+    }
 }
 
 test "without a read policy a later target in another repository gets no rules" {

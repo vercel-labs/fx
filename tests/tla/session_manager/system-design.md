@@ -2789,21 +2789,31 @@ not drop the cached prompt):
   session the person opens gets it in its composer, unsent, as a picker
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
-  person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
+  person did not choose and the prompt is not lost; it prints first, so a
+  restart that then fails to start prints it too. An exit that does not run
+  the restart, because it could not save the session or an update restarts
+  fx instead, says the same once: the prompt it would have printed, how to
+  resume the session from its folder, and that the prompt it would have
+  sent was not sent. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
   A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
   with Super+R typed early, keeps the prompt for the new session the launch
   opened: Esc sends it there, a session the person opens gets it in its
-  composer, unsent, and a restart prints it as for another session. A host
+  composer, unsent, and a restart prints it as for another session. A `/new`,
+  `/clear`, or `/reset` that runs before the prompt goes, such as one a host
+  passes on from keys typed while fx loads, replaces that session too, and
+  the prompt waits in the composer of the one it opened, unsent. A host
   with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
   and for a resume it cannot open (a missing id, an empty `last`, or a session
   it cannot read, which the native TUI refuses at launch), and the prompt
   waits in its composer the same way. A launch prompt waits while any menu
   holds the composer as its search box, such as the agent list Ctrl+X opens
   in place of the picker, so it is never typed into a search; when the menu
-  closes, it goes on as it would have. A composer that already holds the person's
+  closes, it goes on as it would have. Closing the first instance while its
+  launch prompt waits frees the prompt, and the instance that takes over
+  says the prompt was not sent. A composer that already holds the person's
   own text, such as keys typed before fx started, keeps it, and a notice
   says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.

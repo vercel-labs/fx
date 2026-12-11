@@ -597,6 +597,72 @@ for (const provider of ["codex", "grok"] as const) {
   );
 }
 
+// A reply's error event can quote the token too, and fx cuts its detail to
+// 253 bytes, then "...". A cut inside the token must show none of its bytes,
+// as the mask of a whole token shows none.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `a ${provider} error event that quotes the token fx sent across the detail's cut shows none of its bytes`,
+    async () => {
+      const home = tempHome(`fx-auth-error-cut-${provider}-e2e-`);
+      const stale = subscriptionAccessToken(provider, "stale");
+      const fresh = subscriptionAccessToken(provider, "fresh-cut-0123456789");
+      // The detail reads `invalid_api_key: <message>`. The token starts at
+      // byte 236 of it, so the cut keeps the token's first 17 bytes.
+      const detailPrefix = "invalid_api_key: ";
+      const tokenStart = 236;
+      const kept = 253 - tokenStart;
+      const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
+        const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        const message = `${"x".repeat(tokenStart - detailPrefix.length - 1)} ${token} ${"y".repeat(40)}`;
+        const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+        return new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      });
+      writeExpiredSubscriptionLogin(home, provider, stale);
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+      const tracePath = join(home, "trace.log");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,core,gateway,stream",
+        ...fake.env,
+      };
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], { env, timeoutMs: TIMEOUT });
+        const output = `${result.stdout}\n${result.stderr}`;
+        expect(result.code, output).toBe(1);
+        // fx sent the refreshed token, and the provider quoted it back.
+        expect(fake.modelRequests.some((headers) => headers.includes(fresh))).toBe(true);
+        const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+        const routeFailure = readFileSync(tracePath, "utf8").split("\n").find((line) => line.includes("event=route_failure")) ?? "";
+        // The cut shows the token's first bytes as asterisks, as a whole token's mask shows them.
+        const cutToken = ` ${"*".repeat(kept)}...`;
+        expect(notices, output).toContain(cutToken);
+        expect(result.stderr).toContain(cutToken);
+        // The trace keeps the detail's first 240 bytes, 4 of them the token's.
+        expect(routeFailure).toContain(`detail=${detailPrefix}x`);
+        expect(routeFailure).toContain(`x ${"*".repeat(240 - tokenStart)}`);
+        for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain(fresh.slice(0, 8));
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
 test(
   "logout cannot be undone by an in-flight login refresh",
   async () => {
@@ -2254,10 +2320,12 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
 }
 
 // A refresh answered with a redirect is a failed request: fx does not follow
-// it or read its invalid_grant, and keeps the login. The same body from the
-// token endpoint itself retires the login.
+// it or read its invalid_grant, and keeps the login. So is one answered with
+// a 429 or a 5xx, often a proxy's or a CDN's page: fx keeps the login and
+// says the refresh failed for now. The same body in a 400 from the token
+// endpoint itself retires the login.
 const refreshRefusals = [
-  ...([301, 302, 303, 307, 308] as const).flatMap((status) => [
+  ...([301, 302, 303, 307, 308, 429, 502] as const).flatMap((status) => [
     { provider: "codex", status, keeps: true } as const,
     { provider: "grok", status, keeps: true } as const,
   ]),
@@ -2311,8 +2379,10 @@ for (const { provider, status, keeps } of refreshRefusals) {
         const trace = readFileSync(tracePath, "utf8");
         if (keeps) {
           expect(readFileSync(authPath, "utf8")).toBe(seeded);
-          expect(trace).toContain(`refresh request redirected status=${status}`);
+          const answer = status < 400 ? "redirected" : "rejected";
+          expect(trace).toContain(`refresh request ${answer} status=${status}`);
           expect(trace).not.toContain("retiring terminal");
+          expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         } else {
           expect(existsSync(authPath)).toBe(false);
           expect(trace).toContain("retiring terminal");

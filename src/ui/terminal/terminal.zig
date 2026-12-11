@@ -108,13 +108,20 @@ pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
     // refuses 65,535 columns.
     if (!contracts.gridSizeFits(cols, rows)) return error.TerminalTooLarge;
 
+    const content_bottom = rows - footer_rows;
+    // The footer's rows sit where a 4-row footer has them, but never above
+    // the footer's top row, and with no footer they are the last row. `fx
+    // ask` has no footer and no row minimum, so at 1 or 2 rows a row 3 above
+    // the last would be above row 1. The side limit keeps `rows + 1` in a
+    // `u16`.
+    const footer_top = @min(content_bottom + 1, rows);
     return .{
         .rows = rows,
         .cols = cols,
-        .content_bottom = rows - footer_rows,
-        .divider_top_row = rows - 3,
-        .input_row = rows - 2,
-        .divider_bottom_row = rows - 1,
+        .content_bottom = content_bottom,
+        .divider_top_row = @max(rows -| 3, footer_top),
+        .input_row = @max(rows -| 2, footer_top),
+        .divider_bottom_row = @max(rows -| 1, footer_top),
         .hint_row = rows,
     };
 }
@@ -165,6 +172,43 @@ test "layoutFromSize refuses a size fx's grids cannot hold, and takes the larges
 
     try std.testing.expectEqual(@as(u16, widest), (try layoutFromSize(5, widest, 4)).cols);
     try std.testing.expectEqual(@as(u16, 65534), (try layoutFromSize(65534, 4, 4)).rows);
+
+    // `fx ask` has no footer and no row minimum, so at 1 to 4 rows only the
+    // side limit refuses 65,535 columns, which hold fewer cells than the
+    // cell limit.
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(4, std.math.maxInt(u16), 0));
+    try std.testing.expectError(error.TerminalTooLarge, layoutFromSize(1, std.math.maxInt(u16), 0));
+    try std.testing.expectEqual(contracts.max_grid_side, (try layoutFromSize(4, contracts.max_grid_side, 0)).cols);
+    try std.testing.expectEqual(contracts.max_grid_side, (try layoutFromSize(contracts.max_grid_side, 4, 0)).rows);
+}
+
+test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
+    // From #5378's review: `fx ask` asks for no footer and has no row
+    // minimum, and its footer rows came from `rows - 3`, which overflowed at
+    // 1 and 2 rows and gave row 0 at 3.
+    for ([_]u16{ 1, 2, 3 }) |rows| {
+        errdefer std.debug.print("rows {d}\n", .{rows});
+        for ([_]u16{ 80, contracts.max_grid_side }) |cols| {
+            const layout = try layoutFromSize(rows, cols, 0);
+            try std.testing.expectEqual(rows, layout.content_bottom);
+            try std.testing.expectEqual(rows, layout.divider_top_row);
+            try std.testing.expectEqual(rows, layout.input_row);
+            try std.testing.expectEqual(rows, layout.divider_bottom_row);
+            try std.testing.expectEqual(rows, layout.hint_row);
+        }
+    }
+    // A footer of fewer than 4 rows holds all of its rows.
+    const one = try layoutFromSize(2, 80, 1);
+    try std.testing.expectEqual(@as(u16, 1), one.content_bottom);
+    try std.testing.expectEqual(@as(u16, 2), one.divider_top_row);
+    try std.testing.expectEqual(@as(u16, 2), one.input_row);
+    try std.testing.expectEqual(@as(u16, 2), one.divider_bottom_row);
+    const two = try layoutFromSize(5, 80, 2);
+    try std.testing.expectEqual(@as(u16, 3), two.content_bottom);
+    try std.testing.expectEqual(@as(u16, 4), two.divider_top_row);
+    try std.testing.expectEqual(@as(u16, 4), two.input_row);
+    try std.testing.expectEqual(@as(u16, 4), two.divider_bottom_row);
+    try std.testing.expectEqual(@as(u16, 5), two.hint_row);
 }
 
 test "alternate screen leave sequence includes active mouse modes exactly once" {
