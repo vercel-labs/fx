@@ -1424,8 +1424,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           dir=./tests/tla/drivers/mcp_host
           mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \) ! -name models.test.ts | sort)
@@ -1501,8 +1500,7 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           export TLA2TOOLS_JAR="$jar"
           tests/tla/subagent/check.sh steer-queue steer-queue-deep stop-message stop-message-deep main-mail main-mail-acp main-mail-handoff quiet-relay quiet-relay-deep wait-nudge turn-stop view-waits-design-a view-waits-chart question-route question-route-deep
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b

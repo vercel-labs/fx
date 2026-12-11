@@ -24,7 +24,7 @@ SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
 # Every CI step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
 # A new model check job adds one; change this number with it.
-TLA_DOWNLOAD_SITES = 16
+TLA_DOWNLOAD_SITES = 18
 # A call of the script with its output, not its name in the Shellcheck list.
 TLA_CALL = re.compile(r"scripts/download-tla2tools\.sh[ \t]+\S")
 # The pin, read from the script, so this file holds no copy of it.
