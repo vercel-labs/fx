@@ -1494,7 +1494,8 @@ const AskContext = struct {
         if (self.answer_pending.items.len == 0) return;
         defer self.answer_pending.clearRetainingCapacity();
         try self.writeStdoutNow(self.answer_pending.items);
-        self.answer_line_open.store(true, .release);
+        // A tail of lone `\r` leaves the line as it was (`trailingLineBreaks`).
+        if (std.mem.trimStart(u8, self.answer_pending.items, "\r").len > 0) self.answer_line_open.store(true, .release);
     }
 
     fn emitStreamEventLine(self: *AskContext, line: []const u8) !void {

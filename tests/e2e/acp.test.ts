@@ -23265,6 +23265,11 @@ describe("acp: model-independent", () => {
   const approvalWaitRegistered = (tracePath: string): boolean =>
     existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("approval_wait_registered");
 
+  /** How many client cancels fx has put in place. fx writes the event once the active turn's cancel flags are
+   * set, so after it the turn and its wait for subagent mail stop at their next check. */
+  const acpCancelsInPlace = (tracePath: string): number =>
+    existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=cancel_requested source=acp").length - 1 : 0;
+
   for (const via of ["session/load", "session/resume"] as const) {
     test(
       `ACP ${via} of the active session keeps a working subagent, whose report arrives once it ends`,
@@ -23671,7 +23676,7 @@ describe("acp: model-independent", () => {
         try {
           acp = await AcpClient.create({
             cwd: root.workspace,
-            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent" },
+            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent,interrupt" },
           });
           const sessionId = await startAutoSession(acp, true);
           sendPrompt(acp, 7501, "Start the writing subagent.");
@@ -23683,9 +23688,14 @@ describe("acp: model-independent", () => {
           await waitForCondition("main's note turn", () => turns().filter((request) => acpLatestPromptText(request.body).includes("I wait for your approval to run")).length === 1, TIMEOUT);
           await waitForCondition("the writer's wait for an approval", () => approvalWaitRegistered(tracePath), TIMEOUT);
 
+          const cancelsBefore = acpCancelsInPlace(tracePath);
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
+          // The note turn ends only once the cancel is in place. fx does not order a client's cancel or load
+          // before a gateway reply that is already on its way; a reply that ends the turn first lets fx ask
+          // the client for the writer's approval.
+          await waitForCondition("the cancel in place", () => acpCancelsInPlace(tracePath) > cancelsBefore, TIMEOUT);
           noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
