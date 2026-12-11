@@ -1990,15 +1990,18 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   // initialize for the launch workspace's model, as it refuses `--fast`. A
   // new session in another workspace is not checked again, so there a model
   // without the tier fails at its first prompt (U, as before #5445).
+  // FX_ULTRAFAST counts as a setting, not a flag: a Token Pass start model
+  // turns it off.
   test("a speed flag sets a new session's speed as it does for fx ask, with or without Token Pass, on a start model or a chosen one", async () => {
     const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
     const builtinDefault = "google/gemini-4-neon";
     const chosenModel = FAKE_GATEWAY_MODEL;
-    const flags = [
+    const flags: Array<{ flag: string | null; env?: Record<string, string>; profile: object }> = [
       { flag: "--no-fast", profile: { fast_mode: true } },
       { flag: "--fast", profile: { fast_mode: false } },
       { flag: "--ultrafast", profile: { fast_mode: true } },
       { flag: "--no-ultrafast", profile: { ultrafast_mode: true } },
+      { flag: null, env: { FX_ULTRAFAST: "1" }, profile: { fast_mode: true } },
     ];
     // `start`: nothing chose the session's model. `own`: its workspace names one.
     const places = [
@@ -2020,7 +2023,7 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     const sent = (requests: Array<{ body: string; headers: Headers }>) => requests.map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`).join(",");
     const results: Record<string, unknown> = {};
     const expected: Record<string, unknown> = {};
-    for (const { flag, profile } of flags) for (const hasPass of [true, false]) for (const place of places) {
+    for (const { flag, env: flagEnv, profile } of flags) for (const hasPass of [true, false]) for (const place of places) {
       const root = createIsolatedRoot("fx-acp-pair-speed-");
       const gateway = startDynamicFakeGateway(() => finalText("PAIR_SPEED_OK"), {
         models: catalog(hasPass),
@@ -2032,23 +2035,26 @@ describe("ACP session pair rule, row by row against fx ask", () => {
         if (place.launchModel) workspaces[root.workspace] = { models: { gateway: place.launchModel } };
         if (place.otherModel) workspaces[root.external] = { models: { gateway: place.otherModel } };
         writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...profile, workspaces }));
-        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, ...flagEnv };
+        const args = flag ? [flag] : [];
         const cwd = place.session === "launch" ? root.workspace : root.external;
-        const key = `${flag} pass=${hasPass} ${place.where}`;
+        const key = `${flag ?? "FX_ULTRAFAST=1"} pass=${hasPass} ${place.where}`;
         const own = place.session === "launch" ? place.launchModel : place.otherModel;
         const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
-        const runSpeed = flag === "--fast" ? "fast" : flag === "--ultrafast" ? "ultrafast" : "standard";
-        const cliRun = flag === "--ultrafast" && !model.startsWith("openai/") ? "refused: fx: ultrafast unavailable" : `${model} ${runSpeed}`;
+        // Whether a session runs ultrafast: the flag always, FX_ULTRAFAST
+        // unless the session is on the Token Pass start model.
+        const ultrafastOn = (startsOnPass: boolean) => flag === "--ultrafast" || (flag === null && !startsOnPass);
+        const runSpeed = flag === "--fast" ? "fast" : ultrafastOn(!own && hasPass) ? "ultrafast" : "standard";
+        const cliRun = runSpeed === "ultrafast" && !model.startsWith("openai/") ? "refused: fx: ultrafast unavailable" : `${model} ${runSpeed}`;
         const launchModel = place.launchModel ?? (hasPass ? tokenPassDefault : builtinDefault);
-        const acpRun = flag !== "--ultrafast" ? cliRun
-          : !launchModel.startsWith("openai/") ? `refused: Ultrafast mode is not available for model "${launchModel}"`
-          : !model.startsWith("openai/") ? "prompt failed: Ultrafast mode requires a verified compatible Gateway model"
+        const acpRun = ultrafastOn(!place.launchModel && hasPass) && !launchModel.startsWith("openai/") ? `refused: Ultrafast mode is not available for model "${launchModel}"`
+          : runSpeed === "ultrafast" && !model.startsWith("openai/") ? "prompt failed: Ultrafast mode requires a verified compatible Gateway model"
           : cliRun;
         const cliSince = gateway.requests.length;
-        const ask = await runFx(["ask", "--no-save", flag, "row"], { cwd, env, timeoutMs: 20_000 });
+        const ask = await runFx(["ask", "--no-save", ...args, "row"], { cwd, env, timeoutMs: 20_000 });
         const cli = ask.code === 0 ? sent(gateway.requests.slice(cliSince)) : `refused: ${ask.stderr.trim().split("\n")[0]!.replace(/^fx ask: /, "")}`;
         let acpSent: string;
-        const acp = await AcpClient.create({ cwd: root.workspace, args: ["acp", flag], env });
+        const acp = await AcpClient.create({ cwd: root.workspace, args: ["acp", ...args], env });
         try {
           const initialized = await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
           const created = initialized.error ? initialized : await acp.request("session/new", { cwd, mcpServers: [] }) as any;

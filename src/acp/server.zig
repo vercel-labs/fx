@@ -3780,6 +3780,41 @@ fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
     };
 }
 
+test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
+    const Case = struct {
+        name: []const u8,
+        configured_fast: bool = false,
+        configured_ultrafast: bool = false,
+        /// As `configureUltrafastStartup` sets it: the flag, else the environment.
+        process_ultrafast: ?bool = null,
+        fast_flag: ?bool = null,
+        ultrafast_flag: ?bool = null,
+        expect: session_pair.SpeedInputs,
+    };
+    const cases = [_]Case{
+        .{ .name = "the settings alone", .configured_fast = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } } },
+        .{ .name = "FX_ULTRAFAST counts as a setting, not a flag", .process_ultrafast = true, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = true } } },
+        .{ .name = "FX_ULTRAFAST=0 over the settings' ultrafast mode", .configured_ultrafast = true, .process_ultrafast = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false } } },
+        .{ .name = "--no-ultrafast over FX_ULTRAFAST", .process_ultrafast = false, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .ultrafast_flag = false } },
+        .{ .name = "--fast also sets --no-ultrafast", .configured_ultrafast = true, .process_ultrafast = false, .fast_flag = true, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .fast_flag = true, .ultrafast_flag = false } },
+        .{ .name = "--ultrafast also sets --no-fast", .configured_fast = true, .process_ultrafast = true, .fast_flag = false, .ultrafast_flag = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true }, .fast_flag = false, .ultrafast_flag = true } },
+    };
+    for (cases) |case| {
+        var state = ServerState{
+            .alloc = std.testing.allocator,
+            .cfg = undefined,
+            .writer = jsonrpc.Writer.init(),
+            .configured_fast_mode = case.configured_fast,
+            .configured_ultrafast_mode = case.configured_ultrafast,
+            .process_ultrafast_override = case.process_ultrafast,
+        };
+        state.cfg.fast_override = case.fast_flag;
+        state.cfg.ultrafast_override = case.ultrafast_flag;
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expect, speedInputs(&state));
+    }
+}
+
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
 const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 

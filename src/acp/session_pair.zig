@@ -265,6 +265,20 @@ fn local() ProviderId {
     return model_provider.parse("local").?;
 }
 
+test "runSpeeds: a flag that turns one speed on turns the other off, also over the settings and a Token Pass start model" {
+    // `fx acp`'s parser sets both flags, so the table never sets one alone.
+    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, false));
+    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, false));
+    try testing.expectEqual(fast, runSpeeds(.{ .settings = ultrafast, .fast_flag = true }, true));
+    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = fast, .ultrafast_flag = true }, true));
+    // A flag that turns a speed off leaves the other to the settings, or to
+    // the Token Pass start model, which turns it off.
+    try testing.expectEqual(ultrafast, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, false));
+    try testing.expectEqual(standard, runSpeeds(.{ .settings = ultrafast, .fast_flag = false }, true));
+    try testing.expectEqual(fast, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, false));
+    try testing.expectEqual(standard, runSpeeds(.{ .settings = fast, .ultrafast_flag = false }, true));
+}
+
 test "the session pair rule, row by row" {
     const rows = [_]Row{
         // New sessions in another workspace (`.models`).
