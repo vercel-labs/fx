@@ -388,7 +388,8 @@ fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
     open.setPresent(.help, ctx.help_menu.active);
     open.setPresent(.sessions, ctx.session_menu.active);
-    open.setPresent(.fork, ctx.fork_menu.active());
+    open.setPresent(.fork_question, ctx.fork_menu.active() and ctx.fork_menu.question != null);
+    open.setPresent(.fork, ctx.fork_menu.active() and ctx.fork_menu.question == null);
     open.setPresent(.model, ctx.model_menu.active);
     open.setPresent(.effort, ctx.effort_menu.active);
     open.setPresent(.usage, ctx.usage_menu.active);
@@ -437,7 +438,8 @@ fn buildFooterSurfaceProjection(
     const show_mcp_menu = top_surface == .mcp;
     const show_help_menu = top_surface == .help;
     const show_session_menu = top_surface == .sessions;
-    const show_fork_menu = top_surface == .fork;
+    // The fork menu draws its question in place of its list.
+    const show_fork_menu = top_surface == .fork or top_surface == .fork_question;
     const show_agents_menu = top_surface == .agents;
     const show_models_menu = top_surface == .model;
     const show_effort_menu = top_surface == .effort;
@@ -495,7 +497,7 @@ fn buildFooterSurfaceProjection(
     const picker_selection_index: usize = if (show_skills_query)
         ctx.skills_menu.selected_index
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_index
+        ctx.input.picker.draft.slash_completion_index
     else if (show_auth_picker)
         ctx.auth_picker.selectedIndex()
     else if (show_model_query)
@@ -509,7 +511,7 @@ fn buildFooterSurfaceProjection(
     const picker_window_start: usize = if (show_skills_query)
         ctx.skills_menu.window_start
     else if (show_slash_query)
-        ctx.input.picker.slash_completion_window_start
+        ctx.input.picker.draft.slash_completion_window_start
     else if (show_model_query)
         ctx.model_completion_window_start
     else if (show_provider_query)
@@ -1671,7 +1673,7 @@ test "a wait's grace paints its bullet whatever animation phase the last animate
 
     var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
     defer frame.deinit(alloc);
-    try std.testing.expectEqualStrings("•", frame.label());
+    try std.testing.expectEqualStrings("• Working", frame.label());
 
     var shadow = try vt_emulator.Grid.init(alloc, 80, 24);
     defer shadow.deinit();
@@ -1762,7 +1764,7 @@ test "surface footer measurement preserves the narrow tool activity projection" 
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking", thinking.label);
+            try std.testing.expectEqualStrings("• Working", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1860,7 +1862,7 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
     switch (measurement.activity_projection) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Thinking (↑10 ↓20)", thinking.label);
+            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -2051,6 +2053,163 @@ test "surface footer exposes model picker while a response streams" {
     try std.testing.expect(visible.picker_rows > 0);
 }
 
+test "the footer draws /fork's question over the sign-in picker, and the picker over /fork's list" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const session_adapter = @import("../../core/session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var prompt = "first".*;
+    const points = [_]session_adapter.Session.ForkPoint{.{ .turn = 1, .prompt = &prompt }};
+    for ([_]?usize{ 1, null }) |question| {
+        errdefer std.debug.print("question={?d}\n", .{question});
+        var shell = surfaceTestShell(24, 80);
+        defer shell.deinit(alloc);
+        var ctx = surfaceTestContext(&input);
+        ctx.auth_picker = .{
+            .active = true,
+            .available_sources = auth_runtime.SourceSet.initOne(.fx_login),
+            .selected_choice = null,
+            .active_source = null,
+            .include_skip = false,
+        };
+        ctx.fork_menu = .{ .points = &points, .question = question };
+        var footer = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
+        defer footer.deinit(alloc);
+        try std.testing.expect(footer.show_picker);
+        try std.testing.expectEqual(if (question != null) PickerKind.fork else PickerKind.auth, footer.picker_kind);
+    }
+}
+
+/// Writes the hint row of the footer that `approval` and `ctx` draw, as a
+/// terminal shows it, to `out`.
+fn surfaceTestHintRow(alloc: Allocator, approval: ?ApprovalProjection, ctx: RenderContext, out: *std.ArrayList(u8)) !void {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const cols: u16 = 100;
+    var shell = surfaceTestShell(24, cols);
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var force_redraw = false;
+    var frame = try prepareSurfaceFooterFrameWithReservation(
+        alloc,
+        &shell,
+        &metrics,
+        &force_redraw,
+        approval,
+        ctx,
+        .{},
+        FrameInvalidationSet.empty(),
+    );
+    defer frame.deinit(alloc);
+    for (frame.composed.rows.items) |row| {
+        if (row.row != frame.paint.footer.hint) continue;
+        var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+        defer grid.deinit();
+        try grid.feed(row.text.items);
+        return grid.rowTextTrimmed(1, out);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "the hint row names the sign-in picker's keys only while the footer draws the picker or its key field" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const question_prompt = @import("../../core/agent/question_prompt.zig");
+    const session_adapter = @import("../../core/session/session_adapter.zig");
+    const wait_card = @import("../../core/agent/wait_card.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var no_approval = ApprovalPrompt{};
+    defer no_approval.deinit(alloc);
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run echo over the picker" }));
+
+    // A background step opened the team picker, as a subagent's expired
+    // sign-in does.
+    const team_picker: auth_runtime.PickerView = .{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = .fx_login,
+        .include_skip = false,
+        .stage = .change_team,
+        .fx_login_session_available = true,
+    };
+    var key_field = team_picker;
+    key_field.stage = .api_key;
+    key_field.api_key_inline = true;
+    const team_hint = "type to search     ↑↓ navigate     enter use     esc back";
+    const key_hint = "enter saves";
+    const model_line = "gpt-5.1";
+
+    var card: wait_card.WaitCardPrompt = .{};
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+    const reason = "Sign-in expired";
+    @memcpy(status.text.bytes[0..reason.len], reason);
+    status.text.len = reason.len;
+    _ = card.sync(1, status, "helper");
+
+    var question = question_prompt.QuestionPrompt{};
+    defer question.deinit(alloc);
+    const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
+    try question.syncFrom(alloc, &entries);
+
+    var prompt = "first".*;
+    const points = [_]session_adapter.Session.ForkPoint{.{ .turn = 1, .prompt = &prompt }};
+
+    const Cover = enum { none, wait_card, question, approval, fork_question, turn, turn_waits_for_sign_in };
+    const cases = [_]struct {
+        picker: auth_runtime.PickerView,
+        cover: Cover,
+        shows: []const u8,
+        hides: ?[]const u8,
+    }{
+        .{ .picker = team_picker, .cover = .none, .shows = team_hint, .hides = model_line },
+        // The card covers the picker and takes its keys, so the hint row
+        // says the model, as under the card alone.
+        .{ .picker = team_picker, .cover = .wait_card, .shows = model_line, .hides = team_hint },
+        .{ .picker = team_picker, .cover = .question, .shows = "enter answer", .hides = team_hint },
+        .{ .picker = team_picker, .cover = .approval, .shows = "esc", .hides = team_hint },
+        .{ .picker = team_picker, .cover = .fork_question, .shows = "enter yes", .hides = team_hint },
+        // A running turn keeps its credential, so the picker waits unseen
+        // (`composer_menu.SignInPicker`).
+        .{ .picker = team_picker, .cover = .turn, .shows = model_line, .hides = team_hint },
+        .{ .picker = team_picker, .cover = .turn_waits_for_sign_in, .shows = team_hint, .hides = null },
+        // The key field shows with the composer, and takes the keys under a
+        // running turn too, but not under a prompt.
+        .{ .picker = key_field, .cover = .none, .shows = key_hint, .hides = null },
+        .{ .picker = key_field, .cover = .turn, .shows = key_hint, .hides = null },
+        .{ .picker = key_field, .cover = .wait_card, .shows = model_line, .hides = key_hint },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("stage={t} cover={t}\n", .{ case.picker.stage, case.cover });
+        var ctx = surfaceTestContext(&input);
+        ctx.auth_picker = case.picker;
+        switch (case.cover) {
+            .none, .approval => {},
+            .wait_card => ctx.wait_card = &card,
+            .question => ctx.question = question.projection(),
+            .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
+            .turn => ctx.stream.active = true,
+            .turn_waits_for_sign_in => {
+                ctx.stream.active = true;
+                ctx.auth_picker_during_turn = true;
+            },
+        }
+        const shown_approval = if (case.cover == .approval) approval.projection() else no_approval.projection();
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try surfaceTestHintRow(alloc, shown_approval, ctx, &row);
+        errdefer std.debug.print("hint row: {s}\n", .{row.items});
+        try std.testing.expect(std.mem.find(u8, row.items, case.shows) != null);
+        if (case.hides) |hidden| try std.testing.expect(std.mem.find(u8, row.items, hidden) == null);
+    }
+}
+
 test "the footer reads each surface of its menu block as composer_menu names it" {
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const session_adapter = @import("../../core/session/session_adapter.zig");
@@ -2076,6 +2235,7 @@ test "the footer reads each surface of its menu block as composer_menu names it"
             .mcp => ctx.mcp_host_menu.state.active = true,
             .help => ctx.help_menu.active = true,
             .sessions => ctx.session_menu.active = true,
+            .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
             .fork => ctx.fork_menu.points = &points,
             .model => ctx.model_menu.active = true,
             .effort => ctx.effort_menu.active = true,

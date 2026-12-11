@@ -101,6 +101,10 @@ pub const FrameCommitInput = struct {
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: FrameTerminalTransition = .none,
     prepared_movement: ?*const PreparedTerminalMovement = null,
+    /// The frame keeps the background the terminal has, as the shadow records
+    /// it, instead of giving it the theme's: a read of the terminal's own
+    /// background waits to ask (`theme_monitor.Monitor.keepsTerminalBackground`).
+    keep_terminal_background: bool = false,
     sink: FrameSink,
     metrics: *Metrics,
 };
@@ -571,7 +575,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
         themeForeground() == input.previous.default_foreground and
-        themeBackground() == input.previous.default_background)
+        frameBackground(input) == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -874,7 +878,7 @@ fn composeWireFrame(
 
     const foreground = themeForeground();
     try writeThemeForeground(&wire_frame.writer, foreground, colorAfterReset(movement.reset, foreground, input.previous.default_foreground));
-    const background = themeBackground();
+    const background = frameBackground(input);
     try writeThemeBackground(&wire_frame.writer, background, colorAfterReset(movement.reset, background, input.previous.default_background));
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
@@ -907,6 +911,13 @@ pub fn themeBackground() ?u24 {
     if (!vt_emulator.colors_enabled) return null;
     const rgb = shared_theme.current().background orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// The background a frame gives the terminal: the theme's, or the one the
+/// terminal has while the frame keeps it.
+fn frameBackground(input: FrameCommitInput) ?u24 {
+    if (input.keep_terminal_background) return input.previous.default_background;
+    return themeBackground();
 }
 
 /// Gives the terminal the theme's background when it differs from the one
@@ -1105,6 +1116,43 @@ test "a frame with a background theme sets the terminal's background, and a them
     sink.bytes.clearRetainingCapacity();
     _ = try flush_test_frame(&plain_shadow, &sink, .{ .surface_shadow = target });
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;") == null);
+}
+
+test "a frame that keeps the terminal's background draws its cells and sets no background" {
+    // A read of the terminal's own background waits to ask, so the frame
+    // leaves the terminal its color (`theme_monitor.Monitor.keepsTerminalBackground`).
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
+    const osc11 = "\x1b]11;#0b3d0b\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("holly");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+
+    shared_theme.activate(holly);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .keep_terminal_background = true })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "hi") != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11") == null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
+
+    // With no cell to change, a frame that still keeps it sends nothing.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .keep_terminal_background = true });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
+
+    // Once the read's query is out, a frame gives the terminal the theme's
+    // background, also with no cell to change.
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc11) != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
 }
 
 test "a RIS frame to a theme without colors gives back the background and text color fx set" {
@@ -2543,6 +2591,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    keep_terminal_background: bool = false,
 };
 
 fn flush_test_frame(
@@ -2575,6 +2624,7 @@ fn flush_test_frame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = options.prepared_movement,
+        .keep_terminal_background = options.keep_terminal_background,
         .sink = sink.frameSink(),
         .metrics = &metrics,
     });
@@ -2602,6 +2652,30 @@ test "append pending wrap real sink preserves occupied last cell in history" {
     try physical.feed(seed);
     try physical.feed(sink.bytes.items);
     try std.testing.expectEqualStrings("A\nB\nC\n12345678\nX\n", physical.history.items);
+}
+
+test "an append after a full row writes no link close while no link is open" {
+    // FXC-3787: restoring the occupied last cell before the append closed a
+    // link with none open, once for each append after a full row.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
+    const seed = "A\r\nB\r\nC\r\n12345678";
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    defer prepared.deinit(alloc);
+    try std.testing.expect(prepared.start_pending_wrap);
+    const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
+    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    defer movement.deinit(alloc);
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+    try std.testing.expect(result.is_committed());
+    // Neither the screen nor the append holds a link.
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]8;") == null);
 }
 
 test "append pending wrap sink boundary controls and accepted prefixes" {

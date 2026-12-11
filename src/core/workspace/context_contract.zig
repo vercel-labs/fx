@@ -241,6 +241,14 @@ pub const InstructionFilter = struct {
     allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
 };
 
+/// Asks whether the permission policy lets fx read an instruction file
+/// outside the workspace, as it would judge a `read_file` of it with no
+/// prompt and no review. Without one, no file outside the workspace loads.
+pub const InstructionReadPolicy = struct {
+    context: *anyopaque,
+    allows: *const fn (context: *anyopaque, path: []const u8) bool,
+};
+
 /// The context of a session's instructions. It names no file a turn attaches,
 /// since those would change the instructions the provider cached: a turn's
 /// attachments reach the model as a note, through `LaterContextInput`
@@ -273,6 +281,8 @@ pub const LaterContextInput = struct {
     instruction_files: InstructionFiles = .filesystem,
     /// Asked before each instruction file loads. Null loads every file.
     instruction_filter: ?InstructionFilter = null,
+    /// Asked before each instruction file outside the workspace loads.
+    outside_read_policy: ?InstructionReadPolicy = null,
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The

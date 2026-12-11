@@ -414,7 +414,12 @@ pub fn Runtime(comptime App: type) type {
         /// A subagent turn's live tool authority: every tool call is decided
         /// against the child's admission, resolved fresh for each call.
         fn childLiveToolAuthority(run: *agents.ChildRun) runtime_deps.LiveToolAuthorityProvider {
-            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction };
+            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
+        }
+
+        fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
+            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
@@ -1016,6 +1021,32 @@ pub fn Runtime(comptime App: type) type {
                 permission_mode,
                 grants,
             );
+        }
+
+        pub fn instructionReadAllowed(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            path: []const u8,
+            permission_mode: PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?agent_runtime.LiveToolAuthority,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !bool {
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const admission = ctx.admissionInputWithLiveAuthority(live_authority);
+            // The answer holds nothing of the list, so the copy ends with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
+            return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
         }
 
         pub fn requestPreparedFileMutationPermissionSync(
@@ -1753,7 +1784,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            const capabilities = deps.available_model_capabilities(deps.ctx, job.model);
+            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
@@ -1781,12 +1812,14 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // A hosted child's hooks report its own live mode, as its turns' do.
+            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
             if (comptime !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
-            user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -1815,7 +1848,7 @@ pub fn Runtime(comptime App: type) type {
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = agent_runtime.compactionSize(&agent.session.agent, capabilities, settings.auto_compact_percent, job.provider, job.model),
+                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model),
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
@@ -1933,7 +1966,7 @@ pub fn Runtime(comptime App: type) type {
                 error.Failed => error.ProviderFailed,
                 error.ReceiverRestarting => error.ReceiverRestarting,
             };
-            return switch (app_agents_runtime.waitForCompletion(&completion, cancel, turn.workerRuntime())) {
+            return switch (app_agents_runtime.waitForCompletion(&completion)) {
                 .completed => .completed,
                 .cancelled => error.Cancelled,
                 .failed => error.ProviderFailed,

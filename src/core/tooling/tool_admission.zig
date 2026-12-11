@@ -1844,6 +1844,42 @@ fn requestPermissionOutcomeWithName(
     );
 }
 
+const instruction_read_call_id = "fx-instruction-read";
+
+/// Whether the permission policy allows a `read_file` of `path` with no
+/// prompt, no review, and no hook: fx reads an `AGENTS.md` outside the
+/// workspace for the model only then, so a read the person denied or wants
+/// to be asked about never reaches the model as rules.
+pub fn instructionReadAllowed(
+    input: Input,
+    arena: Allocator,
+    path: []const u8,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !bool {
+    // Without fx's own read in the tool set, admission has no read contract to
+    // judge, and its unregistered-tool answer would approve the read.
+    const read_tool = registeredTool(input, "read_file") orelse return false;
+    if (read_tool.executor_kind != .read_file) return false;
+    var unattended = input;
+    unattended.permission_prompter = null;
+    unattended.permission_review_turn = null;
+    unattended.auto_classifier = .disabled();
+    const call = try instructionReadCall(arena, path);
+    const outcome = try requestPermissionOutcome(unattended, arena, call, permission_mode, local_grants);
+    return !outcome.decision.isDenied() and outcome.tool_failure == null;
+}
+
+/// The `read_file` call that `instructionReadAllowed` judges, for a host that
+/// must resolve its live authority first. Allocates its arguments in `arena`.
+pub fn instructionReadCall(arena: Allocator, path: []const u8) !ToolCall {
+    return .{
+        .id = instruction_read_call_id,
+        .name = "read_file",
+        .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{}),
+    };
+}
+
 /// The PreToolUse hook's answer for this call; `none` when no hook answered.
 fn hookPermissionOf(input: Input) permission_auto_classifier.HookPermission {
     if (comptime host_target.is_wasm) return .none;
@@ -7899,6 +7935,93 @@ test "live authority resolves a missing read target without changing ordinary ad
             },
         ),
     );
+}
+
+test "an instruction file outside the workspace is readable only when a read of it needs no prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "front/AGENTS.md", .{ .truncate = true });
+    file.close(io_mod.getIo());
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+
+    const Case = struct {
+        action: ?types.PermissionAction,
+        mode: PermissionMode,
+        readable: bool,
+    };
+    for ([_]Case{
+        .{ .action = null, .mode = .ask, .readable = true },
+        .{ .action = null, .mode = .auto, .readable = true },
+        .{ .action = .allow, .mode = .ask, .readable = true },
+        .{ .action = .deny, .mode = .auto, .readable = false },
+        .{ .action = .ask, .mode = .auto, .readable = false },
+        .{ .action = .ask, .mode = .ask, .readable = false },
+        // Full access bypasses fx's permission policy for every read.
+        .{ .action = .deny, .mode = .yolo, .readable = true },
+    }) |case| {
+        var rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast(rules_path),
+            .action = case.action orelse .allow,
+        }};
+        input.permission_rules = if (case.action == null) .{} else .{ .rules = &rules };
+        try std.testing.expectEqual(case.readable, try instructionReadAllowed(input, arena, rules_path, case.mode, &.{}));
+    }
+}
+
+test "an instruction file is never readable without a built-in read_file, whatever the rules say" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "front/AGENTS.md", .{ .truncate = true });
+    file.close(io_mod.getIo());
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    var denied = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast(rules_path),
+        .action = .deny,
+    }};
+    input.permission_rules = .{ .rules = &denied };
+
+    // A profile that keeps glob_files but not read_file (vercel-labs/fx/74).
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.glob_files} };
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    input.permission_rules = .{};
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .auto, &.{}));
+
+    // A host tool that reuses the name is not fx's read.
+    var host_read = test_builtin_tools.read_file;
+    host_read.executor_kind = .host;
+    input.tool_registry = .{ .tools = &.{host_read} };
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .auto, &.{}));
 }
 
 test "live authority preserves a non-directory read failure for tool execution" {

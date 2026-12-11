@@ -90,8 +90,9 @@ export const allowlist: AllowRule[] = [
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured)", /debug_print/, "tests", "test diagnostics"),
+  rule("src/ui/render_engine/transcript_blocks.zig", "(?:expectToolStatusRowCells|expectRowsDrawAsMeasured|expectOnlyTableEscapes|noticeLastCells)", /debug_print/, "tests", "test diagnostics"),
   rule("src/ui/render_engine/transcript_blocks.zig", "fuzzSgrEndsStyles", /debug_print/, "tests", "test diagnostics: names the fuzzed bytes and the SGR built from them, called only from a fuzz test"),
+  rule("src/ui/render_engine/assistant_wrap.zig", "expectPrefixOfFullWrap", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/shell_command/safe_git.zig", "(?:plainOutput|ready|expectOk|expectFacts)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/workspace/capture_store.zig", "(?:gitEnv|expectRestores|printOutcome|expectExcluded)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/session/session_adapter.zig", "expectLines", /debug_print/, "tests", "test diagnostics"),
@@ -118,7 +119,8 @@ export const allowlist: AllowRule[] = [
   rule("src/core/session_manager/api.zig", "expectWaitEndsAtBudget", /debug_print/, "tests", "test diagnostics: a helper of the test-only api_tests struct"),
   rule("src/core/tooling/tool_presentation.zig", "checkStreamedArguments", /debug_print/, "tests", "test diagnostics: names the fuzzed arguments, called only from a fuzz test"),
   rule("src/tools/capabilities/toolbox.zig", "expectScratchStaysOutOfTurn", /debug_print/, "tests", "test diagnostics"),
-  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameBold)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text or the reopen bytes, called only from test blocks"),
+  rule("src/ui/assistant/pacer.zig", "(?:fuzzSgrState|expectOpensRestoreSgrState|expectPacedSpanRetints|expectSameCells|expectSameCellsOnRows|expectRestoreDrawsRetint)", /debug_print/, "tests", "test diagnostics: names the fuzzed SGR text, the restore bytes, or the first cell that differs, called only from test blocks"),
+  rule("src/core/agent/presentation/block_render.zig", "expectSameCellsOnRows", /debug_print/, "tests", "test diagnostics: names the first cell that differs, called only from test blocks"),
   rule("src/ui/render_engine/transcript_blocks.zig", "expectNoticeLinksAtoF", /debug_print/, "tests", "test diagnostics: names the rendered notice rows, called only from test blocks"),
 ];
 

@@ -60,7 +60,7 @@ import {
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -1385,7 +1385,7 @@ function readDelayedMcpCalls(path: string): Array<{ arguments: unknown }> {
     .map((line) => JSON.parse(line) as { arguments: unknown });
 }
 
-function assertThinkingFramesShowSubmittedPrompt(
+function assertTurnRowFramesShowSubmittedPrompt(
   framesRoot: string,
   submittedPrompt: string,
 ) {
@@ -1393,33 +1393,33 @@ function assertThinkingFramesShowSubmittedPrompt(
   const frameNames = readdirSync(frameDir)
     .filter((name) => name.endsWith(".grid.txt"))
     .sort();
-  let thinkingFrameCount = 0;
+  let turnRowFrameCount = 0;
 
   for (const frameName of frameNames) {
     const frame = readFileSync(join(frameDir, frameName), "utf8");
     const rows = frame.split(/\r?\n/);
-    const thinkingRow = rows.findIndex((row) => row.includes("Thinking"));
-    if (thinkingRow < 0) continue;
-    thinkingFrameCount += 1;
+    const turnRow = rows.findIndex((row) => row.includes("Working"));
+    if (turnRow < 0) continue;
+    turnRowFrameCount += 1;
 
     const submittedPromptVisible = rows.some((row, rowIndex) =>
-      rowIndex < thinkingRow && row.includes(submittedPrompt)
+      rowIndex < turnRow && row.includes(submittedPrompt)
     );
     if (!submittedPromptVisible) {
       throw new Error(
-        `${frameName} shows Thinking before submitted prompt card:\n${frame}`,
+        `${frameName} shows Working before submitted prompt card:\n${frame}`,
       );
     }
   }
 
-  expect(thinkingFrameCount).toBeGreaterThan(0);
+  expect(turnRowFrameCount).toBeGreaterThan(0);
 }
 
-function assertFirstPostEnterOutputShowsSubmittedPrompt(
+async function assertFirstPostEnterOutputShowsSubmittedPrompt(
   tapePath: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
 
   const firstOutput = frames
@@ -1489,12 +1489,12 @@ async function waitForTapeOutputAfterEnter(
   return frames;
 }
 
-function assertSubmittedPromptRowStaysStableAfterEnter(
+async function assertSubmittedPromptRowStaysStableAfterEnter(
   tapePath: string,
   framesRoot: string,
   submittedPrompt: string,
 ) {
-  const frames = readTapeFrames(tapePath);
+  const frames = await readWholeTape(tapePath, TIMEOUT);
   const enterIndex = findEnterAfterSubmittedPrompt(frames, submittedPrompt);
   const firstOutput = frames.slice(enterIndex + 1).find((frame) => frame.kind === 1);
   expect(firstOutput).toBeDefined();
@@ -1506,11 +1506,11 @@ function assertSubmittedPromptRowStaysStableAfterEnter(
     join(gridDir, `${String(firstOutput!.index).padStart(4, "0")}.grid.txt`),
     "utf8",
   );
-  const thinkingGrid = frameNames
+  const turnGrid = frameNames
     .filter((name) => Number.parseInt(name, 10) > firstOutput!.index)
     .map((name) => readFileSync(join(gridDir, name), "utf8"))
-    .find((grid) => grid.includes("Thinking"));
-  expect(thinkingGrid).toBeDefined();
+    .find((grid) => grid.includes("Working"));
+  expect(turnGrid).toBeDefined();
 
   const promptRow = (grid: string) => {
     const row = grid.split(/\r?\n/).findIndex((line) =>
@@ -1519,7 +1519,7 @@ function assertSubmittedPromptRowStaysStableAfterEnter(
     expect(row).toBeGreaterThanOrEqual(0);
     return row;
   };
-  expect(promptRow(thinkingGrid!)).toBe(
+  expect(promptRow(turnGrid!)).toBe(
     promptRow(firstGrid),
   );
 }
@@ -3236,7 +3236,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       expect(queuedGateway.modelRequests).toHaveLength(1);
       expect(queuedGateway.requests).toHaveLength(1);
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3292,7 +3292,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.modelRequests.length).toBe(failedLoads + 1);
       expect(queuedGateway.requests).toHaveLength(1);
       // The full-window catalog limit is bounded, as the retried catalog says.
-      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(32_768);
+      expect(JSON.parse(queuedGateway.requests[0]!.body).maxOutputTokens).toBe(65_536);
       expect(session!.isAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3698,10 +3698,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const nextStepPane = await waitForScrollback(
         session!,
         (value) =>
-          /• Thinking \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
+          /• Working \(\d+(?:h\d+m\d+s|m\d+s|s)\) \(↑\d+(?:\.\d)?k? ↓\d+(?:\.\d)?k?\)/.test(
             value,
           ) && !value.includes(finalSentinel),
-        "thinking activity during the next admitted model step",
+        "working activity during the next admitted model step",
       );
       expect(nextStepPane).not.toContain(finalSentinel);
       nextStep.release?.();
@@ -6074,11 +6074,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Start the streamed response.");
       await waitForCondition(() => stream.started, "stream start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.sendLiteral(draft);
       const pane = await session.waitForText(draft, TIMEOUT);
 
-      const draftFrames = stdoutFrames(tapePath).filter((frame) =>
+      const draftFrames = (await readWholeStdoutFrames(tapePath, TIMEOUT)).filter((frame) =>
         frame.payload.includes(Buffer.from(draft)),
       );
       const cursorVisibility = draftFrames.flatMap((frame) =>
@@ -6086,9 +6086,120 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           .map((match) => match[1]!),
       );
 
-      expect(pane).toContain("Thinking");
+      expect(pane).toContain("Working");
       expect(draftFrames).not.toHaveLength(0);
       expect(cursorVisibility.at(-1)).toBe("h");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
+      expect(session.isPaneAlive()).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the activity row says Working from the first frame after Enter, Thinking once the provider starts to reason, and Generating for the answer",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-working-then-thinking-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tapePath = join(root, "session.fxtape");
+      const prompt = "Think it through, then answer.";
+      const answer = "REASONED_ANSWER_SENTINEL";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+
+      const encoder = new TextEncoder();
+      let stream: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let keepAlive: ReturnType<typeof setInterval> | undefined;
+      const send = (event: object) => stream!.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      const close = () => {
+        if (keepAlive) clearInterval(keepAlive);
+        stream!.enqueue(encoder.encode("data: [DONE]\n\n"));
+        stream!.close();
+      };
+      const heldGateway = startDynamicFakeGateway(() => new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            keepAlive = setInterval(() => controller.enqueue(encoder.encode(": hold-reasoning\n\n")), 50);
+          },
+          cancel() {
+            if (keepAlive) clearInterval(keepAlive);
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateway = heldGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-working-then-thinking-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: heldGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: heldGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: heldGateway.chatUrl,
+          FX_MODEL: MODEL,
+          FX_RECORD: tapePath,
+          FX_RECORD_INPUT: "1",
+        },
+      });
+
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText(prompt);
+        await waitForCondition(() => stream !== null, "held reasoning stream");
+        // The provider took the request, and its model has done nothing yet.
+        const working = await session.waitForText("Working", TIMEOUT);
+        expect(working).not.toMatch(/Thinking|Generating/);
+
+        // Redacted reasoning: a start with no text.
+        send({ type: "reasoning-start", id: "reasoning_1", providerMetadata: { anthropic: { redactedData: "opaque" } } });
+        const thinking = await session.waitForText("Thinking", TIMEOUT);
+        expect(thinking).not.toMatch(/Working|Generating/);
+
+        send({ type: "reasoning-end", id: "reasoning_1" });
+        send({ type: "text-start", id: "answer_1" });
+        send({ type: "text-delta", id: "answer_1", delta: `${answer} first half` });
+        const generating = await session.waitForText("Generating", TIMEOUT);
+        expect(generating).not.toMatch(/Working|Thinking/);
+
+        send({ type: "text-delta", id: "answer_1", delta: " and the rest.\n" });
+        send({ type: "text-end", id: "answer_1" });
+        send({
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 4 }, outputTokens: { total: 6 } },
+        });
+        close();
+        await session.waitForReplyAndTurnEnd(answer, TIMEOUT);
+      } finally {
+        if (keepAlive) clearInterval(keepAlive);
+      }
+
+      // Every frame from Enter until the answer shows names the turn's
+      // activity: a bullet with no word never shows, not even in the grace
+      // (`tests/tla/activity_row/ActivityRow.tla` NoBareDot).
+      const frames = replayTape(tapePath, ["--frames"])
+        .split(/^--- frame \d+ .*$/m)
+        .map((frame) => frame.split("\n").filter((line) => line.startsWith("|") && line.endsWith("|")).map((line) => line.slice(1, -1).trimEnd()));
+      const composer = (rows: string[]) => rows.filter((row) => row.startsWith("┃")).at(-1) ?? "";
+      const submitted = frames.findIndex((rows) => rows.some((row) => row.includes(prompt)) && !composer(rows).includes(prompt));
+      const answered = frames.findIndex((rows) => rows.some((row) => row.includes(answer)));
+      expect(submitted).toBeGreaterThanOrEqual(0);
+      expect(answered).toBeGreaterThan(submitted);
+      for (const rows of frames) {
+        expect(rows.filter((row) => row.trim() === "•")).toEqual([]);
+      }
+      const turnFrames = frames.slice(submitted, answered).filter((rows) => rows.some((row) => row.includes(prompt)));
+      expect(turnFrames.length).toBeGreaterThan(0);
+      for (const rows of turnFrames) {
+        expect(rows.some((row) => /^[• ] (?:Working|Thinking|Generating)\b/.test(row))).toBe(true);
+      }
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
@@ -6153,7 +6264,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held idle submitted prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await Bun.sleep(250);
       const thinkingGrid = await session.capturePaneGrid();
       const rowContaining = (grid: string[], needle: string) => {
@@ -6177,13 +6288,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,
       );
-      assertThinkingFramesShowSubmittedPrompt(framesRoot, submittedPrompt);
+      assertTurnRowFramesShowSubmittedPrompt(framesRoot, submittedPrompt);
       const trace = readFileSync(tracePath, "utf8");
       const frameCommitted = trace.indexOf("event=pending_prompt_frame_committed");
       const promptQueued = trace.indexOf("event=prompt_enqueue");
@@ -6257,7 +6368,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => queuedGateway.requests.length === 2 && hold.started,
         "held multi-turn submitted prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await Bun.sleep(250);
       await session.sendKeys("C-c");
       await session.waitForText("What can fx do differently?", TIMEOUT);
@@ -6265,8 +6376,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
         encoding: "utf8",
       });
-      assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
-      assertSubmittedPromptRowStaysStableAfterEnter(
+      await assertFirstPostEnterOutputShowsSubmittedPrompt(tapePath, submittedPrompt);
+      await assertSubmittedPromptRowStaysStableAfterEnter(
         tapePath,
         framesRoot,
         submittedPrompt,
@@ -6327,7 +6438,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held tall idle prompt stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       // The preview already shows the tail, so wait for the head too.
       const scrollback = await waitForScrollback(
         session,
@@ -6407,7 +6518,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held turn before tall steering",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.pasteText(steeringLines.join("\n"));
       await session.sendKeys("Enter");
       await waitForCondition(
@@ -6519,7 +6630,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(cutoffPane).not.toContain(
         `┋ ${SPLIT_NEW_USER_PROMPT}`,
       );
-      expect(cutoffPane).toMatch(/Thinking|Generating/);
+      expect(cutoffPane).toMatch(/Working|Generating/);
       const tapeFrames = await waitForTapeOutputAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
       const enterIndex = findEnterAfterSubmittedPrompt(tapeFrames, SPLIT_NEW_USER_PROMPT);
       const firstOutput = tapeFrames.slice(enterIndex + 1).find((frame) => frame.kind === 1)!;
@@ -6532,7 +6643,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       const firstRows = firstGrid.split(/\r?\n/);
       const submittedRow = firstRows.findIndex((row) => row.includes(SPLIT_NEW_USER_PROMPT));
-      const activityRow = firstRows.findIndex((row) => /Thinking|Generating/.test(row));
+      const activityRow = firstRows.findIndex((row) => /Working|Generating/.test(row));
       expect(submittedRow).toBeGreaterThanOrEqual(0);
       expect(firstRows[submittedRow]).toContain("┃");
       expect(submittedRow).toBeLessThan(activityRow);
@@ -6548,12 +6659,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         session,
         (candidate) => {
           const promptIndex = candidate.lastIndexOf(SPLIT_NEW_USER_PROMPT);
-          return promptIndex >= 0 && candidate.lastIndexOf("Thinking") > promptIndex;
+          return promptIndex >= 0 && candidate.lastIndexOf("Working") > promptIndex;
         },
-        "thinking activity after the steering user row",
+        "working activity after the steering user row",
         3_000,
       );
-      expect(handoffScrollback.lastIndexOf("Thinking")).toBeGreaterThan(
+      expect(handoffScrollback.lastIndexOf("Working")).toBeGreaterThan(
         handoffScrollback.lastIndexOf(SPLIT_NEW_USER_PROMPT),
       );
 
@@ -8719,7 +8830,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         () => heldGateway.requests.length === 1 && hold.started,
         "held active stream",
       );
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       await session.sendKeys("C-c");
       const afterFirst = await session.waitForText(
@@ -9927,7 +10038,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const introIndex = scrollback.indexOf(intro);
       const firstTableIndex = scrollback.indexOf(tableMarkers[0]!);
       expect(scrollback.slice(introIndex, firstTableIndex)).not.toMatch(
-        /(?:Thinking \(|\(↑\d)/,
+        /(?:Working \(|Thinking \(|\(↑\d)/,
       );
       expect(escapedScrollback).toContain(prefillMarkers[0]!);
       expect(escapedScrollback).toContain(tableMarkers.at(-1)!);
@@ -12076,16 +12187,19 @@ test.skipIf(!tmuxAvailable())("a ping refused for an API key is not sent again",
   expect(readFileSync(stderr, "utf8")).toBe("");
 }, 60_000);
 
+// A running turn's row before its model writes or calls a tool.
+const TURN_WORD_ROW = /Working|Thinking/;
+
 // The first broken rule of a pane that must show every `needle` with a blank
-// row above the thinking row, or null when it holds.
+// row above the turn's row, or null when it holds.
 function steeringGridProblem(grid: string[], needles: string[]): string | null {
   const lines = grid.map((line) => line.trimEnd());
   for (const needle of needles) {
     if (!lines.some((line) => line.includes(needle))) return `missing ${JSON.stringify(needle)}`;
   }
-  const thinking = lines.findIndex((line) => line.includes("Thinking"));
-  if (thinking < 1) return "no thinking row";
-  if (lines[thinking - 1] !== "") return "no blank row above the thinking row";
+  const turnRow = lines.findIndex((line) => TURN_WORD_ROW.test(line));
+  if (turnRow < 1) return "no turn row";
+  if (lines[turnRow - 1] !== "") return "no blank row above the turn row";
   return null;
 }
 
@@ -12279,7 +12393,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     const allShown = beforeReply.findIndex((rows) => steeringGridProblem(rows, steer.needles) === null);
     if (allShown < 0) problems.push(`${steer.name}: no recorded frame before the reply shows the queued cards`);
     const heldFrames = allShown < 0 ? [] : beforeReply.slice(allShown);
-    const bad = heldFrames.find((rows) => rows.some((row) => row.includes("Thinking")) && steeringGridProblem(rows, steer.needles) !== null);
+    const bad = heldFrames.find((rows) => rows.some((row) => TURN_WORD_ROW.test(row)) && steeringGridProblem(rows, steer.needles) !== null);
     if (bad) problems.push(`${steer.name}: a recorded frame has ${steeringGridProblem(bad, steer.needles)}\n${bad.join("\n")}`);
     rmSync(root, { recursive: true, force: true });
     root = null;

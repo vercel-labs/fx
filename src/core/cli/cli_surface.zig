@@ -645,6 +645,7 @@ const LoginProviderChoice = union(enum) {
 };
 const PickLoginProviderFn = *const fn (?*anyopaque, Allocator) anyerror!LoginProviderChoice;
 const StoreGeminiInteractiveFn = *const fn (?*anyopaque) host.SecretStoreWriteError!bool;
+const StoreGeminiKeyFn = *const fn (?*anyopaque, Allocator, []const u8) host.SecretStoreWriteError!void;
 const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
     stderr_ctx: ?*anyopaque = null,
@@ -669,6 +670,7 @@ const RunDeps = struct {
     stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
+    store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
     stdout_is_tty: ?bool = null,
 };
 
@@ -3600,7 +3602,15 @@ fn runPasteSetup(
         try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gateway_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
             return false;
         };
     }
@@ -3751,6 +3761,10 @@ fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool
     return gemini_api_key.storeInteractive();
 }
 
+fn storeGeminiKeyDefault(_: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    return gemini_api_key.save(alloc, value);
+}
+
 /// Reads a Gemini API key with the same choice as the AI Gateway paste: the
 /// Keychain prompt when it stores the key, otherwise the hidden input here.
 fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
@@ -3780,9 +3794,17 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         };
         defer secret.zeroAndFree(alloc, key);
         try writeStderr(deps, "\n");
-        gemini_api_key.save(alloc, key) catch |err| {
+        deps.store_gemini_key(deps.setup_ctx, alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gemini_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
             return false;
         };
     }
@@ -9366,6 +9388,56 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
+test "fx login vercel and google --api-key explain Keychain value refusal without echoing the key" {
+    const alloc = std.testing.allocator;
+    const prefix = "vck_fxsentinel-k4-cli-too-long-";
+    var sentinel_buf: [prefix.len + 120]u8 = @splat('x');
+    @memcpy(sentinel_buf[0..prefix.len], prefix);
+    const sentinel: []const u8 = &sentinel_buf;
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.setup_store_err = error.StoredKeyUnsupportedForKeychain;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("vercel"), @constCast("--api-key") },
+            cfg,
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gateway_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.gemini_store_err = error.StoredKeyUnsupportedForKeychain;
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("google"), @constCast("--api-key") },
+            testConfig(),
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.gemini_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gemini_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+}
+
 test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -10400,8 +10472,12 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
+    setup_key_override: ?[]const u8 = null,
+    setup_store_err: ?host.SecretStoreWriteError = null,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
+    gemini_store_calls: usize = 0,
+    gemini_store_err: ?host.SecretStoreWriteError = null,
     login_choice: LoginProviderChoice = .no_terminal,
     login_pick_calls: usize = 0,
 
@@ -10430,6 +10506,7 @@ const CaptureOutput = struct {
             .setup_terminal_available = captureSetupTerminalAvailable,
             .pick_login_provider = capturePickLoginProvider,
             .store_gemini_interactive = captureStoreGeminiInteractive,
+            .store_gemini_key = captureStoreGeminiKey,
         };
     }
 
@@ -10472,6 +10549,13 @@ fn captureStoreGeminiInteractive(ctx: ?*anyopaque) host.SecretStoreWriteError!bo
     return capture.gemini_interactive;
 }
 
+fn captureStoreGeminiKey(ctx: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    capture.gemini_store_calls += 1;
+    if (capture.gemini_store_err) |err| return err;
+    return gemini_api_key.save(alloc, value);
+}
+
 fn captureReadMaskedKey(
     ctx: ?*anyopaque,
     alloc: Allocator,
@@ -10480,7 +10564,7 @@ fn captureReadMaskedKey(
 ) ![]u8 {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
-    return alloc.dupe(u8, "paste-only-test-key");
+    return alloc.dupe(u8, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreLoad(
@@ -10497,7 +10581,8 @@ fn captureSecretStoreWrite(
 ) host.SecretStoreWriteError!void {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_store_calls += 1;
-    capture.setup_value_matched = std.mem.eql(u8, value, "paste-only-test-key");
+    if (capture.setup_store_err) |err| return err;
+    capture.setup_value_matched = std.mem.eql(u8, value, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreInteractiveWrite(

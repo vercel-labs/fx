@@ -4,6 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
+const link_rows = @import("link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -101,11 +102,6 @@ fn lastLineStart(text: []const u8) usize {
     }
     return 0;
 }
-
-const Osc8Update = union(enum) {
-    open: []const u8,
-    close,
-};
 
 const AssistantContinuation = union(enum) {
     list_indent: usize,
@@ -212,19 +208,32 @@ fn wrapAssistantTextWithBaseGutter(
             }
             const seq = text[i..end];
             sgr.apply(seq);
-            if (osc8Update(seq)) |update| {
-                // The row now writes its own link. A close while the row holds
-                // none, the one it has not opened yet or none at all, closes
-                // nothing, so it is left out.
+            if (link_rows.linkSequence(seq)) |update| {
                 const holds_link = !link_due and hyperlink != null;
-                link_due = false;
+                const writes = base_gutter == 0 or row_has_content;
                 switch (update) {
-                    .open => |open| hyperlink = open,
-                    .close => hyperlink = null,
-                }
-                if (update == .close and !holds_link) {
-                    i = end;
-                    continue;
+                    .open => |open| {
+                        // A link opens before the first cell it draws, so
+                        // one that opens right before a break, another link
+                        // or its own close writes nothing. The link the row
+                        // holds ends here.
+                        hyperlink = open;
+                        link_due = true;
+                        if (holds_link and writes) try out.appendSlice(alloc, link_rows.link_close);
+                        i = end;
+                        continue;
+                    },
+                    .close => {
+                        // A close while the row holds no link, one it has not
+                        // opened yet or none at all, closes nothing, so it is
+                        // left out.
+                        hyperlink = null;
+                        link_due = false;
+                        if (!holds_link) {
+                            i = end;
+                            continue;
+                        }
+                    },
                 }
             }
             if (base_gutter == 0 or row_has_content) try out.appendSlice(alloc, seq);
@@ -233,9 +242,10 @@ fn wrapAssistantTextWithBaseGutter(
         }
 
         if (ch == '\r' or ch == '\n') {
-            // A blank row draws no cell, so it opens no link.
+            // A blank row draws no cell, so it takes back no style or link,
+            // which it would never end before the next row's rail.
             if (literal_command and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, .{}, null, literal);
             }
             const held = if (link_due) null else hyperlink;
             if (base_gutter > 0) {
@@ -263,11 +273,13 @@ fn wrapAssistantTextWithBaseGutter(
         }
         if (ch == '\t') {
             if (base_gutter > 0 and !row_has_content) {
-                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+                try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
                 row_has_content = true;
+                link_due = hyperlink != null;
             }
-            try openDueLink(alloc, &out, &link_due, hyperlink);
+            // A tab past the last column draws no cell, so it opens no link.
             const next_col = display_width.nextTabStopColumn(col, cols);
+            if (next_col > col) try openDueLink(alloc, &out, &link_due, hyperlink);
             try out.appendNTimes(alloc, ' ', next_col -| col);
             col = @max(col, next_col);
             i += 1;
@@ -321,7 +333,7 @@ fn wrapAssistantTextWithBaseGutter(
         } else if (literal_command) {
             zero_width_run_bytes = 0;
         }
-        const replace_wide_unit = replace_wide_runes_at_one_content_col and content_cols == 1 and w_usize == 2;
+        const replace_wide_unit = replace_wide_runes_at_one_content_col and drawsAsQuestionMark(content_cols, w_usize);
         const w: u16 = if (replace_wide_unit) 1 else @intCast(w_usize);
 
         if (ch == ' ' and display_width.shouldWrapAt(col, w, cols)) {
@@ -331,6 +343,9 @@ fn wrapAssistantTextWithBaseGutter(
                 try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
             if (orphan_wrap) |wrap| {
                 col = wrap.col;
+                // The row opens the link before its next cell when the moved
+                // word left none open.
+                link_due = !wrap.link_open and hyperlink != null;
                 word_breaks = .{};
                 // A row that starts with a kept space has no word before it,
                 // so that space is no break.
@@ -351,20 +366,22 @@ fn wrapAssistantTextWithBaseGutter(
                 // of it. The row closes with the styles it drew, and the next
                 // opens with its word's. Literal text keeps its spaces.
                 try closeAssistantRowStyles(alloc, &out, sgr, if (link_due) null else hyperlink);
-                link_due = false;
                 i += unit.byte_len;
                 if (!literal_command) i = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
+                // The next row opens the link before its first cell, which
+                // can be past a close or another link.
                 col = try openAssistantContinuationRow(
                     alloc,
                     &out,
                     sgr,
-                    hyperlink,
+                    null,
                     continuation,
                     cols,
                     base_gutter,
                     w,
                     literal,
                 );
+                link_due = hyperlink != null;
                 word_breaks = .{};
                 has_word_on_row = false;
                 row_has_content = true;
@@ -397,8 +414,9 @@ fn wrapAssistantTextWithBaseGutter(
                     w,
                     literal,
                     source_map,
-                )) |reflowed_col| {
-                    col = reflowed_col;
+                )) |reflowed| {
+                    col = reflowed.col;
+                    link_due = !reflowed.link_open and hyperlink != null;
                     word_breaks = .{};
                     row_has_content = true;
                     if (source_map) |map| try map.rows.append(alloc, break_to_use.source_end);
@@ -432,9 +450,15 @@ fn wrapAssistantTextWithBaseGutter(
         }
 
         if (base_gutter > 0 and !row_has_content) {
-            try appendAssistantRowStart(alloc, &out, base_gutter, sgr, hyperlink, literal);
+            try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
             row_has_content = true;
+            link_due = hyperlink != null;
         }
+        // A link that opens for a space belongs to that space's break, so a
+        // wrap that drops the space drops the link with it, and the row
+        // above holds no link with no cell in it (FXC-3739).
+        const link_start = out.items.len;
+        const opens_link = link_due and hyperlink != null;
         try openDueLink(alloc, &out, &link_due, hyperlink);
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
@@ -447,11 +471,11 @@ fn wrapAssistantTextWithBaseGutter(
         col += w;
         if (ch == ' ' and has_word_on_row and !isContinuationMarkerSeparator(col - 1, continuation, base_gutter)) {
             word_breaks.record(out.items, .{
-                .start = space_start,
+                .start = if (opens_link) link_start else space_start,
                 .end = out.items.len,
                 .source_end = i + unit.byte_len,
                 .sgr = sgr,
-                .hyperlink = hyperlink,
+                .hyperlink = if (opens_link) null else hyperlink,
                 .next_sgr = sgr,
                 .next_hyperlink = hyperlink,
                 .has_preceding_word = word_breaks.last != null,
@@ -468,6 +492,9 @@ fn wrapAssistantTextWithBaseGutter(
             }
         }
         i += unit.byte_len;
+        // The `?` takes the character's place, and its marks go with it, as
+        // `transcript_blocks.unitOnRow` draws it.
+        if (replace_wide_unit) i = display_width.marksRunEnd(text, i);
     }
 
     if (open_words.heldFrom()) |held| {
@@ -477,7 +504,7 @@ fn wrapAssistantTextWithBaseGutter(
 
     if (source_map) |map| try map.record(alloc, text.len, out.items.len);
     if (literal_command and !row_has_content) {
-        try appendAssistantRowStart(alloc, &out, base_gutter, sgr, null, literal);
+        try appendAssistantRowStart(alloc, &out, base_gutter, .{}, null, literal);
     }
 
     return out.toOwnedSlice(alloc);
@@ -768,14 +795,35 @@ pub fn wrapLiteralCommandOutputPrefix(
     };
 }
 
+/// Whether a row with `content_cols` columns of text draws a character
+/// `cell_width` columns wide as `?`: only a row of one column, where a
+/// 2-column character cannot fit. The `?` takes the character's marks with
+/// it (`display_width.marksRunEnd`).
+fn drawsAsQuestionMark(content_cols: u16, cell_width: usize) bool {
+    return content_cols == 1 and cell_width == 2;
+}
+
+/// Where to cut `text` so that `wrapLiteralCommandOutput` of the cut text
+/// draws `row_limit` rows as the whole text does. It counts the rows a break
+/// inside a word makes, which the caller's extra rows leave room for, and
+/// skips what the wrap draws in no cell, as the wrap does: sequences, control
+/// bytes, and the marks of a character drawn as `?`.
 fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
     const gutter: u16 = if (cols >= 3) 2 else 0;
+    const content_cols = cols -| gutter;
     var col: u16 = gutter + 1;
     var rows: usize = 1;
     var zero_width_run_bytes: usize = 0;
     var index: usize = 0;
     while (index < text.len and rows <= row_limit) {
         const byte = text[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // The wrap keeps an escape that does not end, with all after it.
+            if (end <= index) return text.len;
+            index = end;
+            continue;
+        }
         if (byte == '\r' or byte == '\n') {
             rows += 1;
             col = gutter + 1;
@@ -786,6 +834,10 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
         if (byte == '\t') {
             col = display_width.nextTabStopColumn(col, cols);
             zero_width_run_bytes = 0;
+            index += 1;
+            continue;
+        }
+        if (byte < 32) {
             index += 1;
             continue;
         }
@@ -803,7 +855,8 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
             continue;
         }
         zero_width_run_bytes = 0;
-        const width: u16 = @intCast(width_usize);
+        const replaced = drawsAsQuestionMark(content_cols, width_usize);
+        const width: u16 = if (replaced) 1 else @intCast(width_usize);
         if (display_width.shouldWrapAt(col, width, cols)) {
             rows += 1;
             col = gutter + 1;
@@ -811,6 +864,7 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
         }
         col +|= width;
         index += unit.byte_len;
+        if (replaced) index = display_width.marksRunEnd(text, index);
     }
     return index;
 }
@@ -920,7 +974,7 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
         if (end <= i) break;
         const seq = text[i..end];
         run_sgr.apply(seq);
-        if (osc8Update(seq)) |update| switch (update) {
+        if (link_rows.linkSequence(seq)) |update| switch (update) {
             .open => |open| run_hyperlink = open,
             .close => run_hyperlink = null,
         };
@@ -928,6 +982,10 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
     }
     return run_end;
 }
+
+/// Where a reflow leaves the row it moved a word to: the column after the
+/// word, and whether the word leaves a link open there.
+const Reflow = struct { col: u16, link_open: bool };
 
 fn reflowAtWordBreak(
     alloc: Allocator,
@@ -939,13 +997,20 @@ fn reflowAtWordBreak(
     next_width: u16,
     literal: Literal,
     source_map: ?*RetentionSourceMap,
-) !?u16 {
+) !?Reflow {
     const suffix = out.items[word_break.end..];
     const suffix_width = display_width.visibleWidthIgnoringAnsi(suffix);
     const first_width = firstVisibleWidth(suffix) orelse next_width;
     const local_indent = if (continuation) |prefix| continuationWidth(prefix) else 0;
     const indent = @as(usize, base_gutter) + local_indent;
     if (indent >= cols or suffix_width + next_width > @as(usize, cols) - indent) return null;
+
+    // The moved word takes the link back only when its first cell is in it,
+    // and then a close before that cell closes nothing, so it is left out.
+    const lead_len = link_rows.rowFirstCell(suffix, 0, suffix.len);
+    const lead = suffix[0..lead_len];
+    const takes = if (word_break.next_hyperlink) |opener| link_rows.rowTakesLinkBack(opener, lead, lead_len < suffix.len) else false;
+    var held: ?[]const u8 = if (takes) word_break.next_hyperlink else null;
 
     var replacement: std.ArrayList(u8) = .empty;
     defer replacement.deinit(alloc);
@@ -954,41 +1019,38 @@ fn reflowAtWordBreak(
         alloc,
         &replacement,
         word_break.next_sgr,
-        word_break.next_hyperlink,
+        held,
         continuation,
         cols,
         base_gutter,
         first_width,
         literal,
     );
-    try out.replaceRange(alloc, word_break.start, word_break.end - word_break.start, replacement.items);
+    const lead_start = replacement.items.len;
+    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, lead, &held);
+    const lead_kept = replacement.items.len - lead_start == lead_len;
+    link_rows.updateLink(suffix[lead_len..], &held);
+    const link_open = held != null;
+    const replaced_end = word_break.end + lead_len;
+    try out.replaceRange(alloc, word_break.start, replaced_end - word_break.start, replacement.items);
     if (source_map) |map| {
         var index = map.points.items.len;
         while (index > 0) {
             index -= 1;
             const point = &map.points.items[index];
             if (point.rendered <= word_break.start) break;
-            if (point.rendered >= word_break.end) {
-                point.rendered = word_break.start + replacement.items.len + point.rendered - word_break.end;
+            if (point.rendered >= replaced_end) {
+                point.rendered = word_break.start + replacement.items.len + point.rendered - replaced_end;
+            } else if (point.rendered >= word_break.end) {
+                // A point in the word's lead moves with it, to where its kept
+                // bytes start when a close is left out.
+                point.rendered = word_break.start + lead_start + if (lead_kept) point.rendered - word_break.end else 0;
             } else {
                 point.rendered = word_break.start;
             }
         }
     }
-    return col + @as(u16, @intCast(suffix_width));
-}
-
-fn osc8Update(seq: []const u8) ?Osc8Update {
-    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return null;
-    const terminator_len: usize = if (seq.len > 0 and seq[seq.len - 1] == 0x07)
-        1
-    else if (seq.len >= 2 and seq[seq.len - 2] == 0x1b and seq[seq.len - 1] == '\\')
-        2
-    else
-        return null;
-    const payload = seq[4 .. seq.len - terminator_len];
-    const separator = std.mem.findScalar(u8, payload, ';') orelse return null;
-    return if (separator + 1 == payload.len) .close else .{ .open = seq };
+    return .{ .col = col + @as(u16, @intCast(suffix_width)), .link_open = link_open };
 }
 
 fn firstVisibleWidth(text: []const u8) ?u16 {
@@ -1040,6 +1102,8 @@ const OrphanWrap = struct {
     keeps_space: bool,
     /// The source byte the new row starts at when it keeps the space.
     source_end: usize,
+    /// The moved word leaves a link open on the new row.
+    link_open: bool,
 };
 
 /// The orphan rule at a space that does not fit, before `next_word_start` in
@@ -1071,8 +1135,8 @@ fn orphanWrapAtSpace(
         return null;
     }
     const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
-    const col = try reflowAtWordBreak(alloc, out, word_break, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
-    return .{ .col = col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end };
+    const reflow = try reflowAtWordBreak(alloc, out, word_break, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
+    return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
 
 /// Whether `suffix`, then `gap` columns, then the word at `word_start` fit
@@ -1189,7 +1253,7 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 const seq = text[i..sequence_end];
                 if (seq.len < 3) return null;
                 const sgr = std.mem.startsWith(u8, seq, "\x1b[") and seq[seq.len - 1] == 'm';
-                if (!sgr and osc8Update(seq) == null) return null;
+                if (!sgr and link_rows.linkSequence(seq) == null) return null;
                 i = sequence_end;
             },
             0...8, 9...13, 14...26, 28...31, 127 => return null,
@@ -1475,6 +1539,40 @@ test "paragraph indentation ignores blank incomplete and non-prose prefixes" {
     try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0));
 }
 
+// From #5268's gate (FXC-3646): a row with one column for text draws a
+// character wider than it as `?`, and the character's marks go with it, as
+// `transcript_blocks.unitOnRow` draws it. An assistant row drew `?` and then
+// the marks, which joined the `?`.
+test "a row with one column for text drops the marks of a character it draws as ?" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 30 }) |mark_count| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try text.appendSlice(alloc, "\u{65e5}");
+        for (0..mark_count) |_| try text.appendSlice(alloc, "\u{301}");
+        // A character that fits keeps its mark.
+        try text.appendSlice(alloc, "e\u{301}");
+
+        for ([_]enum { prose, command, tool }{ .prose, .command, .tool }) |writer| {
+            const out = switch (writer) {
+                .prose => try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 1, null),
+                .command => try wrapLiteralCommandOutput(alloc, text.items, 1),
+                .tool => try wrapLiteralToolOutput(alloc, text.items, 1),
+            };
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "?") != null);
+            try std.testing.expect(std.mem.find(u8, out, "\u{65e5}") == null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "\u{301}"));
+            try std.testing.expect(std.mem.find(u8, out, "e\u{301}") != null);
+        }
+
+        // With two columns for text the character fits, with all its marks.
+        const fits = try wrapLiteralCommandOutput(alloc, text.items, 2);
+        defer alloc.free(fits);
+        try std.testing.expectEqual(mark_count + 1, std.mem.count(u8, fits, "\u{301}"));
+    }
+}
+
 test "wrapAssistantText explicit indentation respects narrow widths and wide units" {
     const alloc = std.testing.allocator;
     const out = try wrapAssistantText(alloc, "   abcdef", 3);
@@ -1678,7 +1776,7 @@ test "wrapAssistantText preserves an underlined OSC 8 link across a wrap" {
     const out = try wrapAssistantText(alloc, input, 3);
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
-        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4mabc\x1b[0m\x1b]8;;\x1b\\\n" ++
+        "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\abc\x1b[0m\x1b]8;;\x1b\\\n" ++
             "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\def\x1b[24m\x1b]8;;\x1b\\\ntai\nl",
         out,
     );
@@ -1691,7 +1789,7 @@ test "wrapAssistantText reopens an OSC 8 link after a word-balanced wrap" {
     const out = try wrapAssistantText(alloc, input, 6);
     defer alloc.free(out);
     try std.testing.expectEqualStrings(
-        "\x1b]8;id=fx-1;https://example.com\x1b\\\x1b[4malpha\x1b[0m\x1b]8;;\x1b\\\n" ++
+        "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\alpha\x1b[0m\x1b]8;;\x1b\\\n" ++
             "\x1b[4m\x1b]8;id=fx-1;https://example.com\x1b\\beta\x1b[24m\x1b]8;;\x1b\\",
         out,
     );
@@ -1956,7 +2054,8 @@ test "wrapAssistantText reopens a definition link after a wrap" {
     const out = try wrapAssistantText(alloc, input, 8);
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[2m  \x1b[22m" ++ link_open ++ "\x1b[4malpha"));
+    // The link opens right before its first cell, after the underline.
+    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[2m  \x1b[22m\x1b[4m" ++ link_open ++ "alpha"));
     try std.testing.expect(std.mem.find(
         u8,
         out,
@@ -2148,6 +2247,82 @@ test "wrapLiteralCommandOutputPrefix bounds oversized record work" {
     try std.testing.expect(prefix.bytes.len < 256);
 }
 
+/// Checks that the compact prefix of `text`, `row_limit` rows at `cols`, is
+/// the full wrap's first rows, and that it has more exactly when the full
+/// wrap does.
+fn expectPrefixOfFullWrap(alloc: Allocator, text: []const u8, cols: u16, row_limit: usize) !void {
+    const full = try wrapLiteralCommandOutput(alloc, text, cols);
+    defer alloc.free(full);
+    var prefix = try wrapLiteralCommandOutputPrefix(alloc, text, cols, row_limit);
+    defer prefix.deinit(alloc);
+    errdefer std.debug.print("{d} columns, {d} rows: full {f}\nprefix {f} has_more={}\n", .{
+        cols, row_limit, std.zig.fmtString(full), std.zig.fmtString(prefix.bytes), prefix.has_more,
+    });
+    try std.testing.expectEqualStrings(literalPhysicalRowPrefix(full, row_limit), prefix.bytes);
+    try std.testing.expectEqual(literalHardLineCount(full) > row_limit, prefix.has_more);
+}
+
+// From #5422's deep review (FXC-3814): at one text column the wrap draws a
+// wide character as `?` and drops its marks, but the prefix's lookahead still
+// counted it two columns wide and its marks as rows, every 256 bytes. It cut
+// the text inside the marks, so the compact rows lost the text after them
+// and showed more lines that were not there.
+test "a command output prefix is the full wrap's first rows when a ? drops its marks" {
+    const alloc = std.testing.allocator;
+    const marks = @import("../../core/shared/text_utils.zig").repeat("\u{301}", 1024);
+    for ([_][]const u8{ "\u{65e5}" ++ marks, "\u{65e5}" ++ marks ++ "abc" }) |text| for ([_]u16{ 1, 3 }) |cols| {
+        try expectPrefixOfFullWrap(alloc, text, cols, 5);
+    };
+}
+
+test "a command output prefix is the full wrap's first rows at every width" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Mark runs around the bytes a row of only marks holds.
+    const run_lengths = [_]usize{ 0, 1, 127, 128, 129, 255, 256, 257, 1024 };
+    const bases = [_][]const u8{ "\u{65e5}", "e", "\u{65e5}\u{65e5}" };
+    const afters = [_][]const u8{ "", "abc", " abc def ghi", "\n\u{65e5}\u{301}x", "\x1b[1mb\x1b[22mo\x1b[31mld\x1b[39m" };
+    for (bases) |base| for (run_lengths) |run_length| for (afters) |after| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, base);
+        for (0..run_length) |_| try text.appendSlice(alloc, "\u{301}");
+        try text.appendSlice(alloc, after);
+        for (1..41) |cols_usize| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+            errdefer std.debug.print("base {f}, {d} marks, then {f}\n", .{ std.zig.fmtString(base), run_length, std.zig.fmtString(after) });
+            try expectPrefixOfFullWrap(alloc, text.items, @intCast(cols_usize), row_limit);
+        };
+    };
+}
+
+test "a command output prefix counts no escape or control byte as a column" {
+    // The lookahead counted each byte of a sequence after its escape as a
+    // column, and a run of them or of control bytes as a row of zero-width
+    // characters, which the wrap draws in no cell, so it cut the text early.
+    const alloc = std.testing.allocator;
+    const styled = @import("../../core/shared/text_utils.zig").repeat("\x1b[1;38;5;196mx\x1b[0m", 60);
+    // From #5531's gate: a run of control bytes that holds more rows of
+    // zero-width characters than the lookahead's margin, near the start of
+    // the text too, where the rows before it leave that margin whole.
+    const controls: [1100]u8 = @splat(0x07);
+    for ([_][]const u8{ styled ++ controls ++ "tail text here", "ab" ++ controls ++ " tail text here" }) |text| {
+        for ([_]u16{ 1, 3, 4, 10, 40 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+            try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
+        };
+    }
+}
+
+// From #5531's gate: at one text column the lookahead counted a `?` two
+// columns wide, so each line of one wide character cost it two rows, and over
+// many lines it cut the text before the rows the prefix shows.
+test "a command output prefix counts a ? one column wide on every line" {
+    const alloc = std.testing.allocator;
+    const text = @import("../../core/shared/text_utils.zig").repeat("\u{65e5}\n", 16);
+    for ([_]u16{ 1, 3 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+        try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
+    };
+}
+
 test "wrapLiteralCommandOutput preserves and rows a pathological zero width run" {
     const alloc = std.testing.allocator;
     var input: std.ArrayList(u8) = .empty;
@@ -2220,7 +2395,7 @@ test "a reply row that wraps inside a run of spaces starts at its next word when
         .{
             .text = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa \x1b[24m\x1b]8;;\x1b\\ bbbb",
             .cols = 4,
-            .want = "\x1b]8;;https://example.com\x1b\\\x1b[4maaaa\x1b[0m\x1b]8;;\x1b\\\nbbbb",
+            .want = "\x1b[4m\x1b]8;;https://example.com\x1b\\aaaa\x1b[0m\x1b]8;;\x1b\\\nbbbb",
         },
         // A code span ends the same way.
         .{ .text = code, .cols = 4, .want = code_want },

@@ -19,6 +19,8 @@ for (const [surface, listModels] of [["node", listNodeModels], ["browser", listB
           { id: "z/model", type: "language" },
           { id: "image/model", type: "image" },
           { id: "vercel/auto", type: "router" },
+          { id: "vmc/team-alias", type: "virtual" },
+          { id: "vmc/mixed-case", type: "Virtual" },
           { id: "a/model", type: "language" },
           { id: "z/model", type: "language" },
           { id: "", type: "language" },
@@ -27,7 +29,7 @@ for (const [surface, listModels] of [["node", listNodeModels], ["browser", listB
       });
     },
   });
-  assert.deepEqual(models, ["a/model", "vercel/auto", "z/model"]);
+  assert.deepEqual(models, ["a/model", "vercel/auto", "vmc/mixed-case", "vmc/team-alias", "z/model"]);
   assert.equal(calls, 1, `${surface} listModels must perform one explicit request`);
 
   await assert.rejects(listModels({}), (error) => error instanceof TypeError && error.message.includes("apiKey"));

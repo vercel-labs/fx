@@ -487,20 +487,24 @@ function expectReviewRequestContract(body: string) {
   const payload = JSON.parse(body) as {
     maxOutputTokens?: number;
     providerOptions?: unknown;
-    prompt?: Array<{ role?: string; content?: unknown }>;
+    prompt?: Array<{ role?: string; content?: unknown; providerOptions?: unknown }>;
   };
   expect(payload.maxOutputTokens).toBe(2048);
-  // A review on GPT-5.6 or later asks OpenAI for explicit caching, since no
-  // later request could read the cache write a review would pay for.
+  // A review on GPT-5.6 or later uses explicit caching with a breakpoint on
+  // the static policy prefix only.
   expect(payload.providerOptions).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
   expect(body).toContain('"toolChoice":{"type":"required"}');
   expect(body).toContain('"name":"permission_decision"');
 
-  // The review instruction leads the prompt as its only system message, and
-  // the tool result that closes the pending call ends it.
+  // The static policy leads the prompt as its only system message, the user
+  // message carries the XML-escaped review data, and the tool result that
+  // closes the pending call ends it.
   const prompt = payload.prompt ?? [];
   const instructionMessage = prompt[0];
   expect(instructionMessage?.role).toBe("system");
+  expect(instructionMessage?.providerOptions).toEqual({
+    openai: { promptCacheBreakpoint: { mode: "explicit" } },
+  });
   expect(prompt.filter((message) => message.role === "system")).toHaveLength(1);
   expect(prompt.at(-1)?.role).toBe("tool");
   const instruction = requestText(JSON.stringify(instructionMessage?.content));
@@ -508,13 +512,17 @@ function expectReviewRequestContract(body: string) {
   expect(instruction).toContain(
     "Call permission_decision exactly once",
   );
+  expect(instruction).not.toContain("<review_data");
+  const userMessage = prompt[1];
+  expect(userMessage?.role).toBe("user");
+  const userText = requestText(JSON.stringify(userMessage?.content));
   expect(
     occurrences(
-      instruction,
+      userText,
       '<review_data encoding="xml-escaped-text">',
     ),
   ).toBe(1);
-  expect(occurrences(instruction, "</review_data>")).toBe(1);
+  expect(occurrences(userText, "</review_data>")).toBe(1);
 }
 
 function shellRunScenario(
