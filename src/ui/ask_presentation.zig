@@ -20,6 +20,7 @@ const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const signal_disposition = @import("../core/shared/signal_disposition.zig");
 const job_stop = @import("../core/shared/job_stop.zig");
+const activity_status = @import("../core/output/activity_status.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -27,7 +28,9 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
-const thinking_activity_label = "• Thinking";
+/// The transient row under the answer: hidden, or the turn's word while its
+/// model works or thinks, as the TUI says it (R1.4).
+const ActivityRow = enum { hidden, working, thinking };
 /// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
 
@@ -140,7 +143,7 @@ pub const Runtime = struct {
     shell: TranscriptRuntime,
     metrics: Metrics = .{},
     no_color: bool,
-    thinking: bool = true,
+    activity_row: ActivityRow = .working,
     terminal_prepared: bool = false,
     finished: bool = false,
     /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
@@ -213,7 +216,7 @@ pub const Runtime = struct {
     ) !Runtime {
         var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
         errdefer self.deinit();
-        self.thinking = true;
+        self.activity_row = .working;
 
         const banner = try ui_render.askHeaderMessage(alloc, header);
         defer alloc.free(banner);
@@ -249,7 +252,7 @@ pub const Runtime = struct {
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
             },
             .no_color = no_color,
-            .thinking = false,
+            .activity_row = .hidden,
         };
         errdefer self.deinit();
 
@@ -280,8 +283,8 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         if (!self.finished) {
-            if (self.thinking and self.pending_error == null) {
-                self.thinking = false;
+            if (self.activity_row != .hidden and self.pending_error == null) {
+                self.activity_row = .hidden;
                 // Best-effort clear on teardown; stdout may already be closed.
                 self.render() catch {};
             }
@@ -303,13 +306,20 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn setThinking(self: *Runtime, active: bool) !void {
+    /// Shows the turn's word while its model works or thinks. Text and tool
+    /// rows show themselves, so the row hides for them.
+    pub fn showTurnPhase(self: *Runtime, phase: types.TurnPhase) !void {
+        const row: ActivityRow = switch (phase) {
+            .working => .working,
+            .thinking => .thinking,
+            .generating, .running, .waiting_for_subagent => .hidden,
+        };
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
-        if (self.thinking == active) return;
-        self.thinking = active;
+        if (self.activity_row == row) return;
+        self.activity_row = row;
         self.render() catch |err| return self.failWith(err);
     }
 
@@ -329,7 +339,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        if (text.len > 0) self.thinking = false;
+        if (text.len > 0) self.activity_row = .hidden;
         _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -338,7 +348,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.applyToolLifecycle(self.alloc, event) catch |err| {
             if (err != error.UnknownToolLifecycleIdentity or !self.restarted_below_prompt) return self.failWith(err);
             debug_trace.logf("ask", "tool event for a call that started above the prompt has no row here", .{});
@@ -370,7 +380,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendRawTranscriptEntryClassified(
             self.alloc,
             payload.preview,
@@ -383,7 +393,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        if (notice.visibility != .full_only) self.thinking = false;
+        if (notice.visibility != .full_only) self.activity_row = .hidden;
         _ = self.shell.appendSemanticNotice(self.alloc, notice) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -393,7 +403,7 @@ pub const Runtime = struct {
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
-        self.thinking = false;
+        self.activity_row = .hidden;
         self.markTurnEnd() catch |err| return self.failWith(err);
         try self.render();
         try self.restoreTerminal();
@@ -405,7 +415,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantTableOwned(self.alloc, table) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -417,7 +427,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantCodeBlockOwned(self.alloc, block) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -429,7 +439,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantThematicRule(self.alloc) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -517,7 +527,7 @@ pub const Runtime = struct {
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
 
-        const activity_state: render_engine.frame_layout.ActivityState = if (self.thinking)
+        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
             .{ .thinking = .{
                 .gap_above_activity = self.shell.transientAssistantGapRows(),
             } }
@@ -548,7 +558,7 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
-        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.thinking)
+        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
             if (fixed.layout.activity_row) |row|
                 .{ .transient_row = .{
                     .row = row,
@@ -569,7 +579,7 @@ pub const Runtime = struct {
             .cursor_target = .{
                 .row = activity_placement.row() orelse target.cursorRow(),
                 .col = if (activity_placement.row() != null) 1 else target.cursorCol(),
-                .visible = !self.thinking,
+                .visible = self.activity_row == .hidden,
             },
             .preserve_scrollback = !self.shell.pending_scroll_compact,
             .reset_terminal = false,
@@ -598,6 +608,7 @@ pub const Runtime = struct {
                 .transcript_body = transcript_body,
                 .scroll_plan = fixed.scroll_plan,
                 .document_append = transition.document_append,
+                .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
                 .activity_painter = if (activity_placement != .none)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
@@ -653,8 +664,8 @@ pub const Runtime = struct {
         errdefer self.unlock();
         try self.checkPendingError();
         if (self.finished or !self.terminal_prepared) return;
-        if (self.thinking) {
-            self.thinking = false;
+        if (self.activity_row != .hidden) {
+            self.activity_row = .hidden;
             self.render() catch |err| return self.failWith(err);
         } else {
             self.renderPending() catch |err| return self.failWith(err);
@@ -785,10 +796,16 @@ const PaintContext = struct {
         );
     }
 
-    fn paintActivity(_: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
+    fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
+        const self: *PaintContext = @ptrCast(@alignCast(raw));
         if (surface.plan.activity_band.isEmpty()) return;
+        const phase: types.TurnPhase = switch (self.runtime.activity_row) {
+            .hidden => return,
+            .working => .working,
+            .thinking => .thinking,
+        };
         _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-            .label = thinking_activity_label,
+            .label = activity_status.markedTurnPhaseLabel(phase),
             .shimmer_pos = 0,
             .style = .live,
             .thinking_blink = .lit,
@@ -1314,7 +1331,8 @@ fn readTmpFile(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
     return io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
 }
 
-test "ask presentation shows transient thinking row on init and clears it on text" {
+test "ask presentation shows the Working row on init and clears it on text" {
+    const working_row = "• Working";
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1340,21 +1358,23 @@ test "ask presentation shows transient thinking row on init and clears it on tex
     );
     defer runtime.deinit();
 
-    // First frame shows transient thinking below the header.
+    // The first frame says Working below the header: no model has reasoned yet.
     try std.testing.expect(try testShadowContains(alloc, &runtime, "𝒇x v"));
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
 
-    // Streaming text clears the transient thinking row completely.
+    // Streaming text clears the transient row completely.
     try runtime.pushText("Final answer.\n");
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
     try std.testing.expect(!try testShadowContains(alloc, &runtime, "•"));
     try std.testing.expect(try testShadowContains(alloc, &runtime, "Final answer."));
 
     try runtime.finish();
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 }
 
-test "ask presentation restores thinking after tool lifecycle and clears on setThinking(false) and finish without screen clears" {
+test "ask presentation says Working after a tool, Thinking when the model thinks, and clears for text and on finish without screen clears" {
+    const working_row = "• Working";
+    const thinking_row = "• Thinking";
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1380,7 +1400,7 @@ test "ask presentation restores thinking after tool lifecycle and clears on setT
     );
     defer runtime.deinit();
 
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
 
     const call_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_1" };
     try runtime.pushToolLifecycle(.{ .authoritative_started = .{
@@ -1389,22 +1409,27 @@ test "ask presentation restores thinking after tool lifecycle and clears on setT
         .tool_name = "read_file",
         .activity_kind = .read,
     } });
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 
     try runtime.pushToolLifecycle(.{ .terminal = .{
         .id = call_id,
         .outcome = .{ .kind = .completed, .summary = "Reading README.md" },
     } });
-    try runtime.setThinking(true);
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    // The next request's admission says Working; the model's reasoning says Thinking.
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 
-    try runtime.setThinking(false);
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try runtime.showTurnPhase(.generating);
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
 
-    try runtime.setThinking(true);
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
     try runtime.finish();
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
 
     const bytes = try readTmpFile(alloc, tmp.dir, "ask-tool-thinking.log");
     defer alloc.free(bytes);
@@ -1487,7 +1512,7 @@ test "ask presentation neutralizes thinking row styling under no_color" {
     );
     defer runtime.deinit();
 
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, "• Working"));
     try runtime.finish();
 
     const bytes = try readTmpFile(alloc, tmp.dir, "ask-nocolor-thinking.log");

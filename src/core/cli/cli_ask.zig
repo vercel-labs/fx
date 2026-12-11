@@ -1133,39 +1133,16 @@ const AskContext = struct {
         return session_store.imageSnapshotTempDir(self.alloc, &self.image_snapshot_temp_dir);
     }
 
-    fn captureImageAttachment(self: *AskContext, attachment: *ImageAttachment) !void {
-        const snapshot_dir = try self.imageSnapshotStorageDir();
-        defer self.alloc.free(snapshot_dir);
-        try image_attachments.captureImageSnapshotWithBudget(
-            self.alloc,
-            attachment,
-            snapshot_dir,
-            .{ .cancel_flag = self.cancelFlag() },
-        );
-        if (self.v2 != null) try image_attachments.inlineCapturedSnapshot(self.alloc, attachment);
-    }
-
-    /// Captures each attachment. When one is refused as too large, sets
-    /// `refused` to its index before returning the error.
     fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
         defer self.alloc.free(snapshot_dir);
-        var captured: usize = 0;
-        errdefer for (attachments[0..captured]) |*attachment| image_attachments.discardImageSnapshot(self.alloc, attachment);
-        for (attachments, 0..) |*attachment, index| {
-            image_attachments.captureImageSnapshotWithBudget(
-                self.alloc,
-                attachment,
-                snapshot_dir,
-                .{ .cancel_flag = self.cancelFlag() },
-            ) catch |err| {
-                if (err == error.ImageTooLarge) if (refused) |slot| {
-                    slot.* = index;
-                };
-                return err;
-            };
-            captured += 1;
-        }
+        try image_attachments.captureImageSnapshots(
+            self.alloc,
+            attachments,
+            snapshot_dir,
+            .{ .cancel_flag = self.cancelFlag() },
+            refused,
+        );
         if (self.v2 != null) try image_attachments.inlineCapturedSnapshots(self.alloc, attachments);
     }
 
@@ -2064,7 +2041,7 @@ fn reportAskImageRefusal(
     if (!options.json_output) {
         var message: std.Io.Writer.Allocating = .init(alloc);
         defer message.deinit();
-        try message.writer.print("fx ask: failed to attach image \"{s}\": {s}\n", .{ image_path, reason });
+        try message.writer.print("fx ask: failed to attach image \"{f}\": {s}\n", .{ text_utils.terminalSafe(image_path), reason });
         try deps.write_stderr(deps.stderr_ctx, message.written());
     }
     if (options.json_output or options.stream_events) {
@@ -4313,8 +4290,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
         .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
-                presenter.setThinking(update.phase == .thinking) catch |err| {
-                    debug_trace.logf("cli_ask", "ask thinking indicator update failed err={s}", .{@errorName(err)});
+                presenter.showTurnPhase(update.phase) catch |err| {
+                    debug_trace.logf("cli_ask", "ask activity row update failed err={s}", .{@errorName(err)});
                 };
             }
         },
@@ -5023,7 +5000,9 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
 /// list` says it; then one line naming the project servers still waiting
 /// for approval.
 fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
-    for (h.notes) |note| {
+    var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
+    defer arena.deinit();
+    for (try h.notesCopy(arena.allocator())) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
         try ctx.writeStderr("\n");
@@ -7796,6 +7775,30 @@ test "preflightAskImages resolves image paths from the workspace" {
     try std.testing.expect(try preflightAskImages(alloc, workspace_root, &options, deps));
     try std.testing.expectEqual(@as(usize, 1), options.images.items.len);
     try std.testing.expectEqualStrings(expected_path, options.images.items[0].path);
+}
+
+test "preflightAskImages draws a refused image path terminal-safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_root);
+
+    var options = AskOptions{ .prompt = try alloc.dupe(u8, "describe") };
+    defer options.deinit(alloc);
+    try options.image_paths.append(alloc, try alloc.dupe(u8, "evil\x1b]0;owned\x07.png"));
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+
+    try std.testing.expect(!try preflightAskImages(alloc, workspace_root, &options, deps));
+    try std.testing.expectEqualStrings(
+        "fx ask: failed to attach image \"evil\\x1b]0;owned\\x07.png\": image file not found\n",
+        stderr_capture.bytes.items,
+    );
 }
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
@@ -12013,6 +12016,31 @@ test "CLI response restart preserves completed output and removes only the faile
     try std.testing.expectEqualStrings("partial\n\nRestart notice\n\nReplacement.", stdout_capture.bytes.items);
 }
 
+test "CLI response restart counts the CRLF line breaks that end the output it keeps" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Completed tool commentary.\r\n\r\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
+    try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart notice\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    try std.testing.expectEqualStrings("Completed tool commentary.\r\n\r\nReplacement.", ctx.assistant_output.items);
+}
+
 test "CLI keeps an unreplaced preview on failure and discards it on completion" {
     const alloc = std.testing.allocator;
     for ([_]types.TurnPresentationOutcome{ .paused, .failed, .interrupted, .completed }) |outcome| {
@@ -12585,6 +12613,45 @@ fn runSecondMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []con
     };
     result.* = askTerminalMcpQuestion(@ptrCast(ctx), std.testing.allocator, entries, 0, null);
     race.second_done.set(std.testing.io);
+}
+
+test "fx ask shows the turn's word for each phase update: Working, Thinking, and no row for text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-turn-phase.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        std.testing.allocator,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+    var ctx: AskContext = undefined;
+    ctx.presenter = &presenter;
+    const Expected = @TypeOf(presenter.activity_row);
+    const steps = [_]struct { types.TurnPhase, Expected }{
+        .{ .generating, .hidden },
+        .{ .working, .working },
+        .{ .thinking, .thinking },
+        .{ .running, .hidden },
+        .{ .working, .working },
+    };
+    for (steps) |step| {
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = step[0] } });
+        try std.testing.expectEqual(step[1], presenter.activity_row);
+    }
 }
 
 test "an MCP question that waits for the presentation lock after a hang-up writes nothing" {

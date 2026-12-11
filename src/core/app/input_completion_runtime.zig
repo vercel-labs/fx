@@ -146,10 +146,12 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn dismissVisibleInlinePicker(app: *App, agent: *AppAgent) bool {
             const kind = visibleInlinePickerKind(app, agent) orelse return false;
-            // Escaping the picker abandons the columns it had opened, so the
-            // next `/provider` starts from the provider column again.
-            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
+            // Escaping the picker abandons the columns it had opened, so the
+            // next `/provider` starts from the provider column again. After
+            // the hide: a key column that closes gives back the draft a
+            // worker's key prompt set aside, and that draft's list shows.
+            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             return true;
         }
 
@@ -1670,18 +1672,20 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// Closes the sign-in picker as Esc on it does: a sign-in in progress
         /// ends, a half-typed code, team search, or key is cleared, and a
         /// prompt that waited for the sign-in is not sent; Up brings it back.
-        /// An inline key entry keeps its `/provider ... api-key` line in the
-        /// composer until the next tick retires the key column, so it is
-        /// retired now, as that tick does after Esc: the line goes, and a
-        /// worker's key prompt gives back the draft it set aside.
+        /// The `/provider ... api-key` key column closes with it, now and not
+        /// at the next tick, since the surface that takes the composer next
+        /// would set its line aside: the line goes, and a worker's key prompt
+        /// gives back the draft it set aside. A column whose key saves has
+        /// left the picker, and closes too; the save goes on.
         fn closeAuthPicker(app: *App, reason: []const u8) void {
             if (comptime !(@hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView"))) return;
             const auth_picker = app.auth.pickerView();
-            if (!auth_picker.active) return;
-            debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-            if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
-            app.auth.closePicker(app.alloc);
-            provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+            if (auth_picker.active) {
+                debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
+                app.auth.closePicker(app.alloc);
+            }
+            _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
         }
 
         /// The screen is about to show another agent. The sign-in picker,
@@ -1689,9 +1693,10 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// not the agent's, and takes every key typed on screen, so it
         /// closes here as Esc closes it (`closeAuthPicker`): nothing typed on
         /// the next agent's screen reaches a field opened on this one (R4.8).
-        /// The `/provider` picker's state outside the draft closes too
-        /// (`provider_picker_runtime.abandon`), so the draft that leaves takes
-        /// no key field or team list with it. A key that already saves goes on.
+        /// The key column's line leaves the draft that leaves, even while its
+        /// key saves: the save goes on, and its end touches no composer. The
+        /// `/provider` picker's team list goes too
+        /// (`provider_picker_runtime.abandon`).
         pub fn closeAuthForScreenChange(app: *App) void {
             closeAuthPicker(app, "agent_switched");
             provider_picker_runtime.Runtime(App).abandon(app);
@@ -3176,6 +3181,51 @@ fn presentFilePickerForTest(app: anytype) !void {
         rt.prepareFilePicker(app, agents.screenAgentOf(app));
     }
     if (rt.filePickerView(app).receipt) |receipt| rt.acknowledgeFilePicker(app, agents.screenAgentOf(app), receipt);
+}
+
+test "a folder list without its highlighted path takes no row on Enter or Tab until an arrow moves the highlight" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    const listed = [_]file_index.Candidate{
+        .{ .path = "./a.txt", .kind = .file },
+        .{ .path = "./b.txt", .kind = .file },
+        .{ .path = "./c.txt", .kind = .file },
+    };
+    var app = FilePickerTestApp{ .alloc = alloc, .file_completion_values = &listed };
+    defer app.deinit();
+    const state = &app.input_runtime.picker.draft.file_completion;
+    try app.input_runtime.textReplacementState().replace(alloc, "@./");
+    try presentFilePickerForTest(&app);
+    try std.testing.expect(!state.searchesIndex());
+    rt.navigateFilePicker(&app, (&app).agent(), 2);
+    // The folder lists again, and a frame shows it still listing.
+    state.stage(alloc, .{ .state = .ready }, .loading, null);
+    try presentFilePickerForTest(&app);
+    app.file_completion_values = listed[0..2];
+    state.retry();
+    rt.prepareFilePicker(&app, (&app).agent());
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.stale, view.status);
+    try std.testing.expect(view.receipt.?.selected == null);
+    rt.acknowledgeFilePicker(&app, (&app).agent(), view.receipt.?);
+
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteFilePickerSelection(&app, (&app).agent(), 4096));
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    // Tab asks for the folder again, the next frame lists it, and its rows
+    // still lack the path.
+    try std.testing.expect(state.lookup_dirty);
+    const listings = app.file_completion_calls;
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(listings + 1, app.file_completion_calls);
+    try std.testing.expectEqual(file_completion_state.Status.stale, rt.filePickerView(&app).status);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+
+    rt.navigateFilePicker(&app, (&app).agent(), 1);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./a.txt ", app.input_runtime.edit_state.input.items);
 }
 
 test "streaming file selection commits the selected path" {

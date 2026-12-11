@@ -3,7 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
@@ -452,12 +452,14 @@ function isReportTurn(body: string): boolean {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "an Interrupt hook runs when the person stops a turn",
+  "an Interrupt hook runs when the person stops a turn, and reports the turn's own mode",
   async () => {
     const fixture = makeFixture();
     const log = join(fixture.workspace, "interrupt.log");
+    // The hook keeps its input before it writes its line, so the input is whole once the line lands.
+    const payload = join(fixture.workspace, "interrupt.json");
     writeProjectHooks(fixture, {
-      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `echo stopped >> '${log}'` }] }] },
+      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `cat > '${payload}'; echo stopped >> '${log}'` }] }] },
     });
     await trust(fixture, "stop-log");
     const current = await launch(fixture, [
@@ -473,6 +475,8 @@ test.skipIf(!tmuxAvailable())(
     // The Interrupt hook runs once, after the stop, and its line lands in the workspace.
     await untilChange(fixture.workspace, () => existsSync(log) && readFileSync(log, "utf8").endsWith("\n"));
     expect(readFileSync(log, "utf8").split("\n").filter((line) => line.length > 0)).toHaveLength(1);
+    // fx runs this screen in full access (FX_PERMISSION_MODE=yolo), and the hook reports it.
+    expect(JSON.parse(readFileSync(payload, "utf8")).permission_mode).toBe("full-access");
   },
   TEST_TIMEOUT,
 );
@@ -2720,4 +2724,63 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TEST_TIMEOUT * 2,
+);
+
+// A subagent's hooks report the mode its own actions run under. A full-access main starts an auto-mode child; every
+// hook payload of the child says "auto", also its SubagentStop after a turn with no tool call, and main's still say
+// its own mode.
+for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
+  `TUI subagent hooks report the child's own permission mode, not main's, ${childTool ? "after a tool call" : "with no tool call"}`,
+  async () => {
+    const fixture = makeFixture();
+    // Child and main hooks run at once, so each run writes a file of its own.
+    const payloadDir = join(fixture.root, "hook-payloads");
+    mkdirSync(payloadDir, { recursive: true });
+    const record = `cat > "$(mktemp '${payloadDir}/payload.XXXXXX')"`;
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreToolUse: [{ matcher: "glob_files", hooks: [{ type: "command", id: "mode-tool", command: record }] }],
+        PreModelRequest: [{ hooks: [{ type: "command", id: "mode-model", command: record }] }],
+        SubagentStart: [{ hooks: [{ type: "command", id: "mode-start", command: record }] }],
+        SubagentStop: [{ hooks: [{ type: "command", id: "mode-stop", command: record }] }],
+      },
+    });
+    await trust(fixture, "mode-tool");
+    const profileDir = join(fixture.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: ["glob_files"],
+      permission_mode: "auto",
+    }));
+    const gateway = startDynamicFakeGateway((body) => {
+      const texts = userMessageTexts(body);
+      if ((texts[0] ?? "").includes("MODE_TASK")) {
+        if (childTool && toolResultsSince(body, "MODE_TASK") === 0) {
+          return fakeGatewayToolCall("child_glob", "glob_files", { pattern: "*" });
+        }
+        return fakeGatewayFinalText("narrow child done");
+      }
+      if (texts.some((text) => text.startsWith("Subagent report (untrusted agent output"))) {
+        return fakeGatewayFinalText("hook mode fixture complete");
+      }
+      return fakeGatewayToolCall("start_child", "subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "MODE_TASK look around" },
+      });
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway);
+    await session.sendText("Start the narrow child.");
+    await session.waitForReplyAndTurnEnd("hook mode fixture complete", TIMEOUT);
+
+    const payloads = readdirSync(payloadDir)
+      .map((name) => JSON.parse(readFileSync(join(payloadDir, name), "utf8")) as { hook_event_name: string; permission_mode: string; agent_id?: string });
+    const child = payloads.filter((payload) => payload.agent_id !== undefined);
+    const main = payloads.filter((payload) => payload.agent_id === undefined);
+    const childEvents = ["PreModelRequest", "SubagentStart", "SubagentStop", ...(childTool ? ["PreToolUse"] : [])];
+    expect(child.map((payload) => payload.hook_event_name)).toEqual(expect.arrayContaining(childEvents));
+    expect(main.length).toBeGreaterThan(0);
+    for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} auto`);
+    for (const payload of main) expect(payload.permission_mode).toBe("full-access");
+  },
+  TIMEOUT * 2,
 );

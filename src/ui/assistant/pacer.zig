@@ -5258,6 +5258,9 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             // Twenty closed spans collapse the log, then a slot opens.
             sgr_fuzz_closed_spans ++ sgr_flip_theme_c.heading_open ++ "head",
             sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "link",
+            // A line end between the open and its close, on a collapsed
+            // log, ends the span for the retint.
+            sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
         }) ++ @import("fuzz_corpus").sgr_state.*),
     });
 }
@@ -5284,9 +5287,11 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
         reader.updateSgrFromEmitted(text);
         try expectOpensRestoreSgrState(reader.sgr);
         try expectStateReadsLog(&reader);
-        // What the transcript holds of the last restore before the flip.
+        // The log before the flip, line ends kept, as the retint reads it:
+        // a line end ends every span for the retint's close pairing.
         var before: [RestoreLog.max_bytes]u8 = undefined;
-        const restore_before = before[0..reader.restore_log.writeRestore(&before)];
+        const restore_before = before[0..reader.restore_log.len];
+        @memcpy(restore_before, reader.restore_log.bytes[0..reader.restore_log.len]);
         const collapsed = reader.restore_log.collapsed;
         shared_theme.activate(flip.to);
         try reader.retintForTheme(std.testing.allocator, flip.from, flip.to);

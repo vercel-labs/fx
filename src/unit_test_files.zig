@@ -902,6 +902,7 @@ test {
     _ = @import("ui/transcript/resume_projection.zig");
     _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/runtime_tests.zig");
+    _ = @import("ui/transcript/screen_proof.zig");
     _ = @import("ui/transcript/shimmer_runtime.zig");
     _ = @import("ui/transcript/source_preparation.zig");
     _ = @import("ui/transcript/store.zig");

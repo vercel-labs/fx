@@ -183,13 +183,13 @@ fn composePlainQuestionRows(alloc: Allocator, question: []const u8, cols: u16) !
     var first = true;
     while (first or start < question.len) {
         const line = if (question.len == 0)
-            WrappedTextLine{ .content_end = 0, .next_start = 0 }
+            WrappedTextLine{ .content_start = 0, .content_end = 0, .next_start = 0 }
         else
             nextWrappedTextLine(question, start, content_width);
         if (!first) try out.writer.writeByte('\n');
         try out.writer.writeAll("  ");
         try out.writer.writeAll(ui_render.bold_style);
-        try out.writer.writeAll(question[start..line.content_end]);
+        try out.writer.writeAll(question[line.content_start..line.content_end]);
         try out.writer.writeAll(ui_render.reset_style);
         if (question.len == 0) break;
         first = false;
@@ -572,7 +572,7 @@ fn writeQuestionPanelOptionLine(
         while (row_index == 0 or label_start < label.len or description_row != null) : (row_index += 1) {
             const label_available = row_index == 0 or label_start < label.len;
             const label_line = if (!label_available or label.len == 0)
-                WrappedTextLine{ .content_end = label_start, .next_start = label_start }
+                WrappedTextLine{ .content_start = label_start, .content_end = label_start, .next_start = label_start }
             else
                 nextWrappedTextLine(label, label_start, if (row_index == 0) widths.first else widths.continuation);
 
@@ -584,12 +584,12 @@ fn writeQuestionPanelOptionLine(
                 try writer.splatByteAll(' ', prefix_width);
                 try writer.writeAll(option_style);
             }
-            if (label_available) try writeOptionLabelLine(alloc, writer, label[label_start..label_line.content_end], typed_answer);
+            if (label_available) try writeOptionLabelLine(alloc, writer, label[label_line.content_start..label_line.content_end], typed_answer);
             try writer.writeAll(ui_render.reset_style);
 
             if (description_row) |row| {
                 const visible = prefix_width + if (label_available)
-                    display_width.visibleWidth(label[label_start..label_line.content_end])
+                    display_width.visibleWidth(label[label_line.content_start..label_line.content_end])
                 else
                     0;
                 if (visible < description_indent) {
@@ -611,7 +611,7 @@ fn writeQuestionPanelOptionLine(
     var first = true;
     while (first or start < label.len) {
         const line = if (label.len == 0)
-            WrappedTextLine{ .content_end = 0, .next_start = 0 }
+            WrappedTextLine{ .content_start = 0, .content_end = 0, .next_start = 0 }
         else
             nextWrappedTextLine(label, start, if (first) widths.first else widths.continuation);
 
@@ -623,7 +623,7 @@ fn writeQuestionPanelOptionLine(
             try writer.splatByteAll(' ', prefix_width);
             try writer.writeAll(option_style);
         }
-        try writeOptionLabelLine(alloc, writer, label[start..line.content_end], typed_answer);
+        try writeOptionLabelLine(alloc, writer, label[line.content_start..line.content_end], typed_answer);
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
         if (label.len == 0) break;
@@ -675,7 +675,7 @@ fn composeDescriptionRows(
         const line = nextWrappedTextLine(description, start, width);
         if (start > 0) try out.writer.writeByte('\n');
         try out.writer.writeAll(ui_render.dim_style);
-        try out.writer.writeAll(description[start..line.content_end]);
+        try out.writer.writeAll(description[line.content_start..line.content_end]);
         try out.writer.writeAll(ui_render.reset_style);
         start = line.next_start;
     }

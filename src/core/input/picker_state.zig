@@ -237,7 +237,8 @@ pub const State = struct {
     copy_completion_cached: bool = false,
     /// The person opened the masked key field from the `/provider` picker,
     /// so the field is its column. The auth runtime owns the field's bytes
-    /// and their save; this holds until both end (`closeKeyColumn`).
+    /// and their save; this holds until both end or the column's line leaves
+    /// the composer (`provider_picker_runtime.closeKeyColumn`).
     key_field_open: bool = false,
     /// The provider whose method column asked for the team list that is
     /// loading. The text can name another provider by the time the list
@@ -530,7 +531,7 @@ fn rawModelCommand(editor: *const editor_state.State) ?ModelCommand {
 
 /// The `/provider ` or `/login ` command the composer holds. The router runs
 /// only the lowercase commands, so only they open the picker.
-fn rawProviderCommand(editor: *const editor_state.State) ?ProviderCommand {
+pub fn rawProviderCommand(editor: *const editor_state.State) ?ProviderCommand {
     const items = editor.input.items;
     const trim_start = leadingWhitespaceLen(items);
     const trimmed = items[trim_start..];

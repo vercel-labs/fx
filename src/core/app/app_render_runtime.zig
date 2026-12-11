@@ -2186,6 +2186,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
                         .ctx = paint_ctx,
@@ -4405,6 +4406,7 @@ fn expectPendingCardFramesAfter(
         } },
         .steering => {
             app.agent().stream.active = true;
+            app.agent().stream.phase = .thinking;
             app.agent().worker.steering_messages = &.{message};
         },
     }
@@ -4435,11 +4437,12 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start shows only its bullet until its wait has lasted the grace
-/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+/// start says Working from its first frame, also before its wait has lasted
+/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
+/// it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "•",
+        .submitted_prompt => "• Working",
         .steering => "• Thinking",
     };
 }
@@ -4817,7 +4820,7 @@ test "turning the message background on repaints the sent messages on screen at 
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
@@ -4850,7 +4853,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
     const wrapped_card =
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++
@@ -7385,7 +7388,7 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
     try std.testing.expectEqualStrings(cancelled, finished);
-    try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
+    try std.testing.expect(try app.shell.stableViewShownForTest(alloc));
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
