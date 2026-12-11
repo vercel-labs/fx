@@ -6,6 +6,7 @@ const provider_catalog = @import("../auth/provider_catalog.zig");
 const gateway_provider = @import("gateway_provider.zig");
 const web_search_provider = @import("../tooling/web_search_provider.zig");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const decision = @import("../decision/decision.zig");
 const model_catalog = @import("model_catalog.zig");
 const http_pool = @import("../shared/http_pool.zig");
 
@@ -44,11 +45,16 @@ pub const Bundle = struct {
     cli_model_catalog: ?gateway_provider.CliModelCatalogProvider = null,
     model_catalog: ?model_catalog.Provider = null,
     permission_reviewer: ?auto_classifier.Provider = null,
+    decision_model: ?decision.Provider = null,
     credits: ?gateway_provider.CreditsProvider = null,
     fx_search: ?web_search_provider.Provider = null,
 
     pub fn agent_stream_or_unavailable(self: Bundle) stream_provider.Provider {
         return self.agent_stream orelse stream_provider.unavailable_provider;
+    }
+
+    pub fn decision_model_or_unavailable(self: Bundle) decision.Provider {
+        return self.decision_model orelse decision.unavailable_provider;
     }
 
     pub fn fallbackModelCapabilities(self: Bundle, model: []const u8) model_capabilities.Capabilities {
@@ -160,6 +166,7 @@ test "provider set selects each provider's complete route" {
         .cli_model_catalog = .{ .context = &gateway_tag, .fetch_fn = Fake.cli_catalog },
         .model_catalog = .{ .context = &gateway_tag, .fetch_fn = Fake.model_catalog_fetch },
         .permission_reviewer = .{ .context = &gateway_tag, .review_fn = Fake.review },
+        .decision_model = .{ .context = &gateway_tag, .decide_fn = decision.unavailable_provider.decide_fn },
     };
     const codex = Bundle{
         .agent_stream = stream_provider.Provider{
@@ -192,6 +199,8 @@ test "provider set selects each provider's complete route" {
     var providers = Set{ .gateway = gateway, .codex = codex, .grok = grok, .google = google };
 
     try std.testing.expect(providers.select(.gateway).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
+    try std.testing.expect(providers.select(.gateway).decision_model_or_unavailable().context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
+    try std.testing.expectEqual(decision.unavailable_provider, providers.select(.codex).decision_model_or_unavailable());
     try std.testing.expect(providers.select(.gateway).capabilities.fx_search);
     try std.testing.expect(providers.select(.gateway).capabilities.vision_fallback);
     try std.testing.expectEqualStrings("vercel", providers.select(.gateway).presentation.?.slug);

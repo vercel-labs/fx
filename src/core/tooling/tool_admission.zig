@@ -1271,7 +1271,7 @@ fn reviewerUnavailableOutcome(
         .decision = .deny,
         .denial_reason = .review_unavailable,
         .auto_review_failure = failure,
-        .review_explanation = try unavailableReviewExplanation(arena, failure, null),
+        .review_explanation = try unavailableReviewExplanation(arena, failure, null, input.auto_classifier.provider_input.reviewer_model),
     };
 }
 
@@ -1282,6 +1282,7 @@ fn unavailableReviewExplanation(
     arena: Allocator,
     failure: permission_auto_classifier.InvalidReason,
     log: ?*const permission_auto_classifier.AttemptLog,
+    reviewer_model: []const u8,
 ) ![]const u8 {
     const ask = "Allow or reject this action yourself.";
     const last = if (log) |value| value.last() else null;
@@ -1306,13 +1307,25 @@ fn unavailableReviewExplanation(
         ),
         .turn_review_budget_exhausted => arena.print("Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
         .reviewer_unconfigured, .transport_unconfigured => arena.print("Safety review unavailable: no reviewer is set up. {s}", .{ask}),
+        .decision_provider_unavailable => arena.print("Safety review unavailable: no evaluation provider is set up for the selected review model. {s}", .{ask}),
+        .unsupported_review_model => arena.print("Safety review unavailable: the selected model cannot review actions. {s}", .{ask}),
         .stored_answers_unread => arena.print("Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
-        .routing_restricted => arena.print("Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them. {s}", .{ask}),
+        .routing_restricted => blk: {
+            const max_model_label_bytes = 128;
+            const model = if (reviewer_model.len <= max_model_label_bytes) std.mem.trim(u8, reviewer_model, " \t\r\n") else "";
+            break :blk arena.print("Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the {f} review cannot be limited to them. {s}", .{ text_utils.terminalSafeTextLine(if (model.len != 0) model else "selected"), ask });
+        },
         else => if (failure.is_malformed_completion())
             arena.print("Safety review unavailable: the reviewer did not return a valid decision. {s}", .{ask})
         else
             arena.print("Safety review unavailable ({s}). {s}", .{ @tagName(failure), ask }),
     };
+}
+
+test "a restricted review names the selected model without starting another terminal line" {
+    const explanation = try unavailableReviewExplanation(std.testing.allocator, .routing_restricted, null, "vendor/model\nother");
+    defer std.testing.allocator.free(explanation);
+    try std.testing.expect(std.mem.find(u8, explanation, "vendor/model\\x0aother review cannot be limited to them.") != null);
 }
 
 /// Whether fx asks about an action whose review gave no decision. Only a
@@ -1368,6 +1381,7 @@ fn nonAllowAutoReviewOutcome(
     arena: Allocator,
     review: permission_auto_classifier.ParseOutcome,
     log: ?*const permission_auto_classifier.AttemptLog,
+    reviewer_model: []const u8,
 ) !?command_admission.PermissionOutcome {
     if (review == .evidence_incomplete) {
         return .{
@@ -1382,7 +1396,7 @@ fn nonAllowAutoReviewOutcome(
                 .decision = .deny,
                 .denial_reason = .review_unavailable,
                 .auto_review_failure = failure,
-                .review_explanation = try unavailableReviewExplanation(arena, failure, log),
+                .review_explanation = try unavailableReviewExplanation(arena, failure, log, reviewer_model),
             },
             .valid, .evidence_incomplete => unreachable,
         },
@@ -1435,7 +1449,7 @@ fn automaticReviewOutcome(
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
-    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
+    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log, input.auto_classifier.provider_input.reviewer_model)) |blocked| return blocked;
     var outcome = if (file_authorization) |authorization|
         try exactOnceFileMutationOutcome(arena, call.name, authorization)
     else

@@ -33,6 +33,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
+const decision_api = @import("../decision/decision.zig");
 const permissions = @import("../permissions/permissions.zig");
 const glob_pattern = @import("../workspace/glob_pattern.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
@@ -265,6 +266,7 @@ pub const Context = struct {
     /// The MCP servers the toolbox menu lists.
     toolbox_mcp_servers: []const []const u8 = &.{},
     permission_reviewer_provider: ?permission_auto_classifier.Provider = null,
+    decision_model_provider: ?decision_api.Provider = null,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
     web_fetch_runtime: ?*web_fetch_runtime.Runtime = null,
@@ -402,7 +404,7 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
+        return permission_auto_classifier.Classifier.withProviders(self.provider, reviewer, self.decision_model_provider, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,

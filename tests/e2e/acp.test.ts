@@ -21704,19 +21704,22 @@ describe("acp: model-independent", () => {
     "ACP reviews an action with the profile's review_model",
     async () => {
       const root = createIsolatedRoot("fx-acp-review-model-");
-      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: "openai/test-review-model" }));
+      const model = "openai/test-review-model";
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: model }));
       const marker = join(root.workspace, "reviewed.txt");
       const gateway = startFakeGateway([
         fakeShellRun("acp_review_model_command", `printf reviewed > ${JSON.stringify(marker)}`),
         finalText("ACP_REVIEW_MODEL_DONE"),
-      ]);
+      ], { publicModels: [{ id: model, type: "language" }] });
       try {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
         await startAutoSession(client);
         const result = await runPrompt(client, "Run the reviewed command.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.classifierRequests).toHaveLength(1);
-        expect(gateway.classifierRequests[0]!.headers.get("ai-language-model-id")).toBe("openai/test-review-model");
+        expect(gateway.classifierRequests[0]!.headers.get("ai-language-model-id")).toBe(model);
+        expect(gateway.publicModelRequests.map(request => new URL(request.url).pathname)).toEqual([`/v1/models/${model}`]);
+        expect(gateway.evaluationRequests).toHaveLength(0);
         expect(readFileSync(marker, "utf8")).toBe("reviewed");
         expect(client.stderr).toBe("");
       } finally {
@@ -21727,6 +21730,97 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const hostManaged of [false, true]) {
+    test(
+      `ACP decision review ${hostManaged ? "asks the client without host evaluation support" : "uses the configured evaluation model"}`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-decision-review-");
+        const model = "fixture/permission-decisions";
+        const marker = join(root.workspace, "reviewed.txt");
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: model }));
+        const gateway = startFakeGateway([
+          fakeShellRun("reviewed_action", "touch reviewed.txt"),
+          finalText("Finished."),
+        ], { publicModels: [{ id: model, type: "evaluation" }] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway),
+              ...(hostManaged ? { FX_AUTH_MODE: "host-managed", AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined } : {}),
+            },
+          });
+          client.setPermissionOption("reject_once");
+          await startAutoSession(client);
+          const result = await runPrompt(client, "Create reviewed.txt.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.publicModelRequests.map(request => [new URL(request.url).pathname, request.headers.has("authorization")]))
+            .toEqual([[`/v1/models/${model}`, false]]);
+          expect(gateway.classifierRequests).toHaveLength(0);
+          const asked = result.messages.filter(message => message.method === "session/request_permission");
+          if (hostManaged) {
+            expect(asked).toHaveLength(1);
+            expect(acpContentText(asked[0].params.toolCall.content)).toContain("no evaluation provider is set up for the selected review model");
+            expect(gateway.evaluationRequests).toHaveLength(0);
+            expect(existsSync(marker)).toBe(false);
+          } else {
+            expect(asked).toHaveLength(0);
+            expect(gateway.evaluationRequests.map(request => JSON.parse(request.body))).toEqual([
+              expect.objectContaining({ model, state: expect.objectContaining({ pending_action_call_id: "reviewed_action" }) }),
+            ]);
+            expect(existsSync(marker)).toBe(true);
+          }
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test("ACP subagent inherits the evaluation reviewer and reuses its catalog lookup", async () => {
+    const root = createIsolatedRoot("fx-acp-child-evaluation-");
+    const model = "fixture/reviewer";
+    writeAcpProfile(root.workspace, "runner", { description: "Runs commands", tools: ["shell"] });
+    const childFinished = deferred<void>();
+    let childStep = 0;
+    const gateway = startDynamicFakeGateway(body => {
+      if (!acpOfferedTools(body).includes("subagent")) {
+        childStep++;
+        if (childStep <= 2) return fakeShellRun(`child_${childStep}`, `touch reviewed-${childStep}.txt`);
+        childFinished.resolve();
+        return finalText("CHILD_FINISHED");
+      }
+      if (acpLatestUserIsReport(body) || body.includes("send_to_runner")) return finalText("PARENT_FINISHED");
+      return fakeGatewayToolCall("send_to_runner", "subagent", {
+        request: { action: "message", agent: "runner", profile: "runner", message: "Create the two marker files." },
+      });
+    }, { publicModels: [{ id: model, type: "evaluation" }] });
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_REVIEW_MODEL: model } });
+      await startAutoSession(client);
+      const run = await runPrompt(client, "Delegate creation of the marker files.", TIMEOUT);
+      expect(run.promptResult.result.stopReason).toBe("end_turn");
+      // The parent's prompt may end before the child receives both tool results.
+      await childFinished.promise;
+      const reviews = gateway.evaluationRequests.map(request => JSON.parse(request.body));
+      for (const i of [1, 2]) {
+        expect(reviews).toContainEqual(expect.objectContaining({ model, state: expect.objectContaining({ pending_action_call_id: `child_${i}` }) }));
+        expect(existsSync(join(root.workspace, `reviewed-${i}.txt`))).toBe(true);
+      }
+      expect(gateway.publicModelRequests.map(request => new URL(request.url).pathname)).toEqual([`/v1/models/${model}`]);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
 
   test(
     "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",

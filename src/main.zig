@@ -3147,6 +3147,12 @@ const App = struct {
             .permission_reviewer;
     }
 
+    pub fn decisionModelProvider(self: *const App, agent: *const agents.Agent) ?@import("core/decision/decision.zig").Provider {
+        return self.providerSet()
+            .select(provider_runtime.providerOf(self, agent))
+            .decision_model;
+    }
+
     pub fn providerSet(self: *const App) provider_set.Set {
         if (self.provider_selection.model_requests_blocked) return .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} };
         if (comptime host_target.is_wasm) {
@@ -3171,6 +3177,7 @@ const App = struct {
         if (self.provider_selection.gateway_http_pool) |pool| providers.useGatewayHttpPool(pool);
         if (comptime !host_profile.tools) {
             providers.gateway.permission_reviewer = null;
+            providers.gateway.decision_model = null;
             providers.codex.permission_reviewer = null;
             providers.grok.permission_reviewer = null;
             providers.google.permission_reviewer = null;
