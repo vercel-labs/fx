@@ -4504,7 +4504,7 @@ const ProjectionRowWalker = struct {
     ) !bool {
         var index: usize = 0;
         if (self.drops_marks) {
-            index = transcript_blocks.marksRunEnd(bytes, 0);
+            index = display_width.marksRunEnd(bytes, 0);
             // The marks go on into the next piece only when they fill this one.
             self.drops_marks = index == bytes.len;
         }
@@ -4928,6 +4928,10 @@ const PagedLiteralCommandRecord = struct {
     zero_width_run_bytes: usize = 0,
     /// The command decoder hands the text on one codepoint at a time.
     carry: UnitCarry = .{},
+    /// The last piece of the text ended with a character the row drew as
+    /// `?`, so the zero-width marks that start the next piece are that
+    /// character's, and go with it, as in the shared wrap.
+    drops_marks: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
         self.exact.deinit(alloc);
@@ -4956,6 +4960,10 @@ const PagedLiteralCommandRecord = struct {
 
     fn appendUnits(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8) !void {
         var offset: usize = 0;
+        if (self.drops_marks) {
+            offset = display_width.marksRunEnd(text, 0);
+            self.drops_marks = offset == text.len;
+        }
         while (offset < text.len) {
             const byte = text[offset];
             if (byte == '\n') {
@@ -4992,6 +5000,12 @@ const PagedLiteralCommandRecord = struct {
                 self.zero_width_run_bytes = 0;
                 const width: u16 = @intCast(width_usize);
                 try self.appendVisibleUnit(alloc, text[offset .. offset + unit.byte_len], width);
+                if (width > self.contentCols()) {
+                    // The row draws it as `?`, and its marks go with it.
+                    offset = display_width.marksRunEnd(text, offset + unit.byte_len);
+                    self.drops_marks = offset == text.len;
+                    continue;
+                }
             }
             offset += unit.byte_len;
         }
@@ -5065,6 +5079,8 @@ const PagedLiteralCommandRecord = struct {
     fn reset(self: *PagedLiteralCommandRecord) void {
         self.exact.clearRetainingCapacity();
         self.carry.reset();
+        // The next record's marks are its own.
+        self.drops_marks = false;
         self.streaming = false;
         self.pending_row.clearRetainingCapacity();
         self.pending_separator_spaces = 0;
@@ -5317,6 +5333,64 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
+        // FXC-3646: a character drawn as `?` takes its marks with it.
+        if (cols == 1) try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
+    }
+}
+
+test "a paged command record keeps the marks a line starts with after a line that ends in a ? character" {
+    // From #5422's ship gate: each line ends its record, and `reset` kept
+    // `drops_marks`, so after a line past the exact limit that ended in a
+    // character drawn as `?` with its marks, the next long line lost the
+    // marks it starts with.
+    const alloc = std.testing.allocator;
+    const long = command_record_exact_bytes + 1024;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.appendNTimes(alloc, 'a', long);
+    try text.appendSlice(alloc, "\u{65e5}\u{301}\n\u{301}");
+    try text.appendNTimes(alloc, 'b', long);
+    try text.append(alloc, '\n');
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const Lines = struct {
+        projector: *PagedLiteralCommandRecord,
+        alloc: Allocator,
+
+        pub fn appendText(self: *@This(), bytes: []const u8) !void {
+            try self.projector.append(self.alloc, bytes);
+        }
+
+        /// A line ends its record, as `StreamProjectionReader.completeRecord`
+        /// ends it.
+        pub fn finishLine(self: *@This()) !void {
+            try self.projector.finish(self.alloc);
+            self.projector.reset();
+        }
+
+        pub fn replaceLine(_: *@This()) !void {}
+    };
+    for ([_]u16{ 1, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        var decoder: command_output_content.Decoder = .{};
+        var sink = Lines{ .projector = &projector, .alloc = alloc };
+        try decoder.append(text.items, &sink);
+        try decoder.finish(&sink);
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        // At 1 column the `?` takes the first line's mark, and the second
+        // line keeps its own.
+        const marks: usize = if (cols == 1) 1 else 2;
+        try std.testing.expectEqual(marks, std.mem.count(u8, actual, "\u{301}"));
     }
 }
 

@@ -994,6 +994,59 @@ test "a Gateway reply whose error event quotes the key hands out its detail mask
     }
 }
 
+test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
+    const cut = 600;
+    const before_cut = 9;
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
+    defer alloc.free(message);
+    const wire = try alloc.print(
+        "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"error\",\"raw\":\"provider_error\"}}}}\n\ndata: [DONE]\n\n",
+        .{message},
+    );
+    defer alloc.free(wire);
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const streamed = streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = key, .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    const detail = result.completed.completion.provider_failure_detail.?;
+    try std.testing.expectEqual(@as(usize, cut), detail.len);
+    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+}
+
 fn fetchCredits(
     _: ?*anyopaque,
     alloc: Allocator,

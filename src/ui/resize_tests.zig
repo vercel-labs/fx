@@ -1180,7 +1180,8 @@ fn findRowContaining(h: *Harness, needle: []const u8) !u16 {
     return error.TestExpectedGridText;
 }
 
-fn expectMarkerBackground(h: *Harness, marker: u21, expected: vt_emulator.Color) !void {
+/// Every cell of `marker` on the grid is plain: no color, flag, or link.
+fn expectMarkerPlain(h: *Harness, marker: u21) !void {
     var count: usize = 0;
     var row: u16 = 1;
     while (row <= h.vt.rows) : (row += 1) {
@@ -1188,7 +1189,7 @@ fn expectMarkerBackground(h: *Harness, marker: u21, expected: vt_emulator.Color)
         while (col <= h.vt.cols) : (col += 1) {
             const cell = h.vt.cellAt(row, col) orelse continue;
             if (cell.codepoint != marker) continue;
-            try std.testing.expect(cell.style.bg.eql(expected));
+            try std.testing.expect(cell.style.eql(.{}));
             count += 1;
         }
     }
@@ -2353,21 +2354,21 @@ test "streamed inline code color survives shrink and grow" {
         var code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
 
         try h.driveResize(12, 40, 4, true);
         code_row = try findRowContaining(&h, "inline");
         code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
 
         try h.driveResize(40, 40, 4, true);
         code_row = try findRowContaining(&h, "inline code spans multiple rows Q");
         code_cell = h.vt.cellAt(code_row, 3) orelse return error.TestMissingInlineCodeCell;
         try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = case.fg }));
         try std.testing.expect(code_cell.style.bg.eql(.default));
-        try expectMarkerBackground(&h, 'Q', .default);
+        try expectMarkerPlain(&h, 'Q');
     }
 }
 
@@ -4427,6 +4428,64 @@ test "a notice with a wide character survives a resize to one column" {
         try h.flush();
 
         try expectNarrowResizeRoundTrip(&h, 1, "Saved " ++ wide ++ ".txt");
+    }
+}
+
+/// The grid's rows, one per line, after fx streams `reply` at `cols` columns
+/// in two pieces cut at `cut`, or in one when `cut` is its length. Caller
+/// owns the result.
+fn streamedReplyGrid(alloc: Allocator, reply: []const u8, cut: usize, cols: u16) ![]u8 {
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.driveResize(cols, 24, 4, true);
+    var start: usize = 0;
+    for ([_]usize{ cut, reply.len }) |end| {
+        if (end <= start) continue;
+        _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, reply[start..end]);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        start = end;
+    }
+    var grid: std.ArrayList(u8) = .empty;
+    errdefer grid.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= h.vt.rows) : (row += 1) {
+        try h.vt.rowText(row, &grid);
+        try grid.append(alloc, '\n');
+    }
+    return grid.toOwnedSlice(alloc);
+}
+
+// From #5268's gate (FXC-3646): an assistant row with one column for text
+// drew `?` for a character wider than it, then the character's marks, which
+// joined the `?`. The marks go with the character, also when they come in a
+// later piece of the stream than it.
+test "an assistant row with one column for text draws a wide character's marks with its ?, in one piece or cut after it" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 30 }) |mark_count| {
+        var reply: std.ArrayList(u8) = .empty;
+        defer reply.deinit(alloc);
+        try reply.appendSlice(alloc, "\u{65e5}");
+        for (0..mark_count) |_| try reply.appendSlice(alloc, "\u{301}");
+        try reply.appendSlice(alloc, "e\u{301}\n");
+        const after_character = "\u{65e5}".len;
+        const cuts = [_]usize{ after_character, after_character + "\u{301}".len * (mark_count / 2) };
+
+        var cols: u16 = 1;
+        while (cols <= 3) : (cols += 1) {
+            errdefer std.debug.print("{d} marks at {d} columns\n", .{ mark_count, cols });
+            const whole = try streamedReplyGrid(alloc, reply.items, reply.items.len, cols);
+            defer alloc.free(whole);
+            try std.testing.expect(std.mem.find(u8, whole, "?") != null);
+            try std.testing.expect(std.mem.find(u8, whole, "?\u{301}") == null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, whole, "\u{301}"));
+            for (cuts) |cut| {
+                const streamed = try streamedReplyGrid(alloc, reply.items, cut, cols);
+                defer alloc.free(streamed);
+                try std.testing.expectEqualStrings(whole, streamed);
+            }
+        }
     }
 }
 
@@ -9649,7 +9708,7 @@ fn expectFilledPromptRows(h: *Harness) !void {
             std.debug.print("gap row {d} cp={u} bg={any}\n", .{ row, gap.codepoint, gap.style.bg });
             return error.TestExpectedEmptyGap;
         }
-        try std.testing.expect(gap.style.bg.eql(.default));
+        try std.testing.expect(gap.style.eql(.{}));
     }
     try std.testing.expect(found);
 }

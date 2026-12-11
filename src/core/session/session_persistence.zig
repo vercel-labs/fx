@@ -1293,15 +1293,16 @@ pub const FolderRelaunch = struct {
     /// or for none: fx prints it before the restart instead of sending it.
     /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
-    /// Whether the launch named the session `unsent_prompt` was for. A bare
-    /// `fx --resume` named none (D112).
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
     unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
     /// A waiting launch prompt for the restart, whether it is for the
-    /// session the restart opens, and whether the launch named a session.
+    /// session the restart opens, and whether it had a session of its own.
     pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
 
     /// Why fx prints `unsent_prompt` and does not send it.
@@ -1418,6 +1419,14 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     try std.testing.expectEqualStrings("--resume", with_prompt[2]);
     try std.testing.expectEqualStrings("--", with_prompt[4]);
     try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
+}
+
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
 }
 
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {

@@ -3984,9 +3984,12 @@ describe("cli: closed terminal", () => {
       }
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
       // A server's PID file appears only by its rename, once its whole PID is written.
+      // The test's end stops the wait, so it does not poll a removed folder.
+      const stopWaiting = new AbortController();
       const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
         timeoutMs: 10_000,
         describe: "a server's .pid file",
+        signal: stopWaiting.signal,
       }).then(() => {});
       const vercel = Bun.serve({
         hostname: "127.0.0.1",
@@ -4023,6 +4026,7 @@ describe("cli: closed terminal", () => {
           expect(() => process.kill(pid, 0)).toThrow();
         }
       } finally {
+        stopWaiting.abort();
         vercel.stop(true);
         rmSync(home, { recursive: true, force: true });
       }
@@ -5535,6 +5539,8 @@ describe("cli: status", () => {
 
         const defaults = await runFx(["config", "get", "tool_placement.install_skill"], { cwd, env });
         expect([defaults.code, defaults.stdout]).toEqual([0, "toolbox\n"]);
+        const monitorDefault = await runFx(["config", "get", "tool_placement.monitor"], { cwd, env });
+        expect([monitorDefault.code, monitorDefault.stdout]).toEqual([0, "toolbox\n"]);
         const set = await runFx(["config", "set", "tool_placement.web_search", "Toolbox"], { cwd, env });
         expect([set.code, set.stdout, set.stderr]).toEqual([0, "tool_placement.web_search set to toolbox in ~/.fx/settings.json.\n", ""]);
         const direct = await runFx(["config", "set", "tool_placement.install_skill", "direct"], { cwd, env });

@@ -313,6 +313,17 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// Where the zero-width marks at `text[start..]` end: the ones that go with
+/// the character before them when a row draws it as `?` because it is wider
+/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
+/// line break, a tab or a sequence ends them.
+pub fn marksRunEnd(text: []const u8, start: usize) usize {
+    const marks_end = zeroWidthMarksEnd(text, start);
+    var end = start;
+    while (end < marks_end and text[end] >= 0x80) end += 1;
+    return end;
+}
+
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
 /// zero-width marks, such as a combining accent, of the last character it
 /// leaves out, which would join what the caller draws before the kept end.
@@ -572,7 +583,8 @@ pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
 pub noinline fn statusPrefixEnd(label: []const u8) usize {
     if (label.len == 0) return 0;
     const first = displayUnitAt(label, 0);
-    if (first.byte_len == 0 or first.byte_len >= label.len) return 0;
+    // A unit that draws no cell, such as an escape, is no status mark.
+    if (first.byte_len == 0 or first.byte_len >= label.len or first.cell_width == 0) return 0;
     return if (label[first.byte_len] == ' ') first.byte_len + 1 else 0;
 }
 
@@ -1197,6 +1209,13 @@ test "statusPrefixEnd detects a leading status rune and space" {
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("error text"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("▲"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd(""));
+    // From #5471's deep review (FXC-3797): a first unit that draws no cell,
+    // such as the escape of an `ESC SP` sequence, is no status mark, and
+    // taking it would split the sequence.
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b  bcd"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b ?x yz"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\u{200d} joined"));
+    try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\t tabbed"));
 }
 
 test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
