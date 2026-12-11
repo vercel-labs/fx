@@ -377,6 +377,7 @@ pub fn Bindings(comptime App: type) type {
                 .check_tool_availability = agentCheckToolAvailability,
                 .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
+                .instruction_read_allowed = if (comptime @hasDecl(App, "instructionReadAllowed")) agentInstructionReadAllowed else null,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
                     agentResolveToolActionDisplayTarget
@@ -1078,6 +1079,12 @@ pub fn Bindings(comptime App: type) type {
             return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
         }
 
+        fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.instructionReadAllowed(agent, arena, path, permission_mode, local_grants);
+        }
+
         fn agentSnapshotRootPermissionMode(ctx: *anyopaque) PermissionMode {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1433,7 +1440,9 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                // The notice before it shows as a block of its own.
+                // Every reply ends with an answer break. The TUI ends a reply's
+                // open line with the `.assistant_rendered` "\n" that comes with
+                // it, and shows each reply as a block of its own.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.

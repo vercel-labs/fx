@@ -91,7 +91,11 @@ pub const Settlement = union(enum) {
 /// start marker right after the end marker is the terminal's next block of
 /// the same paste instead (`State.continueAfterEndMarker`).
 const Finish = struct {
+    /// The suffix bytes that were not a reply the terminal owed fx.
     dropped_suffix_bytes: usize,
+    /// The suffix bytes that were whole replies the terminal owed fx
+    /// (`State.noteSuffixReply`). They were dropped too.
+    reply_bytes: usize = 0,
 };
 
 /// Whether a paste owned by `owner` keeps `byte`. Other bytes are dropped
@@ -113,6 +117,9 @@ pub const State = struct {
     /// Bytes that followed the end marker in the delivery that ended the paste.
     /// Kept through `beginHandling` so the empty-paste check can read them.
     unsafe_suffix_bytes: usize = 0,
+    /// The suffix bytes that were whole replies the terminal owed fx
+    /// (`noteSuffixReply`), counted in `unsafe_suffix_bytes` too.
+    reply_suffix_bytes: usize = 0,
     /// How much of a start marker came right after the end marker.
     continuation_match_len: usize = 0,
     end_match_len: usize = 0,
@@ -264,8 +271,28 @@ pub const State = struct {
             .end_candidate => if (self.awaitsContinuation())
                 .none
             else
-                .{ .finish = .{ .dropped_suffix_bytes = self.unsafe_suffix_bytes } },
+                .{ .finish = .{
+                    .dropped_suffix_bytes = self.unsafe_suffix_bytes - self.reply_suffix_bytes,
+                    .reply_bytes = self.reply_suffix_bytes,
+                } },
         };
+    }
+
+    /// The last `len` suffix bytes were a whole reply that the terminal owed
+    /// fx, such as the launch cursor answer that waited behind a paste
+    /// (`owed_replies.zig`). They stay dropped and still keep a later start
+    /// marker from continuing the paste, as every suffix byte does, but the
+    /// settlement does not count them as input that was ignored.
+    pub fn noteSuffixReply(self: *State, len: usize) void {
+        std.debug.assert(self.boundary == .end_candidate);
+        std.debug.assert(self.reply_suffix_bytes + len <= self.unsafe_suffix_bytes);
+        self.reply_suffix_bytes += len;
+    }
+
+    /// Whether the open paste's end marker came, so each byte it takes now is
+    /// part of its suffix, or the start of its next block.
+    pub fn afterEndMarker(self: *const State) bool {
+        return self.active() and self.boundary == .end_candidate;
     }
 
     /// Whether every byte after the end marker so far begins a start marker.
@@ -405,6 +432,7 @@ pub const State = struct {
         self.owner = .none;
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
+        self.reply_suffix_bytes = 0;
         self.continuation_match_len = 0;
         self.end_match_len = 0;
         self.end_candidate_buffer_len = 0;
@@ -478,6 +506,7 @@ pub const State = struct {
         );
         self.boundary = .capturing;
         self.unsafe_suffix_bytes = 0;
+        self.reply_suffix_bytes = 0;
         self.continuation_match_len = 0;
     }
 
@@ -831,6 +860,29 @@ test "a same-epoch suffix is counted and never captured" {
     try std.testing.expectEqual(BoundaryState.end_candidate, state.boundary);
     try std.testing.expectEqual(
         Settlement{ .finish = .{ .dropped_suffix_bytes = 1 + paste_end_marker.len } },
+        state.settleDeliveryEpoch(),
+    );
+}
+
+test "an owed reply after the end marker stays dropped and keeps the next block out, but is not ignored input" {
+    const reply = "\x1b[3;1R\x1b[3;2R";
+    var state: State = .{};
+    defer state.deinit(std.testing.allocator);
+    state.begin(.composer, std.math.maxInt(usize));
+    for ("safe" ++ paste_end_marker) |byte| try state.consumeByte(std.testing.allocator, byte);
+    try std.testing.expect(state.afterEndMarker());
+    for (reply) |byte| try state.consumeByte(std.testing.allocator, byte);
+    state.noteSuffixReply(reply.len);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = 0, .reply_bytes = reply.len } },
+        state.settleDeliveryEpoch(),
+    );
+
+    // A start marker after the reply is no next block, so what follows it stays dropped and counted.
+    for (paste_start_marker ++ "EVIL\r" ++ paste_end_marker) |byte| try state.consumeByte(std.testing.allocator, byte);
+    try std.testing.expectEqualStrings("safe", state.buffer.items);
+    try std.testing.expectEqual(
+        Settlement{ .finish = .{ .dropped_suffix_bytes = paste_start_marker.len + 5 + paste_end_marker.len, .reply_bytes = reply.len } },
         state.settleDeliveryEpoch(),
     );
 }

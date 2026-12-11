@@ -36,4 +36,11 @@ Monitor mutant-post-when-full QueueCapped
 Monitor mutant-drop-final-on-full FinalNeverDropped
 Monitor simulate-ideal simulate $sim
 Monitor simulate-nonideal simulate $sim
+MonitorRecords records-design -
+MonitorRecords records-mutant-quit-deletes QuitKeepsRecord
+MonitorRecords records-mutant-skip-flush QuitKeepsRecord
+MonitorRecords records-mutant-keep-after-post NoDuplicateNote
+MonitorRecords records-mutant-clear-on-load NoteNotLostBeforePost
+MonitorRecords records-mutant-write-after-unlock NoConcurrentClobber
+MonitorRecords records-simulate simulate $sim
 VERDICTS

@@ -461,11 +461,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (comptime @hasDecl(App, "clearProgramResume")) {
             if (folder_relaunch == null) app.clearProgramResume();
         }
-        // The same quit leaves no monitors to restart, and so does a restart
-        // into another session's folder, which leaves this session as a quit
-        // does. An upgrade relaunch and a crash keep the record, so the
-        // resumed session can tell the agent.
-        if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {

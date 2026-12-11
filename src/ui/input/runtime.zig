@@ -769,6 +769,14 @@ pub const Runtime = struct {
         return self.terminal_launch_cursor.takeDeliveryEnd();
     }
 
+    /// The input loop settled a delivery. Once it read every byte held at
+    /// launch, the delivery that a full launch hold left open is over, so no
+    /// reply that the terminal owed fx's launch queries can follow a paste's
+    /// end in it any more (`owed_replies.zig`).
+    pub fn noteDeliverySettled(self: *Runtime) void {
+        if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+    }
+
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
         std.debug.assert(self.deferred_terminal_input_source == null);
         if (self.terminal_theme_monitor.takeDeferredByte()) |byte| {
@@ -843,6 +851,24 @@ test "replayed bytes keep live enrichment and event, and name no chord" {
     try std.testing.expectEqualDeep(direct.event, replayed.event);
     try std.testing.expect(direct.chord != null);
     try std.testing.expect(replayed.chord == null);
+}
+
+test "the replies the terminal owed fx's launch queries end with the first delivery settled after the held bytes" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    const launch = &runtime.terminal_launch_cursor;
+    launch.noteAsked(0);
+    launch.feed('k');
+    launch.giveUp(.hold_full);
+    launch.continuesInTerminal();
+    // A delivery that settles while a held byte waits is not the one the hold left open.
+    runtime.noteDeliverySettled();
+    try std.testing.expect(launch.owed.answer);
+    try std.testing.expectEqual(@as(?u8, 'k'), runtime.takeDeferredTerminalInputByte());
+    try std.testing.expect(!runtime.takeLaunchDeliveryEnd());
+    try std.testing.expect(launch.owed.answer);
+    runtime.noteDeliverySettled();
+    try std.testing.expect(!launch.owed.any());
 }
 
 test "deferred session input preserves delivery epochs and enforces a byte limit" {

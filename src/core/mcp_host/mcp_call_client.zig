@@ -139,18 +139,18 @@ fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAd
 /// Whether the fx that made the socket at `socket_path` still runs: its bridge
 /// holds the exclusive lock on the live file beside the socket until fx ends
 /// (`wire.live_file`). When that cannot be told, fx counts as running, so the
-/// client waits as for a full queue.
+/// client waits as for a full queue, which ends.
 fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = wire.livePath(&buffer, socket_path) orelse return true;
-    // A live file that is missing or is not a bridge's own (a FIFO, a link, a
-    // second name, a folder, or a socket) means no bridge runs there, and its
-    // open never waits (`wire.openLiveFile`). Any other failure keeps the
-    // refusal a full queue, as before.
-    const live = wire.openLiveFile(io, std.Io.Dir.cwd(), live_path) catch |err| return switch (err) {
-        error.FileNotFound, error.NotRegularFile, error.OtherNames, error.SymLinkLoop, error.IsDir, error.NoDevice => false,
-        else => true,
-    };
+    // Only a bridge's own live file can tell: a regular file with one name,
+    // opened through no link and without waiting (`wire.openLiveFile`, which
+    // the socket sweep uses too). The open of a FIFO or a device that another
+    // user put beside the socket could wait forever, and the kind and the
+    // links are read from the open file, so no swap of the name after a check
+    // gets past them. Anything else there cannot tell, so fx counts as
+    // running. Only a missing file means the fx that made the socket stopped.
+    const live = wire.openLiveFile(io, std.Io.Dir.cwd(), live_path) catch |err| return err != error.FileNotFound;
     defer live.close(io);
     // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
     return !(live.tryLock(io, .shared) catch return true);
@@ -525,49 +525,6 @@ fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
     return value == .object;
 }
 
-// A refused client asks whether a bridge runs by its live file's lock. A FIFO
-// in its place would make a plain open wait forever, past the call's own
-// limit (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck).
-test "a refused client finds a bridge only behind a held live file, and never waits on a FIFO or follows a link" {
-    if (comptime !(builtin.target.os.tag == .linux or builtin.target.os.tag.isDarwin())) return error.SkipZigTest;
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
-    const io = io_mod.getIo();
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const socket_path = try std.Io.Dir.path.join(alloc, &.{ root, "s" });
-    defer alloc.free(socket_path);
-    const live_path = try std.Io.Dir.path.joinZ(alloc, &.{ root, wire.live_file });
-    defer alloc.free(live_path);
-
-    // No live file: no bridge.
-    try std.testing.expect(!bridgeRuns(io, socket_path));
-
-    // A FIFO that no process writes: no bridge, and no wait.
-    if (fifo_c.mkfifo(live_path, 0o600) != 0) return error.MkfifoFailed;
-    try std.testing.expect(!bridgeRuns(io, socket_path));
-    try tmp.dir.deleteFile(io, wire.live_file);
-
-    // A link to a held file: no bridge, since the link is not followed.
-    const outside = try tmp.dir.createFile(io, "outside", .{});
-    defer outside.close(io);
-    try std.testing.expect(try outside.tryLock(io, .exclusive));
-    try tmp.dir.symLink(io, "outside", wire.live_file, .{});
-    try std.testing.expect(!bridgeRuns(io, socket_path));
-    try tmp.dir.deleteFile(io, wire.live_file);
-
-    // A bridge's own live file: free means gone, held means it runs.
-    const live = try tmp.dir.createFile(io, wire.live_file, .{});
-    defer live.close(io);
-    try std.testing.expect(!bridgeRuns(io, socket_path));
-    try std.testing.expect(try live.tryLock(io, .exclusive));
-    try std.testing.expect(bridgeRuns(io, socket_path));
-}
-
 test "fx mcp call outside a shell command reports it is unavailable" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -933,6 +890,49 @@ test "a socket that a killed fx left behind fails at once as unavailable, not bu
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
+test "the live file counts only as a regular file read through no link, so a link or a FIFO in its place counts as running, at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // No live file: the fx that made the socket stopped cleanly.
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // A live file no one locks: that fx was killed.
+    (try cwd.createFile(io, paths.live, .{})).close(io);
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // Locked: that fx runs.
+    {
+        const held = try cwd.openFile(io, paths.live, .{ .lock = .exclusive });
+        defer held.close(io);
+        try std.testing.expect(bridgeRuns(io, paths.socket));
+    }
+    try cwd.deleteFile(io, paths.live);
+
+    // No fx makes a link there, so it cannot tell, though the file it names has no lock.
+    const target = try std.testing.allocator.print("{s}/target", .{paths.dir});
+    defer std.testing.allocator.free(target);
+    (try cwd.createFile(io, target, .{})).close(io);
+    try cwd.symLink(io, target, paths.live, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // A bridge's own live file has one name, so a second name of a file that
+    // no fx locks cannot tell either, as the socket sweep counts it.
+    try cwd.hardLink(target, cwd, paths.live, io, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // No process writes the FIFO, so an open that reads it would never return.
+    const fifo = try std.testing.allocator.dupeSentinel(u8, paths.live, 0);
+    defer std.testing.allocator.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
+    try std.testing.expect(bridgeRuns(io, paths.socket));
 }
 
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
