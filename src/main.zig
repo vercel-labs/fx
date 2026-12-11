@@ -6053,9 +6053,7 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     // The handoff runs only in a terminal of the frame's size.
     const pty = try test_pty.TestPty.open();
     defer pty.close();
-    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
-    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    try terminal_native_session.resizeFd(pty.slave, .{ .rows = 12, .columns = 80 });
     var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
     defer written_file.close(io);
     var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
