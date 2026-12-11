@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
-const atomic_value = @import("../mcp/atomic_value.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
