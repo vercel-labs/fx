@@ -1,23 +1,46 @@
 //! The app's side of monitors (`src/core/monitor/`): once a second the main
-//! loop looks at each monitor's command, passes new output through
+//! loop looks at each open TUI instance's monitors, passes new output through
 //! `Registry.ingest`, writes every read to `mon-N.log`, and posts each event
-//! directly to the main agent's worker queue like a subagent message. An idle
+//! directly to that instance's worker queue like a subagent message. An idle
 //! agent starts a turn; a busy one takes waiting messages together at its next
 //! step. A quiet monitor costs a read of one counter, no model call.
 
 const std = @import("std");
+const agents = @import("../agents/agents.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const monitor = @import("../monitor/monitor.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const types = @import("../shared/types.zig");
 
 const event = monitor.event;
 const saved = monitor.saved;
 const output_log = monitor.output_log;
 
+/// Whether `agent` may run monitors: every open top-level TUI instance does
+/// (first instance while `first_open`, and every launched `.instance`), while
+/// subagents and a closed first instance never do.
+pub fn agentRunsMonitors(monitor_enabled: bool, role: agents.Role, is_first_instance: bool, first_open: bool) bool {
+    return monitor_enabled and role == .instance and (!is_first_instance or first_open);
+}
+
+/// How a monitor domain notice should reach an instance's transcript.
+pub const NoticeRoute = enum { visible_direct, hidden_visit, defer_handoff };
+
+/// Pure routing rule for monitor domain notices: visible instances write
+/// directly; hidden instances swap in their `ScreenSlot` via `visitScreen`,
+/// or defer while a scrollback handoff owns the screen.
+pub fn noticeTarget(is_visible: bool, scrollback_handoff_pending: bool) NoticeRoute {
+    if (is_visible) return .visible_direct;
+    return if (scrollback_handoff_pending) .defer_handoff else .hidden_visit;
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
+        const AppAgent = @FieldType(App, "main_agent");
+        const Agents = app_agents_runtime.Runtime(App);
         const Session = app_session_runtime.Runtime(App);
 
         /// Loads the session's saved monitors once it opens again, raises
@@ -25,10 +48,10 @@ pub fn Runtime(comptime App: type) type {
         /// files, and queues the restart note. The on-disk record stays intact
         /// until `postRestartNote` delivers it so an early quit or deferred
         /// post never loses the monitors.
-        fn noteLeftRunning(app: *App) void {
+        fn noteLeftRunning(app: *App, agent: *AppAgent) void {
             const home = io_mod.homeDir() orelse return;
-            const id = Session.activeSessionId(&app.main_agent) orelse return;
-            const registry = &app.main_agent.monitors;
+            const id = Session.activeSessionId(agent) orelse return;
+            const registry = &agent.monitors;
             const max_log = output_log.maxMonitorNumber(app.alloc, home, id);
             if (max_log > 0) registry.raiseNextId(max_log +| 1);
             var loaded = saved.load(app.alloc, home, id) orelse return;
@@ -39,14 +62,14 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("monitor", "event=restart_noted count={d}", .{loaded.entries.len});
         }
 
-        /// Flushes any unsaved monitor record change for `session_id` right
-        /// before `closeV2Session` releases its exclusive writer lock (R3.6),
-        /// bypassing `saveDue`. Keeps both the record and logs when monitors
-        /// were running or a restart note is still unposted; removes stale logs
-        /// only when neither remains.
-        pub fn flushForClose(app: *App, session_id: []const u8) void {
+        /// Flushes any unsaved monitor record change for `agent`'s `session_id`
+        /// right before `closeV2Session` releases its exclusive writer lock
+        /// (R3.6), bypassing `saveDue`. Keeps both the record and logs when
+        /// monitors were running or a restart note is still unposted; removes
+        /// stale logs only when neither remains.
+        pub fn flushForClose(app: *App, agent: *AppAgent, session_id: []const u8) void {
             const home = io_mod.homeDir() orelse return;
-            const registry = &app.main_agent.monitors;
+            const registry = &agent.monitors;
             const plan = (registry.flushForSession(app.alloc, session_id) catch return) orelse return;
             defer plan.deinit(app.alloc);
             if (plan.change) |change| {
@@ -62,22 +85,31 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Saves the record when the monitors changed, and posts the restart
-        /// note and the events that are due. Runs on the main loop each pass.
+        /// Saves records when monitors changed, and posts restart notes and
+        /// due events for every open top-level TUI instance. Runs on the main
+        /// loop each pass.
         pub fn tick(app: *App) void {
-            tickMonitors(app);
-            // A monitor that started or ended changes the footer's count.
-            if (app.main_agent.monitors.takeCountChange()) {
+            const now_ms = io_mod.milliTimestamp();
+            if (Agents.firstOpen(app)) tickInstance(app, &app.main_agent, now_ms);
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.role == .instance) tickInstance(app, &child.agent, now_ms);
+                }
+            }
+        }
+
+        fn tickInstance(app: *App, agent: *AppAgent, now_ms: i64) void {
+            tickMonitors(app, agent, now_ms);
+            // A monitor that started or ended on the visible instance changes the footer's count.
+            if (agent.monitors.takeCountChange() and agent == agents.screenAgentOf(app)) {
                 if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
             }
         }
 
-        fn tickMonitors(app: *App) void {
-            const agent = &app.main_agent;
+        fn tickMonitors(app: *App, agent: *AppAgent, now_ms: i64) void {
             const registry = &agent.monitors;
-            const now_ms = io_mod.milliTimestamp();
-            followOpenSession(app, registry);
-            saveChange(app, registry, now_ms);
+            followOpenSession(app, agent, registry);
+            saveChange(app, agent, registry, now_ms);
             postRestartNote(app, agent, registry, now_ms);
             if (!registry.takePoll(now_ms)) return;
             const seen = registry.seen(app.alloc) catch |err| {
@@ -91,29 +123,29 @@ pub fn Runtime(comptime App: type) type {
             for (seen) |item| poll(app, agent, registry, item, now_ms);
         }
 
-        /// Follows the open session. The monitors of one that closed stop,
+        /// Follows `agent`'s open session. The monitors of one that closed stop,
         /// and one that opened, by launch, the picker, or `/resume`, gets the
-        /// note of the monitors a restart ended, if any.
-        fn followOpenSession(app: *App, registry: *monitor.Registry) void {
-            const followed = registry.followSession(Session.activeSessionId(&app.main_agent), app.main_agent.session_persistence.conversation) catch return;
-            if (followed.departed) |departed| stopDeparted(app, registry, departed);
-            if (followed.opened) noteLeftRunning(app);
+        /// note of the monitors that were running, if any.
+        fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) void {
+            const followed = registry.followSession(Session.activeSessionId(agent), agent.session_persistence.conversation) catch return;
+            if (followed.departed) |departed| stopDeparted(app, agent, registry, departed);
+            if (followed.opened) noteLeftRunning(app, agent);
         }
 
         /// Stops the monitors of a session that is no longer open, in the
         /// background so the loop never waits on a command. The departed
         /// session's record was already flushed before its writer lock closed,
         /// so this path never modifies disk after unlock (R3.6).
-        fn stopDeparted(app: *App, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
+        fn stopDeparted(app: *App, agent: *AppAgent, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.exec_ids.len});
             if (departed.session) |session| registry.alloc.free(session);
-            const runtime = &app.main_agent.managed_executions;
+            const runtime = &agent.managed_executions;
             startBackgroundStops(runtime, registry.alloc, departed.exec_ids, "session_changed");
-            app.writeDomainNotice(.{
+            writeNotice(app, agent, .{
                 .topic = "monitor",
                 .tone = .neutral,
                 .body = "monitors of the earlier conversation were stopped",
-            }, true) catch |err| debug_trace.logf("monitor", "event=notice_failed err={s}", .{@errorName(err)});
+            }, "notice_failed");
         }
 
         fn startBackgroundStops(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_ids: [][]u8, reason: []const u8) void {
@@ -162,10 +194,10 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn saveChange(app: *App, registry: *monitor.Registry, now_ms: i64) void {
+        fn saveChange(app: *App, agent: *AppAgent, registry: *monitor.Registry, now_ms: i64) void {
             if (!registry.hasUnsaved() or !registry.saveDue(now_ms)) return;
             const home = io_mod.homeDir() orelse return;
-            const id = Session.activeSessionId(&app.main_agent) orelse return;
+            const id = Session.activeSessionId(agent) orelse return;
             const change = (registry.takeChange(app.alloc) catch return) orelse return;
             defer change.deinit(app.alloc);
             saved.save(app.alloc, home, id, change.next_id, change.entries) catch |err| {
@@ -176,7 +208,8 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("monitor", "event=record_saved count={d}", .{change.entries.len});
         }
 
-        fn postRestartNote(app: *App, agent: anytype, registry: *monitor.Registry, now_ms: i64) void {
+        fn postRestartNote(app: *App, agent: *AppAgent, registry: *monitor.Registry, now_ms: i64) void {
+            if (noticeTarget(agent == agents.screenAgentOf(app), scrollbackHandoffPending(app)) == .defer_handoff) return;
             const text = registry.takeRestartNote(now_ms) orelse return;
             const framed = event.frame(app.alloc, "fx", "restart", text, null) catch {
                 registry.setRestartNote(text);
@@ -194,7 +227,7 @@ pub fn Runtime(comptime App: type) type {
             // monitors at once so a crash never replays the old record
             // (`tests/tla/monitor/MonitorRecords.tla` NoDuplicateNote).
             if (io_mod.homeDir()) |home| {
-                if (Session.activeSessionId(&app.main_agent)) |id| {
+                if (Session.activeSessionId(agent)) |id| {
                     if (registry.count() == 0) {
                         saved.clear(app.alloc, home, id);
                         output_log.removeSession(app.alloc, home, id);
@@ -207,11 +240,28 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            app.writeDomainNotice(.{
+            writeNotice(app, agent, .{
                 .topic = "monitor",
                 .tone = .neutral,
                 .body = "previous monitors were stopped when this session closed; the agent can start them again",
-            }, true) catch |err| debug_trace.logf("monitor", "event=restart_notice_failed err={s}", .{@errorName(err)});
+            }, "restart_notice_failed");
+        }
+
+        fn scrollbackHandoffPending(app: *App) bool {
+            if (comptime @hasField(App, "shell") and @hasDecl(@FieldType(App, "shell"), "sessionScrollbackHandoffPending")) {
+                return app.shell.sessionScrollbackHandoffPending();
+            }
+            return false;
+        }
+
+        fn writeNotice(app: *App, agent: *AppAgent, notice: types.SemanticNotice, err_event: []const u8) void {
+            switch (noticeTarget(agent == agents.screenAgentOf(app), scrollbackHandoffPending(app))) {
+                .visible_direct => app.writeDomainNotice(notice, true) catch |err|
+                    debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) }),
+                .hidden_visit => Agents.writeNoticeForAgent(app, agent, notice, true) catch |err|
+                    debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) }),
+                .defer_handoff => debug_trace.logf("monitor", "event=notice_deferred reason=scrollback_handoff", .{}),
+            }
         }
 
         fn poll(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64) void {
@@ -268,16 +318,16 @@ pub fn Runtime(comptime App: type) type {
 
             switch (outcome) {
                 .gone => cancelRead(runtime, item.exec_id, prepared.reservation_id),
-                .buffered => finishRead(app, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta),
+                .buffered => finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta),
                 .skipped => |reason| {
-                    finishRead(app, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
+                    finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
                     if (reason != .blank) {
                         debug_trace.logf("monitor", "event=dropped id={s} reason={s}", .{ item.id, @tagName(reason) });
                     }
                 },
                 .post_event => |ev| {
-                    finishRead(app, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
-                    const file = outputFile(app, item.id);
+                    finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
+                    const file = outputFile(app, agent, item.id);
                     defer if (file) |path| app.alloc.free(path);
                     const framed = event.frame(app.alloc, ev.label, item.id, ev.body, file) catch |err| {
                         debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ item.id, @errorName(err) });
@@ -293,8 +343,8 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("monitor", "event=event id={s} bytes={d} more_lines={d} ended=false", .{ item.id, ev.body.len, ev.more_lines });
                 },
                 .post_final => |ev| {
-                    finishRead(app, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
-                    const file = outputFile(app, item.id);
+                    finishRead(app, agent, runtime, item.id, item.exec_id, prepared.reservation_id, prepared.snapshot.output_delta);
+                    const file = outputFile(app, agent, item.id);
                     defer if (file) |path| app.alloc.free(path);
                     const framed = event.frame(app.alloc, ev.label, item.id, ev.body, file) catch |err| {
                         debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ item.id, @errorName(err) });
@@ -318,16 +368,16 @@ pub fn Runtime(comptime App: type) type {
 
         /// The path of the file that holds everything monitor `id` printed, or
         /// null when the session or the profile folder is unknown.
-        fn outputFile(app: *App, id: []const u8) ?[]u8 {
+        fn outputFile(app: *App, agent: *AppAgent, id: []const u8) ?[]u8 {
             const home = io_mod.homeDir() orelse return null;
-            const session = Session.activeSessionId(&app.main_agent) orelse return null;
+            const session = Session.activeSessionId(agent) orelse return null;
             return output_log.filePath(app.alloc, home, session, id) catch null;
         }
 
-        fn logOutput(app: *App, id: []const u8, output: []const u8) void {
+        fn logOutput(app: *App, agent: *AppAgent, id: []const u8, output: []const u8) void {
             if (output.len == 0) return;
             const home = io_mod.homeDir() orelse return;
-            const session = Session.activeSessionId(&app.main_agent) orelse return;
+            const session = Session.activeSessionId(agent) orelse return;
             output_log.append(app.alloc, home, session, id, output) catch |err|
                 debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ id, @errorName(err) });
         }
@@ -340,8 +390,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// Writes a read's output to `mon-N.log`, then commits the reservation on
         /// the backing execution so the file never records a read twice.
-        fn finishRead(app: *App, runtime: *managed_execution.Runtime, mon_id: []const u8, exec_id: []const u8, reservation_id: u64, output: []const u8) void {
-            logOutput(app, mon_id, output);
+        fn finishRead(app: *App, agent: *AppAgent, runtime: *managed_execution.Runtime, mon_id: []const u8, exec_id: []const u8, reservation_id: u64, output: []const u8) void {
+            logOutput(app, agent, mon_id, output);
             commitRead(runtime, exec_id, reservation_id);
         }
 
@@ -351,4 +401,21 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("monitor", "event=commit_failed exec_id={s} err={s}", .{ exec_id, @errorName(err) });
         }
     };
+}
+
+test "agentRunsMonitors allows open first and launched instances and excludes subagents and closed first" {
+    try std.testing.expect(agentRunsMonitors(true, .instance, true, true));
+    try std.testing.expect(agentRunsMonitors(true, .instance, false, true));
+    try std.testing.expect(agentRunsMonitors(true, .instance, false, false));
+    try std.testing.expect(!agentRunsMonitors(true, .instance, true, false));
+    try std.testing.expect(!agentRunsMonitors(true, .subagent, false, true));
+    try std.testing.expect(!agentRunsMonitors(false, .instance, true, true));
+    try std.testing.expect(!agentRunsMonitors(false, .instance, false, true));
+}
+
+test "noticeTarget routes visible notices directly, hidden notices via visitScreen, and defers during scrollback handoff" {
+    try std.testing.expectEqual(NoticeRoute.visible_direct, noticeTarget(true, false));
+    try std.testing.expectEqual(NoticeRoute.visible_direct, noticeTarget(true, true));
+    try std.testing.expectEqual(NoticeRoute.hidden_visit, noticeTarget(false, false));
+    try std.testing.expectEqual(NoticeRoute.defer_handoff, noticeTarget(false, true));
 }
