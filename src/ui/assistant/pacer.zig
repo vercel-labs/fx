@@ -271,6 +271,15 @@ pub const SgrState = struct {
     /// The attributes the text turned off after its foreground opened, so
     /// a theme slot's restore leaves them off (`writeSlotOpens`).
     ended_since_foreground: Attributes = .{},
+    /// The attributes that are on because an SGR that set no color turned
+    /// them on, such as a heading's own `ESC[1m` before its slot's escape.
+    /// A restore writes them apart from a whole escape that sets them too
+    /// (`takeWhole`), so after a live flip into a style without them they
+    /// stay on, as they do in the text.
+    set_apart: Attributes = .{},
+    /// Whether the text set the background with an escape after its
+    /// foreground's, so a restore can write both whole in that order.
+    bg_after_fg: bool = false,
 
     pub fn isActive(self: SgrState) bool {
         inline for (attribute_opens) |attribute| {
@@ -285,13 +294,28 @@ pub const SgrState = struct {
     pub fn apply(self: *SgrState, seq: []const u8) void {
         const body = sgrBody(seq) orelse return;
         const changes = self.applyParameters(body);
+        const sets_color = changes.foreground == .set or changes.background == .set;
+        inline for (attribute_opens) |attribute| {
+            const name = attribute[0];
+            if (!@field(self, name)) {
+                @field(self.set_apart, name) = false;
+            } else if (!sets_color and @field(changes.attributes_on, name)) {
+                @field(self.set_apart, name) = true;
+            }
+        }
         switch (changes.foreground) {
             .kept, .ended => {},
-            .set => |parameters| self.setForeground(parameters, seq),
+            .set => |parameters| {
+                self.setForeground(parameters, seq);
+                self.bg_after_fg = false;
+            },
         }
         switch (changes.background) {
             .kept, .ended => {},
-            .set => |parameters| _ = self.bg.set(parameters, seq),
+            .set => |parameters| {
+                _ = self.bg.set(parameters, seq);
+                self.bg_after_fg = changes.foreground != .set;
+            },
         }
     }
 
@@ -318,6 +342,8 @@ pub const SgrState = struct {
         /// Whether a parameter after the last reset has an effect the
         /// tracker does not keep, such as overline or an underline color.
         unmodeled: bool = false,
+        /// The attributes a parameter after the last reset turned on.
+        attributes_on: Attributes = .{},
     };
 
     /// Applies `body`, an SGR's parameters, to the attributes, ends the
@@ -343,14 +369,14 @@ pub const SgrState = struct {
                     self.* = .{};
                     changes = .{ .foreground = .ended, .background = .ended };
                 },
-                1 => self.turnOn("bold"),
-                2 => self.turnOn("dim"),
-                3 => self.turnOn("italic"),
-                4 => self.turnOn("underline"),
-                5 => self.turnOn("blink"),
-                7 => self.turnOn("reverse"),
-                8 => self.turnOn("conceal"),
-                9 => self.turnOn("strike"),
+                1 => self.turnOn("bold", &changes),
+                2 => self.turnOn("dim", &changes),
+                3 => self.turnOn("italic", &changes),
+                4 => self.turnOn("underline", &changes),
+                5 => self.turnOn("blink", &changes),
+                7 => self.turnOn("reverse", &changes),
+                8 => self.turnOn("conceal", &changes),
+                9 => self.turnOn("strike", &changes),
                 22 => {
                     self.bold = false;
                     self.dim = false;
@@ -396,7 +422,7 @@ pub const SgrState = struct {
                     // many follow; any other form is the introducer alone,
                     // which sets no color, and the parameters after it count
                     // on their own (`vt_emulator.Grid.extendedColorAt`).
-                    const operands = semicolonColorOperands(params.rest());
+                    const operands = shared_theme.semicolonColorOperands(params.rest());
                     if (operands == 0) continue;
                     var color = param;
                     for (0..operands) |_| {
@@ -439,7 +465,7 @@ pub const SgrState = struct {
                         self.underline = false;
                         self.ended_since_foreground.underline = true;
                     },
-                    1...5 => self.turnOn("underline"),
+                    1...5 => self.turnOn("underline", changes),
                     else => {},
                 }
             },
@@ -464,8 +490,9 @@ pub const SgrState = struct {
         }
     }
 
-    fn turnOn(self: *SgrState, comptime name: []const u8) void {
+    fn turnOn(self: *SgrState, comptime name: []const u8, changes: *ColorChanges) void {
         @field(self, name) = true;
+        @field(changes.attributes_on, name) = true;
     }
 
     /// Records that the color `introducer` names, 38 for the foreground and
@@ -488,10 +515,11 @@ pub const SgrState = struct {
     /// other slot's whole escape, the slot whose color it is; or else their
     /// own bytes. So a style that shares inline code's or the link's color
     /// but is another slot or sets more, such as a heading's
-    /// `ESC[1;38;5;141m`, keeps its own escape, which a theme change retints
-    /// as itself (`theme_retint.tokens`). Two slots with one color tell apart by their
-    /// whole escapes first. One too long to keep leaves no foreground, so a
-    /// row never opens a color its text did not set.
+    /// `ESC[1;38;5;141m`, keeps its own escape: a collapsed restore log
+    /// writes it whole (`writeRestore`), and a theme change retints it as
+    /// itself (`theme_retint.tokens`). Two slots with one color tell apart by
+    /// their whole escapes first. One too long to keep leaves no foreground,
+    /// so a row never opens a color its text did not set.
     fn setForeground(self: *SgrState, parameters: []const u8, sequence: []const u8) void {
         const theme = shared_theme.current();
         self.slot_whole = true;
@@ -531,7 +559,8 @@ pub const SgrState = struct {
     /// transcript retints the text already shown. It takes only the color,
     /// so a flip into a style that also sets bold turns no bold on. Inline
     /// code and link foregrounds re-resolve from the active theme at restore
-    /// time.
+    /// time. A flip maps the state this way only for a collapsed restore
+    /// log (`RestoreLog.retint`).
     fn retint(self: *SgrState, map: []const theme_retint.Token) void {
         if (self.fg == .other) {
             if (theme_retint.mapped(self.fg_color.escape(), map)) |next| {
@@ -567,6 +596,103 @@ pub const SgrState = struct {
         }
         appendOpen(buf, &n, self.bg.open());
         return n;
+    }
+
+    /// Writes the opens that restore this state into `buf`, as `writeOpens`
+    /// does, except that each whole escape the text's colors came from that
+    /// still sets only what the text has from it (`intactColorEscape`)
+    /// restores with its own bytes, once, before the other attributes that
+    /// are on: the foreground's, then a background's that the text set
+    /// after it, such as inline code's `ESC[1;48;5;236m` inside a heading.
+    /// That background's escape, written after the foreground's, sets the
+    /// text's background again, so the foreground's escape restores whole
+    /// even when it sets a background of its own, such as a heading's
+    /// `ESC[38;5;141;48;5;235m` around that inline code. A background set
+    /// before the foreground stays apart, since the foreground's escape,
+    /// written after it, could end what it sets. A theme slot's escape stays
+    /// whole that way, so the transcript's retint, which maps each slot's
+    /// whole escape (`theme_retint.rewrite`), maps the restore of a
+    /// collapsed log too (`RestoreLog.collapse`). A whole form longer than
+    /// `max_opens_bytes` restores as `writeOpens` writes it.
+    fn writeRestore(self: *const SgrState, buf: []u8) usize {
+        var rest = self.*;
+        var wholes: [2][]const u8 = .{ "", "" };
+        const later_background = if (self.bg_after_fg) self.intactColorEscape(.background, false) else null;
+        if (self.intactColorEscape(.foreground, later_background != null)) |escape| wholes[0] = rest.takeWhole(escape);
+        const background = later_background orelse if (wholes[0].len == 0) self.intactColorEscape(.background, false) else null;
+        if (background) |escape| wholes[1] = rest.takeWhole(escape);
+        const whole_len = wholes[0].len + wholes[1].len;
+        if (whole_len == 0) return self.writeOpens(buf);
+        var tail: [max_opens_bytes]u8 = undefined;
+        const tail_len = rest.writeOpens(&tail);
+        const limit = @min(buf.len, max_opens_bytes);
+        if (whole_len + tail_len > limit) {
+            debug_trace.logf("pacer", "restore_whole_escape_dropped bytes={d} limit={d} reason=too_long fallback=split_opens", .{ whole_len + tail_len, limit });
+            return self.writeOpens(buf);
+        }
+        var n: usize = 0;
+        for ([_][]const u8{ wholes[0], wholes[1], tail[0..tail_len] }) |part| {
+            @memcpy(buf[n..][0..part.len], part);
+            n += part.len;
+        }
+        return n;
+    }
+
+    /// Leaves out of this state's opens what `escape`, written whole,
+    /// restores: the colors it sets, and the attributes it sets that no
+    /// other SGR of the text set too (`set_apart`). Returns `escape`.
+    fn takeWhole(self: *SgrState, escape: []const u8) []const u8 {
+        const slot = readSlot(escape);
+        inline for (attribute_opens) |attribute| {
+            const name = attribute[0];
+            if (@field(slot.attributes, name) and !@field(self.set_apart, name)) @field(self, name) = false;
+        }
+        if (slot.foreground.len > 0) self.fg = .none;
+        if (slot.background.len > 0) self.bg = .{};
+        return escape;
+    }
+
+    /// The whole escape that `channel`'s color came from, when writing it
+    /// again sets only what the text has from it: for the foreground, the
+    /// active theme's escape for a slot the text opened whole or the escape
+    /// that set any other color; for the background, the escape that set
+    /// it when it sets no foreground, such as a slot's `ESC[1;48;5;236m`.
+    /// None when that escape sets an attribute the text turned off since,
+    /// one the text does not have, or a background that is no longer the
+    /// text's, or holds a parameter the tracker does not keep, so it cannot
+    /// tell whether the text changed it. A background that the foreground's
+    /// escape sets may differ from the text's when `background_after`: the
+    /// background's own escape restores right after it.
+    /// The slice points into `self` or the active theme.
+    fn intactColorEscape(self: *const SgrState, channel: enum { foreground, background }, background_after: bool) ?[]const u8 {
+        const escape = switch (channel) {
+            .background => self.bg.escape(),
+            .foreground => switch (self.fg) {
+                .none => return null,
+                .inline_code => if (self.slot_whole) shared_theme.current().inline_code_open else return null,
+                .link => if (self.slot_whole) shared_theme.current().link_style else return null,
+                .other => self.fg_color.escape(),
+            },
+        };
+        if (escape.len == 0) return null;
+        const slot = readSlot(escape);
+        if (slot.unmodeled) return null;
+        if ((slot.foreground.len == 0) != (channel == .background)) return null;
+        const opened_whole = channel == .foreground and (self.fg == .inline_code or self.fg == .link);
+        inline for (attribute_opens) |attribute| {
+            const name = attribute[0];
+            if (@field(slot.attributes, name)) {
+                // What the text ended counts from its foreground's open, so
+                // it tells nothing about a background's escape.
+                if (channel == .foreground and @field(self.ended_since_foreground, name)) return null;
+                // A slot the text opened whole restores the attributes it
+                // sets (`writeSlotOpens`); another escape only those the
+                // text still has.
+                if (!opened_whole and !@field(self, name)) return null;
+            }
+        }
+        if (slot.background.len > 0 and !background_after and !std.mem.eql(u8, self.bg.escape(), escape)) return null;
+        return escape;
     }
 
     /// Writes the active theme's `style` for the tracked slot: when the text
@@ -627,29 +753,6 @@ pub const SgrState = struct {
     }
 };
 
-/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
-/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there and none of them holds a colon, and none otherwise, as
-/// `transcript_blocks.sgrEndsStyles` reads them. A group with a colon is no
-/// semicolon operand, so the 0 of `38;5:1;0` resets, as tmux reads it. It
-/// reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
-    var groups = std.mem.splitScalar(u8, rest, ';');
-    const mode = groups.next() orelse return 0;
-    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
-    const operands: usize = switch (sgrParameterValue(mode)) {
-        5 => 2,
-        2 => 4,
-        else => return 0,
-    };
-    var present: usize = 1;
-    while (present < operands) : (present += 1) {
-        const operand = groups.next() orelse return 0;
-        if (std.mem.findScalar(u8, operand, ':') != null) return 0;
-    }
-    return operands;
-}
-
 /// The parameters of `seq` when it is a complete SGR, as the terminal engine
 /// and `sgrEndsStyles` read one: only digits and separators, so a private
 /// marker, such as `ESC[>4;0m`, or any other byte makes it none.
@@ -676,8 +779,10 @@ const RestoreLog = struct {
 
     bytes: [max_bytes]u8 = undefined,
     len: usize = 0,
-    /// The log passed `max_bytes` since the last reset and holds the opens
-    /// of the state instead, which a retint can only map color by color.
+    /// The log passed `max_bytes` since the last reset and holds the state's
+    /// restore instead (`SgrState.writeRestore`): each slot's whole escape,
+    /// which the transcript's retint maps in what the restore writes, and
+    /// opens for the rest. A flip maps it color by color.
     collapsed: bool = false,
 
     fn clear(self: *RestoreLog) void {
@@ -715,7 +820,7 @@ const RestoreLog = struct {
 
     fn collapse(self: *RestoreLog, state: SgrState, reason: []const u8) void {
         debug_trace.logf("pacer", "restore log collapsed bytes={d} reason={s}", .{ self.len, reason });
-        self.len = state.writeOpens(&self.bytes);
+        self.len = state.writeRestore(&self.bytes);
         self.collapsed = true;
     }
 
@@ -731,22 +836,40 @@ const RestoreLog = struct {
         return n;
     }
 
-    /// Retints the log through `retint`, which then holds the spans still
-    /// open after it, for the tail. `state` is the retinted SGR state, which
-    /// a retinted log longer than `max_bytes` collapses to.
-    fn retint(self: *RestoreLog, alloc: Allocator, map: []const theme_retint.Token, retint_pass: *theme_retint.Retint, state: SgrState) !void {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        if (!try retint_pass.feed(&out.writer, self.bytes[0..self.len], map)) return;
-        const retinted = out.written();
+    /// Takes `retinted`, the log's text rewritten for a live flip with
+    /// `map`, and makes `sgr`, the tracked state, the state that text
+    /// leaves, so the gate on the restore (`emitLen`) and a later collapse
+    /// read what the restore draws. A collapsed log holds the state's
+    /// restore instead, so the flip maps the state color by color
+    /// (`SgrState.retint`) and the log becomes its new restore. A retinted
+    /// log longer than `max_bytes` collapses to the state it leaves.
+    fn retint(self: *RestoreLog, retinted: []const u8, map: []const theme_retint.Token, sgr: *SgrState) void {
+        if (self.collapsed) {
+            sgr.retint(map);
+            self.len = sgr.writeRestore(&self.bytes);
+            return;
+        }
+        sgr.* = stateAfter(retinted);
         if (retinted.len > max_bytes) {
-            self.collapse(state, "retint");
+            self.collapse(sgr.*, "retint");
             return;
         }
         @memcpy(self.bytes[0..retinted.len], retinted);
         self.len = retinted.len;
     }
 };
+
+/// The SGR state that every SGR in `bytes` leaves, read from no style.
+fn stateAfter(bytes: []const u8) SgrState {
+    var state: SgrState = .{};
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(bytes, start);
+        state.apply(bytes[start..end]);
+        index = @max(end, start + 1);
+    }
+    return state;
+}
 
 pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
@@ -961,23 +1084,32 @@ pub const AssistantPacer = struct {
     /// yet from `from` to `to`, as the transcript's retint does for the text
     /// already shown: one `theme_retint.Retint` pass reads the log and then
     /// the tail, so a close in the tail ends the span a shown open began, as
-    /// the new open needs.
+    /// the new open needs. The tracked state becomes the state the retinted
+    /// log leaves (`RestoreLog.retint`). A flip that fails leaves the state,
+    /// the log, and the tail in the old theme, all three.
     pub fn retintForTheme(self: *AssistantPacer, alloc: Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
         var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
         const tokens = theme_retint.tokens(from, to, &token_buf);
         if (tokens.len == 0) return;
-        self.sgr.retint(tokens);
+        // A collapsed log's text is read too, for the spans it opens, though
+        // its new opens come from the state. An allocating writer fails only
+        // when it runs out of memory.
         var retint_pass: theme_retint.Retint = .{};
-        try self.restore_log.retint(alloc, tokens, &retint_pass, self.sgr);
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        errdefer out.deinit();
-        if (try retint_pass.feed(&out.writer, self.pending.items, tokens)) {
-            const replacement = try out.toOwnedSlice();
+        var log_out: std.Io.Writer.Allocating = .init(alloc);
+        defer log_out.deinit();
+        _ = retint_pass.feed(&log_out.writer, self.restore_log.bytes[0..self.restore_log.len], tokens) catch return error.OutOfMemory;
+        var pending_out: std.Io.Writer.Allocating = .init(alloc);
+        defer pending_out.deinit();
+        const pending_changed = retint_pass.feed(&pending_out.writer, self.pending.items, tokens) catch return error.OutOfMemory;
+        const replacement: ?[]u8 = if (pending_changed) try pending_out.toOwnedSlice() else null;
+        // Nothing fails from here on.
+        self.restore_log.retint(log_out.written(), tokens, &self.sgr);
+        if (replacement) |bytes| {
             const old_len = self.pending.items.len;
             self.pending.deinit(alloc);
-            self.pending = .fromOwnedSlice(replacement);
-            if (replacement.len != old_len) self.retargetTailToPending();
-        } else out.deinit();
+            self.pending = .fromOwnedSlice(bytes);
+            if (bytes.len != old_len) self.retargetTailToPending();
+        }
     }
 
     pub fn deferFinish(self: *AssistantPacer, presentation: DeferredPresentation) bool {
@@ -2520,28 +2652,6 @@ fn expectSameCells(alloc: Allocator, want: []const u8, got: []const u8) !void {
     }
 }
 
-/// Checks that `got` draws the characters of `want` on one row, bold where
-/// it is bold. The restore after a flip keeps the attributes the text set
-/// before it, so other attributes can differ inside a span (FXC-3667).
-/// Test helper.
-fn expectSameBold(alloc: Allocator, want: []const u8, got: []const u8) !void {
-    const cols: u16 = 300;
-    var want_grid = try vt_emulator.Grid.init(alloc, cols, 1);
-    defer want_grid.deinit();
-    try want_grid.feed(want);
-    var got_grid = try vt_emulator.Grid.init(alloc, cols, 1);
-    defer got_grid.deinit();
-    try got_grid.feed(got);
-    var col: u16 = 1;
-    while (col <= cols) : (col += 1) {
-        const expected = want_grid.cellAt(1, col).?;
-        const actual = got_grid.cellAt(1, col).?;
-        errdefer std.debug.print("col {d} '{u}': want {any} got {any}\n", .{ col, expected.codepoint, expected.style, actual.style });
-        try std.testing.expectEqual(expected.codepoint, actual.codepoint);
-        try std.testing.expectEqual(expected.style.flags.bold, actual.style.flags.bold);
-    }
-}
-
 /// Shows `first` under `before`, flips the theme to `after` as a live theme
 /// change does, and returns what the pacer writes for the next text, "B".
 /// Caller owns the returned bytes.
@@ -2588,25 +2698,12 @@ fn expectRestoreDrawsAsOriginal(alloc: Allocator, original: []const u8, restore:
     try std.testing.expect((try cellStyleOf(alloc, first, 'X')).eql(try cellStyleOf(alloc, again, 'X')));
 }
 
-/// What `SgrState` reads from every SGR in `bytes`, for the attributes the
-/// terminal engine does not keep, blink and conceal. Test helper.
 /// The restore a pacer writes after `ESC[0m` once it showed `text`, written
 /// into `buf`. Test helper.
 fn logRestoreAfter(text: []const u8, buf: *[RestoreLog.max_bytes]u8) []const u8 {
     var pacer = AssistantPacer{};
     pacer.updateSgrFromEmitted(text);
     return buf[0..pacer.restore_log.writeRestore(buf)];
-}
-
-fn stateAfter(bytes: []const u8) SgrState {
-    var state: SgrState = .{};
-    var index: usize = 0;
-    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |start| {
-        const end = display_width.ansiSequenceEnd(bytes, start);
-        state.apply(bytes[start..end]);
-        index = @max(end, start + 1);
-    }
-    return state;
 }
 
 test "a user link or inline code style with an attribute retints on a live theme flip" {
@@ -3330,6 +3427,270 @@ test "a restore log past its bound collapses to the state's opens and says so in
     pacer.updateSgrFromEmitted("\x1b[0m\x1b[3m");
     try std.testing.expect(!pacer.restore_log.collapsed);
     try std.testing.expectEqualStrings("\x1b[3m", buf[0..pacer.restore_log.writeRestore(&buf)]);
+}
+
+/// fx_dark with `heading` and `code` as its heading and inline code
+/// escapes. Test helper.
+fn probeTheme(name: []const u8, heading: []const u8, code: []const u8) shared_theme.Theme {
+    var theme = shared_theme.fx_dark;
+    theme.name = name;
+    theme.heading_open = heading;
+    theme.inline_code_open = code;
+    return theme;
+}
+
+/// `spans` inline code spans drawn in `code`, each closed as fx closes it,
+/// then a heading opened in `heading` with its first letter. Caller owns
+/// the returned bytes. Test helper.
+fn codesThenHeading(alloc: Allocator, spans: usize, code: []const u8, heading: []const u8) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (0..spans) |_| try text.print(alloc, "{s}w{s} ", .{ code, shared_theme.closingFor(code) });
+    try text.print(alloc, "{s}H", .{heading});
+    return text.toOwnedSlice(alloc);
+}
+
+/// What the pacer writes for the next text, "B", after it showed `shown`
+/// under `themes[0]` and flipped through each theme after it, as a live
+/// theme change does, and whether its restore log was collapsed then.
+/// Caller owns `emitted`. Test helper.
+const AfterFlips = struct { emitted: []u8, collapsed: bool };
+
+fn emittedAfterFlips(alloc: Allocator, shown: []const u8, themes: []const shared_theme.Theme) !AfterFlips {
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(themes[0]);
+    pacer.updateSgrFromEmitted(shown);
+    for (themes[0 .. themes.len - 1], themes[1..]) |from, to| {
+        shared_theme.activate(to);
+        try pacer.retintForTheme(alloc, from, to);
+    }
+    const collapsed = pacer.restore_log.collapsed;
+    try pacer.enqueue(alloc, "B");
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    return .{ .emitted = try alloc.dupe(u8, cap.emitted.items), .collapsed = collapsed };
+}
+
+/// The styles of "B" drawn after `direct` in one go, and after `emitted` on
+/// a row that other frame work reset, as it can between ticks. Test helper.
+fn nextTextStyles(alloc: Allocator, direct: []const u8, emitted: []const u8) ![2]vt_emulator.Style {
+    const want = try std.mem.concat(alloc, u8, &.{ direct, "B" });
+    defer alloc.free(want);
+    const got = try std.mem.concat(alloc, u8, &.{ "\x1b[0m", emitted });
+    defer alloc.free(got);
+    return .{ try cellStyleOf(alloc, want, 'B'), try cellStyleOf(alloc, got, 'B') };
+}
+
+test "a collapsed restore log takes the new theme's colors on a live flip, also after a flip that collapsed it" {
+    // From #5375's deep review: a log past its bound holds the state's
+    // opens, which write a heading's bold and color as two escapes. No
+    // escape of the flip's map matched them, so the rest of the heading
+    // kept the old theme's color after a live /theme.
+    const alloc = std.testing.allocator;
+    const a = probeTheme("probe-a", "\x1b[1;38;5;196m", "\x1b[38;5;94m");
+    const b = probeTheme("probe-b", "\x1b[1;38;5;21m", "\x1b[1;38;5;30m");
+    const c = probeTheme("probe-c", "\x1b[1;38;5;46m", "\x1b[38;5;94m");
+    const Case = struct { name: []const u8, spans: usize, themes: []const shared_theme.Theme };
+    for ([_]Case{
+        // Sixteen spans of 16 SGR bytes fill the log, so the heading's open
+        // collapses it.
+        .{ .name = "collapsed by its bound, one flip", .spans = 16, .themes = &.{ a, b } },
+        .{ .name = "collapsed by its bound, two flips", .spans = 16, .themes = &.{ a, b, c } },
+        // Fifteen spans fit in a, but b's bold code and its longer closes
+        // grow the retinted log past the bound.
+        .{ .name = "collapsed by the first flip's retint, then a second flip", .spans = 15, .themes = &.{ a, b, c } },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const last = case.themes[case.themes.len - 1];
+        const shown = try codesThenHeading(alloc, case.spans, case.themes[0].inline_code_open, case.themes[0].heading_open);
+        defer alloc.free(shown);
+        const direct = try codesThenHeading(alloc, case.spans, last.inline_code_open, last.heading_open);
+        defer alloc.free(direct);
+        const after = try emittedAfterFlips(alloc, shown, case.themes);
+        defer alloc.free(after.emitted);
+        try std.testing.expect(after.collapsed);
+        const styles = try nextTextStyles(alloc, direct, after.emitted);
+        errdefer std.debug.print("want {any}\ngot {any}\n", .{ styles[0], styles[1] });
+        try std.testing.expect(styles[0].eql(styles[1]));
+    }
+}
+
+test "a live flip into an open that sets only a color the old one did not still restores it for the rest of the span" {
+    // From #5375's deep review: the restore was written only while the
+    // tracked state was active, and a flip mapped that state color by
+    // color, dropping a color the new open does not set. So a code span
+    // that set only a background before the flip and only a foreground
+    // after it, or a slot of the off theme, whose open ends the foreground,
+    // drew the rest of its text in no style.
+    const alloc = std.testing.allocator;
+    const bg_code = probeTheme("probe-bg-code", "\x1b[38;5;196m", "\x1b[48;5;94m");
+    const fg_code = probeTheme("probe-fg-code", "\x1b[48;5;24m", "\x1b[38;5;30m");
+    const Slot = enum { inline_code, heading, operator };
+    const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, slot: Slot };
+    for ([_]Case{
+        .{ .name = "inline code from a background to a foreground", .from = bg_code, .to = fg_code, .slot = .inline_code },
+        .{ .name = "a heading from a foreground to a background", .from = bg_code, .to = fg_code, .slot = .heading },
+        .{ .name = "a slot of the off theme to a theme with colors", .from = shared_theme.off(false), .to = shared_theme.fx_dark, .slot = .operator },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var opens: [2][]const u8 = undefined;
+        for (&opens, [_]shared_theme.Theme{ case.from, case.to }) |*open, theme| open.* = switch (case.slot) {
+            .inline_code => theme.inline_code_open,
+            .heading => theme.heading_open,
+            .operator => theme.syntax.operator_style,
+        };
+        const shown = try std.mem.concat(alloc, u8, &.{ "a ", opens[0], "x" });
+        defer alloc.free(shown);
+        const direct = try std.mem.concat(alloc, u8, &.{ "a ", opens[1], "x" });
+        defer alloc.free(direct);
+        const after = try emittedAfterFlips(alloc, shown, &.{ case.from, case.to });
+        defer alloc.free(after.emitted);
+        const styles = try nextTextStyles(alloc, direct, after.emitted);
+        errdefer std.debug.print("want {any}\ngot {any}\n", .{ styles[0], styles[1] });
+        try std.testing.expect(!styles[0].eql(.{}));
+        try std.testing.expect(styles[0].eql(styles[1]));
+    }
+}
+
+test "the restore log, the SGR tracker, and the terminal engine read an SGR's reset alike" {
+    // From #5375's deep review: the log read `ESC[38;05;0m` as a reset and
+    // dropped the style the tracker kept, and read a color cut short, as in
+    // `ESC[38;0m`, as no reset, though the tracker and fx's terminal engine
+    // reset there. tmux 3.6 does not reset at `ESC[38;0m`: it takes the 0
+    // as the color's mode and keeps the style (FXC-3778). The engine reads
+    // a colon as a semicolon, so for a colon form the tracker, which reads
+    // one as tmux does, is the reference.
+    const alloc = std.testing.allocator;
+    const prefix = "\x1b[1;3;38;5;9;48;5;10m";
+    const Case = struct { escape: []const u8, resets: bool };
+    for ([_]Case{
+        .{ .escape = "\x1b[38;05;0m", .resets = false },
+        .{ .escape = "\x1b[48;02;0;0;0m", .resets = false },
+        .{ .escape = "\x1b[38;0m", .resets = true },
+        .{ .escape = "\x1b[38;2;0m", .resets = true },
+        .{ .escape = "\x1b[38;0;4m", .resets = true },
+        .{ .escape = "\x1b[38;5:1;0m", .resets = true },
+        .{ .escape = "\x1b[38;2;1:2;0;0m", .resets = true },
+        .{ .escape = "\x1b[:1m", .resets = false },
+        .{ .escape = "\x1b[0:1m", .resets = false },
+        .{ .escape = "\x1b[4:0m", .resets = false },
+    }) |case| {
+        errdefer std.debug.print("escape \"{f}\"\n", .{@import("fuzz_seed").preview(case.escape)});
+        const text = try std.mem.concat(alloc, u8, &.{ prefix, "A", case.escape });
+        defer alloc.free(text);
+        // The tracker: nothing of the prefix is left after a reset.
+        var with_prefix: [SgrState.max_opens_bytes]u8 = undefined;
+        var alone: [SgrState.max_opens_bytes]u8 = undefined;
+        const tracker_opens = with_prefix[0..stateAfter(text).writeOpens(&with_prefix)];
+        try std.testing.expectEqual(case.resets, std.mem.eql(u8, tracker_opens, alone[0..stateAfter(case.escape).writeOpens(&alone)]));
+        // The log: a reset clears it, and its replay draws what the text drew.
+        var pacer = AssistantPacer{};
+        pacer.updateSgrFromEmitted(text);
+        try std.testing.expectEqual(case.resets, !std.mem.startsWith(u8, pacer.restore_log.bytes[0..pacer.restore_log.len], prefix));
+        var buf: [RestoreLog.max_bytes]u8 = undefined;
+        try expectRestoreDrawsAsOriginal(alloc, text, buf[0..pacer.restore_log.writeRestore(&buf)]);
+        if (std.mem.findScalar(u8, case.escape, ':') != null) continue;
+        // The engine: a cell after the escape looks the same with the prefix
+        // before it and without.
+        const drawn = try std.mem.concat(alloc, u8, &.{ text, "X" });
+        defer alloc.free(drawn);
+        const drawn_alone = try std.mem.concat(alloc, u8, &.{ case.escape, "X" });
+        defer alloc.free(drawn_alone);
+        try std.testing.expectEqual(case.resets, (try cellStyleOf(alloc, drawn, 'X')).eql(try cellStyleOf(alloc, drawn_alone, 'X')));
+    }
+}
+
+/// Flips a pacer that showed a heading's first letter, with the rest of the
+/// heading still to show, from `from` to `to` on `alloc`, and checks that a
+/// flip that fails leaves the tracked state, the restore log, and the tail
+/// as they were. Test helper.
+fn flipKeepsOldThemeOnFailure(alloc: Allocator, from: shared_theme.Theme, to: shared_theme.Theme) !void {
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    shared_theme.activate(from);
+    pacer.updateSgrFromEmitted(from.heading_open);
+    pacer.updateSgrFromEmitted("H");
+    for ([_][]const u8{ "EAD ", from.inline_code_open, "code", shared_theme.closingFor(from.inline_code_open), " more", shared_theme.closingFor(from.heading_open) }) |part| {
+        try pacer.enqueue(std.testing.allocator, part);
+    }
+    const sgr = pacer.sgr;
+    const log = pacer.restore_log;
+    const pending = try std.testing.allocator.dupe(u8, pacer.pending.items);
+    defer std.testing.allocator.free(pending);
+    shared_theme.activate(to);
+    pacer.retintForTheme(alloc, from, to) catch |err| {
+        var want: [SgrState.max_opens_bytes]u8 = undefined;
+        var got: [SgrState.max_opens_bytes]u8 = undefined;
+        try @import("fuzz_seed").expectEqualEscaped(want[0..sgr.writeOpens(&want)], got[0..pacer.sgr.writeOpens(&got)]);
+        try @import("fuzz_seed").expectEqualEscaped(log.bytes[0..log.len], pacer.restore_log.bytes[0..pacer.restore_log.len]);
+        try std.testing.expectEqual(log.collapsed, pacer.restore_log.collapsed);
+        try @import("fuzz_seed").expectEqualEscaped(pending, pacer.pending.items);
+        return err;
+    };
+}
+
+test "a live flip that runs out of memory leaves the tracked state, the restore log, and the tail in the old theme" {
+    // From #5375's deep review: the flip changed the state and the log
+    // before it allocated the new tail, so a failed allocation left them in
+    // the new theme and the tail, which the caller keeps, in the old one.
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    const a = probeTheme("probe-a", "\x1b[1;38;5;196m", "\x1b[38;5;94m");
+    const b = probeTheme("probe-b", "\x1b[1;38;5;21m", "\x1b[1;38;5;30m");
+    try @import("../../core/shared/testing_allocator.zig").expectEachAllocationFailureReturned(flipKeepsOldThemeOnFailure, .{ a, b });
+}
+
+test "words a tick shows after the restore log collapsed take the new theme on a live flip" {
+    // From #5444's live run: a collapsed log held the state's opens, with a
+    // slot's bold and color as two escapes, and the restore before each
+    // later tick wrote them into the transcript, whose retint maps only a
+    // slot's whole escape. After /theme the words of those ticks kept the
+    // old color. fx before #5375 restored each slot's whole escape.
+    const alloc = std.testing.allocator;
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    var themes: [2]shared_theme.Theme = .{ shared_theme.fx_dark, shared_theme.fx_dark };
+    themes[0].name = "probe-a";
+    themes[0].inline_code_open = "\x1b[1;38;5;94m";
+    themes[1].name = "probe-b";
+    themes[1].inline_code_open = "\x1b[1;38;5;30m";
+    // Eleven bold code spans of 22 SGR bytes and an emphasis of 9 fill 251
+    // of the log's 256 bytes, so the long span's open collapses it.
+    var texts: [2][]u8 = undefined;
+    for (&texts, themes, 0..) |*text, theme, made| {
+        errdefer for (texts[0..made]) |done| alloc.free(done);
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(alloc);
+        const code = theme.inline_code_open;
+        const close = shared_theme.closingFor(code);
+        for (0..11) |index| try bytes.print(alloc, "{s}c{d:0>2}{s} ", .{ code, index, close });
+        try bytes.print(alloc, "\x1b[3mi\x1b[23m {s}", .{code});
+        for (1..31) |index| try bytes.print(alloc, "CODE{d:0>2} ", .{index});
+        try bytes.appendSlice(alloc, close);
+        text.* = try bytes.toOwnedSlice(alloc);
+    }
+    defer for (texts) |text| alloc.free(text);
+
+    // A flip at any tick draws what a render in the new theme draws.
+    for (1..13) |at| {
+        errdefer std.debug.print("flip at tick {d}\n", .{at});
+        const drawn = try pacedAcrossFlips(alloc, texts[0], &themes, &[_]usize{at});
+        defer alloc.free(drawn);
+        try expectSameCells(alloc, texts[1], drawn);
+    }
+
+    // The collapsed log restores the slot's whole escape, which the
+    // transcript's retint maps.
+    shared_theme.activate(themes[0]);
+    var probe = AssistantPacer{};
+    probe.updateSgrFromEmitted(texts[0][0..std.mem.find(u8, texts[0], "CODE01").?]);
+    try std.testing.expect(probe.restore_log.collapsed);
+    var restore: [RestoreLog.max_bytes]u8 = undefined;
+    try @import("fuzz_seed").expectEqualEscaped(themes[0].inline_code_open, restore[0..probe.restore_log.writeRestore(&restore)]);
 }
 
 test "an attributed theme style retints on a live flip, and the restore draws what the retinted text draws" {
@@ -4418,6 +4779,7 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             "\x1b[38:2::1:2:3;48:5:236mx\x1b[4:3my\x1b[4:0m\x1b[58:5:1mz",
             "\x1b[38:5m\x1b[38:2:1:2m\x1b[1:0m\x1b[38:2:1:2:3:4:5:6:7m",
             "\x1b[1;38;5:1;0m\x1b[38;2;1:2;0;0m\x1b[38;5;1;0m",
+            "\x1b[1;38;05;0mx\x1b[38;0m\x1b[3;38;2;0;3m\x1b[1m\x1b[:1m\x1b[0:1m\x1b[4:0m\x1b[48;02;0;0;0my",
             "\x1b[00m\x1b[;1m\x1b[>4;1m\x1b[1_2m\x1b[38;5m\x1b[38;2;1;2m",
             "\x1b[2J\x1b[31m\x1b]8;;https://x.example\x1b\\\x1b[44mx\x1b]8;;\x1b\\\x1b[49m",
             "\x1b[7;31mx\x1b[5;8m\x1b[27;25;28m\x1b[22;39;49m",
@@ -4447,6 +4809,7 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
         defer reader.deinit(std.testing.allocator);
         reader.updateSgrFromEmitted(text);
         try expectOpensRestoreSgrState(reader.sgr);
+        try expectStateReadsLog(&reader);
         shared_theme.activate(flip.to);
         try reader.retintForTheme(std.testing.allocator, flip.from, flip.to);
         var opens: [SgrState.max_opens_bytes]u8 = undefined;
@@ -4455,11 +4818,24 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+/// Fails unless the tracked state of `reader`, whose log did not collapse,
+/// is the state its log leaves, so the state's gate on the restore
+/// (`emitLen`) and a later collapse agree with the log.
+fn expectStateReadsLog(reader: *const AssistantPacer) !void {
+    if (reader.restore_log.collapsed) return;
+    var want: [SgrState.max_opens_bytes]u8 = undefined;
+    var got: [SgrState.max_opens_bytes]u8 = undefined;
+    const from_log = stateAfter(reader.restore_log.bytes[0..reader.restore_log.len]);
+    try @import("fuzz_seed").expectEqualEscaped(want[0..from_log.writeOpens(&want)], got[0..reader.sgr.writeOpens(&got)]);
+    try std.testing.expectEqual(from_log.isActive(), reader.sgr.isActive());
+}
+
 /// Fails unless the restore `reader` writes after a flip from `from` to `to`
-/// is whole SGRs within its buffer and, unless its log collapsed, leaves the
-/// state that `theme_retint.rewrite` of `text` leaves, both read under the
-/// active theme (`tests/tla/assistant_stream/RestoreReplay.tla`
-/// `RestoreMatchesRetint`).
+/// is whole SGRs within its buffer and, when its log collapsed, is the
+/// tracked state's restore (`SgrState.writeRestore`); else, unless its tracked state is inactive and the
+/// pacer writes no restore, it leaves the state that `theme_retint.rewrite`
+/// of `text` leaves, both read under the active theme
+/// (`tests/tla/assistant_stream/RestoreReplay.tla` `RestoreMatchesRetint`).
 fn expectRestoreDrawsRetint(reader: *const AssistantPacer, text: []const u8, from: shared_theme.Theme, to: shared_theme.Theme) !void {
     const alloc = std.testing.allocator;
     var buf: [RestoreLog.max_bytes]u8 = undefined;
@@ -4471,12 +4847,17 @@ fn expectRestoreDrawsRetint(reader: *const AssistantPacer, text: []const u8, fro
         try std.testing.expect(sgrBody(restore[start..end]) != null);
         start = end;
     }
-    if (reader.restore_log.collapsed) return;
+    if (reader.restore_log.collapsed) {
+        var opens: [RestoreLog.max_bytes]u8 = undefined;
+        try @import("fuzz_seed").expectEqualEscaped(opens[0..reader.sgr.writeRestore(&opens)], restore);
+        return;
+    }
+    try expectStateReadsLog(reader);
     var token_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
     const tokens = theme_retint.tokens(from, to, &token_buf);
     const rewritten = (try theme_retint.rewrite(alloc, text, tokens)) orelse try alloc.dupe(u8, text);
     defer alloc.free(rewritten);
-    const replayed = try std.mem.concat(alloc, u8, &.{ "\x1b[0m", restore });
+    const replayed = try std.mem.concat(alloc, u8, &.{ "\x1b[0m", if (reader.sgr.isActive()) restore else "" });
     defer alloc.free(replayed);
     var want: [SgrState.max_opens_bytes]u8 = undefined;
     var got: [SgrState.max_opens_bytes]u8 = undefined;
@@ -4575,12 +4956,13 @@ test "a paced block restores every shipped theme slot in either color depth, pad
     }
 }
 
-test "a slot escape of max_slot_escape_bytes retints its background on a live flip, and a longer one keeps the old one" {
+test "a slot escape of max_slot_escape_bytes, or longer, retints its background on a live flip, as the restore log draws it" {
     // From #5182's review and ship gate. A loaded theme gives no slot an
     // escape longer than `max_slot_escape_bytes`, so the tracker keeps no
-    // longer escape to look up in a flip's map. The 43-byte slot is set by
-    // hand: after the flip its inline code foreground takes the new theme,
-    // and its background keeps the old color. This pins that behavior.
+    // longer escape to look up in a flip's map, and the 44-byte slot, set by
+    // hand, kept its old background. Since #5375's deep review a flip takes
+    // the tracked state from the retinted restore log, which maps the whole
+    // escape, so both take the new theme's background, as the restore draws.
     const alloc = std.testing.allocator;
     const at_limit = "\x1b[1;3;38;2;255;255;255;48;2;255;0255;0255m";
     const past_limit = "\x1b[1;3;38;2;255;255;255;48;2;0255;0255;0255m";
@@ -4588,25 +4970,21 @@ test "a slot escape of max_slot_escape_bytes retints its background on a live fl
     try std.testing.expectEqual(shared_theme.max_slot_escape_bytes + 1, past_limit.len);
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
-    const Case = struct { slot: []const u8, background: []const u8 };
-    for ([_]Case{
-        .{ .slot = at_limit, .background = "\x1b[48;5;254m" },
-        .{ .slot = past_limit, .background = "\x1b[48;2;0255;0255;0255m" },
-    }) |case| {
-        errdefer std.debug.print("slot of {d} bytes\n", .{case.slot.len});
+    for ([_][]const u8{ at_limit, past_limit }) |slot| {
+        errdefer std.debug.print("slot of {d} bytes\n", .{slot.len});
         var before = shared_theme.fx_dark;
         var after = shared_theme.fx_light;
-        before.inline_code_open = case.slot;
+        before.inline_code_open = slot;
         after.inline_code_open = "\x1b[38;5;235;48;5;254m";
         shared_theme.activate(before);
         var pacer: AssistantPacer = .{};
         defer pacer.deinit(alloc);
-        pacer.updateSgrFromEmitted(case.slot);
+        pacer.updateSgrFromEmitted(slot);
         try std.testing.expect(pacer.sgr.fg == .inline_code);
         shared_theme.activate(after);
         try pacer.retintForTheme(alloc, before, after);
         try std.testing.expect(pacer.sgr.fg == .inline_code);
-        try std.testing.expectEqualStrings(case.background, pacer.sgr.bg.open());
+        try std.testing.expectEqualStrings("\x1b[48;5;254m", pacer.sgr.bg.open());
         var opens: [SgrState.max_opens_bytes]u8 = undefined;
         try std.testing.expect(std.mem.find(u8, opens[0..pacer.sgr.writeOpens(&opens)], "38;5;235") != null);
     }
