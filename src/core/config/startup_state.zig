@@ -1471,6 +1471,46 @@ test "a launch --effort marks the first turn's check, also when it equals the sa
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), default.effort_if_unlisted);
 }
 
+test "the start model's speed rule never turns fast and ultrafast both on, and matches a fresh launch" {
+    const token_pass = @import("../gateway/token_pass.zig");
+    // The two speed flags as `fx`'s parser sets them (`cli_surface.zig`):
+    // `--fast` also sets `--no-ultrafast`, and `--ultrafast` also sets `--no-fast`.
+    const Flag = struct { name: []const u8, fast: ?bool, ultrafast: ?bool };
+    const flags = [_]Flag{
+        .{ .name = "no flag", .fast = null, .ultrafast = null },
+        .{ .name = "--fast", .fast = true, .ultrafast = false },
+        .{ .name = "--no-fast", .fast = false, .ultrafast = null },
+        .{ .name = "--ultrafast", .fast = false, .ultrafast = true },
+        .{ .name = "--no-ultrafast", .fast = null, .ultrafast = false },
+    };
+    for ([_]bool{ false, true }) |settings_fast| for ([_]bool{ false, true }) |settings_ultrafast| for ([_]?bool{ null, true, false }) |env_ultrafast| for (flags) |flag| for ([_]bool{ false, true }) |has_pass| {
+        // A fresh launch: the speeds startup loads, then the launch's flags.
+        var fresh = StartupState{
+            .agent_step_limit = 0,
+            .fast_mode = settings_fast,
+            .configured_ultrafast_mode = settings_ultrafast,
+            .ultrafast_process_override = env_ultrafast,
+            .ultrafast_mode = env_ultrafast orelse settings_ultrafast,
+        };
+        fresh.applyLaunchTurnOverrides(null, flag.fast, flag.ultrafast);
+        // On the Token Pass default, Token Pass turns off each speed that no
+        // flag set, as `fx ask` does (`cli_ask.zig`).
+        var want: token_pass.Speeds = .{ .fast_mode = fresh.fast_mode, .ultrafast_mode = fresh.ultrafast_mode };
+        if (has_pass) {
+            if (flag.fast == null) want.fast_mode = false;
+            if (flag.ultrafast == null) want.ultrafast_mode = false;
+        }
+        const got = token_pass.runSpeeds(.{
+            .settings = .{ .fast_mode = settings_fast, .ultrafast_mode = env_ultrafast orelse settings_ultrafast },
+            .fast_flag = flag.fast,
+            .ultrafast_flag = flag.ultrafast,
+        }, has_pass);
+        errdefer std.debug.print("settings fast={} ultrafast={} FX_ULTRAFAST={?} {s} has_pass={}: got fast={} ultrafast={}\n", .{ settings_fast, settings_ultrafast, env_ultrafast, flag.name, has_pass, got.fast_mode, got.ultrafast_mode });
+        try std.testing.expect(!(got.fast_mode and got.ultrafast_mode));
+        try std.testing.expectEqual(want, got);
+    };
+}
+
 test "host-managed startup skips every local credential source" {
     var env = try TestEnv.install(std.testing.allocator, &.{
         .{ .key = "AI_GATEWAY_API_KEY", .value = "must-not-load" },
