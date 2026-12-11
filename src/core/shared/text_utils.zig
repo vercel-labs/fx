@@ -3025,6 +3025,103 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+/// The format characters, general category Cf in Unicode 17.0's
+/// DerivedGeneralCategory.txt, such as the soft hyphen (U+00AD) and the
+/// Mongolian vowel separator (U+180E). Most draw nothing. Some, such as the
+/// right-to-left override, also turn text around.
+fn isFormatCodepoint(codepoint: u21) bool {
+    return switch (codepoint) {
+        0x00ad,
+        0x0600...0x0605,
+        0x061c,
+        0x06dd,
+        0x070f,
+        0x0890...0x0891,
+        0x08e2,
+        0x180e,
+        0x200b...0x200f,
+        0x202a...0x202e,
+        0x2060...0x2064,
+        0x2066...0x206f,
+        0xfeff,
+        0xfff9...0xfffb,
+        0x110bd,
+        0x110cd,
+        0x13430...0x1343f,
+        0x1bca0...0x1bca3,
+        0x1d173...0x1d17a,
+        0xe0001,
+        0xe0020...0xe007f,
+        => true,
+        else => false,
+    };
+}
+
+/// Whether `text` can be a link's address as fx writes it: UTF-8 with no
+/// control byte, no code point that `isNonPrintingCodepoint` names, and no
+/// format character (`isFormatCodepoint`), such as a right-to-left override,
+/// a zero-width space, or a soft hyphen. The reader sees only a link's text,
+/// so no part of its address may turn around or hide (FXC-3745). The markdown
+/// parser makes a link only of such an address, and a table keeps only such
+/// a link. Only an address refuses every format character: the terminal-safe
+/// escapes show only what `isNonPrintingCodepoint` names, and other text
+/// keeps the rest, such as a soft hyphen.
+pub fn isLinkAddressText(text: []const u8) bool {
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte < 0x20 or byte == 0x7f) return false;
+        if (byte < 0x80) {
+            index += 1;
+            continue;
+        }
+        const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch return false;
+        if (index + sequence_len > text.len) return false;
+        const codepoint = display_width.decodeUtf8Sequence(text[index .. index + sequence_len]) catch return false;
+        if (isNonPrintingCodepoint(codepoint) or isFormatCodepoint(codepoint)) return false;
+        index += sequence_len;
+    }
+    return true;
+}
+
+test "a link's address is UTF-8 text with no control and no character that draws nothing or turns text around" {
+    for ([_][]const u8{ "https://example.com/a?b=c#d", "https://例え.jp/Zürich", "https://example.com/\u{1f600}", "mailto:dev@example.com", "" }) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(isLinkAddressText(address));
+    }
+    const refused = [_][]const u8{
+        "https://a/\x00",      "https://a/\x1b",      "https://a/\x7f",     "https://a/\u{85}",   "https://a/\u{9b}",
+        "https://a/\xff",      "https://a/\xc3",      "https://a/\u{61c}",  "https://a/\u{200b}", "https://a/\u{200d}",
+        "https://a/\u{200f}",  "https://a/\u{2028}",  "https://a/\u{202e}", "https://a/\u{2066}", "https://a/\u{feff}",
+        "https://a/\u{e0001}", "https://a/\u{e0100}",
+    };
+    for (refused) |address| {
+        errdefer std.debug.print("address {f}\n", .{std.zig.fmtString(address)});
+        try std.testing.expect(!isLinkAddressText(address));
+    }
+}
+
+// #5443's gate: a soft hyphen and the Mongolian vowel separator still made
+// links, as the escapes' list lacks them.
+test "a link's address holds no format character, such as a soft hyphen" {
+    const refused = [_]u21{
+        0x00ad, 0x0600,  0x0605,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,  0x180e,  0xfff9,
+        0xfffb, 0x110bd, 0x110cd, 0x13430, 0x1343f, 0x1bca0, 0x1bca3, 0x1d173, 0x1d17a,
+    };
+    // The assigned code points beside each range are not format characters,
+    // so they stay.
+    const kept = [_]u21{ 0x00ac, 0x00ae, 0x0606, 0x06de, 0x0710, 0x08e3, 0x180d, 0x180f, 0xfffc, 0x110be, 0x13440, 0x1bc9f, 0x1d172, 0x1d17b };
+    var buf: [32]u8 = undefined;
+    for (refused) |codepoint| {
+        errdefer std.debug.print("refused U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(!isLinkAddressText(try std.mem.print(&buf, "https://a/x{u}y", .{codepoint})));
+    }
+    for (kept) |codepoint| {
+        errdefer std.debug.print("kept U+{X:0>4}\n", .{codepoint});
+        try std.testing.expect(isLinkAddressText(try std.mem.print(&buf, "https://a/x{u}y", .{codepoint})));
+    }
+}
+
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
     // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
