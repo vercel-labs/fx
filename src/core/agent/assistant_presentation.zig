@@ -130,6 +130,136 @@ fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Ev
     return out;
 }
 
+/// The word pieces `events` show, as the TUI reveal counts them: each word of
+/// text with the blanks after it, and each table, code block, or rule as one.
+pub fn wordCount(events: []const Event) usize {
+    var count: usize = 0;
+    for (events) |event| count += eventWordCount(event);
+    return count;
+}
+
+/// The bytes of the text `events` show.
+pub fn textBytes(events: []const Event) usize {
+    var bytes: usize = 0;
+    for (events) |event| switch (event) {
+        .text, .attempt_restart => |text| bytes += text.len,
+        else => {},
+    };
+    return bytes;
+}
+
+fn eventWordCount(event: Event) usize {
+    return switch (event) {
+        .text, .attempt_restart => |text| textWordCount(text),
+        .table, .code_block, .thematic_rule => 1,
+        .attempt_start, .operational_text_shown, .assistant_tail => 0,
+    };
+}
+
+fn textWordCount(text: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEnd(text, pos, true);
+    return count;
+}
+
+/// The first `words` pieces of `events`, as `wordCount` counts them, for a
+/// reveal that shows part of a tail. A cut text keeps each escape sequence
+/// whole and closes the styles and the link it leaves open. The caller owns
+/// the result (`freeEventSlice`).
+pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
+    var out: std.ArrayList(Event) = .empty;
+    errdefer {
+        for (out.items) |*event| event.deinit(alloc);
+        out.deinit(alloc);
+    }
+    var left = words;
+    for (events) |event| {
+        const event_words = eventWordCount(event);
+        if (event_words <= left) {
+            try out.append(alloc, try event.clone(alloc));
+            left -= event_words;
+            continue;
+        }
+        if (left > 0) switch (event) {
+            .text => |text| try out.append(alloc, .{ .text = try cutText(alloc, text, left) }),
+            .attempt_restart => |text| try out.append(alloc, .{ .attempt_restart = try cutText(alloc, text, left) }),
+            else => {},
+        };
+        break;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+const sgr_reset = "\x1b[0m";
+const osc8_close = "\x1b]8;;\x1b\\";
+
+fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
+    var end: usize = 0;
+    for (0..words) |_| end = display_width.nextWordPieceEnd(text, end, true);
+    const kept = text[0..end];
+    const open = openStylesAndLink(kept);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, kept);
+    if (open.link) try out.appendSlice(alloc, osc8_close);
+    if (open.styles) try out.appendSlice(alloc, sgr_reset);
+    return out.toOwnedSlice(alloc);
+}
+
+const OpenAtEnd = struct { styles: bool = false, link: bool = false };
+
+/// Whether `bytes` ends inside a style or an OSC 8 link. Any SGR other than
+/// a plain reset counts as a style, since closing one more is harmless.
+fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
+    var open: OpenAtEnd = .{};
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(bytes, index);
+        if (end <= index) {
+            index += 1;
+            continue;
+        }
+        const sequence = bytes[index..end];
+        if (std.mem.startsWith(u8, sequence, "\x1b[") and sequence[sequence.len - 1] == 'm') {
+            open.styles = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
+        } else if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
+            const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
+            const uri_start = @min(params_end + 1, sequence.len);
+            open.link = uri_start < sequence.len and !std.mem.startsWith(u8, sequence[uri_start..], "\x1b\\") and sequence[uri_start] != 0x07;
+        }
+        index = end;
+    }
+    return open;
+}
+
+test "a tail cut keeps whole word pieces and closes the style and link it leaves open" {
+    const alloc = std.testing.allocator;
+    var bold_text = "plain \x1b[1mbold words\x1b[0m end".*;
+    var link_text = "see \x1b]8;;https://example.com\x1b\\the link\x1b]8;;\x1b\\ now".*;
+    const events = [_]Event{ .{ .text = &bold_text }, .thematic_rule, .{ .text = &link_text } };
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 4), wordCount(&events));
+
+    const bold_cut = try cutToWords(alloc, &events, 2);
+    defer freeEventSlice(alloc, bold_cut);
+    try std.testing.expectEqual(@as(usize, 1), bold_cut.len);
+    try std.testing.expectEqualStrings("plain \x1b[1mbold \x1b[0m", bold_cut[0].text);
+
+    const link_cut = try cutToWords(alloc, &events, 4 + 1 + 2);
+    defer freeEventSlice(alloc, link_cut);
+    try std.testing.expectEqual(@as(usize, 3), link_cut.len);
+    try std.testing.expect(link_cut[1] == .thematic_rule);
+    try std.testing.expectEqualStrings("see \x1b]8;;https://example.com\x1b\\the \x1b]8;;\x1b\\", link_cut[2].text);
+
+    const whole = try cutToWords(alloc, &events, wordCount(&events));
+    defer freeEventSlice(alloc, whole);
+    try std.testing.expectEqualStrings(&link_text, whole[2].text);
+}
+
 /// Frees every event in `events` and the slice itself.
 pub fn freeEventSlice(alloc: Allocator, events: []Event) void {
     for (events) |*event| event.deinit(alloc);

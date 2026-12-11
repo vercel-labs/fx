@@ -15,6 +15,7 @@ test {
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
     _ = @import("acp/server.zig");
+    _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
@@ -114,6 +115,7 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");

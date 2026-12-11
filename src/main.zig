@@ -675,10 +675,10 @@ const App = struct {
 
     /// Flushes pending monitor record changes while the session still holds its
     /// writer lock, keeping the record and logs when monitors were active.
-    pub fn flushMonitorRecordForSession(self: *Self, agent: *const agents.Agent, session_id: []const u8) void {
+    pub fn flushMonitorRecordForSession(self: *Self, agent: *agents.Agent, session_id: []const u8) void {
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled and agent == &self.main_agent) {
-                MonitorAppRuntime.flushForClose(self, session_id);
+            if (self.runsMonitors(agent)) {
+                MonitorAppRuntime.flushForClose(self, agent, session_id);
             }
         }
     }
@@ -2099,11 +2099,11 @@ const App = struct {
         return true;
     }
 
-    /// A prompt the user submitted is activity, so a stale or failed model
-    /// catalog refetches in the background. Only these submission paths call
-    /// it: a recovery continuation can queue during startup, before the App
-    /// reaches the address a fetch thread may hold. Cooperative hosts fetch
-    /// inline and skip it.
+    /// A prompt the user submitted, or a `/compact`, is activity, so a stale,
+    /// failed, or reset model catalog refetches in the background. Only these
+    /// submission paths call it: a recovery continuation can queue during
+    /// startup, before the App reaches the address a fetch thread may hold.
+    /// Cooperative hosts fetch inline and skip it.
     fn noteModelCatalogActivity(self: *App) void {
         if (comptime !host_profile.cooperative_agent) self.startModelCacheWarmup();
     }
@@ -2644,6 +2644,10 @@ const App = struct {
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
+        // The compaction sizes its room by the model's context window, which
+        // a provider switch left unloaded until a load starts
+        // (`agent_runtime.manualCompactionCapabilities` waits for it).
+        self.noteModelCatalogActivity();
         const model = try std.heap.c_allocator.dupe(u8, provider_runtime.modelOf(self, agent));
         errdefer std.heap.c_allocator.free(model);
         const credential = self.auth.gatewayCredential() orelse return error.MissingApiKey;
@@ -2924,11 +2928,15 @@ const App = struct {
         );
     }
 
-    /// Whether `agent` runs monitors: only the main conversation does. The
-    /// main loop polls, saves, and stops only its monitors, so another
-    /// instance or a subagent never gets the tool.
+    /// Whether `agent` runs monitors: every open top-level TUI instance does,
+    /// while subagents and a closed first instance never get the tool.
     pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
-        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+        return !host_target.is_wasm and app_monitor_runtime.agentRunsMonitors(
+            self.monitor_enabled,
+            agent.role,
+            agent == &self.main_agent,
+            AgentsAppRuntime.firstOpen(self),
+        );
     }
 
     fn snapshotModelToolProjectionForRules(
@@ -3942,6 +3950,11 @@ const App = struct {
         self.shell.applyStagedAssistantTail(self.alloc, tail_id);
     }
 
+    pub fn pacerTailCut(ctx: *anyopaque, tail_id: u64, words: usize) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        self.shell.applyStagedAssistantTailCut(self.alloc, tail_id, words);
+    }
+
     pub fn pacerEmit(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *App = @ptrCast(@alignCast(ctx));
         _ = try self.shell.streamAssistantChunk(self.alloc, &self.metrics, text);
@@ -4006,6 +4019,7 @@ const App = struct {
             .finish_fn = App.pacerFinish,
             .model_call_fn = App.pacerModelCall,
             .tail_due_fn = App.pacerTailDue,
+            .tail_cut_fn = App.pacerTailCut,
         };
     }
 
@@ -5883,6 +5897,101 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {
+    // From #5367's gate (F1): the held switch's frame gave the terminal
+    // holly's background, so the read after the hold found fx's own color,
+    // asked nothing, and the switch settled on a guess. A light terminal that
+    // sends no report then showed holly-dark. The frames and the loop's
+    // passes here are the app's own.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (idle_stdin) |fd| {
+            _ = std.c.close(fd);
+        };
+        var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+        defer written_file.close(io);
+        var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+            .cols = 80,
+            .rows = 12,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        } } };
+        defer app.deinit();
+        // Every control write goes where the frames go, in order.
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        app.shell.render_requests.request(.first_frame);
+        try flushFrameForTest(&app);
+
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.begin(.composer, 1024),
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+        // The settings change reaches the loop during the hold, as when the
+        // person picks a theme in another window.
+        try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+        try app.collectThemeFacts();
+        try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+        try flushFrameForTest(&app);
+        // The switch's frame keeps the background the terminal has.
+        try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+        switch (hold) {
+            .paste => app.input_runtime.paste.resetWithTrace(.session_reset),
+            .probe => _ = probe.settle(),
+        }
+        try app.collectThemeFacts();
+        for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        // The query is out, and only then may a frame give the terminal
+        // holly's color: the terminal answers in order.
+        var buffer: [64 * 1024]u8 = undefined;
+        var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        const query_at = std.mem.find(u8, written, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
+        try std.testing.expect((std.mem.find(u8, written, "\x1b]11;#") orelse written.len) > query_at);
+
+        // A light terminal answers, and the theme's light background follows.
+        for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
+        written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.theme_background_query_with_fence));
+        try std.testing.expect(std.mem.find(u8, written, "\x1b]11;#").? > query_at);
+    }
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {
@@ -9494,9 +9603,10 @@ test "a hidden main agent's assistant tail lands in its own transcript while a c
 
     try std.testing.expectEqual(@as(usize, 0), app.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 0), child.screen.transcript.assistant_tail.items.len);
+    // One frame reveals the tail's first word; the rest follows word by word.
     try std.testing.expectEqual(@as(usize, 1), app.main_screen.transcript.assistant_tail.items.len);
     try std.testing.expectEqualStrings(
-        "Streaming **bo",
+        "Streaming ",
         app.main_screen.transcript.assistant_tail.items[0].assistant_turn.segments.text.items,
     );
 }
@@ -9514,7 +9624,7 @@ test "a hidden child with only a due tail is visited and its tail is applied" {
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "Tail only") };
     const tail_id = TranscriptRuntime.stageSlotAssistantTail(&child.screen.transcript, alloc, events);
-    try child.screen.pacer.setTailAt(alloc, tail_id, 0);
+    try child.screen.pacer.setTailAt(alloc, tail_id, 0, .{ .words = 1 });
     try std.testing.expect(child.screen.pacer.hasTail());
     try std.testing.expect(child.screen.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), child.screen.pacer.pending.items.len);
@@ -9544,7 +9654,7 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "Main tail only") };
     const tail_id = TranscriptRuntime.stageSlotAssistantTail(&app.main_screen.transcript, alloc, events);
-    try app.main_screen.pacer.setTailAt(alloc, tail_id, 0);
+    try app.main_screen.pacer.setTailAt(alloc, tail_id, 0, .{ .words = 1 });
     try std.testing.expect(app.main_screen.pacer.hasTail());
     try std.testing.expect(app.main_screen.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.pacer.pending.items.len);
@@ -9836,6 +9946,13 @@ test "the shown tail stays until the committed text replaces it in the same tick
     var shown = [_]assistant_presentation.Event{.{ .text = @constCast("Streaming bold") }};
     try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &shown);
     try App.tickAgentInContext({}, &app, &app.main_agent);
+    var now_ns: i128 = io_mod.nanoTimestamp();
+    var ticks: usize = 0;
+    while (app.pacer.hasPending()) : (ticks += 1) {
+        try std.testing.expect(ticks < 1_000);
+        now_ns += assistant_pacer.reveal_frame_ns;
+        try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
+    }
     try std.testing.expectEqual(@as(usize, 1), app.shell.assistant_tail.items.len);
 
     const deps = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
@@ -9850,17 +9967,16 @@ test "the shown tail stays until the committed text replaces it in the same tick
     var next = [_]assistant_presentation.Event{.{ .text = @constCast("Next line") }};
     try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &next);
     try App.tickAgentInContext({}, &app, &app.main_agent);
+    now_ns += assistant_pacer.reveal_frame_ns;
+    try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
 
-    // While "bold\n" is still pending after the first word tick, the shown tail stays.
-    try std.testing.expect(app.pacer.hasPending());
+    // The line the tail showed goes out at once, in the same tick as the next
+    // tail's first words, so no frame lacks it.
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Streaming bold\n") != null);
     try std.testing.expectEqual(@as(usize, 1), app.shell.assistant_tail.items.len);
-    try std.testing.expectEqualStrings(
-        "Streaming bold",
-        app.shell.assistant_tail.items[0].assistant_turn.segments.text.items,
-    );
+    try std.testing.expect(std.mem.startsWith(u8, app.shell.assistant_tail.items[0].assistant_turn.segments.text.items, "Next "));
 
-    var now_ns: i128 = io_mod.nanoTimestamp();
-    var ticks: usize = 0;
+    ticks = 0;
     while (app.pacer.hasPending()) : (ticks += 1) {
         try std.testing.expect(ticks < 1_000);
         now_ns += assistant_pacer.reveal_frame_ns;
@@ -16281,9 +16397,9 @@ test "a subagent's Google API key prompt that opens over the agent list closes t
     try std.testing.expect(!app.auth.picker_active);
 }
 
-test "a worker's Google API key prompt sets the draft aside, text and image, and gives it back once when Esc, Ctrl+C, or a saved key closes it" {
+test "a worker's Google API key prompt sets the draft aside, text and image, and gives it back once when Esc, Ctrl+C, a saved key, or a failed save closes it" {
     const alloc = std.testing.allocator;
-    const Close = enum { escape, ctrl_c, saved_key };
+    const Close = enum { escape, ctrl_c, saved_key, failed_save };
     for ([_]bool{ false, true }) |with_image| {
         for (std.enums.values(Close)) |close| {
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -16319,7 +16435,7 @@ test "a worker's Google API key prompt sets the draft aside, text and image, and
             switch (close) {
                 .escape => try sendTerminalBytes(&app, "\x1b[27u"),
                 .ctrl_c => try sendTerminalBytes(&app, "\x03"),
-                .saved_key => {
+                .saved_key, .failed_save => {
                     // Enter leaves the field as this does and hands the key
                     // to a save worker. `running` stands for that worker,
                     // which writes the profile's key store, so the test does
@@ -16330,11 +16446,15 @@ test "a worker's Google API key prompt sets the draft aside, text and image, and
                     // While the key saves, the line stays to say so.
                     try std.testing.expectEqualStrings("/provider google api-key ", app.input_runtime.edit_state.input.items);
                     try std.testing.expect(app.input_runtime.model_picker_draft != null);
+                    // A failed save ends with the store's error, as the
+                    // worker leaves it when the profile cannot take the key.
+                    if (close == .failed_save) app.auth.api_key_save.outcome = .gemini_store_failed;
                     app.auth.api_key_save.running = false;
                 },
             }
-            // The next tick retires the key column.
+            // The next tick takes the save's end and retires the key column.
             try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try std.testing.expect(app.auth.api_key_save.outcome == null);
 
             try std.testing.expect(!app.auth.picker_active);
             try std.testing.expect(!app.input_runtime.picker.key_field_open);
@@ -16399,6 +16519,64 @@ test "a worker's Google API key prompt that runs out of memory as it opens close
                 try std.testing.expectEqual(images, app.main_agent.pending_images.items.len);
             }
             if (!induced) break;
+        }
+    }
+}
+
+test "a model picker that runs out of memory as it opens, for main's worker, a subagent's, or a card, gives the draft back, text and image, and lets go of its agent" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    const Opener = enum { main_worker, subagent_worker, card };
+    for (std.enums.values(Opener)) |opener| {
+        for ([_]bool{ false, true }) |with_image| {
+            var fail_after: usize = 0;
+            while (true) : (fail_after += 1) {
+                var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+                const alloc = once.allocator();
+                var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+                defer sink.close(io_mod.getIo());
+                var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+                defer app.shell.deinit(alloc);
+                defer app.pacer.deinit(alloc);
+                defer app.input_runtime.deinit(alloc);
+                defer app.main_agent.pending_images.deinit(alloc);
+                defer app.clearPendingImages(&app.main_agent);
+                defer App.AgentsAppRuntime.deinitChildren(&app);
+                const payer = try addTestChildAgent(&app, "payer-id");
+                payer.name = try alloc.dupe(u8, "payer");
+                const draft = if (with_image) "look [Image #1]" else "keep my draft";
+                try app.input_runtime.textReplacementState().replace(alloc, draft);
+                if (with_image) {
+                    try app.input_runtime.entities.image_tokens.append(alloc, .{ .span = .{ .raw_start = 5, .raw_end = 15 }, .id = 1 });
+                    try app.main_agent.pending_images.append(alloc, .{ .id = 1, .path = try alloc.dupe(u8, "/tmp/main.png"), .media_type = try alloc.dupe(u8, "image/png") });
+                }
+                const main_handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+                const payer_handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+                once.fail_index = once.index + fail_after;
+                const opened = switch (opener) {
+                    .main_worker => main_handlers.open_model_picker(main_handlers.ctx),
+                    .subagent_worker => payer_handlers.open_model_picker(payer_handlers.ctx),
+                    .card => app.openModelPickerFor(&payer.agent),
+                };
+                const induced = once.induced;
+                once.fail_index = std.math.maxInt(usize);
+
+                const images: usize = if (with_image) 1 else 0;
+                if (opened) |_| {
+                    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqualStrings(draft, app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+                    const target: @TypeOf(app.model_choice_target) = if (opener == .main_worker) null else &payer.agent;
+                    try std.testing.expect(app.model_choice_target == target);
+                } else |err| {
+                    try std.testing.expectEqual(error.OutOfMemory, err);
+                    try std.testing.expect(app.model_choice_target == null);
+                    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+                    try std.testing.expectEqualStrings(draft, app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(images, app.input_runtime.entities.image_tokens.items.len);
+                    try std.testing.expectEqual(images, app.main_agent.pending_images.items.len);
+                }
+                if (!induced) break;
+            }
         }
     }
 }

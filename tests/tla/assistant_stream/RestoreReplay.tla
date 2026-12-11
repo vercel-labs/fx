@@ -16,7 +16,15 @@
 (* span (MaxSpans stands for max_open_spans). The pacer                    *)
 (* (src/ui/assistant/pacer.zig)                                            *)
 (* writes a reset and a restore before each tick's bytes (emitLen), and at *)
-(* a flip it rewrites the text not shown yet (retintForTheme).             *)
+(* a flip it rewrites the text not shown yet (retintForTheme). It writes   *)
+(* the restore only while its tracked SGR state (SgrState) is active, and  *)
+(* other frame work can reset the terminal between ticks, so a tick starts *)
+(* from a reset either way. A flip rebuilds the tracked state from the     *)
+(* retinted log, so the gate reads what the restore would draw.            *)
+(*                                                                         *)
+(* The log's byte bound is out of scope: a log past it collapses to the    *)
+(* tracked state's opens, which a flip maps color by color, as before      *)
+(* FXC-3667; tests in src/ui/assistant/pacer.zig pin that.                 *)
 (*                                                                         *)
 (* The floor is the whole reply rewritten through each flip, as if it had  *)
 (* been drawn before them. RestoreMatchesRetint: the cells shown so far    *)
@@ -43,6 +51,10 @@
 (*   "reopen_pushes"      an open the same as the innermost pushes a span, *)
 (*                        and a full stack stops rewriting closes, as      *)
 (*                        #5311 did                                        *)
+(*   "stale_gate"         a flip maps the tracked state color by color and *)
+(*                        drops a color the new open does not set, so the  *)
+(*                        gate can close while the log still draws a       *)
+(*                        style, as #5375 did                              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -61,10 +73,11 @@ VARIABLES
     store,   \* the transcript's tokens: what the pacer wrote, retinted at each flip
     floor,   \* the whole reply, retinted at each flip
     log,     \* the pacer's restore state
+    sgr,     \* the pacer's tracked SGR state, as the terminal draws it
     shape,   \* the reply's structure
     flips
 
-vars == <<th, cur, pending, store, floor, log, shape, flips>>
+vars == <<th, cur, pending, store, floor, log, sgr, shape, flips>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
 IsPrefix(p, s) == Len(p) <= Len(s) /\ SubSeq(s, 1, Len(p)) = p
@@ -151,6 +164,10 @@ DrawFrom(text, st, out) ==
     ELSE DrawFrom(Tail(text), Apply(st, Head(text)), out)
 
 Draw(text) == DrawFrom(text, Default, <<>>)
+
+\* The style the terminal holds after `text`, from `st`.
+RECURSIVE StyleAfter(_, _)
+StyleAfter(text, st) == IF text = <<>> THEN st ELSE StyleAfter(Tail(text), Apply(st, Head(text)))
 
 ---------------------------------------------------------------------------
 \* The transcript's retint (theme_retint.rewrite): each open of `from` maps
@@ -274,7 +291,25 @@ OneMap(r, from, to) ==
               !.bg = IF @ = NoTok THEN @ ELSE Map(@, from, to)]
 OneSeed(r, from, to) == LET l == OneOpens(r) IN [i \in DOMAIN l |-> Span(l[i], from, to)]
 
-Restore(lg) == IF Variant = "one_per_channel" THEN OneRestore(lg) ELSE <<Reset>> \o lg
+\* A flip that maps the tracked state color by color (SgrState.retint): a
+\* color of slot h takes h's new color, or none when h's new open sets none
+\* of that channel; slot c's foreground, inline code's or a link's, stays
+\* tracked, as the pacer looks it up in the active theme; its background
+\* goes as h's does. Bold stays.
+StaleMap(st, from, to) ==
+    [st EXCEPT
+        !.fg = IF @ = FgColor("h", from) THEN (IF th["h"][to].fg THEN FgColor("h", to) ELSE "d")
+               ELSE IF @ = FgColor("c", from) THEN FgColor("c", to)
+               ELSE @,
+        !.bg = IF @ = BgColor("h", from) THEN (IF th["h"][to].bg THEN BgColor("h", to) ELSE "d")
+               ELSE IF @ = BgColor("c", from) THEN (IF th["c"][to].bg THEN BgColor("c", to) ELSE "d")
+               ELSE @]
+
+\* The tick's reset, the pacer's or other frame work's, then the restore,
+\* which the pacer writes only while its tracked state is active.
+Restore(lg, st) ==
+    IF Variant = "one_per_channel" THEN OneRestore(lg)
+    ELSE <<Reset>> \o (IF st # Default THEN lg ELSE <<>>)
 After(lg, tok) == IF Variant = "one_per_channel" THEN OneAfter(lg, tok) ELSE LogAfter(lg, tok)
 
 ---------------------------------------------------------------------------
@@ -287,13 +322,16 @@ Init ==
     /\ floor = pending
     /\ store = <<>>
     /\ log = IF Variant = "one_per_channel" THEN OneEmpty ELSE <<>>
+    /\ sgr = Default
     /\ flips = 0
 
-\* One tick: a reset and the restore, then the next token.
+\* One tick: a reset, the restore while the tracked state is active, then the
+\* next token.
 Emit ==
     /\ pending # <<>>
-    /\ store' = store \o Restore(log) \o <<Head(pending)>>
+    /\ store' = store \o Restore(log, sgr) \o <<Head(pending)>>
     /\ log' = After(log, Head(pending))
+    /\ sgr' = Apply(sgr, Head(pending))
     /\ pending' = Tail(pending)
     /\ UNCHANGED <<th, cur, floor, shape, flips>>
 
@@ -310,6 +348,10 @@ Flip ==
        /\ log' = CASE Variant = "one_per_channel" -> OneMap(log, cur, to)
                    [] Variant = "color_only" -> [i \in DOMAIN log |-> ColorOnly(log[i], cur, to)]
                    [] OTHER -> Retint(log, cur, to)
+       \* one_per_channel keeps its own restore and reads no tracked state.
+       /\ sgr' = CASE Variant = "stale_gate" -> StaleMap(sgr, cur, to)
+                   [] Variant = "one_per_channel" -> sgr
+                   [] OTHER -> StyleAfter(log', Default)
        /\ cur' = to
     /\ flips' = flips + 1
     /\ UNCHANGED <<th, shape>>
