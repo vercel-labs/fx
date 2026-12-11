@@ -33,19 +33,21 @@ outputs:
 runs:
   using: composite
   steps:
+    # No Zig cache: these jobs build and qualify release candidates, so a
+    # cache from an earlier run must not reach them.
     - name: Setup Zig
       if: runner.os == 'macOS' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: "0.17.1"
-        cache-key: pgso-macos-arm64
+        use-cache: false
 
     - name: Setup Zig
       if: runner.os == 'Linux' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: "0.17.1"
-        cache-key: ${{ runner.arch == 'ARM64' && 'pgso-linux-arm64' || 'pgso-linux-x86_64' }}
+        use-cache: false
 
     - name: Install pinned LLVM
       id: llvm

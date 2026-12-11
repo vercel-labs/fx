@@ -4223,7 +4223,9 @@ test "PTY output drains use a nonblocking master" {
     try std.testing.expect(flags & nonblocking != 0);
 }
 
-fn resizeFd(fd: std.posix.fd_t, dimensions: contracts.Dimensions) !void {
+/// Sets the window size of the terminal `fd`; its kernel signals the
+/// terminal's foreground process group.
+pub fn resizeFd(fd: std.posix.fd_t, dimensions: contracts.Dimensions) !void {
     var size = std.posix.winsize{
         .row = dimensions.rows,
         .col = dimensions.columns,

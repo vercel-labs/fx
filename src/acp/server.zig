@@ -46,6 +46,7 @@ pub const mcp_call_lease = @import("mcp_call_lease.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const session_codec = @import("../core/session/session_codec.zig");
+const session_pair = @import("session_pair.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
@@ -432,6 +433,10 @@ pub const ServerState = struct {
     /// fx's default alone, never the environment's (`StartupState.seed_model`).
     seed_provider: model_provider.ProviderId = .gateway,
     seed_model: []u8 = &.{},
+    /// The settings' model for the `--provider` flag's provider, which a new
+    /// session in the launch workspace saves with it
+    /// (`StartupState.durable_provider_model`). Owned.
+    flag_provider_model: ?[]u8 = null,
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
     /// The profile's speeds, kept while nothing chose the model, so new
@@ -601,6 +606,7 @@ pub const ServerState = struct {
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
         if (self.configured_model.len > 0) self.alloc.free(self.configured_model);
         if (self.seed_model.len > 0) self.alloc.free(self.seed_model);
+        if (self.flag_provider_model) |model| self.alloc.free(model);
         self.turn_settings.deinit(self.alloc);
         self.permission_rules.deinit(self.alloc);
         if (!self.cfg.minimalKernel()) self.skills.deinit(self.alloc);
@@ -3685,19 +3691,34 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
 pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
+    return awaitTokenPassForSessionStart(state, launchStartModel(state));
+}
+
+/// Whether `initialize` found that nothing chose the model for the launch
+/// workspace, so its new sessions start on the start model: the Token Pass
+/// check runs for it, or waits for the launch credential read to start.
+fn launchStartModel(state: *const ServerState) bool {
+    if (state.token_pass_start != null) return true;
+    const pending = state.startup_credential orelse return false;
+    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+}
+
+/// `awaitTokenPassForNewSession` for a session whose own pair says whether
+/// nothing chose its model (`PairPlan.waitsForTeam`), in any workspace.
+pub fn awaitTokenPassForSessionStart(state: *ServerState, start_model: bool) !void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
     // A start model that nothing chose follows the check, which needs the
     // credential. A chosen one answers now, and the check starts once the
     // launch credential read ends.
-    if (startModelWaitsForStartupCredential(state)) try settleStartupCredential(state);
+    if (start_model and startModelWaitsForStartupCredential(state)) try settleStartupCredential(state);
     // For a client that applies `config_option_update`, only a start model
     // that nothing chose waits: the catalog's Token Pass marks can choose it.
     // A chosen model's session answers with what fx holds, and its options
     // follow the catalog (`catalog_update`).
-    if (state.client_config_option_updates and state.token_pass_start == null) return settleTokenPassAnswer(state, .take);
+    if (state.client_config_option_updates and !start_model) return settleTokenPassAnswer(state, .take);
     try awaitFirstCatalogLoad(state);
-    settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
+    settleTokenPassAnswer(state, if (start_model) .wait else .take);
 }
 
 fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
@@ -4290,6 +4311,9 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.seed_model.len > 0) state.alloc.free(state.seed_model);
     state.seed_model = &.{};
     state.seed_model = try alloc.dupe(u8, startup.seed_model);
+    if (state.flag_provider_model) |model| state.alloc.free(model);
+    state.flag_provider_model = null;
+    if (startup.durable_provider_model) |model| state.flag_provider_model = try state.alloc.dupe(u8, model);
     state.seed_provider = startup.seed_provider;
 
     // An `initialize` that failed after it started a read can come again.
@@ -4547,12 +4571,12 @@ pub fn startupCredentialCovers(state: *const ServerState, provider: model_provid
     return state.startup_credential != null and provider.same_authority(state.provider);
 }
 
-/// Whether `session/new`'s start model waits for the launch credential: it
+/// Whether a `session/new` start model waits for the launch credential: it
 /// does when nothing chose the model, since the team's Token Pass and the
 /// catalog's marks then choose it (`startTokenPassCheck`, D867).
 fn startModelWaitsForStartupCredential(state: *const ServerState) bool {
-    const pending = state.startup_credential orelse return false;
-    return state.provider == .gateway and pending.model_source == .compiled_default and !state.process_model_override;
+    if (state.startup_credential == null) return false;
+    return state.provider == .gateway and !state.process_model_override;
 }
 
 /// From the request loop, with no wait: takes a launch credential read that
@@ -4807,53 +4831,116 @@ pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_r
     return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
 }
 
-/// A session's provider and model (`sessionRunPair`). Caller owns `model`.
+/// Step one of a session's pair (`session_pair.choose`): what it runs, with
+/// the model still open when nothing chose it, and for a new session what
+/// it saves. Owns its slices; free with `deinit`.
+pub const PairPlan = struct {
+    provider: model_provider.ProviderId,
+    model: union(enum) { chosen: []u8, start_model },
+    seed_model: ?[]u8,
+    flag_provider_model: ?[]u8,
+
+    pub fn deinit(self: *PairPlan, alloc: Allocator) void {
+        switch (self.model) {
+            .chosen => |model| alloc.free(model),
+            .start_model => {},
+        }
+        if (self.seed_model) |model| alloc.free(model);
+        if (self.flag_provider_model) |model| alloc.free(model);
+        self.* = undefined;
+    }
+
+    /// Whether the session waits for the team's Token Pass answer before it
+    /// starts (`awaitTokenPassForSessionStart`).
+    pub fn waitsForTeam(self: *const PairPlan) bool {
+        return self.model == .start_model;
+    }
+};
+
+/// A session's pair once `finishSessionPair` named its model. Owns its
+/// slices; free with `deinit`.
 pub const SessionPair = struct {
     provider: model_provider.ProviderId,
     model: []u8,
-    /// Whether the model is the one `initialize` picked (`selected_model`),
-    /// which Token Pass may still set before a new session starts.
-    from_initialize: bool,
+    speeds: session_pair.Speeds,
+    seed_model: ?[]u8,
+    flag_provider_model: ?[]u8,
+
+    pub fn deinit(self: *SessionPair, alloc: Allocator) void {
+        alloc.free(self.model);
+        if (self.seed_model) |model| alloc.free(model);
+        if (self.flag_provider_model) |model| alloc.free(model);
+        self.* = undefined;
+    }
 };
 
-/// The provider and model a session in `workspace_root` runs, for
-/// `session/new`, `session/load` and `session/resume` alike, from the
-/// session's own sources only, so the model the client sees, the requests,
-/// and the pair the session saves agree. `saved` is a loaded session's own
-/// pair, null for a new session. `--provider` or FX_PROVIDER picks the
-/// provider, else the saved one, else the one `initialize` picked.
-/// `--model` or FX_MODEL picks the model; else a loaded session keeps the
-/// model it saved; else the provider takes its model from the settings of
-/// the session's workspace (`settingsModelFor`), which in the workspace fx
-/// acp started in is the model `initialize` picked from them. A session that
-/// saved no model (`session_codec.no_model`) reads the settings now, and a
-/// provider they name no model for gets the not-selected error.
-pub fn sessionRunPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !SessionPair {
-    const process_provider = state.process_provider_override;
-    const provider = if (process_provider) state.provider else if (saved) |pair| pair.provider else state.provider;
-    if (state.process_model_override) return initializePair(alloc, state, provider);
-    if (!process_provider) if (saved) |pair| {
-        if (!session_codec.isNoModel(pair.model)) return .{ .provider = provider, .model = try alloc.dupe(u8, pair.model), .from_initialize = false };
-        return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
+/// Step one for a session in `workspace_root`: reads its inputs and chooses
+/// its pair (`session_pair.choose`), or returns the not-selected error. It
+/// changes nothing, so a caller runs it before the request stops anything.
+/// `saved` is a loaded session's own pair, null for a new session. A new
+/// session in the launch workspace keeps what `initialize` picked (row D);
+/// every other session reads its workspace's settings now.
+pub fn planSessionPair(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, saved: ?session_codec.ProviderModel) !PairPlan {
+    const new_in_launch = saved == null and std.mem.eql(u8, workspace_root, state.launch_workspace_root);
+    var settings: config_runtime.Settings = if (new_in_launch or state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
+    defer settings.deinit(alloc);
+    const choice = try session_pair.choose(.{
+        .run_provider = if (state.process_provider_override) .{ .id = state.provider, .origin = if (state.cfg.provider_override != null) .flag else .env } else null,
+        .run_model = if (state.process_model_override) state.selected_model else null,
+        .saved = saved,
+        .workspace = if (new_in_launch) .{ .launch = .{
+            .model = state.selected_model,
+            .start_model = launchStartModel(state),
+            .seed_model = state.seed_model,
+            .flag_provider_model = state.flag_provider_model,
+        } } else .{ .models = &settings.models },
+        .initialize_provider = state.provider,
+        .seed_provider = state.seed_provider,
+        .builtin_default = state.cfg.default_model,
+    });
+    const seed_model = if (choice.seed_model) |model| try alloc.dupe(u8, model) else null;
+    errdefer if (seed_model) |model| alloc.free(model);
+    const flag_provider_model = if (choice.flag_provider_model) |model| try alloc.dupe(u8, model) else null;
+    errdefer if (flag_provider_model) |model| alloc.free(model);
+    return .{
+        .provider = choice.provider,
+        .model = switch (choice.model) {
+            .chosen => |model| .{ .chosen = try alloc.dupe(u8, model) },
+            .start_model => .start_model,
+        },
+        .seed_model = seed_model,
+        .flag_provider_model = flag_provider_model,
     };
-    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return initializePair(alloc, state, provider);
-    return .{ .provider = provider, .model = try settingsModelFor(state, alloc, workspace_root, provider), .from_initialize = false };
 }
 
-fn initializePair(alloc: Allocator, state: *const ServerState, provider: model_provider.ProviderId) Allocator.Error!SessionPair {
-    return .{ .provider = provider, .model = try alloc.dupe(u8, state.selected_model), .from_initialize = true };
-}
-
-/// The model a new session in `workspace_root` saves before the run's
-/// flags: the settings' model there for the settings' provider
-/// (`seed_provider`), or no model when they name none. In the workspace fx
-/// acp started in, `initialize` read it already (`seed_model`). Caller owns it.
-pub fn seedModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8) ![]u8 {
-    if (std.mem.eql(u8, workspace_root, state.launch_workspace_root)) return alloc.dupe(u8, state.seed_model);
-    return settingsModelFor(state, alloc, workspace_root, state.seed_provider) catch |err| {
-        if (config_runtime.modelNotSelectedMessage(err) == null) return err;
-        return alloc.dupe(u8, model_provider.no_model);
+/// Step two: names the start model from the team's Token Pass answer, which
+/// a new session that waits for it has once `awaitTokenPassForSessionStart`
+/// returns, and the speeds a new session runs at. Takes the plan's slices.
+pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan) !SessionPair {
+    const has_pass = if (state.token_pass_run) |*check| check.hasPass() else false;
+    // The profile's speeds, before Token Pass changed the launch workspace's.
+    const base: session_pair.Speeds = if (state.token_pass_start) |profile|
+        .{ .fast_mode = profile.fast_mode, .ultrafast_mode = profile.ultrafast_mode }
+    else
+        .{ .fast_mode = state.turn_settings.fast_mode, .ultrafast_mode = state.turn_settings.ultrafast_mode };
+    const model: session_pair.Model = switch (plan.model) {
+        .chosen => |chosen| .{ .chosen = chosen },
+        .start_model => .start_model,
     };
+    const done = session_pair.finish(model, state.cfg.default_model, has_pass, base);
+    const owned_model = switch (plan.model) {
+        .chosen => |chosen| chosen,
+        .start_model => try alloc.dupe(u8, done.model),
+    };
+    const pair: SessionPair = .{
+        .provider = plan.provider,
+        .model = owned_model,
+        .speeds = done.speeds,
+        .seed_model = plan.seed_model,
+        .flag_provider_model = plan.flag_provider_model,
+    };
+    plan.* = .{ .provider = plan.provider, .model = .start_model, .seed_model = null, .flag_provider_model = null };
+    return pair;
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check

@@ -492,6 +492,9 @@ fn wrapAssistantTextWithBaseGutter(
             }
         }
         i += unit.byte_len;
+        // The `?` takes the character's place, and its marks go with it, as
+        // `transcript_blocks.unitOnRow` draws it.
+        if (replace_wide_unit) i = display_width.marksRunEnd(text, i);
     }
 
     if (open_words.heldFrom()) |held| {
@@ -1520,6 +1523,40 @@ test "paragraph indentation ignores blank incomplete and non-prose prefixes" {
     }
     try std.testing.expectEqual(@as(?usize, 3), proseIndent("\x1b[2m \x1b[0m  text", 0));
     try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0));
+}
+
+// From #5268's gate (FXC-3646): a row with one column for text draws a
+// character wider than it as `?`, and the character's marks go with it, as
+// `transcript_blocks.unitOnRow` draws it. An assistant row drew `?` and then
+// the marks, which joined the `?`.
+test "a row with one column for text drops the marks of a character it draws as ?" {
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 30 }) |mark_count| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try text.appendSlice(alloc, "\u{65e5}");
+        for (0..mark_count) |_| try text.appendSlice(alloc, "\u{301}");
+        // A character that fits keeps its mark.
+        try text.appendSlice(alloc, "e\u{301}");
+
+        for ([_]enum { prose, command, tool }{ .prose, .command, .tool }) |writer| {
+            const out = switch (writer) {
+                .prose => try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 1, null),
+                .command => try wrapLiteralCommandOutput(alloc, text.items, 1),
+                .tool => try wrapLiteralToolOutput(alloc, text.items, 1),
+            };
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "?") != null);
+            try std.testing.expect(std.mem.find(u8, out, "\u{65e5}") == null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "\u{301}"));
+            try std.testing.expect(std.mem.find(u8, out, "e\u{301}") != null);
+        }
+
+        // With two columns for text the character fits, with all its marks.
+        const fits = try wrapLiteralCommandOutput(alloc, text.items, 2);
+        defer alloc.free(fits);
+        try std.testing.expectEqual(mark_count + 1, std.mem.count(u8, fits, "\u{301}"));
+    }
 }
 
 test "wrapAssistantText explicit indentation respects narrow widths and wide units" {

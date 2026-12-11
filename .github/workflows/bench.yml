@@ -32,7 +32,11 @@ on:
 
 concurrency:
   group: bench-${{ github.event_name == 'workflow_dispatch' && 'dispatch-' || '' }}${{ github.ref }}${{ (inputs.pgso_control_artifact != '' || inputs.pgso_candidate_artifact != '') && '-pgso-artifacts' || '' }}
-  cancel-in-progress: true
+  # A newer push to main waits for the running run instead of cancelling it,
+  # as in ci.yml, so main gets a finished result; GitHub keeps only the
+  # newest waiting run, and a replaced waiting run uses no runner. A pull
+  # request's newer push and a merge queue run still cancel the running run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 permissions:
   contents: read
