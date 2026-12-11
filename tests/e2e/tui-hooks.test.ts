@@ -452,12 +452,14 @@ function isReportTurn(body: string): boolean {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "an Interrupt hook runs when the person stops a turn",
+  "an Interrupt hook runs when the person stops a turn, and reports the turn's own mode",
   async () => {
     const fixture = makeFixture();
     const log = join(fixture.workspace, "interrupt.log");
+    // The hook keeps its input before it writes its line, so the input is whole once the line lands.
+    const payload = join(fixture.workspace, "interrupt.json");
     writeProjectHooks(fixture, {
-      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `echo stopped >> '${log}'` }] }] },
+      hooks: { Interrupt: [{ hooks: [{ type: "command", id: "stop-log", command: `cat > '${payload}'; echo stopped >> '${log}'` }] }] },
     });
     await trust(fixture, "stop-log");
     const current = await launch(fixture, [
@@ -473,6 +475,8 @@ test.skipIf(!tmuxAvailable())(
     // The Interrupt hook runs once, after the stop, and its line lands in the workspace.
     await untilChange(fixture.workspace, () => existsSync(log) && readFileSync(log, "utf8").endsWith("\n"));
     expect(readFileSync(log, "utf8").split("\n").filter((line) => line.length > 0)).toHaveLength(1);
+    // fx runs this screen in full access (FX_PERMISSION_MODE=yolo), and the hook reports it.
+    expect(JSON.parse(readFileSync(payload, "utf8")).permission_mode).toBe("full-access");
   },
   TEST_TIMEOUT,
 );
@@ -2722,10 +2726,11 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT * 2,
 );
 
-// A subagent's hooks report the mode its own actions run under. A full-access main starts an ask-mode child; every
-// hook payload of the child says "ask", and main's still say its own mode.
-test.skipIf(!tmuxAvailable())(
-  "TUI subagent hooks report the child's own permission mode, not main's",
+// A subagent's hooks report the mode its own actions run under. A full-access main starts an auto-mode child; every
+// hook payload of the child says "auto", also its SubagentStop after a turn with no tool call, and main's still say
+// its own mode.
+for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
+  `TUI subagent hooks report the child's own permission mode, not main's, ${childTool ? "after a tool call" : "with no tool call"}`,
   async () => {
     const fixture = makeFixture();
     // Child and main hooks run at once, so each run writes a file of its own.
@@ -2737,6 +2742,7 @@ test.skipIf(!tmuxAvailable())(
         PreToolUse: [{ matcher: "glob_files", hooks: [{ type: "command", id: "mode-tool", command: record }] }],
         PreModelRequest: [{ hooks: [{ type: "command", id: "mode-model", command: record }] }],
         SubagentStart: [{ hooks: [{ type: "command", id: "mode-start", command: record }] }],
+        SubagentStop: [{ hooks: [{ type: "command", id: "mode-stop", command: record }] }],
       },
     });
     await trust(fixture, "mode-tool");
@@ -2745,12 +2751,12 @@ test.skipIf(!tmuxAvailable())(
     writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
       description: "A narrow child",
       tools: ["glob_files"],
-      permission_mode: "ask",
+      permission_mode: "auto",
     }));
     const gateway = startDynamicFakeGateway((body) => {
       const texts = userMessageTexts(body);
       if ((texts[0] ?? "").includes("MODE_TASK")) {
-        if (toolResultsSince(body, "MODE_TASK") === 0) {
+        if (childTool && toolResultsSince(body, "MODE_TASK") === 0) {
           return fakeGatewayToolCall("child_glob", "glob_files", { pattern: "*" });
         }
         return fakeGatewayFinalText("narrow child done");
@@ -2770,14 +2776,11 @@ test.skipIf(!tmuxAvailable())(
       .map((name) => JSON.parse(readFileSync(join(payloadDir, name), "utf8")) as { hook_event_name: string; permission_mode: string; agent_id?: string });
     const child = payloads.filter((payload) => payload.agent_id !== undefined);
     const main = payloads.filter((payload) => payload.agent_id === undefined);
-    expect(child.map((payload) => payload.hook_event_name)).toEqual(
-      expect.arrayContaining(["PreToolUse", "PreModelRequest"]),
-    );
+    const childEvents = ["PreModelRequest", "SubagentStart", "SubagentStop", ...(childTool ? ["PreToolUse"] : [])];
+    expect(child.map((payload) => payload.hook_event_name)).toEqual(expect.arrayContaining(childEvents));
     expect(main.length).toBeGreaterThan(0);
-    for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} ask`);
-    const mainMode = main[0]!.permission_mode;
-    expect(mainMode).not.toBe("ask");
-    for (const payload of main) expect(payload.permission_mode).toBe(mainMode);
+    for (const payload of child) expect(`${payload.hook_event_name} ${payload.permission_mode}`).toBe(`${payload.hook_event_name} auto`);
+    for (const payload of main) expect(payload.permission_mode).toBe("full-access");
   },
   TIMEOUT * 2,
 );

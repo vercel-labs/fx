@@ -7,6 +7,7 @@ const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -846,8 +847,10 @@ fn inGitRepository(alloc: Allocator, workspace_root: []const u8) !bool {
 }
 
 /// The running fx, and any other `fx` on PATH that a shell could run instead.
+/// The running fx is named by where it is installed (`self_exe.installedPath`),
+/// so an fx that an update replaced on disk is not another copy on PATH.
 fn appendInstallCheck(checks: *std.ArrayList(Check), alloc: Allocator, version: []const u8, channel: []const u8) !void {
-    const self_path = std.process.executablePathAlloc(io_mod.getIo(), alloc) catch {
+    const self_path = self_exe.installedPathAlloc(alloc) catch {
         try appendCheckOwnedStaticFix(checks, alloc, .install, .warn, try fmt_rt.allocPrint(alloc, "fx {s}; fx could not find its own binary", .{version}), "reinstall fx from https://fx.sh, then " ++ Area.again(.install));
         return;
     };
