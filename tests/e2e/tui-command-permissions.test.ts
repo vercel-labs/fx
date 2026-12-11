@@ -5178,7 +5178,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         toolCall("touch must-not-exist"),
         finalText("permission resume denial complete"),
       ]);
-      await resumed.session.waitForText("* session resumed", TIMEOUT);
+      await resumed.session.waitForText("» session resumed", TIMEOUT);
       await resumed.session.waitForText("ask · gpt-5", TIMEOUT);
       await resumed.session.sendText("Create the marker after resuming.");
 
@@ -5198,7 +5198,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       const resumedScrollback = await resumed.session.captureFullScrollback();
       expect(resumedScrollback).toContain("permission resume seed complete");
-      expect(resumedScrollback).toContain("* session resumed");
+      expect(resumedScrollback).toContain("» session resumed");
     },
     90_000,
   );

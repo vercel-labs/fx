@@ -15198,7 +15198,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.waitForText("RESUMED_ANSWER_7310", TIMEOUT);
       expect(pane).toContain("Resuming the interrupted request");
       // The killed turn reads as stopped, not as a failure.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("✗ Failed");
       // The note is for the model; the transcript never shows it.
       expect(pane).not.toContain(RESUME_NOTE);
@@ -15479,7 +15479,7 @@ test.skipIf(!tmuxAvailable())(
         "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
         "● Ran echo · 3 calls",
-        "⚠ fx stopped before this turn finished",
+        "! fx stopped before this turn finished",
         "» session: Resuming the interrupted request",
         answer,
       ];
@@ -16023,7 +16023,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.capturePane();
       expect(pane).not.toContain(LOOP_NOTICE);
       // A closed window reads as stopped, not as cancelled.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("⊘ Cancelled");
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {

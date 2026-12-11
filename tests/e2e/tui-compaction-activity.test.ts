@@ -1515,7 +1515,7 @@ describe.skipIf(!tmuxAvailable())("tui: tool rows around a notice in the middle 
     expect(liveRows).toEqual([
       `┃ ${NOTICE_PROMPT}`,
       "● Read a.txt",
-      `⚠ ${NOTICE_REJECTION}`,
+      `! ${NOTICE_REJECTION}`,
       "● Read b.txt, c.txt",
       `  ${NOTICE_DONE}`,
     ]);

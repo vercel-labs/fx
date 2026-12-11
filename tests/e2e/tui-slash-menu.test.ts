@@ -4984,8 +4984,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         if (fastMode) {
           // Token Pass pays only for standard speed, so the first instance turns Fast mode off.
           await session.sendText("/fast");
-          const toggled = await session.waitForPane((pane) => /  fast: (on|off)/.test(pane), 10_000);
-          expect(toggled.match(/  fast: (on|off)/)?.[1]).toBe("on");
+          const toggled = await session.waitForPane((pane) => /» fast: (on|off)/.test(pane), 10_000);
+          expect(toggled.match(/» fast: (on|off)/)?.[1]).toBe("on");
         }
         expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       },
