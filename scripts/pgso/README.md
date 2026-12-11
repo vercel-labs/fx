@@ -301,7 +301,10 @@ time limit and no retry, to tell whether PGSO caused the failure. The job
 records the run's result as `control_check` in its manifest, puts the run's
 logs and trace under `behavior/control-check/`, and writes one line in the
 job summary: "fails on control too: not a PGSO fault" or "passes on control:
-possible PGSO fault". The scenario has failed either way: its shard and the
+possible PGSO fault". A control that cannot start, or an error in the
+control run's own setup, is recorded as `not_run`, a cancel during it as
+`cancelled`, and a cancelled job starts no control run. The scenario has
+failed either way: its shard and the
 aggregate fail as they would without the control run. A training job never
 runs the control.
 

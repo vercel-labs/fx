@@ -841,6 +841,7 @@ class BehaviorControlCheckTests(unittest.TestCase):
             candidate.write_bytes(b"candidate")
             control = root / "control-fx"
             control.write_bytes(b"control")
+            control.chmod(0o755)
             corpus = Corpus(
                 repo_root=root,
                 manifest_path=root / "corpus.json",

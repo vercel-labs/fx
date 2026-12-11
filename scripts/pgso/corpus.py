@@ -1192,28 +1192,51 @@ def _run_behavior_scenarios(
     )
 
 
+def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
+    """Whether `error`, or an error it was raised from or while handling, is
+    a `kind`. A corpus error wraps the scenario's error, which can wrap the
+    OSError or the cancel under it."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _not_run(scenario: Scenario, reason: BaseException | str, started: float) -> ControlCheck:
+    error = reason if isinstance(reason, str) else error_with_notes(reason)
+    return ControlCheck(
+        scenario.name,
+        "not_run",
+        f"control check could not run: {reason if isinstance(reason, str) else reason}",
+        time.monotonic() - started,
+        error,
+    )
+
+
 def _check_on_control(
     corpus: Corpus,
-    error: CorpusRunError,
+    scenario: Scenario,
     control_binary: pathlib.Path,
     output_dir: pathlib.Path,
     *,
     bun: pathlib.Path | str,
     command_runner: Callable[..., CommandResult],
-) -> ControlCheck | None:
-    """Runs the scenario that failed in `error` once on `control_binary`,
-    with the scenario's own time limit and no retry, its logs and trace in
-    `output_dir`. None when no scenario failed, such as an error before the
-    first one ran."""
-    failed = next((item.name for item in error.result.results if item.status == "failed"), None)
-    scenario = next((item for item in corpus.candidate_scenarios if item.name == failed), None)
-    if scenario is None:
-        return None
+) -> ControlCheck:
+    """Runs `scenario` once on `control_binary`, with the scenario's own time
+    limit and no retry, its logs and trace in `output_dir`. Only a run of the
+    scenario that ends in its failure counts as a failure on the control: a
+    control that cannot start is `not_run`, and a cancel is `cancelled`."""
     started = time.monotonic()
-
-    def elapsed() -> float:
-        return time.monotonic() - started
-
+    try:
+        runnable = checked_is_file(control_binary) and os.access(control_binary, os.X_OK)
+    except OSError as error:
+        return _not_run(scenario, error, started)
+    if not runnable:
+        return _not_run(scenario, f"{display(str(control_binary))} is not an executable file", started)
     try:
         _run_behavior_scenarios(
             corpus,
@@ -1224,15 +1247,17 @@ def _check_on_control(
             command_runner=command_runner,
             retry_failed_tmux=False,
         )
-    except CorpusRunError as control_error:
-        return ControlCheck(scenario.name, "failed", CONTROL_FAILED, elapsed(), error_with_notes(control_error))
-    except PipelineCancelled as cancelled:
-        # The candidate's failure still goes out as the error; the signal
-        # already stopped the control run and its process group.
-        return ControlCheck(scenario.name, "cancelled", "control check cancelled", elapsed(), str(cancelled))
-    except (PgsoError, OSError) as not_run:
-        return ControlCheck(scenario.name, "not_run", f"control check could not run: {not_run}", elapsed(), error_with_notes(not_run))
-    return ControlCheck(scenario.name, "passed", CONTROL_PASSED, elapsed())
+    except PgsoError as control_error:
+        # PipelineCancelled is a PgsoError, and _run_scenarios wraps each
+        # scenario's error, a cancel's too, in a CorpusRunError.
+        if _caused_by(control_error, PipelineCancelled):
+            return ControlCheck(scenario.name, "cancelled", "control check cancelled", time.monotonic() - started, str(control_error))
+        if not isinstance(control_error, CorpusRunError) or _caused_by(control_error, OSError):
+            return _not_run(scenario, control_error, started)
+        return ControlCheck(scenario.name, "failed", CONTROL_FAILED, time.monotonic() - started, error_with_notes(control_error))
+    except OSError as not_run:
+        return _not_run(scenario, not_run, started)
+    return ControlCheck(scenario.name, "passed", CONTROL_PASSED, time.monotonic() - started)
 
 
 def run_behavior_corpus(
@@ -1247,8 +1272,9 @@ def run_behavior_corpus(
     """Runs the candidate scenarios on `binary`. With a `control_binary`, a
     scenario that fails, after its retry, runs once more on the control
     (`_check_on_control`), and the error that fails the run carries what
-    that run found as `control_check` and a note. The error is raised either
-    way: the control run never turns a failure into a pass."""
+    that run found as `control_check` and a note. The candidate's error is
+    raised either way: the control run never turns a failure into a pass,
+    and never replaces the error. A cancelled run starts no control run."""
     try:
         return _run_behavior_scenarios(
             corpus,
@@ -1260,18 +1286,27 @@ def run_behavior_corpus(
             retry_failed_tmux=True,
         )
     except CorpusRunError as error:
-        if control_binary is not None:
+        failed = next((item.name for item in error.result.results if item.status == "failed"), None)
+        scenario = next((item for item in corpus.candidate_scenarios if item.name == failed), None)
+        if control_binary is None or scenario is None or _caused_by(error, PipelineCancelled):
+            raise
+        started = time.monotonic()
+        try:
             check = _check_on_control(
                 corpus,
-                error,
+                scenario,
                 control_binary,
                 output_dir / "control-check",
                 bun=bun,
                 command_runner=command_runner,
             )
-            if check is not None:
-                error.control_check = check
-                error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
+        except Exception as unexpected:
+            # The control run only explains the failure, so an error of its
+            # own, such as a bug in its setup, must not replace the
+            # candidate's error and the shard's failure records with it.
+            check = _not_run(scenario, unexpected, started)
+        error.control_check = check
+        error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
         raise
 
 
