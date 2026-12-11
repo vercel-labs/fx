@@ -132,6 +132,14 @@ NO_CACHE = "use-cache: false"
 # its v2 tag named when it was pinned. Another setup-zig action, such as
 # goto-bus-stop/setup-zig, caches by default without a line that names a cache.
 ZIG_USES = "uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2"
+# The workflows a release job may call: the three PGSO workflows, which this
+# check reads too. Another one, such as dev-build.yml, installs Zig through
+# the shared setup-zig action and restores main's cache.
+RELEASE_CALLS = frozenset({
+    "uses: ./.github/workflows/pgso-linux-arm64.yml",
+    "uses: ./.github/workflows/pgso-linux-x86_64.yml",
+    "uses: ./.github/workflows/pgso-macos-arm64.yml",
+})
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
 # lines, with nothing between them.
 ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
@@ -154,8 +162,9 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
     that is not a comment and names a cache, in any case, must be
     `use-cache: false` or an allowed line; every line that names a setup-zig
     action must be the pinned mlugg/setup-zig uses: line, followed by `with:`,
-    the Zig version, and `use-cache: false`; and the shared setup-zig action,
-    which restores main's cache, must not appear at all. It looks for an
+    the Zig version, and `use-cache: false`; every line that names a workflow
+    must call one of the three PGSO workflows; and the shared setup-zig
+    action, which restores main's cache, must not appear at all. It looks for an
     accidental cache, not for one written to hide."""
     found = []
     for name, text in files.items():
@@ -169,6 +178,8 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} names a cache: {line}")
             if "setup-zig" in line.lower() and ".github/actions/setup-zig" not in line.lower() and line != ZIG_USES:
                 found.append(f"{name}:{number} uses a setup-zig action other than the pinned mlugg/setup-zig: {line}")
+            if ".github/workflows/" in line.lower() and line not in RELEASE_CALLS:
+                found.append(f"{name}:{number} calls a workflow other than the PGSO workflows: {line}")
             if "mlugg/setup-zig" in line.lower():
                 tail = tuple(following for _, following in code[at + 1 : at + 1 + len(ZIG_INSTALL_TAIL)])
                 if tail != ZIG_INSTALL_TAIL:
@@ -369,6 +380,33 @@ class ZigCacheTests(unittest.TestCase):
         # A comment that names one is not a step.
         name = ".github/workflows/release.yml"
         changed = {**files, name: with_step_before_zig(files[name], "# Not goto-bus-stop/setup-zig, which caches by default.\n")}
+        self.assertEqual([], release_cache_problems(changed))
+
+    def test_a_call_of_another_workflow_fails(self) -> None:
+        files = release_files()
+        # Release and the dry run each call the three PGSO workflows today.
+        self.assertEqual(6, sum(text.count(f"    {call}\n") for text in files.values() for call in RELEASE_CALLS))
+        job = "  dev-build:\n    uses: {target}\n    with:\n      ref: ${{{{ github.sha }}}}\n      artifact-prefix: release\n\n"
+        cases = {
+            "dev-build.yml, which restores main's Zig cache": "./.github/workflows/dev-build.yml",
+            "ci.yml": "./.github/workflows/ci.yml",
+            "a PGSO workflow by another path": "./.github/workflows/../workflows/pgso-linux-arm64.yml",
+            "this repository's workflow by its full name": "vercel-labs/fx/.github/workflows/dev-build.yml@main",
+            "an upper-case path": "./.GITHUB/WORKFLOWS/dev-build.yml",
+        }
+        for name in (".github/workflows/release.yml", ".github/workflows/release-dry-run.yml"):
+            for case, target in cases.items():
+                with self.subTest(file=name, case=case):
+                    text = files[name]
+                    self.assertIn("\njobs:\n", text)
+                    changed = {**files, name: text.replace("\njobs:\n", "\njobs:\n" + job.format(target=target), 1)}
+                    problems = release_cache_problems(changed)
+                    self.assertEqual(1, len(problems), problems)
+                    self.assertTrue(problems[0].startswith(f"{name}:"), problems)
+                    self.assertTrue(problems[0].endswith(f"calls a workflow other than the PGSO workflows: uses: {target}"), problems)
+        # A comment that names one is not a call.
+        name = ".github/workflows/release.yml"
+        changed = {**files, name: files[name].replace("\njobs:\n", "\njobs:\n  # Never call ./.github/workflows/dev-build.yml here.\n", 1)}
         self.assertEqual([], release_cache_problems(changed))
 
     def test_a_cache_in_a_pgso_workflow_fails(self) -> None:
