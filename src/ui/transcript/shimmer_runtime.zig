@@ -65,29 +65,36 @@ const ActivityLabelPreview = struct {
 fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const row = activityRowLabel(label);
     if (display_width.visibleWidthIgnoringAnsi(row) <= cols) {
-        if (!link_rows.hasLoneLinkClose(row)) return .{ .bytes = row };
-        // A close with no link open closes nothing, so it is left out.
+        if (!link_rows.rowTextLeavesOut(row)) return .{ .bytes = row };
+        // A close with no link open closes nothing, and a link that opens
+        // after the row's last cell, such as right before the line break
+        // the row ends at, holds no cell, so both are left out.
         var kept: std.ArrayList(u8) = .empty;
         errdefer kept.deinit(alloc);
         var held: ?[]const u8 = null;
-        try link_rows.appendWithoutLoneLinkCloses(alloc, &kept, row, &held);
+        try link_rows.appendRowText(alloc, &kept, row, &held);
         const allocation = try kept.toOwnedSlice(alloc);
         return .{ .bytes = allocation, .allocation = allocation };
     }
 
     const marker = omissionMarker(cols);
     const prefix = display_width.cutPrefixIgnoringAnsi(row, @as(usize, cols) - marker.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    // The cut text leaves out a close that closes nothing, as a label that
+    // fits does (#5352's deep review).
+    var held: ?[]const u8 = null;
+    try link_rows.appendRowText(alloc, &out, prefix, &held);
     // The cut takes the sequences off the text's end; the ones that end a
     // style stay, as on a wrapped label's last row (FXC-3392).
-    var ends: std.ArrayList(u8) = .empty;
-    defer ends.deinit(alloc);
-    try transcript_blocks.appendStyleEnds(alloc, &ends, prefix, row[prefix.len..]);
+    try transcript_blocks.appendStyleEnds(alloc, &out, prefix, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
     // wrapped label's does.
-    const close: []const u8 = if (transcript_blocks.linkOpenAfter(prefix)) transcript_blocks.link_close else "";
-    const styles_off: []const u8 = if (hasSgr(prefix)) blank_cell_styles_off else "";
-    const allocation = try std.mem.concat(alloc, u8, &.{ prefix, ends.items, close, styles_off, marker });
+    if (held != null) try out.appendSlice(alloc, transcript_blocks.link_close);
+    if (hasSgr(prefix)) try out.appendSlice(alloc, blank_cell_styles_off);
+    try out.appendSlice(alloc, marker);
+    const allocation = try out.toOwnedSlice(alloc);
     return .{ .bytes = allocation, .allocation = allocation };
 }
 
@@ -147,7 +154,8 @@ fn firstUnitWidth(text: []const u8) usize {
 /// The sequences before that cell count toward that state and are not
 /// written again, and its zero-width characters come first, so a link that
 /// they close never opens with no cell in it. A close after it that closes
-/// nothing is left out.
+/// nothing, and an opener after the row's last cell, are left out
+/// (`link_rows.appendRowText`).
 fn appendTakingBackState(alloc: std.mem.Allocator, out: *std.ArrayList(u8), row: []const u8, start: usize, text: []const u8) !void {
     const lead = link_rows.rowFirstCell(text, 0, text.len);
     try appendWithoutSequences(alloc, out, text[0..lead]);
@@ -155,7 +163,7 @@ fn appendTakingBackState(alloc: std.mem.Allocator, out: *std.ArrayList(u8), row:
     try appendSgrs(alloc, out, before_text);
     var held = transcript_blocks.openLinkAfter(before_text);
     if (held) |open| try out.appendSlice(alloc, open);
-    try link_rows.appendWithoutLoneLinkCloses(alloc, out, text[lead..], &held);
+    try link_rows.appendRowText(alloc, out, text[lead..], &held);
 }
 
 /// Appends `text` without its escape sequences.
@@ -172,7 +180,9 @@ fn appendWithoutSequences(alloc: std.mem.Allocator, out: *std.ArrayList(u8), tex
 /// the continuation indent. `chunk` starts at `row[drawn_len..]`, after the
 /// label the rows above drew. The indent draws outside the link and the
 /// blank-cell styles that the text above leaves on, which a row with text of
-/// its own takes back after the indent.
+/// its own takes back after the indent. A row writes no link opener after
+/// its last cell: the cut leaves the text it opens for to the next row,
+/// which takes the link back from the label (`link_rows.appendRowText`).
 fn appendStaticActivityLine(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -186,7 +196,7 @@ fn appendStaticActivityLine(
     if (first) {
         try out.appendSlice(alloc, prefix);
         var held = transcript_blocks.openLinkAfter(prefix);
-        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
+        try link_rows.appendRowText(alloc, out, chunk, &held);
         return;
     }
     // What the rows above wrote, which can leave out the sequences at their
@@ -199,9 +209,10 @@ fn appendStaticActivityLine(
     if (display_width.visibleWidthIgnoringAnsi(chunk) > 0) {
         try appendTakingBackState(alloc, out, row, drawn_len, chunk);
     } else {
-        // The rows above closed their link, so a close here closes nothing.
+        // The rows above closed their link, so a close here closes nothing,
+        // and the row draws no cell for an opener.
         var held: ?[]const u8 = null;
-        try link_rows.appendWithoutLoneLinkCloses(alloc, out, chunk, &held);
+        try link_rows.appendRowText(alloc, out, chunk, &held);
     }
 }
 
@@ -1223,13 +1234,17 @@ test "a wrapped activity label links each cell as its text does, and opens no li
     const alloc = std.testing.allocator;
     for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
         const text = case.text;
-        // A label is one row of text.
-        if (std.mem.findAny(u8, text, "\r\n\t") != null) continue;
-        for (1..33) |cols_usize| for ([_]bool{ false, true }) |keeps_end| {
+        // A label draws only its text before the first line break, so a
+        // link that opens right before the break opens for no cell there
+        // (FXC-3739).
+        if (std.mem.findScalar(u8, text, '\t') != null) continue;
+        // One row is the cut `previewActivityRowLabel` draws (#5352's deep
+        // review).
+        for (1..33) |cols_usize| for ([_]u16{ 1, 16 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
             const cols: u16 = @intCast(cols_usize);
-            const preview = try wrappedStaticActivityLabel(alloc, text, cols, 16, keeps_end);
+            const preview = try wrappedStaticActivityLabel(alloc, text, cols, max_rows, keeps_end);
             defer preview.deinit(alloc);
-            errdefer std.debug.print("{d} columns, keeps end {}: text {any}\nrows: {any}\n", .{ cols, keeps_end, text, preview.bytes });
+            errdefer std.debug.print("{d} columns, {d} rows, keeps end {}: text {any}\nrows: {any}\n", .{ cols, max_rows, keeps_end, text, preview.bytes });
             if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(preview.bytes);
             try link_rows.expectCellsLinkedAsTheirText(alloc, preview.bytes, cols, .{ .linked_spaces = case.linked_spaces });
         };

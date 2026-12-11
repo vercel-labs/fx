@@ -103,11 +103,6 @@ fn lastLineStart(text: []const u8) usize {
     return 0;
 }
 
-const Osc8Update = union(enum) {
-    open: []const u8,
-    close,
-};
-
 const AssistantContinuation = union(enum) {
     list_indent: usize,
     blockquote: struct {
@@ -213,7 +208,7 @@ fn wrapAssistantTextWithBaseGutter(
             }
             const seq = text[i..end];
             sgr.apply(seq);
-            if (osc8Update(seq)) |update| {
+            if (link_rows.linkSequence(seq)) |update| {
                 const holds_link = !link_due and hyperlink != null;
                 const writes = base_gutter == 0 or row_has_content;
                 switch (update) {
@@ -459,6 +454,11 @@ fn wrapAssistantTextWithBaseGutter(
             row_has_content = true;
             link_due = hyperlink != null;
         }
+        // A link that opens for a space belongs to that space's break, so a
+        // wrap that drops the space drops the link with it, and the row
+        // above holds no link with no cell in it (FXC-3739).
+        const link_start = out.items.len;
+        const opens_link = link_due and hyperlink != null;
         try openDueLink(alloc, &out, &link_due, hyperlink);
 
         if (source_map) |map| try map.record(alloc, i, out.items.len);
@@ -471,11 +471,11 @@ fn wrapAssistantTextWithBaseGutter(
         col += w;
         if (ch == ' ' and has_word_on_row and !isContinuationMarkerSeparator(col - 1, continuation, base_gutter)) {
             word_breaks.record(out.items, .{
-                .start = space_start,
+                .start = if (opens_link) link_start else space_start,
                 .end = out.items.len,
                 .source_end = i + unit.byte_len,
                 .sgr = sgr,
-                .hyperlink = hyperlink,
+                .hyperlink = if (opens_link) null else hyperlink,
                 .next_sgr = sgr,
                 .next_hyperlink = hyperlink,
                 .has_preceding_word = word_breaks.last != null,
@@ -944,7 +944,7 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
         if (end <= i) break;
         const seq = text[i..end];
         run_sgr.apply(seq);
-        if (osc8Update(seq)) |update| switch (update) {
+        if (link_rows.linkSequence(seq)) |update| switch (update) {
             .open => |open| run_hyperlink = open,
             .close => run_hyperlink = null,
         };
@@ -1021,19 +1021,6 @@ fn reflowAtWordBreak(
         }
     }
     return .{ .col = col + @as(u16, @intCast(suffix_width)), .link_open = link_open };
-}
-
-fn osc8Update(seq: []const u8) ?Osc8Update {
-    if (!std.mem.startsWith(u8, seq, "\x1b]8;")) return null;
-    const terminator_len: usize = if (seq.len > 0 and seq[seq.len - 1] == 0x07)
-        1
-    else if (seq.len >= 2 and seq[seq.len - 2] == 0x1b and seq[seq.len - 1] == '\\')
-        2
-    else
-        return null;
-    const payload = seq[4 .. seq.len - terminator_len];
-    const separator = std.mem.findScalar(u8, payload, ';') orelse return null;
-    return if (separator + 1 == payload.len) .close else .{ .open = seq };
 }
 
 fn firstVisibleWidth(text: []const u8) ?u16 {
@@ -1236,7 +1223,7 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 const seq = text[i..sequence_end];
                 if (seq.len < 3) return null;
                 const sgr = std.mem.startsWith(u8, seq, "\x1b[") and seq[seq.len - 1] == 'm';
-                if (!sgr and osc8Update(seq) == null) return null;
+                if (!sgr and link_rows.linkSequence(seq) == null) return null;
                 i = sequence_end;
             },
             0...8, 9...13, 14...26, 28...31, 127 => return null,
