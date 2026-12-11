@@ -1854,6 +1854,12 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
 /// before the break is too short to be found is not masked here. Returns
 /// `text` when it masks nothing; otherwise the result is allocated in `arena`.
 pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return secretTails(arena, text, null);
+}
+
+/// `maskSecretTailsAfterBreaks`, which also puts each part it masks in
+/// `ranges` when one is given, as offsets in `text`.
+fn secretTails(arena: std.mem.Allocator, text: []const u8, ranges: ?*std.ArrayList(MaskRange)) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var line_start: usize = 0;
@@ -1861,7 +1867,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
     // line break: such a value can go on in the next line, as a secret that
     // ends its line can.
     var value_end_break: ?usize = null;
-    var line_ends: RealLineEnds = .{ .text = text, .json = try std.json.validate(arena, text) };
+    var line_ends: RealLineEnds = .{ .text = text, .json = try std.json.validate(arena, text), .ranges = ranges };
     var i: usize = 0;
     while (i < text.len) {
         const break_len = lineBreakLen(text, i);
@@ -1887,10 +1893,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = next;
             continue;
         }
-        // A line that holds a password or cookie field of its own keeps its
-        // words, so `maskSecrets` finds that field with the key, flag, or
-        // command it needs, as the `mysql` of a second command.
-        if (!ends_secret or lineHasField(text, next, lineEnd(text, next))) {
+        if (!ends_secret) {
             i += break_len;
             line_start = i;
             continue;
@@ -1904,7 +1907,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             const run_end = secretRunEnd(text, run_start);
             const extent = maskedExtent(&line_ends, run_start, run_end, null);
             try out.appendSlice(arena, text[copied..run_start]);
-            try writeMask(arena, &out, text, run_start, extent.end, false);
+            try writeTailMask(arena, &out, &line_ends, run_start, extent.end, false);
             masked_bytes += extent.end - run_start;
             copied = extent.end;
             if (extent.end > run_end) {
@@ -1940,7 +1943,7 @@ fn maskSecretsFrom(
     const text = line_ends.text;
     const value = lineStartSecretValue(line_ends, at) orelse return false;
     try out.appendSlice(arena, text[copied.*..value.start]);
-    try writeMask(arena, out, text, value.start, value.end, value.start > 0 and text[value.start - 1] == '\'');
+    try writeTailMask(arena, out, line_ends, value.start, value.end, value.start > 0 and text[value.start - 1] == '\'');
     copied.* = value.end;
     try maskWordAfterQuote(arena, out, copied, line_ends, value.closing_quote);
     return true;
@@ -1971,7 +1974,7 @@ fn maskWordAfterQuote(
         const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote.byte else null);
         if (extent.end > part_start) {
             try out.appendSlice(arena, text[copied.*..part_start]);
-            try writeMask(arena, out, text, part_start, extent.end, in_quotes and quote.byte == '\'');
+            try writeTailMask(arena, out, line_ends, part_start, extent.end, in_quotes and quote.byte == '\'');
             copied.* = extent.end;
         }
         if (extent.end > part_end) {
@@ -2044,6 +2047,77 @@ fn beforeBareQuote(text: []const u8, start: usize, end: usize) usize {
 /// Whether the JSON escape `\"` starts at `at` in `text`.
 fn isEscapedQuote(text: []const u8, at: usize) bool {
     return at + 1 < text.len and text[at] == '\\' and text[at + 1] == '"';
+}
+
+/// A part of a text that masking hides, `text[start..end]`, and whether
+/// `writeMask` writes a `'` after its marker, unless one comes right after.
+const MaskRange = struct { start: usize, end: usize, closes_quote: bool = false };
+
+/// `writeMask` for the tails pass, which also keeps the part in
+/// `line_ends.ranges` when that is set.
+fn writeTailMask(arena: std.mem.Allocator, out: *std.ArrayList(u8), line_ends: *RealLineEnds, from: usize, to: usize, opened: bool) !void {
+    const text = line_ends.text;
+    try writeMask(arena, out, text, from, to, opened);
+    if (line_ends.ranges) |ranges| {
+        const closes_quote = opened or std.mem.findScalar(u8, text[from..to], '\'') != null;
+        try ranges.append(arena, .{ .start = from, .end = to, .closes_quote = closes_quote });
+    }
+}
+
+/// `text`, a tool's arguments or result, masked as `/trace` writes it: the
+/// secrets `maskSecrets` finds and the parts of secrets after a line break
+/// that `maskSecretTailsAfterBreaks` masks, both found in `text` itself and
+/// masked once, so neither reads the other's `[redacted]` and loses a key,
+/// a flag, or a command that a secret needs; then a secret that a cut marker
+/// ends, as `maskSecretsCutShort` masks it. Returns `text` when it masks
+/// nothing; otherwise the result is allocated in `arena`.
+pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var tails: std.ArrayList(MaskRange) = .empty;
+    _ = try secretTails(arena, text, &tails);
+    var spans: SecretSpans = .{ .text = text };
+    var next_span = spans.next();
+    var t: usize = 0;
+    var out: std.ArrayList(u8) = .empty;
+    var written: usize = 0;
+    // In a JSON document no part leaves the string it starts in or splits an
+    // escape, as `SecretSpans` keeps its own spans.
+    var reader: SegmentReader = .init(text);
+    while (true) {
+        const span_range: ?MaskRange = if (next_span) |span| .{ .start = span.prefix_end, .end = span.prefix_end + span.value_len } else null;
+        const tail_range: ?MaskRange = if (t < tails.items.len) tails.items[t] else null;
+        var range = if (span_range != null and (tail_range == null or span_range.?.start <= tail_range.?.start)) span_range.? else tail_range orelse break;
+        // Join every part, of either kind, that starts before this one ends.
+        var grew = true;
+        while (grew) {
+            grew = false;
+            while (t < tails.items.len and tails.items[t].start <= range.end) : (t += 1) {
+                range.end = @max(range.end, tails.items[t].end);
+                range.closes_quote = range.closes_quote or tails.items[t].closes_quote;
+                grew = true;
+            }
+            while (next_span) |span| {
+                if (span.prefix_end > range.end) break;
+                range.end = @max(range.end, span.prefix_end + span.value_len);
+                next_span = spans.next();
+                grew = true;
+            }
+        }
+        if (range.start < written) range.start = written;
+        if (range.end <= range.start) continue;
+        if (!reader.advanceTo(range.start)) reader = .plainAt(text, range.start);
+        const whole: SecretSpan = .{ .prefix_end = range.start, .value_len = range.end - range.start, .kind = "tool_text" };
+        const kept = reader.inJsonString(whole) orelse continue;
+        range.start = kept.prefix_end;
+        range.end = kept.prefix_end + kept.value_len;
+        const start = range.start;
+        try out.appendSlice(arena, text[written..start]);
+        try out.appendSlice(arena, redaction_marker);
+        if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try out.append(arena, '\'');
+        written = @max(range.end, start);
+    }
+    if (out.items.len == 0) return maskCutShortMarkers(arena, text);
+    try out.appendSlice(arena, text[written..]);
+    return maskCutShortMarkers(arena, out.items);
 }
 
 /// Writes `[redacted]` to `out` for `text[from..to]`, and after it one `'`
@@ -2210,6 +2284,8 @@ const RealLineEnds = struct {
     /// `"` ends a JSON string. A cut piece or other text keeps the rules
     /// that read a bare `"` as a shell quote.
     json: bool = false,
+    /// Where `secretTails` puts each part it masks, if anywhere.
+    ranges: ?*std.ArrayList(MaskRange) = null,
     from: usize = 1,
     end: usize = 0,
 
@@ -2292,16 +2368,6 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
     return null;
 }
 
-/// Whether a password or cookie field starts in the line `text[from..to]`,
-/// read as `maskSecrets` reads it.
-fn lineHasField(text: []const u8, from: usize, to: usize) bool {
-    var spans: SecretSpans = .{ .text = text[from..to] };
-    while (spans.next()) |span| {
-        if (span.structured) return true;
-    }
-    return false;
-}
-
 /// The part of a secret that `maskSecretTailsAfterBreaks` masks,
 /// `text[start..end]`, and the quote that closes it at `end`, if any.
 const MaskedValue = struct {
@@ -2370,7 +2436,7 @@ test "a secret whose key starts inside the first run of the next line stays mask
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
     );
     // The third line of a split secret's chain.
-    const chain = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'"));
+    const chain = try maskToolSecrets(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'");
     try std.testing.expect(std.mem.find(u8, chain, "CHAIN3LEAK999") == null);
     try std.testing.expect(std.mem.find(u8, chain, "TAIL1") == null);
     // Transcript text: the break before such a line stays, so the second
@@ -2395,7 +2461,7 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
         "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\npart2;LEAKDBSEMI333'\"}",
         "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\r\\npart2 LEAKDBCRLF'\"}",
     }) |input| {
-        try std.testing.expectEqualStrings(masked, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input)));
+        try std.testing.expectEqualStrings(masked, try maskToolSecrets(arena, input));
     }
     // A quote left open stops before the next line's own secret, whose
     // opening quote would otherwise close it.
@@ -2419,14 +2485,14 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
         "{\"command\":\"echo ok; API_KEY='FAKEK1Q\\\\nTOKEN='FAKEK2Q' KP\"}",
         "{\"command\":\"echo ok && API_KEY='FAKEU1Q\\\\nTOKEN='FAKEU2Q' ./run\"}",
     }) |input| {
-        const out = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        const out = try maskToolSecrets(arena, input);
         for ([_][]const u8{ "1Q", "2Q" }) |marker| try std.testing.expect(std.mem.find(u8, out, marker) == null);
         try std.testing.expect(std.mem.find(u8, out, "KP") != null or std.mem.find(u8, out, "./run") != null);
     }
     // A URL's credentials read on to their `@` over what reads as a break.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
-        try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}")),
+        try maskToolSecrets(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}"),
     );
     // In transcript text a backslash and an `n` are two bytes, not a break,
     // so the URL on the next line keeps its own line.
@@ -2449,7 +2515,7 @@ test "maskSecretTailsAfterBreaks reads a payload of short assignment lines in li
         try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
         while (text.items.len < 512 * 1024) try text.appendSlice(arena, line);
         const started = std.Io.Timestamp.now(std.testing.io, .awake);
-        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text.items));
+        const masked = try maskToolSecrets(arena, text.items);
         try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
         try std.testing.expect(std.mem.find(u8, masked, "a\\n") == null and std.mem.find(u8, masked, "'b'") == null);
     }
@@ -2479,7 +2545,7 @@ test "an unquoted value after an escaped break stops at the next escaped break" 
 /// `maskSecretTailsAfterBreaks` then `maskSecretsCutShort`, as `/trace` masks
 /// a tool payload, for the tests below.
 fn maskPayloadForTest(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    return maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text));
+    return maskToolSecrets(arena, text);
 }
 
 /// Checks that `masked` holds none of `leaks` and still holds `kept`.
@@ -2674,7 +2740,7 @@ test "split secret joins keep a secret that starts the next line and reach past 
         "{\"command\":\"echo ok # " ++ head ++ "\\nBearer SECONDTOKEN1234567890\\nAPI_KEY='SECONDPASSWORD12345'\"}",
     }) |text| {
         try std.testing.expectEqual(text.ptr, (try joinLinesInsideSecrets(arena, text)).ptr);
-        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text));
+        const masked = try maskToolSecrets(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "SECOND") == null);
         try std.testing.expect(std.mem.find(u8, masked, "key ") != null or std.mem.find(u8, masked, "command") != null);
     }
@@ -4704,7 +4770,7 @@ test "maskSecrets masks a long line of password and cookie words in one pass" {
 /// `want`, and that a JSON `input` stays valid JSON.
 fn expectMaskedEverywhere(arena: std.mem.Allocator, input: []const u8, want: []const u8) !void {
     try std.testing.expectEqualStrings(want, try maskSecrets(arena, input));
-    try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input)));
+    try std.testing.expectEqualStrings(want, try maskToolSecrets(arena, input));
     const out = try arena.alloc(u8, want.len + 64);
     try std.testing.expectEqualStrings(want, maskSecretsInto(out, input));
     if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, want));
@@ -4810,7 +4876,7 @@ test "every rule's span stays inside its JSON string and on whole escapes" {
     var out: [want.len]u8 = undefined;
     try std.testing.expectEqualStrings(want, maskSecretsInto(&out, cut));
     // The trace's tool text masking also closes the cut quote after the mask.
-    const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, cut));
+    const tool_text = try maskToolSecrets(arena, cut);
     try std.testing.expect(try std.json.validate(arena, tool_text));
     try std.testing.expect(std.mem.find(u8, tool_text, "abc") == null);
 }
@@ -4939,17 +5005,39 @@ test "a quoted password that spans lines is masked to its closing quote" {
     // text's end when that comes within the bound.
     const open = "mysql -p\"abcS3cret\nnextS3cret line";
     try std.testing.expectEqualStrings("mysql -p\"[redacted]", try maskSecrets(arena, open));
-    try std.testing.expectEqualStrings("mysql -p\"[redacted]", try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, open)));
+    try std.testing.expectEqualStrings("mysql -p\"[redacted]", try maskToolSecrets(arena, open));
     // Past the bound it ends with its line, and the trace's tool text masking
     // also masks the run that starts the next line, which can be the rest of
     // the value.
     const far = "mysql -p\"abcS3cret\nnextS3cret line\n" ++ repeat("x", max_field_line_bytes + 8);
     try std.testing.expect(std.mem.startsWith(u8, try maskSecrets(arena, far), "mysql -p\"[redacted]\nnextS3cret line\n"));
-    try std.testing.expect(std.mem.startsWith(u8, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, far)), "mysql -p\"[redacted]\n[redacted] line\n"));
+    try std.testing.expect(std.mem.startsWith(u8, try maskToolSecrets(arena, far), "mysql -p\"[redacted]\n[redacted] line\n"));
     const open_json = "{\"command\":\"mysql -p\\\"abcS3cret\\nnextS3cret line\"}";
-    const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, open_json));
+    const tool_text = try maskToolSecrets(arena, open_json);
     try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
     try std.testing.expect(try std.json.validate(arena, tool_text));
+}
+
+/// The trace's tool text masking, as `maskToolText` in trace_report.zig runs it.
+fn toolTextForTest(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return maskToolSecrets(arena, text);
+}
+
+test "a split token's tail stays masked when a password or cookie field follows it on its line" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    for ([_][]const u8{
+        head ++ "\nTAILS3cret Cookie: sid=CookieS3cret",
+        head ++ "\nTAILS3cret --password FlagS3cret -h db",
+        "{\"output\":\"" ++ head ++ "\\nTAILS3cret Cookie: sid=CookieS3cret\"}",
+        "{\"output\":\"" ++ head ++ "\\nTAILS3cret --password FlagS3cret -h db\"}",
+    }) |input| {
+        const masked = try toolTextForTest(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
+        if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
+    }
 }
 
 test "a password value inside a string still open at its line's end masks the next line's run" {
@@ -4961,26 +5049,26 @@ test "a password value inside a string still open at its line's end masks the ne
         "bash -c 'psql --password abcS3cret\ndefS3cret -h db'",
         "{\"command\":\"sh -c \\\"mysql -pabcS3cret\\ndefS3cret db\\\"\"}",
     }) |input| {
-        const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        const tool_text = try maskToolSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
         if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, tool_text));
     }
-    // A next line that holds a password field of its own keeps the words
-    // that field needs, as a second `mysql` command does.
+    // A next line that holds a password field of its own: the field is found
+    // in the text itself, with the `mysql` it needs, even where the tail of
+    // the line before masks that word.
     for ([_][]const u8{
         "sh -c \"mysql -pfirstS3cret\nmysql -psecondS3cret db\"",
         "sh -c \"mysql -pfirstS3cret\necho ok; mysql -u root -psecondS3cret db\"",
         "{\"command\":\"sh -c \\\"mysql -pfirstS3cret\\nmysql -psecondS3cret db\\\"\"}",
     }) |input| {
-        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        const masked = try maskToolSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
-        try std.testing.expect(std.mem.count(u8, masked, "mysql") == 2);
         if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
     }
     // A field outside any string still ends with its line.
     try std.testing.expectEqualStrings(
         "mysql -p[redacted]\nnext line",
-        try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "mysql -pabcS3cret\nnext line")),
+        try maskToolSecrets(arena, "mysql -pabcS3cret\nnext line"),
     );
 }
 
@@ -5025,7 +5113,7 @@ test "a quoted value that runs into the next line also masks the field that star
     }) |input| {
         const masked = try maskSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
-        const tool_text = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        const tool_text = try maskToolSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
         var out: [256]u8 = undefined;
         try std.testing.expectEqualStrings(masked, maskSecretsInto(&out, input));
