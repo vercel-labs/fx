@@ -222,7 +222,12 @@ async function withHost(
   const home = options.reuse?.home ?? createIsolatedTestHome();
   const workspace = options.reuse?.workspace ?? realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
   mkdirSync(join(home, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...options.settings }));
+  // A reused profile keeps what the last run saved, such as the full-access acknowledgement: that run may not have
+  // ended cleanly, and a settings file written without those keys would be a change fx could not attribute, which it
+  // asks about before anything runs.
+  const settingsPath = join(home, ".fx", "settings.json");
+  const saved = options.reuse && existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+  writeFileSync(settingsPath, JSON.stringify({ ...saved, sandbox: "none", ...options.settings }));
   for (const [name, profile] of Object.entries(options.profiles ?? {})) writeProfile(home, name, profile);
   options.before?.(home);
   let session: TmuxSession | null = null;
@@ -967,9 +972,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         const resumeBodies = await withHost(resumeAnswer, {
           reuse,
           args: `--resume ${shellQuote(closedId)}`,
-          // The first run saved the full-access acknowledgement and did not end cleanly, so a settings file written
-          // without it would be a change fx could not attribute, which it asks about before the resume goes on.
-          settings: { experimental: { monitor: true }, yolo_acknowledged: true },
+          settings: { experimental: { monitor: true } },
           env: { FX_PERMISSION_MODE: "full-access" },
         }, async ({ home, session }) => {
           await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
