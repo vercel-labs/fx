@@ -188,12 +188,11 @@ fn fillerByte(byte: u8) u8 {
 const piece_bytes = 4;
 
 /// Fails when `text` holds `piece_bytes` or more bytes in a row of `secret`.
+/// The failure names only the byte of `text` where the piece starts, as
+/// `expected null, found <byte>`, so it shows none of the secret.
 pub fn expectNoPieceOf(text: []const u8, secret: []const u8) !void {
     if (secret.len < piece_bytes) return;
     for (0..secret.len - piece_bytes + 1) |start| {
-        const piece = secret[start..][0..piece_bytes];
-        const at = std.mem.find(u8, text, piece) orelse continue;
-        std.debug.print("a piece of the key, \"{s}\", shows at byte {d} of: \"{s}\"\n", .{ piece, at, text });
-        return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, text, secret[start..][0..piece_bytes]));
     }
 }

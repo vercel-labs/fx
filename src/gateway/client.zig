@@ -6697,6 +6697,27 @@ fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
     try stream_fuzz.expectNoPieceOf(completion.provider_failure_detail orelse "", stream_fuzz.held_key);
 }
 
+test "a Gateway error detail masks a key that starts or ends with a space before it trims the detail" {
+    // A trim before the mask would take the key's edge space and leave the
+    // rest of the key, which no mask then finds whole.
+    const cases = [_]struct { key: []const u8, wire: []const u8 }{
+        // A message ends the detail, so its trailing space is the detail's last byte.
+        .{ .key = "QZJX0VWKY7 ", .wire = "data: {\"type\":\"error\",\"error\":\"refused QZJX0VWKY7 \"}\n\n" },
+        // A code alone is the whole detail, so its leading space is the detail's first byte.
+        .{ .key = " QZJX0VWKY7", .wire = "data: {\"type\":\"error\",\"error\":{\"code\":\" QZJX0VWKY7\"}}\n\n" },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.wire});
+        var fixed = std.Io.Reader.fixed(case.wire ++ test_error_finish);
+        var deltas: stream_fuzz.Deltas = .{ .alloc = std.testing.allocator };
+        var cancelled = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStreamTraced(std.testing.allocator, &fixed, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, null, &cancelled, null, null, null, null, .{}, case.key);
+        defer deinitGatewayCompletion(std.testing.allocator, &completion);
+        const detail = completion.provider_failure_detail orelse return error.TestExpectedDetail;
+        try stream_fuzz.expectNoPieceOf(detail, "QZJX0VWKY7");
+    }
+}
+
 test "a Gateway error event shows no piece of the held key, wherever the key falls and however the stream is read" {
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
