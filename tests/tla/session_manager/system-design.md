@@ -2790,7 +2790,11 @@ not drop the cached prompt):
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
   person did not choose and the prompt is not lost; it prints first, so a
-  restart that then fails to start prints it too. A bare `fx -r -- <prompt>`
+  restart that then fails to start prints it too. An exit that does not run
+  the restart, because it could not save the session or an update restarts
+  fx instead, says the same once: the prompt it would have printed, how to
+  resume the session from its folder, and that the prompt it would have
+  sent was not sent. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
   shows and goes to the composer of the session the person opens, unsent,
   and a restart prints it with the words that the launch named no session.
