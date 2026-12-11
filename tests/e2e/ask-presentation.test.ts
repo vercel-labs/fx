@@ -3399,9 +3399,10 @@ describe("fx ask presentation", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(
-        /^⚠ permission: fx ask: permission required for tool execution in noninteractive mode\s*$/m,
+        /^⚠ permission: fx ask: this action needs your approval, and fx ask can't ask you\s*$/m,
       );
-      expect(scrollback).toContain("fx ask: rerun with --auto to review this exact action automatically");
+      expect(scrollback).not.toContain("reason=");
+      expect(scrollback).toContain("fx ask: rerun with --auto to let the safety review check this exact action");
     },
     MCP_TIMEOUT,
   );

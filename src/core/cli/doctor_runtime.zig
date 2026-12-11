@@ -281,19 +281,11 @@ fn appendConfigDiagnosticChecks(
             try appendCheckPrintedFix(checks, alloc, .env, .fail, detail, "fix or unset {s}, then " ++ Area.again(.config), .{override.variable()});
             continue;
         }
-        const file = switch (diagnostic.layer) {
-            .user => profile_paths.displayText("~/.fx/settings.json"),
-            .project => ".fx.json",
-        };
-        const rejected = causeRejectsLayer(diagnostic.cause);
+        const file = config_runtime.diagnosticFile(diagnostic.layer);
+        const rejected = diagnostic.ignoresFile();
         var detail_writer: std.Io.Writer.Allocating = .init(alloc);
         defer detail_writer.deinit();
-        try fmt_rt.print(
-            &detail_writer.writer,
-            "{s}{s}: {s}",
-            .{ file, if (rejected) " is ignored" else "", @tagName(diagnostic.cause) },
-        );
-        try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
+        try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
         const detail = try detail_writer.toOwnedSlice();
         if (rejected) {
             try appendCheckPrintedFix(checks, alloc, .config, .fail, detail, "fix or remove {s}, then " ++ Area.again(.config), .{file});
@@ -424,45 +416,9 @@ fn configLayerRejected(
     layer: config_runtime.ConfigLayer,
 ) bool {
     for (diagnostics) |diagnostic| {
-        if (diagnostic.layer == layer and causeRejectsLayer(diagnostic.cause)) return true;
+        if (diagnostic.layer == layer and diagnostic.ignoresFile()) return true;
     }
     return false;
-}
-
-/// Whether startup ignores the whole file for this cause.
-fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")) bool {
-    {
-        switch (cause) {
-            .malformed_settings,
-            .settings_too_large,
-            .durable_path_unsafe,
-            .private_state_permissions_unsupported,
-            .invalid_model_id,
-            .retired_skill_match_fuzzy,
-            .invalid_context_limits,
-            .invalid_tool_placement,
-            .invalid_skill_symlink_authorities,
-            => return true,
-            .invalid_additional_directories,
-            .invalid_shortcuts,
-            .ignored_project_user_only_setting,
-            .legacy_workspace_preferences,
-            .manual_backup_available,
-            .private_state_permissions_tightened,
-            .reserved_provider_id,
-            .mod_provider_problem,
-            .unsupported_proxy,
-            .refused_gateway_base_url,
-            .invalid_ultrafast_mode_override,
-            .invalid_provider_order_override,
-            .invalid_provider_strict_override,
-            .invalid_review_model_override,
-            .invalid_permission_mode_override,
-            .invalid_max_agent_steps_override,
-            .invalid_auto_compact_percent_override,
-            => return false,
-        }
-    }
 }
 
 /// The command that signs in to `provider`.

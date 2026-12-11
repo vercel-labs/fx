@@ -799,11 +799,7 @@ pub fn Runtime(comptime App: type) type {
                 for (startup.config_diagnostics) |diagnostic| {
                     if (!diagnostic.reportAtStartup()) continue;
                     if (reported > 0) try detail_writer.writer.writeByte('\n');
-                    try detail_writer.writer.print(
-                        "{s}: {s}",
-                        .{ @tagName(diagnostic.layer), @tagName(diagnostic.cause) },
-                    );
-                    try config_runtime.writeDiagnosticMetadata(&detail_writer.writer, diagnostic);
+                    try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
                     reported += 1;
                 }
                 if (reported > 0) {
@@ -1680,7 +1676,7 @@ test "app_bootstrap_runtime collapses config diagnostics into one neutral summar
     try runBootstrapForTest(&app, &capture);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "* config: 2 configuration issues (ctrl+o to view)\n") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "user: malformed_settings\nproject: settings_too_large [full-only]\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "~/.fx/settings.json is ignored: fx can't read it as settings\n.fx.json is ignored: it is too large to read [full-only]\n") != null);
 }
 
 test "writeSessionAssemblyBody renders bounded facts" {

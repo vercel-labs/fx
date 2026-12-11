@@ -40,6 +40,15 @@ pub const Name = enum {
     }
 };
 
+/// Every limit's name, comma-separated, for messages.
+pub const name_list = blk: {
+    var out: []const u8 = "";
+    for (@typeInfo(Name).@"enum".field_names, 0..) |name, index| {
+        out = out ++ (if (index > 0) ", " else "") ++ name;
+    }
+    break :blk out;
+};
+
 /// The skill catalog shows at most this many characters of each description
 /// while `skill_description_bytes` is not configured, so a profile with
 /// hundreds of skills does not fill every request. The toolbox menu's skill

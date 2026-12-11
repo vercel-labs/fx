@@ -301,6 +301,40 @@ pub const ConfigDiagnostic = struct {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
     }
 
+    /// Whether startup ignores the whole settings file for this cause.
+    pub fn ignoresFile(self: ConfigDiagnostic) bool {
+        return switch (self.cause) {
+            .malformed_settings,
+            .settings_too_large,
+            .durable_path_unsafe,
+            .private_state_permissions_unsupported,
+            .invalid_model_id,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_skill_symlink_authorities,
+            => true,
+            .invalid_additional_directories,
+            .invalid_shortcuts,
+            .ignored_project_user_only_setting,
+            .legacy_workspace_preferences,
+            .manual_backup_available,
+            .private_state_permissions_tightened,
+            .reserved_provider_id,
+            .mod_provider_problem,
+            .unsupported_proxy,
+            .refused_gateway_base_url,
+            .invalid_ultrafast_mode_override,
+            .invalid_provider_order_override,
+            .invalid_provider_strict_override,
+            .invalid_review_model_override,
+            .invalid_permission_mode_override,
+            .invalid_max_agent_steps_override,
+            .invalid_auto_compact_percent_override,
+            => false,
+        };
+    }
+
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
         return switch (self.cause) {
@@ -342,39 +376,67 @@ fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
     };
 }
 
-pub fn writeDiagnosticMetadata(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
-    if (diagnostic.cause == .reserved_provider_id) {
-        if (diagnostic.setting_key) |warning| try writer.print("; {s}", .{warning});
-        return;
+/// The settings file a diagnostic of `layer` is about, as a person writes it.
+pub fn diagnosticFile(layer: ConfigLayer) []const u8 {
+    return switch (layer) {
+        .user => profile_paths.displayText("~/.fx/settings.json"),
+        .project => ".fx.json",
+    };
+}
+
+/// One line that says in words what is wrong, and with which file or
+/// variable, as every surface shows a configuration problem.
+pub fn writeDiagnosticLine(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    if (diagnostic.refusedEnvOverride()) |override| {
+        return writer.print("{s} has a value fx can't use; it accepts {s}", .{ override.variable(), override.accepts() });
     }
-    if (diagnostic.setting_key) |key| try writer.print("; key={s}", .{key});
-    if (diagnostic.recovery_path) |path| try writer.print("; recovery={s}", .{path});
-    if (diagnostic.message) |msg| try writer.print("; {s}", .{msg});
-    if (diagnostic.cause == .retired_skill_match_fuzzy) {
-        try writer.writeAll("; remove skill_match_fuzzy; skills now load only through explicit invocation or toolbox open");
-    }
-    if (diagnostic.cause == .invalid_context_limits) {
-        try writer.writeAll("; context_limits keys must be documented limit names with a non-negative integer or \"off\" value");
-    }
-    if (diagnostic.cause == .invalid_tool_placement) {
-        try writer.writeAll("; tool_placement keys must be built-in tools that can move (" ++ tool_placement.movable_list ++ ") with the value \"toolbox\" or \"direct\"");
-    }
-    if (diagnostic.cause == .invalid_shortcuts) {
-        try writer.print("; the shortcuts map is ignored; other settings still load; bind each key to a command or a model preset (see fx config schema); at most {d} shortcuts", .{shortcut_rules.max_entries});
-    }
-    if (diagnostic.cause == .invalid_additional_directories) {
-        try writer.print(
-            "; additional_directories must be an array of at most {d} unique absolute directory paths for the current primary workspace",
+    const file = diagnosticFile(diagnostic.layer);
+    try writer.print("{s}{s}: ", .{ file, if (diagnostic.ignoresFile()) " is ignored" else "" });
+    try writeDiagnosticProblem(writer, diagnostic);
+}
+
+fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
+    const key = text_utils.terminalSafe(diagnostic.setting_key orelse "");
+    switch (diagnostic.cause) {
+        .malformed_settings => try writer.writeAll("fx can't read it as settings"),
+        .settings_too_large => try writer.writeAll("it is too large to read"),
+        .durable_path_unsafe => try writer.writeAll("it is not a regular file"),
+        .private_state_permissions_unsupported => try writer.writeAll("fx can't keep it private to you on this file system"),
+        .private_state_permissions_tightened => try writer.writeAll(profile_paths.displayText("other users could write to ~/.fx, so fx took that access away")),
+        .invalid_model_id => try writer.writeAll("its model is not a model id fx can use"),
+        .ignored_project_user_only_setting => try writer.print("{f} is ignored, since only {s} can set it", .{ key, diagnosticFile(.user) }),
+        .legacy_workspace_preferences => try writer.writeAll("some preferences are under workspaces, where fx no longer reads them"),
+        .manual_backup_available => try writer.print("a backup you can restore is at {f}", .{text_utils.terminalSafe(diagnostic.recovery_path orelse "")}),
+        .retired_skill_match_fuzzy => try writer.writeAll("it sets skill_match_fuzzy, which fx no longer reads; remove it, since fx now loads a skill only when it is asked for by name"),
+        .invalid_context_limits => try writer.writeAll("each context_limits key must be one of " ++ context_limits.name_list ++ ", with a whole number of bytes or \"off\""),
+        .invalid_tool_placement => try writer.writeAll("each tool_placement key must be a built-in tool that can move (" ++ tool_placement.movable_list ++ "), with the value \"toolbox\" or \"direct\""),
+        .invalid_shortcuts => {
+            try writer.writeAll("the shortcuts map is ignored, and other settings still load; ");
+            // The key names the problem, unless it names only the map.
+            if (diagnostic.setting_key) |problem| if (!std.mem.eql(u8, problem, "shortcuts")) try writer.print("{f}; ", .{key});
+            try writer.print("bind each key to a command or a model preset (see fx config schema), at most {d} shortcuts", .{shortcut_rules.max_entries});
+        },
+        .invalid_additional_directories => try writer.print(
+            "additional_directories is ignored: it must be a list of at most {d} different absolute folder paths for this workspace",
             .{workspace_access.max_additional_directories},
-        );
-    }
-    if (diagnostic.cause == .invalid_skill_symlink_authorities) {
-        try writer.print(
-            "; skill_symlink_authorities must be an array of at most {d} absolute directory paths without .. components",
+        ),
+        .invalid_skill_symlink_authorities => try writer.print(
+            "skill_symlink_authorities must be a list of at most {d} absolute folder paths with no .. parts",
             .{max_skill_symlink_authorities},
-        );
+        ),
+        .reserved_provider_id => try writer.print("{f}", .{key}),
+        // Their message is the whole problem.
+        .mod_provider_problem, .unsupported_proxy, .refused_gateway_base_url => return writer.writeAll(diagnostic.message orelse ""),
+        .invalid_ultrafast_mode_override,
+        .invalid_provider_order_override,
+        .invalid_provider_strict_override,
+        .invalid_review_model_override,
+        .invalid_permission_mode_override,
+        .invalid_max_agent_steps_override,
+        .invalid_auto_compact_percent_override,
+        => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
     }
-    if (diagnostic.refusedEnvOverride()) |override| try writer.print("; {s}", .{override.rule()});
+    if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
 
 /// Upper bound on profile `skill_symlink_authorities` entries.
@@ -2836,7 +2898,7 @@ fn shortcutProblemKey(alloc: Allocator, problem: shortcut_rules.Problem) ![]u8 {
     if (chord.len == 0) return alloc.dupe(u8, "shortcuts");
     var reason_buffer: [shortcut_rules.max_reason_bytes]u8 = undefined;
     if (shortcut_rules.problemReason(problem, &reason_buffer)) |reason| {
-        return alloc.print("shortcuts.{s}; {s}", .{ chord, reason });
+        return alloc.print("shortcuts.{s}: {s}", .{ chord, reason });
     }
     if (field.len == 0) return alloc.print("shortcuts.{s}", .{chord});
     return alloc.print("shortcuts.{s}.{s}", .{ chord, field });
@@ -3721,8 +3783,8 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
-        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be an array") != null);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be a list of at most 32 absolute folder paths") != null);
     }
     try std.testing.expect(found);
 }
@@ -3759,7 +3821,7 @@ test "late reserved custom connection keeps loading sibling connections with a w
         found = true;
         var buffer: [512]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        try writeDiagnosticMetadata(&writer, diagnostic);
+        try writeDiagnosticLine(&writer, diagnostic);
         try std.testing.expect(std.mem.find(
             u8,
             writer.buffered(),
@@ -6323,8 +6385,8 @@ test "a refused FX_PROVIDER_ORDER, FX_PROVIDER_STRICT or FX_REVIEW_MODEL never a
 
     var detail: std.Io.Writer.Allocating = .init(alloc);
     defer detail.deinit();
-    try writeDiagnosticMetadata(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
-    try std.testing.expectEqualStrings("; " ++ comptime types.RefusedEnvOverride.provider_order.rule(), detail.written());
+    try writeDiagnosticLine(&detail.writer, .{ .layer = .user, .cause = .invalid_provider_order_override });
+    try std.testing.expectEqualStrings("FX_PROVIDER_ORDER has a value fx can't use; it accepts " ++ comptime types.RefusedEnvOverride.provider_order.accepts(), detail.written());
 }
 
 test "FX_REVIEW_MODEL takes a model id with spaces around it, and its rule does not say spaces are refused" {
@@ -6645,7 +6707,7 @@ test "a reserved shortcut names its reason, and only the map is dropped" {
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+c; ctrl+c is reserved for fx: interrupts a running turn and exits",
+        "shortcuts.ctrl+c: ctrl+c is reserved for fx: interrupts a running turn and exits",
         settings.shortcut_problem.?,
     );
 }
@@ -6659,7 +6721,7 @@ test "a hand-written refused command is named at load, and only the map is dropp
     try std.testing.expectEqualStrings("light", settings.theme.?);
     try std.testing.expect(settings.shortcuts == null);
     try std.testing.expectEqualStrings(
-        "shortcuts.ctrl+u; /permissions ask is not available from shortcuts",
+        "shortcuts.ctrl+u: /permissions ask is not available from shortcuts",
         settings.shortcut_problem.?,
     );
 }
