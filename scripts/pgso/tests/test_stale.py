@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import io
@@ -8,7 +9,9 @@ import json
 import pathlib
 import re
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
@@ -23,46 +26,326 @@ def mismatch(name: str, kind: str = "control flow", which: str = "hash") -> str:
 RETURN_PATH = "warning: /tmp/fx.bc: Profile in core.loop partially ignored, possibly due to the lack of a return path."
 
 
-class StaleProfileUseTests(unittest.TestCase):
-    def test_mismatched_records_within_the_share_pass_and_are_recorded(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join([mismatch("core.b"), mismatch("core.a", "basic block count", "counter"), RETURN_PATH, ""]))
-        self.assertEqual(("core.a", "core.b"), check.mismatched)
+def missing(name: str) -> str:
+    return f"warning: /tmp/fx.bc: no profile data available for function {name} Hash = 742261418966908927 up to 0 count discarded"
 
-    def test_the_line_llvm_writes_counts_as_a_mismatch(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=15512)
-        check(
+
+def records(mismatched=(), missing_names=(), exempt=()) -> stale.StaleRecords:
+    return stale.StaleRecords(frozenset(mismatched), frozenset(missing_names), frozenset(exempt))
+
+
+INSTRUMENTED_IR = (
+    'source_filename = "fx"\n'
+    '@"__profc_fx_Store(.{ .a = 1 }).load" = private global [3 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@"__profd_fx_Store(.{ .a = 1 }).load" = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 6074018186061122157, i64 382993475055910911, i64 sub (i64 ptrtoint (ptr @"__profc_fx_Store(.{ .a = 1 }).load" to i64)\n'
+    '@__profc_fx_norec = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_fx_norec = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -545198268052717695, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_fx_norec to i64)\n'
+    '@__profc_main = private global [2 x i64] zeroinitializer, section "__llvm_prf_cnts", comdat, align 8\n'
+    '@__profd_main = private global { i64, i64, i64, i64, ptr, ptr, i32, [3 x i16], i32 } '
+    '{ i64 -2624081020897602054, i64 742261418966908927, i64 sub (i64 ptrtoint (ptr @__profc_main to i64)\n'
+)
+
+
+class StaleWarningTests(unittest.TestCase):
+    def test_both_lines_llvm_writes_are_read_by_name(self) -> None:
+        # The lines LLVM 22 writes, the second only with -pgo-warn-missing-function.
+        stderr = "\n".join([
             "warning: /home/runner/work/_temp/fx-pgso-stale/candidate/fx.opt-size.bc: function control flow change detected"
-            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded"
+            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded",
+            missing("mem.Allocator.free__func_16513"),
+            mismatch("core.a", "basic block count", "counter"),
+            RETURN_PATH,
+        ])
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual({"core.shared.text_utils.SecretSpans.nextBefore", "core.a"}, mismatched)
+        self.assertEqual({"mem.Allocator.free__func_16513"}, missing_names)
+        self.assertEqual(RETURN_PATH, rest)
+
+    def test_a_name_with_spaces_is_read_whole(self) -> None:
+        # Lines LLVM 22 wrote on the Dec 11 night's own commit.
+        spaced = (
+            "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+            "core.auth.subscription_session.Store(.{ .auth_file_name = &.{ ... }[0..(...)], .mutation_lock_file_name ="
+            " &.{ ... }[0..(...)], .trace_label = &.{ ... }[0..(...)] },error.InvalidChatGptAuthSession,"
+            "error.ChatGptOAuthUnavailable).load",
         )
-        self.assertEqual(("core.shared.text_utils.SecretSpans.nextBefore",), check.mismatched)
+        stderr = "\n".join(
+            [f"warning: /home/runner/work/_temp/fx-pgso-stale/ir/pgso/fx.bc: no profile data available for function {name}"
+             " Hash = 381145081723147342 up to 0 count discarded" for name in spaced]
+            + [mismatch("Store(.{ .a = 1 }).load")]
+        )
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual(set(spaced), missing_names)
+        self.assertEqual({"Store(.{ .a = 1 }).load"}, mismatched)
+        self.assertEqual("", rest)
 
-    def test_a_mismatch_line_with_other_text_after_it_is_strict_stderr(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
-            check(mismatch("core.a") + " up to 12 count discarded and more")
+    def test_a_warning_with_other_text_after_it_is_strict_stderr(self) -> None:
+        for line in (mismatch("core.a") + " up to 12 count discarded and more", missing("core.b") + " extra"):
+            with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+                stale.stale_profile_use_stderr(line)
 
-    def test_a_share_past_the_limit_fails(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=10)
-        too_many = int(10 * stale.MAX_STALE_MISMATCH_SHARE) + 1
-        with self.assertRaisesRegex(PgsoError, f"{too_many} of 10 profiled functions no longer match"):
-            check("\n".join(mismatch(f"core.f{index}") for index in range(too_many)))
-
-    def test_exactly_the_limit_passes(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
-        check("\n".join(mismatch(f"core.f{index}") for index in range(int(100 * stale.MAX_STALE_MISMATCH_SHARE))))
-
-    def test_any_other_stderr_is_judged_by_the_strict_rule(self) -> None:
-        check = stale.StaleProfileUse(profiled_functions=100)
+    def test_the_real_run_strips_only_record_warnings_then_applies_the_strict_rule(self) -> None:
+        stale.stale_profile_use_stderr("\n".join([mismatch("core.a"), missing("core.b"), RETURN_PATH, ""]))
         with self.assertRaisesRegex(PgsoError, "profile use wrote unexpected stderr: error: something broke"):
-            check(mismatch("core.a") + "\nerror: something broke")
+            stale.stale_profile_use_stderr(mismatch("core.a") + "\nerror: something broke")
         many_return_paths = "\n".join(RETURN_PATH.replace("core.loop", f"core.loop{index}") for index in range(pipeline.MAX_RETURN_PATH_WARNINGS + 1))
         with self.assertRaisesRegex(PgsoError, "lost part of their profile"):
-            check(many_return_paths)
+            stale.stale_profile_use_stderr(many_return_paths)
 
-    def test_an_empty_profile_is_refused(self) -> None:
+    def test_the_probe_applies_the_strict_rule_too(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+            stale.StaleRecords.from_probe(missing("core.b") + "\nerror: something broke")
+
+
+class TreatmentTests(unittest.TestCase):
+    def test_every_function_without_a_usable_record_is_treated_but_the_exempt(self) -> None:
+        # The nightly removes the startup-exempt functions' records on purpose,
+        # so they stay unprofiled, not cold.
+        found = stale.StaleRecords.from_probe(
+            "\n".join([mismatch("core.changed"), missing("core.renamed__func_7"), missing("core.startup_cold")]),
+            frozenset({"core.startup_cold"}),
+        )
+        self.assertEqual(("core.changed", "core.renamed__func_7"), found.unusable)
+
+    def test_a_renumbered_zig_generic_is_any_name_with_a_func_number(self) -> None:
+        for name in ("mem.Allocator.free__func_16513", "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+                     "Io.concurrent__func_402.TypeErased.start"):
+            self.assertTrue(stale.is_renumbered_generic(name), name)
+        for name in ("heap.ArenaAllocator.deinit", "core.func_table.lookup", "c.errno__func", "a__funcs_1"):
+            self.assertFalse(stale.is_renumbered_generic(name), name)
+
+    def test_the_share_counts_drift_and_leaves_renumbered_generics_apart(self) -> None:
+        found = records(
+            mismatched=("core.changed", "mem.free__func_9"),
+            missing_names=("core.new", "mem.free__func_12", "Io.print__func_27", "core.startup_cold"),
+            exempt=("core.startup_cold",),
+        )
+        # A mismatched generic changed its code, so it counts; a generic with
+        # no record only moved its number.
+        self.assertEqual(("Io.print__func_27", "mem.free__func_12"), found.renumbered)
+        self.assertEqual(("core.changed", "core.new", "mem.free__func_9"), found.drifted)
+        # Every one of them still gets a zero-count record.
+        self.assertEqual(("Io.print__func_27", "core.changed", "core.new", "mem.free__func_12", "mem.free__func_9"), found.unusable)
+        self.assertEqual(3 / 30, found.check_share(30))
+        many_renumbered = records(missing_names=[f"g__func_{index}" for index in range(50)])
+        self.assertEqual(0.0, many_renumbered.check_share(100))
+
+    def test_the_share_counts_records_that_do_not_fit_and_functions_with_none(self) -> None:
+        share = records(mismatched=("a",), missing_names=("b", "c"), exempt=("c",)).check_share(20)
+        self.assertEqual(2 / 20, share)
+        limit = int(100 * stale.MAX_STALE_MISMATCH_SHARE)
+        records(missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
+        with self.assertRaisesRegex(PgsoError, f"{limit + 1} of 100 profiled functions drifted"):
+            records(mismatched=["m"], missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
         with self.assertRaisesRegex(PgsoError, "no functions"):
-            stale.StaleProfileUse(profiled_functions=0)("")
+            records().check_share(0)
+
+    def fake_runs(self, stdout: str = "", stderr: str = ""):
+        calls = []
+
+        def run(argv, **options):
+            argv = list(map(str, argv))
+            calls.append((argv, options))
+            if "-o" in argv:
+                pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"BC\xc0\xde")
+            return types.SimpleNamespace(stdout=stdout, stderr=stderr)
+
+        return run, calls
+
+    def paths(self) -> pipeline.PipelinePaths:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        paths = pipeline.PipelinePaths.create(pathlib.Path(temp.name) / "out")
+        paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        paths.bitcode.write_bytes(b"BC\xc0\xde unmarked")
+        return paths
+
+    def toolchain(self):
+        return types.SimpleNamespace(
+            opt=pathlib.Path("/llvm/bin/opt"), llvm_bin=pathlib.Path("/llvm/bin"), llvm_profdata=pathlib.Path("/llvm/bin/llvm-profdata"),
+            libllvm=pathlib.Path("/llvm/lib/libLLVM.so"), target="aarch64-linux",
+        )
+
+    def test_the_instrumented_module_gives_each_function_its_record_shape(self) -> None:
+        # Lines llvm-dis 22 printed for a module instrumented with the
+        # nightly's GENERATION_FLAGS.
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        self.assertEqual("fx", instrumented.source_filename)
+        self.assertEqual(("fx;norec", 742261418966908927, 1), instrumented.record_name("norec"))
+        self.assertEqual(("fx;Store(.{ .a = 1 }).load", 382993475055910911, 2), instrumented.record_name("Store(.{ .a = 1 }).load"))
+        self.assertEqual(("main", 742261418966908927, 1), instrumented.record_name("main"))
+        self.assertIsNone(instrumented.record_name("gone"))
+
+    def test_each_treated_function_gets_a_record_of_zero_counts(self) -> None:
+        instrumented = stale.InstrumentedFunctions.from_ir(INSTRUMENTED_IR.splitlines(keepends=True))
+        text, unknown = stale.zero_records(("Store(.{ .a = 1 }).load", "gone", "norec"), instrumented)
+        self.assertEqual(["gone"], unknown)
+        self.assertEqual(
+            "# IR level Instrumentation Flag\n:ir\n\n"
+            "fx;Store(.{ .a = 1 }).load\n# Func Hash:\n382993475055910911\n# Num Counters:\n2\n# Counter Values:\n0\n0\n\n"
+            "fx;norec\n# Func Hash:\n742261418966908927\n# Num Counters:\n1\n# Counter Values:\n0\n\n",
+            text,
+        )
+
+    def test_the_records_are_merged_into_the_nights_profile_and_the_bitcode_is_untouched(self) -> None:
+        paths = self.paths()
+        paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+        paths.merged_profile.write_bytes(b"night")
+        run, calls = self.fake_runs()
+
+        def run_with_listing(argv, **options):
+            result = run(argv, **options)
+            if str(argv[0]).endswith("llvm-dis"):
+                pathlib.Path(list(map(str, argv))[-1]).write_text(INSTRUMENTED_IR)
+            if "merge" in list(map(str, argv)):
+                pathlib.Path(list(map(str, argv))[-1]).write_bytes(b"merged")
+            return result
+
+        with mock.patch.object(stale, "run_checked", run_with_listing), mock.patch.object(stale, "instrumentation_argv", lambda toolchain, paths: ("/llvm/bin/opt", "-pgo-kind=pgo-instr-gen-pipeline", str(paths.bitcode), "-o", str(paths.instrumented_bitcode))):
+            paths.instrumented_bitcode.parent.mkdir(parents=True, exist_ok=True)
+            added, unknown = stale.add_zero_records(self.toolchain(), paths, records(mismatched=("norec",), missing_names=("gone",)))
+        self.assertEqual((1, ["gone"]), (added, unknown))
+        merge = next(argv for argv, _ in calls if "merge" in argv)
+        self.assertEqual(["/llvm/bin/llvm-profdata", "merge"], merge[:2])
+        self.assertIn("fx;norec\n", (paths.logs / "stale-zero-records.proftext").read_text())
+        self.assertEqual(b"merged", paths.merged_profile.read_bytes())
+        self.assertEqual(b"BC\xc0\xde unmarked", paths.bitcode.read_bytes())
+        self.assertFalse(paths.instrumented_bitcode.exists())
+        self.assertFalse(paths.instrumented_bitcode.with_suffix(".ll").exists())
+
+    def test_nothing_is_added_when_every_record_fits(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs()
+        with mock.patch.object(stale, "run_checked", run):
+            self.assertEqual((0, []), stale.add_zero_records(self.toolchain(), paths, records(missing_names=("x",), exempt=("x",))))
+        self.assertEqual([], calls)
+
+    def test_the_probe_runs_profile_use_naming_missing_records_and_keeps_no_bitcode(self) -> None:
+        paths = self.paths()
+        run, calls = self.fake_runs(stderr="\n".join([mismatch("core.b"), missing("core.a")]))
+        with mock.patch.object(stale, "run_checked", run), mock.patch.object(stale, "profile_use_argv", lambda toolchain, paths, output=None: ("/llvm/bin/opt", "--disable-vp", "-profile-file=p", "in.bc", "-o", str(output))):
+            found = stale.probe_profile_use(self.toolchain(), paths, frozenset())
+        argv = calls[0][0]
+        self.assertEqual(["/llvm/bin/opt", "-pgo-warn-missing-function", "--disable-vp"], argv[:3])
+        self.assertFalse(pathlib.Path(argv[argv.index("-o") + 1]).exists())
+        self.assertEqual(("core.a", "core.b"), found.unusable)
+
+
+class FidelityTests(unittest.TestCase):
+    def manifests(
+        self,
+        *,
+        stale_size: float,
+        night_size: float,
+        stale_sha: str = "a" * 40,
+        night_sha: str = "a" * 40,
+        night_source: str | None = None,
+        stale_profile: str = "c" * 64,
+        night_profile: str = "c" * 64,
+    ):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        (root / "night").mkdir()
+        built = {
+            "evidence": {
+                "source_sha": stale_sha,
+                "night": {"source_sha": night_sha, "profile_sha256": stale_profile},
+                "candidate": {"size": {"size_mib": stale_size}},
+                "profile_use": {"share": 0.001},
+            }
+        }
+        night = {
+            "evidence": {
+                "identity": {"source_sha": night_source or night_sha},
+                "profile": {"sha256": night_profile},
+                "artifacts": {"candidate": {"size": {"size_mib": night_size}}},
+            }
+        }
+        (root / "stale.json").write_text(json.dumps(built))
+        (root / "night" / "manifest.json").write_text(json.dumps(night))
+        return root / "stale.json", root / "night"
+
+    def test_a_candidate_within_the_gap_passes_and_one_past_it_fails(self) -> None:
+        self.assertIn("+0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.83, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, "past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79))
+        # A smaller candidate past the gap fails too.
+        self.assertIn("-0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.75, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, r"\(-0\.090 MiB\).*past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=7.70, night_size=7.79))
+
+    def test_only_the_nights_own_commit_compares_and_says_so_apart_from_size(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "^wrong commit: the stale candidate was built from b{40}, not the night's source commit a{40}; .*sizes were not compared$"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79, stale_sha="b" * 40))
+        with self.assertRaisesRegex(PgsoError, "^wrong night: "):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40, night_sha="b" * 40, night_source="a" * 40))
+
+    def test_a_night_of_the_same_commit_with_another_profile_is_the_wrong_night(self) -> None:
+        # Two nights can build one commit: the profile tells them apart.
+        with self.assertRaisesRegex(
+            PgsoError, f"^wrong night: the stale candidate used the profile {'d' * 64}, but the night given has the profile {'c' * 64}; sizes not compared$"
+        ):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_profile="d" * 64))
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeSize:
+    size_mib: float
+    preferred_headroom_met: bool = True
+
+
+class RunCandidateTests(unittest.TestCase):
+    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        night = types.SimpleNamespace(
+            profile=root / "merged.profdata", lists={}, source_sha="a" * 40, update_channel="dev", profile_sha256="c" * 64
+        )
+        toolchain = types.SimpleNamespace(platform=types.SimpleNamespace(read_control_identity=lambda *_: "control"))
+        candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
+        apply_profile = mock.Mock()
+        with contextlib.ExitStack() as stack:
+            for name, value in {
+                "load_night_profile": mock.Mock(return_value=night),
+                "build_control": mock.Mock(),
+                "emit_bitcode": mock.Mock(return_value="b" * 64),
+                "copy_file": mock.Mock(),
+                "profiled_function_count": mock.Mock(return_value=profiled_functions),
+                "read_text": mock.Mock(return_value=""),
+                "probe_profile_use": mock.Mock(return_value=found),
+                "add_zero_records": mock.Mock(return_value=(len(found.unusable), [])),
+                "apply_profile": apply_profile,
+                "link_candidate": mock.Mock(),
+                "verify_candidate": mock.Mock(return_value=candidate),
+                "checkout_sha": mock.Mock(return_value="a" * 40),
+            }.items():
+                stack.enter_context(mock.patch.object(stale, name, value))
+            stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=toolchain))
+            arguments = types.SimpleNamespace(
+                output_dir=root / "out", profile_dir=root / "night", target="aarch64-linux", zig="zig", llvm_bin=root / "llvm"
+            )
+            try:
+                return stale.run_candidate(arguments), apply_profile
+            except PgsoError:
+                self.assertFalse(apply_profile.called, "a share past the limit must stop the run before profile use")
+                raise
+
+    def test_a_share_past_the_limit_fails_the_run(self) -> None:
+        drifted = records(missing_names=[f"f{index}" for index in range(11)])
+        with self.assertRaisesRegex(PgsoError, "11 of 100 profiled functions drifted"):
+            self.run_candidate(drifted, 100)
+
+    def test_the_manifest_is_never_eligible(self) -> None:
+        manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)
+        self.assertTrue(apply_profile.called)
+        payload = json.loads(manifest.read_text())
+        self.assertIs(False, payload["eligible"])
+        self.assertEqual(0.01, payload["evidence"]["profile_use"]["share"])
+        self.assertEqual("c" * 64, payload["evidence"]["night"]["profile_sha256"])
 
 
 class NightlyPathTests(unittest.TestCase):
