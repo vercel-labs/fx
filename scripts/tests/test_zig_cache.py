@@ -115,6 +115,35 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
+# macos.yml runs only for pull requests, so macos-zig-cache.yml saves main's
+# entries for its jobs, and must build what they build for the entry to help.
+MACOS = "macos.yml"
+MACOS_FILL = "macos-zig-cache.yml"
+ZIG_BUILD = re.compile(r"(?m)^\s+(?:run:[ \t]+)?(zig build\b.*?)[ \t]*$")
+
+
+def macos_cache_problems(workflows: dict[str, str]) -> list[str]:
+    """Every macos.yml job whose Zig cache no macos-zig-cache.yml job saves
+    with the same zig build commands, in `workflows`, which maps each
+    workflow's file name to its text."""
+    def keyed_jobs(text: str) -> dict[str, list[str]]:
+        found = {}
+        for job_text in workflow_jobs(text).values():
+            for step in job_steps(job_text):
+                if step_key(step, "uses") == SETUP_ZIG:
+                    found[step_input(step, "cache-key")] = ZIG_BUILD.findall(job_text)
+        return found
+
+    fill = keyed_jobs(workflows[MACOS_FILL])
+    found = []
+    for key, commands in keyed_jobs(workflows[MACOS]).items():
+        if key not in fill:
+            found.append(f"{MACOS_FILL} saves no Zig cache {key}")
+        elif fill[key] != commands:
+            found.append(f"{MACOS_FILL} builds {fill[key]} for Zig cache {key}, but {MACOS} builds {commands}")
+    return found
+
+
 def job(steps: str, name: str = "a") -> str:
     return f"  {name}:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n{steps}"
 
@@ -206,6 +235,33 @@ class ZigCacheTests(unittest.TestCase):
             ["dev-build.yml: build restores Zig cache ci-build, which no job saves on main"],
             zig_cache_problems({"dev-build.yml": uncalled}),
         )
+
+    def test_the_macos_cache_jobs_build_what_macos_yml_builds(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        self.assertEqual([], macos_cache_problems(workflows))
+        # The check reads both jobs that restore a cache, so it cannot pass on none.
+        self.assertIn("cache-key: macos-unit-ReleaseSafe\n", workflows[MACOS])
+        self.assertIn("cache-key: macos-build-ReleaseSafe-baseline\n", workflows[MACOS])
+
+    def test_a_macos_cache_job_that_builds_something_else_fails(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        for old, new, key in (
+            ("zig build -Doptimize=ReleaseSafe -Dcpu=baseline", "zig build -Doptimize=ReleaseSafe", "macos-build-ReleaseSafe-baseline"),
+            ("zig build test -Doptimize=ReleaseSafe --summary all", "zig build test-fx -Doptimize=ReleaseSafe --summary all", "macos-unit-ReleaseSafe"),
+        ):
+            with self.subTest(new=new):
+                changed = {**workflows, MACOS_FILL: workflows[MACOS_FILL].replace(old, new)}
+                problems = macos_cache_problems(changed)
+                self.assertEqual(1, len(problems), problems)
+                self.assertIn(f"for Zig cache {key}, but {MACOS} builds", problems[0])
+                # The same change in macos.yml alone fails too.
+                changed = {**workflows, MACOS: workflows[MACOS].replace(old, new)}
+                self.assertEqual(1, len(macos_cache_problems(changed)))
+
+    def test_a_macos_cache_no_job_saves_fails(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-unit-ReleaseSafe\n", "cache-key: macos-unit-Debug\n")}
+        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-unit-Debug"], macos_cache_problems(changed))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")

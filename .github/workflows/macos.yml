@@ -71,17 +71,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-unit-ReleaseSafe
 
       - name: Test signing and release routing
         run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
 
+      # --summary all only prints each step's result and the test count.
       - name: Run unit tests
-        run: zig build test -Doptimize=ReleaseSafe
+        run: zig build test -Doptimize=ReleaseSafe --summary all
 
   build:
     name: macOS arm64 build
@@ -95,11 +97,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          use-cache: false
+          cache-key: macos-build-ReleaseSafe-baseline
 
       # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.

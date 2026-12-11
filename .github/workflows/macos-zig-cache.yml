@@ -1,0 +1,99 @@
+name: macOS Zig cache
+
+# macos.yml runs only for pull requests, and pull requests never save a Zig
+# cache, so this workflow saves main's entries for macos.yml's unit and build
+# jobs. Once a day it restores each job's entry for the current Zig version
+# and build files, and only when main has none does it run the job's build
+# and save one. Then it deletes that job's older entries, so each job keeps
+# one entry in the repository's cache quota. A pull request restores the
+# newest entry whose key starts the same way (.github/actions/setup-zig).
+# Each job here runs the same zig build command as its macos.yml job, which
+# scripts/tests/test_zig_cache.py checks.
+on:
+  schedule:
+    # 03:47 UTC, when macOS runners wait least.
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Deletes the older entries.
+  actions: write
+
+concurrency:
+  group: macos-zig-cache
+  cancel-in-progress: false
+
+jobs:
+  unit:
+    name: Save the macOS unit test cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-unit-ReleaseSafe
+
+      - name: Run unit tests
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      # The cache holds what the build compiled, even when a test failed.
+      - name: Save Zig cache
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Delete older entries
+        if: ${{ !cancelled() && steps.zig.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.zig.outputs.cache-key }}
+        run: scripts/delete-older-caches.sh "$KEY"
+
+  build:
+    name: Save the macOS build cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-build-ReleaseSafe-baseline
+
+      - name: Build
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+
+      - name: Save Zig cache
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+      - name: Delete older entries
+        if: ${{ !cancelled() && steps.zig.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.zig.outputs.cache-key }}
+        run: scripts/delete-older-caches.sh "$KEY"
