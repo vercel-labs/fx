@@ -1494,10 +1494,12 @@ pub const AssistantPacer = struct {
 
             const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
             if (emit_len > 0) {
+                // Only words that went out leave the backlog, so a failed
+                // emit leaves them queued with their arrival times.
+                try self.emitLen(cb, emit_len);
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = word_backlog_at_entry - k;
                 self.dropOldestWords(k);
-                try self.emitLen(cb, emit_len);
                 debug_trace.logf(
                     "pacer",
                     "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
@@ -2353,6 +2355,116 @@ test "presentation boundary preserves callback errors and pending bytes" {
         pacer.flushPresentationAtBoundary(alloc, 0, callbacks),
     );
     try std.testing.expectEqualStrings("\x1b[1", pacer.pending.items);
+}
+
+// FXC-3986, from #5553's deep review: a reveal of words with no tail slot
+// dropped their arrival times, moved the backlog on, and noted the reveal
+// before its emit. When the emit failed, the retry took the words for new
+// ones and waited a frame for a reveal that had not happened.
+test "a word reveal whose emit fails leaves the words as they were, so the retry shows them at once" {
+    const alloc = std.testing.allocator;
+    const Flaky = struct {
+        cap: TestCapture = .{},
+        fail: bool = false,
+
+        fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return error.InjectedEmitFailure;
+            try TestCapture.emit(&self.cap, text);
+        }
+    };
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var flaky = Flaky{};
+    defer flaky.cap.deinit();
+    const callbacks: TickCallbacks = .{ .emit_ctx = &flaky, .emit_fn = Flaky.emit, .finish_ctx = &flaky.cap, .finish_fn = TestCapture.finish };
+    try pacer.enqueue(alloc, "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n");
+    try pacer.tick(alloc, 0, callbacks);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+
+    // The ten words left waited the age cap, so this tick shows them all,
+    // but its emit fails.
+    flaky.fail = true;
+    try std.testing.expectError(error.InjectedEmitFailure, pacer.tick(alloc, reveal_age_cap_ns, callbacks));
+    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 10, .at_ns = 0 }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    try std.testing.expectEqual(@as(usize, 10), pacer.prev_word_backlog);
+    try std.testing.expectEqual(@as(?i128, 0), pacer.last_reveal_ns);
+
+    // Less than a frame later, the retry shows them.
+    flaky.fail = false;
+    try pacer.tick(alloc, reveal_age_cap_ns + 4 * std.time.ns_per_ms, callbacks);
+    try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, flaky.cap.emitted.items, "pb"));
+}
+
+// FXC-3986: the edge cases of the arrival times kept for words with no tail
+// slot.
+test "word arrivals past the list's size join the newest, whose older time shows them sooner, never later" {
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    // One word arrives each millisecond, 70 in all.
+    for (0..70) |index| pacer.noteWordBacklog(index + 1, @as(i128, @intCast(index)) * std.time.ns_per_ms);
+    try std.testing.expectEqual(max_word_arrivals, pacer.word_arrival_count);
+    try std.testing.expectEqual(WordArrival{ .words = 7, .at_ns = 63 * std.time.ns_per_ms }, pacer.word_arrivals[max_word_arrivals - 1]);
+    try std.testing.expectEqual(@as(usize, 63), pacer.expiredWordCount(62 * std.time.ns_per_ms + reveal_age_cap_ns));
+    try std.testing.expectEqual(@as(usize, 70), pacer.expiredWordCount(63 * std.time.ns_per_ms + reveal_age_cap_ns));
+}
+
+test "words that leave the backlog without a reveal leave the arrival list from its front" {
+    const ms = std.time.ns_per_ms;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    pacer.noteWordBacklog(3, 0);
+    pacer.noteWordBacklog(7, 10 * ms);
+    pacer.noteWordBacklog(12, 20 * ms);
+    // Six of the twelve leave: the first arrival's three and three of the
+    // second's four.
+    pacer.noteWordBacklog(6, 30 * ms);
+    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    // The same backlog notes nothing, and a larger one adds the new words.
+    pacer.noteWordBacklog(6, 40 * ms);
+    pacer.noteWordBacklog(8, 50 * ms);
+    try std.testing.expectEqualSlices(WordArrival, &.{ .{ .words = 1, .at_ns = 10 * ms }, .{ .words = 5, .at_ns = 20 * ms }, .{ .words = 2, .at_ns = 50 * ms } }, pacer.word_arrivals[0..pacer.word_arrival_count]);
+}
+
+test "a reveal drops its words from the front of the arrival list, across arrivals and past its end" {
+    const ms = std.time.ns_per_ms;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(std.testing.allocator);
+    pacer.noteWordBacklog(2, 0);
+    pacer.noteWordBacklog(5, 5 * ms);
+    pacer.noteWordBacklog(9, 10 * ms);
+    pacer.dropOldestWords(0);
+    try std.testing.expectEqual(@as(usize, 3), pacer.word_arrival_count);
+    // Two whole arrivals and one word of the third.
+    pacer.dropOldestWords(6);
+    try std.testing.expectEqualSlices(WordArrival, &.{.{ .words = 3, .at_ns = 10 * ms }}, pacer.word_arrivals[0..pacer.word_arrival_count]);
+    pacer.dropOldestWords(10);
+    try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
+}
+
+// An arrival time kept past them would make the next words show early.
+test "clear, discardPendingText, and a tick with a tail slot forget the word arrivals" {
+    const alloc = std.testing.allocator;
+    for ([_]enum { clear, discard_pending_text, tail_slot }{ .clear, .discard_pending_text, .tail_slot }) |reset| {
+        errdefer std.debug.print("reset {t}\n", .{reset});
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, "pa01 pa02 pa03 pa04 pa05 pa06 ");
+        try pacer.tick(alloc, 0, cap.callbacks());
+        try std.testing.expectEqual(@as(usize, 1), pacer.word_arrival_count);
+        switch (reset) {
+            .clear => pacer.clear(alloc),
+            .discard_pending_text => pacer.discardPendingText(),
+            .tail_slot => {
+                try pacer.setTailAt(alloc, 1, reveal_frame_ns, .{ .words = 1 });
+                try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+                pacer.dropTail();
+            },
+        }
+        try std.testing.expectEqual(@as(usize, 0), pacer.word_arrival_count);
+    }
 }
 
 test "deferred presentation failure clears deferred_presentation, traces, and does not fail tick" {
