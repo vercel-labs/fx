@@ -887,9 +887,9 @@ pub const Auth = struct {
     /// keeps it.
     fn storeTokens(a: *Auth, token: oauth.Token) Allocator.Error!void {
         const access = try a.gpa.dupe(u8, token.access);
-        errdefer a.gpa.free(access);
+        errdefer wipeAndFree(a.gpa, access);
         const bearer = try std.mem.concat(a.gpa, u8, &.{ "Bearer ", token.access });
-        errdefer a.gpa.free(bearer);
+        errdefer wipeAndFree(a.gpa, bearer);
         const refresh: ?[]u8 = if (token.refresh) |r| try a.gpa.dupe(u8, r) else null;
         free(a.gpa, &a.access);
         free(a.gpa, &a.bearer);
@@ -959,11 +959,15 @@ pub const Auth = struct {
 pub const Error = http.Error || std.Io.Writer.Error || error{ InvalidRedirect, TooManyIssuers };
 
 fn free(gpa: Allocator, slot: *?[]u8) void {
-    if (slot.*) |s| {
-        std.crypto.secureZero(u8, s);
-        gpa.free(s);
-    }
+    if (slot.*) |s| wipeAndFree(gpa, s);
     slot.* = null;
+}
+
+/// Zeroes a block that holds a token or its header before it goes back
+/// (`RULES.md` R4.8).
+fn wipeAndFree(gpa: Allocator, s: []u8) void {
+    std.crypto.secureZero(u8, s);
+    gpa.free(s);
 }
 
 test {
@@ -1052,6 +1056,37 @@ test "a refresh gives back wiped every block that held the saved refresh token" 
 
 test "a refresh gives back wiped every block that held the saved refresh token, saved as escapes" {
     try expectRefreshWiped(saved_refresh, "s", "\\u0053ECRET_MARK-refresh-token");
+}
+
+const stored_access = "SECRET_MARK-access-token";
+
+/// Stores tokens whose access token is `stored_access` while the allocation
+/// at `fails_at` (0 for the access token's copy) of `storeTokens` fails;
+/// every block it gave back must be wiped of the token.
+fn expectStoreFailureWiped(fails_at: usize) !void {
+    const testing = std.testing;
+    var scan: http.ReleaseScan = .{ .needle = stored_access };
+    {
+        var client: http.Client = undefined;
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp" });
+        defer client.deinit();
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var a: Auth = .init(testing.io, failing.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        failing.fail_index = failing.alloc_index + fails_at;
+        try testing.expectError(error.OutOfMemory, a.storeTokens(.{ .access = stored_access, .refresh = "rt", .expires_in = null }));
+        try testing.expectEqual(@as(?[]u8, null), a.access);
+        try testing.expectEqual(@as(?[]u8, null), a.bearer);
+    }
+    try scan.expectWiped();
+}
+
+test "tokens that fail to store for memory at the Bearer header give back the access token wiped" {
+    try expectStoreFailureWiped(1);
+}
+
+test "tokens that fail to store for memory at the refresh token give back the access token and Bearer header wiped" {
+    try expectStoreFailureWiped(2);
 }
 
 test "a saved credential comes back whole: requests carry its token, and it saves the same" {

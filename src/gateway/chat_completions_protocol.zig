@@ -183,11 +183,70 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer secret_wipe.zeroAndFree(alloc, detail);
-    const encoded = try std.json.Stringify.valueAlloc(wiped, credential, .{});
+    try maskCredential(alloc, detail, credential);
+    return detail;
+}
+
+/// Masks `credential` in `detail` in place, in both forms a server can quote
+/// it: as sent and JSON-escaped.
+fn maskCredential(alloc: Allocator, detail: []u8, credential: []const u8) Allocator.Error!void {
+    if (credential.len == 0) return;
+    // Built through Wiping: the growing writer gives back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const encoded = try std.json.Stringify.valueAlloc(wiping.allocator(), credential, .{});
     defer secret_wipe.zeroAndFree(alloc, encoded);
     text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
     text_utils.maskLiteral(detail, credential);
-    return detail;
+}
+
+/// The longest a JSON-escaped byte can grow: `\u00XX`.
+const max_json_escape_bytes = 6;
+
+/// A copy of the start of `text` that a cut to `keep_bytes` can take, with
+/// each of `secrets` masked as `redact_error_detail` masks a credential. A
+/// cut made before the mask could split a secret and leave its first bytes
+/// in the text; a cut of this copy shows only asterisks of it. The copy runs
+/// past `keep_bytes` by the longest form of a secret, so a secret that starts
+/// before the cut is masked whole, and by one byte more, so the cut still
+/// sees that the text goes on. The caller cuts it and frees it with
+/// `zeroAndFree`.
+pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8, keep_bytes: usize) Allocator.Error![]u8 {
+    var longest: usize = 0;
+    for (secrets) |value| longest = @max(longest, value.len * max_json_escape_bytes);
+    const copy = try alloc.dupe(u8, text[0..@min(text.len, keep_bytes + longest + 1)]);
+    errdefer secret_wipe.zeroAndFree(alloc, copy);
+    for (secrets) |value| try maskCredential(alloc, copy, value);
+    return copy;
+}
+
+/// `key` as a list of one secret, held in `slot`, or no secrets without a key.
+pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
+    slot[0] = key orelse return &.{};
+    return slot;
+}
+
+test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
+    const alloc = std.testing.allocator;
+    const filler: [20]u8 = @splat('x');
+    const text: []const u8 = &filler ++ " refused SECRET_MARK, then more";
+    // The key starts at byte 29, so a cut at 33 lands in it: the copy masks
+    // it whole, and the cut shows no byte of it.
+    const masked = try maskedForCut(alloc, text, &.{"SECRET_MARK"}, 33);
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expectEqualStrings(&filler ++ " refused ****", masked[0..33]);
+    try std.testing.expectEqualStrings(&filler ++ " refused ***********", masked[0..40]);
+    // A rendered JSON value quotes the key JSON-escaped.
+    const escaped = try maskedForCut(alloc, "refused \"SECRET\\\\MARK\"", &.{"SECRET\\MARK"}, 12);
+    defer secret_wipe.zeroAndFree(alloc, escaped);
+    try std.testing.expectEqualStrings("refused \"************\"", escaped);
+    // With no secret near the cut, the cut of the copy is the cut of the text.
+    const plain = try maskedForCut(alloc, text, &.{"OTHER_KEY"}, 24);
+    defer secret_wipe.zeroAndFree(alloc, plain);
+    try std.testing.expectEqualStrings(text[0..24], plain[0..24]);
+    try std.testing.expect(plain.len > 24);
+    const none = try maskedForCut(alloc, text, &.{}, 24);
+    defer secret_wipe.zeroAndFree(alloc, none);
+    try std.testing.expectEqualStrings(text[0..25], none);
 }
 
 test "chat completions error masking survives JSON and recovery decoding" {
@@ -623,6 +682,8 @@ const ReasoningPart = struct {
 
 const Deltas = struct {
     content: ?[]const u8 = null,
+    /// This chunk holds the reply's first reasoning text or detail.
+    reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
 };
 
@@ -663,6 +724,9 @@ pub const Reducer = struct {
     reasoning: [2]ReasoningPart = @splat(.{}),
     reasoning_details: ReasoningPart = .{},
     reasoning_bytes: usize = 0,
+    /// A reasoning text or detail of this reply arrived. Chat Completions has
+    /// no start event, so the first one is the start.
+    reasoning_seen: bool = false,
     refusal_seen: bool = false,
     finish_reason: ?types.ProviderFinishReason = null,
     phase: enum { receiving, finished, done, closed } = .receiving,
@@ -762,7 +826,12 @@ pub const Reducer = struct {
         // chunk; it says nothing, so it counts as absent.
         if (non_null(delta, "function_call")) |value| if (!empty_function_call(value)) return error.InvalidChunk;
         if (non_null(delta, "audio") != null) return error.InvalidChunk;
+        const details_start = self.reasoning_details.bytes.items.len;
         const reasoning_delta = try self.accept_reasoning(delta);
+        const reasoned = reasoning_delta[0] != null or reasoning_delta[1] != null or
+            self.reasoning_details.bytes.items.len > details_start;
+        const reasoning_started = reasoned and !self.reasoning_seen;
+        self.reasoning_seen = self.reasoning_seen or reasoned;
         const content_start = self.content.items.len;
         if (non_null(delta, "content")) |value| try append_bounded(self.alloc, &self.content, try string(value), self.limits.content_bytes, error.ContentTooLarge);
         if (non_null(delta, "refusal")) |value| {
@@ -778,6 +847,7 @@ pub const Reducer = struct {
         }
         return .{
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
+            .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
         };
     }
@@ -1145,6 +1215,10 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
         if (events) |sink| {
+            if (deltas.reasoning_started) {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                sink.emit(.reasoning_started);
+            }
             for (deltas.reasoning) |delta| if (delta) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .reasoning_delta = text });
@@ -1349,6 +1423,7 @@ test "chat completions stripped replay-only rows are omitted without changing ca
         .{ .provider = changed, .model = replay.source.model },
         .{ .provider = provider, .model = "another-model" },
     }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        errdefer std.debug.print("failed case: model={s} with_instructions={}\n", .{ target.model, with_instructions });
         var request = test_request();
         request.model = target.model;
         if (!with_instructions) request.instructions = &.{};
@@ -1440,8 +1515,8 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     try std.testing.expect(std.mem.find(u8, body, "\"number\":0.12345678901234567890,\"large\":18446744073709551616") != null);
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
-    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
-        errdefer std.debug.print("failed case: {t}\n", .{other});
+    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }, [_][]const u8{ "changed binding", "unbound local", "gateway" }) |other, name| {
+        errdefer std.debug.print("failed case: {s}\n", .{name});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
@@ -1617,6 +1692,40 @@ test "chat completions reasoning presentation checks cancellation before content
         }
         try std.testing.expectEqual(@as(usize, 1), observer.reasoning_count);
         try std.testing.expectEqual(@as(usize, if (cancel) 0 else 1), observer.content_count);
+    }
+}
+
+test "chat completions reasoning start: the first reasoning item of a reply says so once, also an encrypted one, and an empty field does not" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const encrypted = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\",\"index\":0}]}}]}";
+    const cases = [_]struct { name: []const u8, chunks: []const []const u8, kinds: []const u8 }{
+        .{ .name = "encrypted details", .chunks = &.{ encrypted, encrypted, test_text }, .kinds = "reasoning_started;content_delta;" },
+        .{ .name = "reasoning text", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think \"}}]}", "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}", test_text }, .kinds = "reasoning_started;reasoning_delta;reasoning_delta;content_delta;" },
+        .{ .name = "empty and null fields", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\",\"reasoning_content\":null,\"reasoning_details\":null}}]}", test_text }, .kinds = "content_delta;" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        for (case.chunks) |chunk| try wire.print(std.testing.allocator, "data: {s}\n\n", .{chunk});
+        try wire.print(std.testing.allocator, "data: {s}\n\ndata: [DONE]\n\n", .{test_stop});
+        var kinds: Kinds = .{};
+        defer kinds.names.deinit(std.testing.allocator);
+        var flag = std.atomic.Value(bool).init(false);
+        var source = std.Io.Reader.fixed(wire.items);
+        var result = try consume_stream(std.testing.allocator, &source, test_request(), .{}, .{ .context = &kinds, .emit_fn = Kinds.emit }, &flag, null);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!kinds.failed);
+        try std.testing.expectEqualStrings(case.kinds, kinds.names.items);
     }
 }
 
@@ -2360,9 +2469,8 @@ test "chat completions terminal usage cannot introduce content tools or a differ
 test "chat completions usage trailers may omit the repeated finish reason" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
-        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
-            errdefer std.debug.print("failed case: {s}\n", .{reason});
+            errdefer std.debug.print("failed case: with tools {}, finish reason \"{s}\"\n", .{ with_tools, reason });
             var reducer = try Reducer.init(alloc, test_tool_request(), .{});
             defer reducer.deinit();
             try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2582,6 +2690,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
         .{ .reason = "content_filter", .failure = error.ContentFiltered },
         .{ .reason = "stop", .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.reason});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_call);
@@ -2759,9 +2868,8 @@ test "chat completions consume_stream wipes the parse of an error chunk that quo
         "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
         "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
     }) |event| {
-        errdefer std.debug.print("failed case: {s}\n", .{event});
         for ([_]usize{ 1, 7, 64 }) |size| {
-            errdefer std.debug.print("failed case: {d}\n", .{size});
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
             var wire: std.ArrayList(u8) = .empty;
             defer wire.deinit(std.testing.allocator);
             try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });

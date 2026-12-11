@@ -141,19 +141,21 @@ def require_exact_weights(
     weights: Mapping[str, int],
     names: Sequence[str],
     label: str,
+    source: pathlib.Path,
 ) -> None:
-    """Fail unless `weights` names exactly `names`: a missing weight would
-    leave an item out of the balance, and a stale one hides a removal."""
+    """Fail unless `weights`, read from `source`, names exactly `names`: a
+    missing weight would leave an item out of the balance, and a stale one
+    hides a removal."""
     missing = sorted(set(names) - set(weights))
     if missing:
         raise PgsoError(
-            f"{label} without a weight in scripts/pgso/shard-weights.json: "
+            f"{label} without a weight in {display(str(source))}: "
             + ", ".join(missing)
         )
     stale = sorted(set(weights) - set(names))
     if stale:
         raise PgsoError(
-            f"stale {label} weight in scripts/pgso/shard-weights.json: "
+            f"stale {label} weight in {display(str(source))}: "
             + ", ".join(stale)
         )
 
@@ -990,7 +992,7 @@ def run_plan(
     weights = load_shard_weights(weights_path)
     if phase == "measure":
         names = measurement_names()
-        require_exact_weights(weights.measurements, names, "measurement")
+        require_exact_weights(weights.measurements, names, "measurement", weights_path)
         return measure_matrix_payload(
             plan_shards(
                 [(name, weights.measurements[name]) for name in names],
@@ -1003,6 +1005,7 @@ def run_plan(
         weights.scenarios,
         [scenario.name for scenario in corpus.candidate_scenarios],
         "scenario",
+        weights_path,
     )
     scenarios = corpus.scenarios if phase == "training" else corpus.candidate_scenarios
     return matrix_payload(

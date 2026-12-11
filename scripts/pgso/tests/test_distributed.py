@@ -339,8 +339,8 @@ class WorkflowContractTests(unittest.TestCase):
                 stubs.mkdir()
                 calls = root / "calls.txt"
                 # Each download fails on purpose, so the step stops before it
-                # would unpack or link anything. LLVM checks its digest with
-                # sha256sum; Hyperfine goes through scripts/download-verified.sh.
+                # would unpack or link anything. LLVM and Hyperfine both go
+                # through scripts/download-verified.sh, which checks the digest.
                 workspace = root / "workspace"
                 (workspace / "scripts").mkdir(parents=True)
                 log = shlex.quote(str(calls))
@@ -368,16 +368,14 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"::error::no pinned", result.stdout)
                     self.assertIn(arch, result.stdout)
                     self.assertEqual("", recorded)
-                elif step_id.startswith("hyperfine"):
+                else:
                     archive = f"{tmp}/{url.rsplit('/', 1)[1]}"
+                    project = "llvm/llvm-project" if step_id.startswith("llvm") else "sharkdp/hyperfine"
                     self.assertEqual(
                         ["download-verified.sh",
-                         f"https://github.com/sharkdp/hyperfine/releases/download/{url}", digest, archive],
+                         f"https://github.com/{project}/releases/download/{url}", digest, archive],
                         recorded.splitlines(),
                     )
-                else:
-                    self.assertIn(f"/releases/download/{url} ", recorded)
-                    self.assertIn(f"sha256sum {digest}  ", recorded)
 
     def test_behavior_workers_install_pinned_zig_without_llvm(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[3]
@@ -477,14 +475,16 @@ class ShardPlanningTests(unittest.TestCase):
             weights.scenarios,
             [scenario.name for scenario in corpus.candidate_scenarios],
             "scenario",
+            DEFAULT_WEIGHTS,
         )
-        require_exact_weights(weights.measurements, measurement_names(), "measurement")
+        require_exact_weights(weights.measurements, measurement_names(), "measurement", DEFAULT_WEIGHTS)
 
     def test_exact_weights_reject_missing_and_stale_names(self) -> None:
-        with self.assertRaisesRegex(PgsoError, "scenario without a weight in .*: new-one"):
-            require_exact_weights({"old": 1}, ["old", "new-one"], "scenario")
-        with self.assertRaisesRegex(PgsoError, "stale measurement weight .*: gone"):
-            require_exact_weights({"kept": 1, "gone": 2}, ["kept"], "measurement")
+        source = pathlib.Path("/tmp/given-weights.json")
+        with self.assertRaisesRegex(PgsoError, "scenario without a weight in /tmp/given-weights.json: new-one"):
+            require_exact_weights({"old": 1}, ["old", "new-one"], "scenario", source)
+        with self.assertRaisesRegex(PgsoError, "stale measurement weight in /tmp/given-weights.json: gone"):
+            require_exact_weights({"kept": 1, "gone": 2}, ["kept"], "measurement", source)
 
     def test_weights_file_holds_positive_whole_seconds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -574,7 +574,7 @@ class ShardPlanningTests(unittest.TestCase):
             path.write_text(json.dumps(weights))
             for phase in ("training", "behavior"):
                 with self.subTest(phase=phase):
-                    with self.assertRaisesRegex(PgsoError, "without a weight .*: direct-help"):
+                    with self.assertRaisesRegex(PgsoError, f"without a weight in {re.escape(str(path))}: direct-help"):
                         run_plan(phase, "aarch64-macos", DEFAULT_CORPUS, path)
 
     def test_no_shard_exceeds_the_mean_plus_the_heaviest_item(self) -> None:

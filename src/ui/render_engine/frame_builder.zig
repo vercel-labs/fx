@@ -51,6 +51,11 @@ pub const BuildFrameOptions = struct {
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: terminal_diff.FrameTerminalTransition = .none,
+    /// The first row under the transcript rows the shadow proves when the
+    /// frame starts, or 0 when it proves none. The clear before the frame's
+    /// scroll never starts above it, so it never erases a proven row
+    /// (`tests/tla/screen_proof/ScreenProof.tla` Clears).
+    proven_clear_floor: u16 = 0,
     body_painter: ?SurfacePainter = null,
     /// Paints a bounded prompt tail after retained transcript rows and before
     /// footer/activity surfaces. It never replaces the transcript body owner.
@@ -58,6 +63,8 @@ pub const BuildFrameOptions = struct {
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
     presentation: FramePresentation = .styled,
+    /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
+    keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
     observation: ?FrameObservation = null,
 };
@@ -105,6 +112,7 @@ pub fn buildAndFlushFrame(
             committed_layout,
             shadow,
             plan.layout,
+            options.proven_clear_floor,
         ),
         options.terminal_transition,
         terminal_diff.FrameReset.fromPlanWithPasteEvents(
@@ -134,6 +142,7 @@ pub fn buildAndFlushFrame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = &movement,
+        .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
     });
@@ -145,7 +154,21 @@ pub fn buildAndFlushFrame(
     return result;
 }
 
+/// The first row the clear before the frame's scroll erases, or 0 for no
+/// clear: the row under the committed layout's transcript, but never above
+/// `proven_floor`. A floor past the screen leaves no row to clear.
 fn alignmentClearStartRow(
+    committed_layout: frame_layout.CommittedLayoutSnapshot,
+    shadow: *const vt_emulator.Grid,
+    target: types.Layout,
+    proven_floor: u16,
+) u16 {
+    const start = layoutClearStartRow(committed_layout, shadow, target);
+    if (start == 0 or proven_floor == 0) return start;
+    return if (proven_floor > target.rows) 0 else @max(start, proven_floor);
+}
+
+fn layoutClearStartRow(
     committed_layout: frame_layout.CommittedLayoutSnapshot,
     shadow: *const vt_emulator.Grid,
     target: types.Layout,

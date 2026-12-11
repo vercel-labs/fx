@@ -77,7 +77,7 @@
   { "file": "tui-mcp-http-many-servers.test.ts", "weight": 3 },
   { "file": "tui-monitor.test.ts", "weight": 150 },
   { "file": "tui-resume.test.ts", "weight": 801 },
-  { "file": "tui-resume-open.test.ts", "weight": 50 },
+  { "file": "tui-resume-open.test.ts", "weight": 54 },
   { "file": "tui-resume-history-fill.test.ts", "weight": 312 },
   { "file": "tui-program-resume.test.ts", "weight": 21 },
   { "file": "tui-rex-resume-rule.test.ts", "weight": 21 },
@@ -102,5 +102,6 @@
   { "file": "yolo-permission-mode.test.ts", "weight": 20 },
   { "file": "sandbox-provider.test.ts", "weight": 2 },
   { "file": "runner.test.ts", "weight": 134 },
-  { "file": "agent-profile-escalation.test.ts", "weight": 1 }
+  { "file": "agent-profile-escalation.test.ts", "weight": 1 },
+  { "file": "file-wait-helpers.test.ts", "weight": 2 }
 ]

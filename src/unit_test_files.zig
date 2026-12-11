@@ -59,6 +59,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
@@ -114,6 +115,7 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
@@ -900,6 +902,7 @@ test {
     _ = @import("ui/transcript/resume_projection.zig");
     _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/runtime_tests.zig");
+    _ = @import("ui/transcript/screen_proof.zig");
     _ = @import("ui/transcript/shimmer_runtime.zig");
     _ = @import("ui/transcript/source_preparation.zig");
     _ = @import("ui/transcript/store.zig");
