@@ -40,6 +40,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process, release_dry_run
 from scripts.pgso.model import PgsoError, make_folder, path_error, present, read_text, resolved, write_text
+from scripts.pgso.stale import DRIFT_MESSAGE
 from scripts.zig_imports import show_error
 
 GOOD = "good"
@@ -235,7 +236,9 @@ def with_lost_probes(results: Mapping[str, str], planned: set[str]) -> dict[str,
 # failure, cancelled, or skipped, empty when the step never ran), and for the
 # build and the scenario, the exit status their own script wrote last, which
 # is missing when the step was stopped by its time limit or a cancel.
-DRIFT_MESSAGE = "profiled functions no longer match the night's profile"
+# A commit older than the current share rule says it with these words.
+LEGACY_DRIFT_MESSAGE = "profiled functions no longer match the night's profile"
+DRIFT_MESSAGES = (DRIFT_MESSAGE, LEGACY_DRIFT_MESSAGE)
 UNKNOWN_SCENARIO = "unknown behavior scenario"
 
 
@@ -275,7 +278,7 @@ def probe_verdict(
     if build == "cancelled" or build_status is None:
         return Verdict(SKIP, "the candidate build did not finish: it was cancelled or ran past its time limit")
     if build_status != "0":
-        if DRIFT_MESSAGE in build_log:
+        if any(message in build_log for message in DRIFT_MESSAGES):
             return Verdict(SKIP, "the code drifted past the stale-profile limit")
         return Verdict(BAD, f"the candidate build or its gates failed: {_last_error(build_log)}")
     if smoke == "cancelled":
