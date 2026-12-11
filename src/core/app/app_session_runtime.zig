@@ -1359,6 +1359,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.worker), "holdSessionTransition")) {
                 agent.worker.holdSessionTransition();
             }
+            // A busy agent's switch waits for its turn, deferred, and its subagents wait with it.
+            holdSubagentsForSwitch(app, agent);
             errdefer {
                 agent.session_persistence.pending_live_session_wait = null;
                 releaseLiveSessionTransitionHold(app, agent);
@@ -1749,6 +1751,18 @@ pub fn Runtime(comptime App: type) type {
             return @import("app_agents_runtime.zig").Runtime(App).stopSubagentsForSwitch(app, agent);
         }
 
+        /// Holds the subagents of `agent`'s tree with `agent`'s own switch hold, so none sends a queued prompt
+        /// while the switch waits for `agent`'s turn (R3.8).
+        fn holdSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).holdSubagentsForSwitch(app, agent);
+        }
+
+        fn releaseSubagentsForSwitch(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "child_agents")) return;
+            @import("app_agents_runtime.zig").Runtime(App).releaseSubagentsForSwitch(app, agent);
+        }
+
         /// Says, in the session a switch opened, how many subagent tasks the
         /// switch stopped; the subagents stay in the session it left (D97).
         fn noteStoppedSubagentTasks(app: *App, agent: *AppAgent) !void {
@@ -1811,6 +1825,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.worker), "releaseSessionTransitionHold")) {
                 agent.worker.releaseSessionTransitionHold();
             }
+            releaseSubagentsForSwitch(app, agent);
         }
 
         pub fn finishDeferredSessionInputReplay(app: *App, agent: *AppAgent) void {
@@ -1838,7 +1853,13 @@ pub fn Runtime(comptime App: type) type {
             // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
             // already; `/resume` and `/fork` take it here.
             const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
-            defer if (took_hold) agent.worker.releaseSessionTransitionHold();
+            defer if (took_hold) {
+                agent.worker.releaseSessionTransitionHold();
+                releaseSubagentsForSwitch(app, agent);
+            };
+            // Nor does a subagent's while the wait below holds for this agent's turn; `stopSubagentsForSwitch`
+            // stops them after it.
+            holdSubagentsForSwitch(app, agent);
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {

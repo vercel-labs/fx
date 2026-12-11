@@ -4568,6 +4568,29 @@ pub fn Runtime(comptime App: type) type {
             return .{ .working = working, .dropped = dropSet(app, tree.items) };
         }
 
+        /// Holds every subagent in `root`'s tree while a session switch of `root` waits for `root`'s own turn
+        /// to end, which can take seconds for a command that ignores its stop: none starts a turn, and a
+        /// running turn takes no steering (`WorkerRuntime.holdForParentSwitch`). Otherwise a subagent whose
+        /// command ends in that wait sends its queued prompt, which the switch, counting later, misses
+        /// (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-switch-waits-before-hold`). A hold, not
+        /// a stop: a deferred switch can still be cancelled, and then the subagents go on in the session.
+        /// `stopSubagentsForSwitch` stops them while they are held, and `releaseSubagentsForSwitch` lets go of
+        /// any the switch kept.
+        pub fn holdSubagentsForSwitch(app: *App, root: *AppAgent) void {
+            for (app.child_agents.items) |entry| {
+                if (entry.agent.role != .subagent or rootInstance(app, entry) != root) continue;
+                entry.agent.worker.holdForParentSwitch();
+            }
+        }
+
+        /// Lets go of the hold `holdSubagentsForSwitch` put on the subagents still in `root`'s tree.
+        pub fn releaseSubagentsForSwitch(app: *App, root: *AppAgent) void {
+            for (app.child_agents.items) |entry| {
+                if (entry.agent.role != .subagent or rootInstance(app, entry) != root) continue;
+                entry.agent.worker.releaseParentSwitchHold();
+            }
+        }
+
         /// The open instance after `child` in launch order, wrapping to the
         /// first open one; null is the first instance in `main_agent`.
         fn nextInstanceAfter(app: *App, child: *const ChildAgent) ?*ChildAgent {

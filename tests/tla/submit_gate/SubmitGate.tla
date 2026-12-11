@@ -99,7 +99,7 @@ Mutants == {"none", "gate_skips_queued", "install_asserts", "drop_silently",
             "clear_after_hook_return",
             "clear_only_on_tick", "misses_queued_prompts", "close_cancels_only",
             "configured_holds_on_screen", "join_before_stop", "cancel_then_stop",
-            "join_before_stop_all"}
+            "join_before_stop_all", "switch_waits_before_hold"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -139,15 +139,15 @@ VARIABLES
   childHeld,      \* prompts a hidden subagent waits to send, before its worker
   childQueued,    \* prompts that subagent's worker has and has not started
   childSent,      \* prompts that subagent's worker started
-  closeStep,      \* "none", or how a close that began left the agent's worker: "stopping", "stopped", or "cancelled"
+  closeStep,      \* "none", how a close that began left the agent's worker: "stopping", "stopped", or "cancelled", or "switching", a session switch that waits for the agent's turn
   startedInClose, \* the agent's worker began its queued prompt after the close began
-  childStopped,   \* a close that began stopped the subagent's worker
-  childStartedInClose \* the subagent's worker began a queued prompt after the close began
+  childStopped,   \* a close that began stopped the subagent's worker, or a switch that began holds it
+  childStartedInStop \* the subagent's worker began a queued prompt after a close or a switch began
 
 promptVars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                 arrived, accounted, cancelledSignIn>>
 screenVars == <<shown, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
-childVars == <<childHeld, childQueued, childSent, closeStep, startedInClose, childStopped, childStartedInClose>>
+childVars == <<childHeld, childQueued, childSent, closeStep, startedInClose, childStopped, childStartedInStop>>
 vars == <<promptVars, screenVars, childVars>>
 
 Range(s) == {s[i] : i \in DOMAIN s}
@@ -176,7 +176,7 @@ Init ==
   /\ closeStep = "none"
   /\ startedInClose = FALSE
   /\ childStopped = FALSE
-  /\ childStartedInClose = FALSE
+  /\ childStartedInStop = FALSE
 
 (* ------------------------------ The prompt ------------------------------ *)
 
@@ -294,7 +294,7 @@ WorkerBegins ==
   /\ startedInClose' = (closeStep \in {"cancelled", "stopping"})
   /\ UNCHANGED <<held, silentDrop, sent, heldPrompts, arrived, accounted, cancelledSignIn>>
   /\ UNCHANGED screenVars
-  /\ UNCHANGED <<childHeld, childQueued, childSent, closeStep, childStopped, childStartedInClose>>
+  /\ UNCHANGED <<childHeld, childQueued, childSent, closeStep, childStopped, childStartedInStop>>
 
 TurnEnds ==
   /\ phase = "running"
@@ -303,7 +303,7 @@ TurnEnds ==
   /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                  arrived, accounted, cancelledSignIn>>
   /\ UNCHANGED screenVars
-  /\ UNCHANGED <<childHeld, childQueued, childSent, closeStep, childStopped, childStartedInClose>>
+  /\ UNCHANGED <<childHeld, childQueued, childSent, closeStep, childStopped, childStartedInStop>>
 
 (* Ctrl+C, or a failure with its notice, takes the pending prompt away.    *)
 (* Before the worker has it, the first held prompt takes its place and     *)
@@ -428,7 +428,8 @@ SaysDrop == Design = "design" /\ Mutant # "drop_silently"
 (* a subagent's session does not come back. When `own`, as for a close,    *)
 (* the agent's own queued prompt leaves too, counted when `saysQueued`,    *)
 (* and a prompt its worker began after the close began ends with it,       *)
-(* counted by nothing.                                                     *)
+(* counted by nothing. So does a prompt the subagent's worker began after  *)
+(* a close or a switch began.                                              *)
 DropWaiting(says, saysChild, saysQueued, own) ==
   /\ phase' = "idle"
   /\ pendingCount' = 0
@@ -440,7 +441,7 @@ DropWaiting(says, saysChild, saysQueued, own) ==
                    \/ childQueued # {} /\ ~saysQueued
                    \/ own /\ phase = "queued" /\ ~saysQueued
                    \/ own /\ phase = "running" /\ startedInClose
-                   \/ own /\ childStartedInClose
+                   \/ childStartedInStop
   /\ accounted' = accounted
                     \cup (IF phase \in BeforeWorker /\ says THEN {pendingId} \cup Range(heldPrompts) ELSE {})
                     \cup (IF own /\ phase = "queued" /\ saysQueued THEN {pendingId} ELSE {})
@@ -451,7 +452,7 @@ DropWaiting(says, saysChild, saysQueued, own) ==
   /\ closeStep' = "none"
   /\ startedInClose' = FALSE
   /\ childStopped' = FALSE
-  /\ childStartedInClose' = FALSE
+  /\ childStartedInStop' = FALSE
   /\ UNCHANGED childSent
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credServes, foreign, hookPending,
@@ -467,6 +468,26 @@ SaysSwitchChildDrop == SaysDrop /\ Mutant # "switch_misses_child_prompts"
 SaysQueuedDrop(base) == base /\ Mutant # "misses_queued_prompts"
 
 EnterSessionChange == shown /\ Routes(phase) /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop), FALSE)
+
+(* A switch while the agent's turn runs cancels the turn and waits for it  *)
+(* to end, deferred in the terminal, which can take seconds for a command  *)
+(* that ignores its stop, and only then stops the subagents and counts     *)
+(* their prompts (`resetSessionWithBackgroundPolicy`,                      *)
+(* `prepareLiveSessionTransition`, `stopSubagentsForSwitch`). It holds the *)
+(* subagents with the agent from its start (`holdSubagentsForSwitch`): no  *)
+(* turn starts and no running turn takes steering. The planted bug         *)
+(* "switch_waits_before_hold" leaves the subagents free during the wait,   *)
+(* as fx did, so a subagent's worker begins its queued prompt then.        *)
+SwitchBegins ==
+  /\ shown /\ Routes(phase) /\ phase = "running" /\ closeStep = "none"
+  /\ closeStep' = "switching"
+  /\ childStopped' = (Mutant # "switch_waits_before_hold")
+  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStartedInStop>>
+
+(* The agent's turn ended: the switch goes ahead.                         *)
+EnterSwitchAfterWait ==
+  /\ closeStep = "switching" /\ phase = "idle"
+  /\ DropWaiting(SaysDrop, SaysSwitchChildDrop, SaysQueuedDrop(SaysSwitchChildDrop), FALSE)
 
 (* /close, or the close of the first instance while another runs, takes    *)
 (* the agent's waiting prompt and the ones held behind it, and the agent   *)
@@ -492,13 +513,13 @@ CloseBegins ==
                     [] Mutant \in {"join_before_stop", "cancel_then_stop"} -> "stopping"
                     [] OTHER -> "stopped"
   /\ childStopped' = (Mutant # "join_before_stop_all")
-  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStartedInClose>>
+  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStartedInStop>>
 
 (* A planted bug's late stop: the join ended, or the second lock was taken. *)
 CloseStops ==
   /\ closeStep = "stopping"
   /\ closeStep' = "stopped"
-  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStopped, childStartedInClose>>
+  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, startedInClose, childStopped, childStartedInStop>>
 
 (* The close stops its subagents in two passes (`stopWorkersThenCommands`): *)
 (* every worker stops first, then each one's commands are joined, which can *)
@@ -509,16 +530,16 @@ CloseStops ==
 ChildLateStop ==
   /\ closeStep # "none" /\ ~childStopped
   /\ childStopped' = TRUE
-  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, closeStep, startedInClose, childStartedInClose>>
+  /\ UNCHANGED <<promptVars, screenVars, childHeld, childQueued, childSent, closeStep, startedInClose, childStartedInStop>>
 
-(* A subagent's worker that the close has not stopped begins a queued      *)
-(* prompt, which the close's count then misses.                            *)
-ChildStartsInClose ==
+(* A subagent's worker that the close has not stopped, or the switch has   *)
+(* not held, begins a queued prompt, which the count then misses.          *)
+ChildStartsInStop ==
   /\ closeStep # "none" /\ ~childStopped
   /\ \E id \in childQueued :
        /\ childQueued' = childQueued \ {id}
        /\ childSent' = childSent \cup {id}
-  /\ childStartedInClose' = TRUE
+  /\ childStartedInStop' = TRUE
   /\ UNCHANGED <<promptVars, screenVars, childHeld, closeStep, startedInClose, childStopped>>
 
 EnterClose == closeStep \in {"stopped", "cancelled"} /\ childStopped /\ DropWaiting(SaysCloseDrop, SaysCloseDrop, SaysQueuedDrop(SaysCloseDrop), TRUE)
@@ -534,14 +555,14 @@ EnterChildPrompt ==
   /\ childHeld' = childHeld \cup {sent + 1}
   /\ UNCHANGED <<phase, pendingCount, held, silentDrop, pendingId, heldPrompts, arrived,
                  accounted, cancelledSignIn, childQueued, childSent, closeStep, startedInClose,
-                 childStopped, childStartedInClose>>
+                 childStopped, childStartedInStop>>
   /\ UNCHANGED screenVars
 
 ChildPromptQueued ==
   /\ \E id \in childHeld :
        /\ childHeld' = childHeld \ {id}
        /\ childQueued' = childQueued \cup {id}
-  /\ UNCHANGED <<childSent, closeStep, startedInClose, childStopped, childStartedInClose>>
+  /\ UNCHANGED <<childSent, closeStep, startedInClose, childStopped, childStartedInStop>>
   /\ UNCHANGED promptVars
   /\ UNCHANGED screenVars
 
@@ -549,7 +570,7 @@ ChildPromptStarts ==
   /\ \E id \in childQueued :
        /\ childQueued' = childQueued \ {id}
        /\ childSent' = childSent \cup {id}
-  /\ UNCHANGED <<childHeld, closeStep, startedInClose, childStopped, childStartedInClose>>
+  /\ UNCHANGED <<childHeld, closeStep, startedInClose, childStopped, childStartedInStop>>
   /\ UNCHANGED promptVars
   /\ UNCHANGED screenVars
 
@@ -607,11 +628,11 @@ HookGate ==
   /\ UNCHANGED <<promptVars, shown, admitted, credServes, foreign, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
-(* While a close runs on the terminal's thread, only the agent's worker    *)
-(* and the close go on.                                                    *)
+(* While a close runs on the terminal's thread, or a switch waits for the  *)
+(* agent's turn, only the workers and the close or the switch go on.       *)
 Next ==
   IF closeStep # "none"
-    THEN WorkerBegins \/ TurnEnds \/ CloseStops \/ ChildLateStop \/ ChildStartsInClose \/ EnterClose
+    THEN WorkerBegins \/ TurnEnds \/ CloseStops \/ ChildLateStop \/ ChildStartsInStop \/ EnterClose \/ EnterSwitchAfterWait
     ELSE
       \/ Advance
       \/ Tick
@@ -633,6 +654,7 @@ Next ==
       \/ ScreenCredentialChange
       \/ HookGate
       \/ CloseBegins
+      \/ SwitchBegins
 
 Spec == Init /\ [][Next]_vars
 
@@ -686,8 +708,8 @@ TypeOK ==
   /\ childHeld \subseteq 1..MaxSent
   /\ childQueued \subseteq 1..MaxSent
   /\ childSent \subseteq 1..MaxSent
-  /\ closeStep \in {"none", "stopping", "stopped", "cancelled"}
+  /\ closeStep \in {"none", "stopping", "stopped", "cancelled", "switching"}
   /\ startedInClose \in BOOLEAN
   /\ childStopped \in BOOLEAN
-  /\ childStartedInClose \in BOOLEAN
+  /\ childStartedInStop \in BOOLEAN
 =============================================================================
