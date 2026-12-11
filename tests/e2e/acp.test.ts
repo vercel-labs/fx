@@ -6860,6 +6860,37 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP SessionEnd after session/set_mode reports the mode the session ends in",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-session-end-mode-");
+      const endPayload = join(root.root, "session-end.json");
+      await trustCompactHooks(root, {
+        SessionEnd: [{ hooks: [{ type: "command", command: `cat > '${endPayload}.part' && mv '${endPayload}.part' '${endPayload}'` }] }],
+      });
+      const gateway = startFakeGateway([finalText("ACP_MODE_TURN_DONE")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        // SessionEnd covers a session that had a turn in this process.
+        expect((await noticeTurn(client, "One turn first.")).stopReason).toBe("end_turn");
+        const switched = await client.request("session/set_mode", { modeId: "full-access" }, 90) as { error?: unknown };
+        expect(switched.error).toBeUndefined();
+        // End of input ends the server, which runs SessionEnd under its exit budget before it exits.
+        (client as any).proc.stdin!.end();
+        expect(await client.waitForExit(15_000)).toBe(0);
+
+        const end = JSON.parse(readFileSync(endPayload, "utf8"));
+        expect(`${end.hook_event_name} ${end.permission_mode}`).toBe("SessionEnd full-access");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP /compact runs PostCompact with the manual trigger after the compaction commits",
     async () => {
       const root = createIsolatedRoot("fx-acp-compact-post-hook-");
@@ -12414,13 +12445,16 @@ describe("acp: model-independent", () => {
       const root = createIsolatedRoot("fx-acp-open-named-");
       // my_srv's echo could be my's srv_echo, and ünï's alias spells no
       // server at all, so only the catalog's names say which tool an open
-      // opens.
+      // opens. ünï's name needs a change to fit, so its echo has the hashed
+      // alias: the start of mcp___n___echo, "_", and 16 hex digits of the
+      // SHA-256 of its identity (src/core/mcp/tool_names.zig).
       const servers = ["my_srv", "ünï"].map((name) => ({ name, command: process.execPath, args: [MCP_STDIO_FIXTURE], env: [] }));
+      const uniEcho = `mcp___n___echo_${createHash("sha256").update(`${Buffer.byteLength("ünï")}:ünïecho`).digest("hex").slice(0, 16)}`;
       const gateway = startFakeGateway([
         fakeGatewayToolCall("search_us", "toolbox", { search: "echo", server: "my_srv" }),
         fakeGatewayToolCall("search_uni", "toolbox", { search: "echo", server: "ünï" }),
         fakeGatewayToolCall("open_us", "toolbox", { open: "mcp_my_srv_echo" }),
-        fakeGatewayToolCall("open_uni", "toolbox", { open: "mcp___n___echo" }),
+        fakeGatewayToolCall("open_uni", "toolbox", { open: uniEcho }),
         finalText("ACP MCP opened"),
       ]);
       const titles = (messages: any[]) => Object.fromEntries(messages
@@ -12453,6 +12487,200 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a profile deny of mcp_a_b_c stops a's b_c and a_b's c when an ACP client gives fx both servers",
+    async () => {
+      // a's b_c and a_b's c both have the permission name mcp_a_b_c, which
+      // the deny names, though their names overlap and each has its hashed
+      // alias (src/core/mcp/tool_names.zig `permissionNameOf`).
+      const root = createIsolatedRoot("fx-acp-shared-deny-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const files = (name: string) => ({ tools: join(root.root, `${name}-tools.json`), calls: join(root.root, `${name}-calls.jsonl`) });
+      writeFileSync(files("a").tools, JSON.stringify(["b_c"]));
+      writeFileSync(files("a_b").tools, JSON.stringify(["c"]));
+      const servers = ["a", "a_b"].map((name) => ({
+        name,
+        command: process.execPath,
+        args: [listedFixture],
+        env: [{ name: "FX_MCP_TOOLS_FILE", value: files(name).tools }, { name: "FX_MCP_CALL_LOG", value: files(name).calls }],
+      }));
+      const called = (name: string) => existsSync(files(name).calls) ? readFileSync(files(name).calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+      // The names fx shows for each server's tools, by the tool's own name.
+      const listedNames = (raw: string, callId: string): Record<string, string> => {
+        for (const message of JSON.parse(raw).prompt) {
+          if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+          for (const part of message.content) {
+            if (part.toolCallId !== callId) continue;
+            const page = JSON.parse(part.output.value) as { mcp_tools: Array<{ name: string; description: string }> };
+            return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
+          }
+        }
+        return {};
+      };
+      const session = async (steps: unknown[]) => {
+        const gateway = startFakeGateway(steps as never);
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "auto" }, 3);
+          const prompt = await runPrompt(client, "Run b_c and c.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          expect(client.stderr).toBe("");
+          return prompt;
+        } finally {
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+        }
+      };
+      try {
+        // With no rule yet, a search shows each tool's name.
+        const names: Record<string, Record<string, string>> = {};
+        writeFileSync(join(root.home, ".fx", "settings.json"), "{}");
+        await session([
+          fakeGatewayToolCall("list_a", "toolbox", { search: "", server: "a" }),
+          (raw: string) => {
+            names.a = listedNames(raw, "list_a");
+            return fakeGatewayToolCall("list_a_b", "toolbox", { search: "", server: "a_b" });
+          },
+          (raw: string) => {
+            names.a_b = listedNames(raw, "list_a_b");
+            return finalText("LISTED");
+          },
+        ]);
+        expect(names.a!.b_c).toMatch(/^mcp_a_b_c_[0-9a-f]+$/);
+        expect(names.a_b!.c).toMatch(/^mcp_a_b_c_[0-9a-f]+$/);
+
+        // The deny names neither alias, yet it stops both tools, and no call asks the client.
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_a_b_c: "deny" } }));
+        const denied = await session([
+          fakeGatewayToolCall("run_a", "toolbox", { run: names.a!.b_c, arguments: { text: "denied" } }),
+          fakeGatewayToolCall("run_a_b", "toolbox", { run: names.a_b!.c, arguments: { text: "denied" } }),
+          fakeGatewayToolCall("run_plain", "toolbox", { run: "mcp_a_b_c", arguments: { text: "denied" } }),
+          finalText("ACP_SHARED_DENY_DONE"),
+        ]);
+        expect(denied.messages.some((message) => message.method === "session/request_permission")).toBe(false);
+        expect({ a: called("a"), a_b: called("a_b") }).toEqual({ a: [], a_b: [] });
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an Allow for this session on a_b's c covers only that tool: after a_b's list fails, a's b_c still asks (#39)",
+    async () => {
+      // a's b_c and a_b's c have the same permission name, mcp_a_b_c, but a
+      // grant names the exact tool it was given for.
+      const root = createIsolatedRoot("fx-acp-grant-identity-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const files = (name: string) => ({ tools: join(root.root, `${name}-tools.json`), calls: join(root.root, `${name}-calls.jsonl`) });
+      writeFileSync(files("a").tools, JSON.stringify([]));
+      writeFileSync(files("a_b").tools, JSON.stringify(["c"]));
+      const servers = ["a", "a_b"].map((name) => ({
+        name,
+        command: process.execPath,
+        args: [listedFixture],
+        env: [
+          { name: "FX_MCP_TOOLS_FILE", value: files(name).tools },
+          { name: "FX_MCP_CALL_LOG", value: files(name).calls },
+          { name: "FX_MCP_ANNOUNCE_ON_CHANGE", value: "1" },
+        ],
+      }));
+      const called = (name: string) => existsSync(files(name).calls) ? readFileSync(files(name).calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+      const hashed = (server: string, tool: string) =>
+        `mcp_${server}_${tool}`.slice(0, 47) + "_" + createHash("sha256").update(`${server.length}:${server}${tool}`).digest("hex").slice(0, 16);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("run_a_b", "toolbox", { run: hashed("a_b", "c"), arguments: { text: "granted" } }),
+        () => {
+          // a_b's list fails when fx reads it again, and a lists b_c now.
+          writeFileSync(files("a_b").tools, "not json");
+          writeFileSync(files("a").tools, JSON.stringify(["b_c"]));
+          // Each server sees its file change and says its list changed.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+          client!.setPermissionOption("reject_once");
+          // A name no tool has makes fx read again each list that could have it: a_b's fails, and a's has b_c.
+          return fakeGatewayToolCall("run_unknown", "toolbox", { run: "mcp_a_b_zzz", arguments: {} });
+        },
+        fakeGatewayToolCall("run_a", "toolbox", { run: hashed("a", "b_c"), arguments: { text: "not granted" } }),
+        finalText("ACP_GRANT_IDENTITY_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("allow_always");
+        const prompt = await runPrompt(client, "Run c, then b_c.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        const asked = prompt.messages.filter((message) => message.method === "session/request_permission").map((message) => message.params.toolCall.toolCallId);
+        expect(asked).toContain("run_a_b");
+        expect(asked).toContain("run_a");
+        expect({ a: called("a"), a_b: called("a_b") }).toEqual({ a: [], a_b: ["c"] });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an exact PermissionRequest allow for mcp_files_read_page answers for read_page, whose alias it is, and the person is asked about read.page, whose permission name it is (#40)",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-shared-");
+      const listedFixture = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+      const toolsFile = join(root.root, "files-tools.json");
+      const callLog = join(root.root, "files-calls.jsonl");
+      writeFileSync(toolsFile, JSON.stringify(["read_page", "read.page"]));
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const allow = JSON.stringify({ hookSpecificOutput: { decision: { behavior: "allow" } } });
+      writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({
+        hooks: { PermissionRequest: [{ matcher: "mcp_files_read_page", hooks: [{ type: "command", command: `printf '%s' '${allow}'` }] }] },
+      }));
+      const trusted = await runFx(["hook", "trust"], { cwd: root.workspace, env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" }, timeoutMs: 30_000 });
+      expect(trusted.code).toBe(0);
+      const servers = [{ name: "files", command: process.execPath, args: [listedFixture], env: [{ name: "FX_MCP_TOOLS_FILE", value: toolsFile }, { name: "FX_MCP_CALL_LOG", value: callLog }] }];
+      const dotted = "mcp_files_read_page_" + createHash("sha256").update("5:filesread.page").digest("hex").slice(0, 16);
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("plain", "toolbox", { run: "mcp_files_read_page", arguments: { text: "plain" } }),
+        fakeGatewayToolCall("dotted", "toolbox", { run: dotted, arguments: { text: "dotted" } }),
+        finalText("ACP_HOOK_SHARED_DONE"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: servers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "ask" }, 3);
+        client.setPermissionOption("reject_once");
+        const prompt = await runPrompt(client, "Read both pages.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        const asked = prompt.messages.filter((message) => message.method === "session/request_permission").map((message) => message.params.toolCall.toolCallId);
+        expect(asked).toEqual(["dotted"]);
+        const ran = existsSync(callLog) ? readFileSync(callLog, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line).tool) : [];
+        expect(ran).toEqual(["read_page"]);
+      } finally {
+        await client?.close();
+        client = undefined;
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -12522,8 +12750,12 @@ describe("acp: model-independent", () => {
       async () => {
         const root = createIsolatedRoot("fx-acp-gone-named-");
         const releasePath = join(root.root, "list-change-release");
-        const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
-        const alias = `mcp_${spell(named.server)}_echo`.slice(0, 64);
+        // fx keeps `mcp_<server>_echo` when it fits in 64 bytes; a longer one
+        // is its start, "_", and 16 hex digits of the SHA-256 of the identity
+        // (src/core/mcp/tool_names.zig).
+        const plain = `mcp_${named.server}_echo`;
+        const identity = `${Buffer.byteLength(named.server)}:${named.server}echo`;
+        const alias = plain.length <= 64 ? plain : `${plain.slice(0, 47)}_${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
         const words = `${named.server.charAt(0).toUpperCase()}${named.server.slice(1)} to echo`;
         const servers = [{
           name: named.server,

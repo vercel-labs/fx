@@ -4465,18 +4465,22 @@ fn streamedReplyGrid(alloc: Allocator, reply: []const u8, cut: usize, cols: u16)
 // later piece of the stream than it.
 test "an assistant row with one column for text draws a wide character's marks with its ?, in one piece or cut after it" {
     const alloc = std.testing.allocator;
-    for ([_]usize{ 1, 30 }) |mark_count| {
+    // FXC-3789: a tab between the character and its marks moves no column
+    // there, so the marks go with the `?` too.
+    for ([_][]const u8{ "", "\t" }) |tab| for ([_]usize{ 1, 30 }) |mark_count| {
         var reply: std.ArrayList(u8) = .empty;
         defer reply.deinit(alloc);
         try reply.appendSlice(alloc, "\u{65e5}");
+        try reply.appendSlice(alloc, tab);
         for (0..mark_count) |_| try reply.appendSlice(alloc, "\u{301}");
         try reply.appendSlice(alloc, "e\u{301}\n");
         const after_character = "\u{65e5}".len;
-        const cuts = [_]usize{ after_character, after_character + "\u{301}".len * (mark_count / 2) };
+        const after_tab = after_character + tab.len;
+        const cuts = [_]usize{ after_character, after_tab, after_tab + "\u{301}".len * (mark_count / 2) };
 
         var cols: u16 = 1;
         while (cols <= 3) : (cols += 1) {
-            errdefer std.debug.print("{d} marks at {d} columns\n", .{ mark_count, cols });
+            errdefer std.debug.print("{d} marks at {d} columns, tab {}\n", .{ mark_count, cols, tab.len > 0 });
             const whole = try streamedReplyGrid(alloc, reply.items, reply.items.len, cols);
             defer alloc.free(whole);
             try std.testing.expect(std.mem.find(u8, whole, "?") != null);
@@ -4488,7 +4492,7 @@ test "an assistant row with one column for text draws a wide character's marks w
                 try std.testing.expectEqualStrings(whole, streamed);
             }
         }
-    }
+    };
 }
 
 test "a diff with a wide character in Ctrl+O survives a resize to one column" {
@@ -4593,10 +4597,12 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\x1b[1\tmK", .drawn = "\\x1b[1 mK" },
         .{ .cell = "\x1b[1\x07mK", .drawn = "\\x1b[1\\x07mK" },
         .{ .cell = "\x1b[1\x1bmK", .drawn = "\\x1b[1\\x1bmK" },
+        .{ .cell = "\x1b[1\x7fmK", .drawn = "\\x1b[1\\x7fmK" },
         .{ .cell = "\x1b]8;;https://a\rb\x07K", .drawn = "\\x1b]8;;https://a\\x0db\\x07K" },
         .{ .cell = "\x1b]8;;https://a\tb\x1b\\K", .drawn = "\\x1b]8;;https://a b\\x1b\\K" },
         .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
         .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
+        .{ .cell = "\x1b]8;;https://a\x7fb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x7fb\\x1b\\K" },
         .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
         .{ .cell = "\x1b[1\u{e4}mK", .drawn = "\\x1b[1\u{e4}mK" },
         .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
@@ -10480,7 +10486,7 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try expectGridContains(&h, "agent_step_limit=0");
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") == null);
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "Commands 1") == null);
@@ -10514,7 +10520,7 @@ test "fresh session scrollback handoff releases pre-fx rows before the transcrip
     try expectGridContains(&h, "pre-fx first");
     try expectGridContains(&h, "owned last");
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "pre-fx first") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "owned last") != null);
@@ -10534,7 +10540,7 @@ test "fresh session handoff waits for an admitted resize" {
     h.shell.render_requests.observeResizeSignal(100, 100);
     try std.testing.expectError(
         error.SessionScrollbackHandoffUnavailable,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expectEqual(before, try h.file.length(io_mod.getIo()));
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old session visible") != null);
@@ -10575,7 +10581,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10583,7 +10589,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
 
     try std.testing.expect(h.shell.sessionScrollbackHandoffPending());
     h.shell.test_frame_sink = null;
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10627,7 +10633,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.test_frame_sink = null;
     try capturePhysicalFrame(&h, &probe);
@@ -10654,7 +10660,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     try h.flush();
 
     // Once the agent is idle, the switch hands every row off again.
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     for ([_][]const u8{ "old first", "old second", "old third", "turn output" }) |row| {
@@ -10680,7 +10686,7 @@ test "resizing after a partial session handoff cancels without clearing transcri
     h.shell.layout.cols = 39;
     try std.testing.expectError(
         error.SessionScrollbackHandoffGeometryChanged,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.cancelSessionScrollbackHandoff("geometry_changed");
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
@@ -10706,7 +10712,7 @@ test "failed fresh session scrollback handoff keeps the old transcript" {
     h.shell.test_frame_sink = .{ .ctx = &sink_context, .write_frame = FailSink.write };
     try std.testing.expectError(
         error.TerminalSyncRecoveryFailed,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old transcript still owned") != null);
     try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.entries.items.len);

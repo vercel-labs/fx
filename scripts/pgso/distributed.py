@@ -10,12 +10,14 @@ import os
 import pathlib
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
 from scripts.pgso.corpus import (
     Corpus,
+    CorpusResult,
     CorpusRunError,
+    Scenario,
     load_corpus,
     run_behavior_corpus,
     run_corpus,
@@ -27,6 +29,7 @@ from scripts.pgso.model import (
     checked_is_file,
     copy_executable,
     copy_file,
+    copy_notes,
     hash_and_size,
     is_scenario_name,
     make_folder,
@@ -91,6 +94,15 @@ SHARD_COUNTS = {
     "aarch64-linux": {"training": 7, "behavior": 9, "measure": 2},
     "x86_64-linux": {"training": 7, "behavior": 9, "measure": 2},
 }
+
+# A scenario in a training or behavior shard fails as hung once it runs this
+# many times its measured weight, so a shard as a whole gets about three times
+# its normal time. The floor covers short scenarios, whose time varies more
+# than their weight on a busy runner: verify-tui-control-dir took 17 s on one
+# macOS run and 82 s on another. The scenario's corpus timeout stays the
+# ceiling, so no scenario gets longer than it had.
+SCENARIO_TIME_LIMIT_FACTOR = 3
+SCENARIO_TIME_LIMIT_FLOOR_SECONDS = 120
 
 
 @dataclasses.dataclass(frozen=True)
@@ -158,6 +170,67 @@ def require_exact_weights(
             f"stale {label} weight in {display(str(source))}: "
             + ", ".join(stale)
         )
+
+
+def scenario_time_limit(scenario: Scenario, weight_seconds: int) -> float:
+    """Seconds one run of `scenario` may take in a shard before it fails."""
+    return min(
+        scenario.timeout_seconds,
+        max(SCENARIO_TIME_LIMIT_FLOOR_SECONDS, SCENARIO_TIME_LIMIT_FACTOR * weight_seconds),
+    )
+
+
+def run_shard_scenarios(
+    shard_id: str,
+    selected: Corpus,
+    weights: Mapping[str, int],
+    run: Callable[[Corpus], CorpusResult],
+) -> CorpusResult:
+    """Run a shard's scenarios with `run`, each limited by
+    `scenario_time_limit`. A scenario that fails, such as one that ran past
+    its limit, fails the shard with an error that names the shard and the
+    scenario; a timeout is never a skip or a pass."""
+    scenarios = selected.candidate_scenarios
+    missing = sorted(scenario.name for scenario in scenarios if scenario.name not in weights)
+    if missing:
+        raise PgsoError(
+            f"{shard_id}: scenario without a weight in scripts/pgso/shard-weights.json: "
+            + ", ".join(missing)
+        )
+    limits = {
+        scenario.name: scenario_time_limit(scenario, weights[scenario.name])
+        for scenario in scenarios
+    }
+    limited = dataclasses.replace(
+        selected,
+        scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.scenarios
+        ),
+        verification_scenarios=tuple(
+            dataclasses.replace(scenario, timeout_seconds=limits[scenario.name])
+            for scenario in selected.verification_scenarios
+        ),
+    )
+    try:
+        return run(limited)
+    except CorpusRunError as error:
+        shard_error = copy_notes(error, CorpusRunError(f"{shard_id}: {error}", error.result))
+        # What a run on the control found goes with the error, so the shard's
+        # manifest and job summary still record it.
+        shard_error.control_check = error.control_check
+        failed = next(
+            (item.name for item in error.result.results if item.status == "failed"),
+            None,
+        )
+        if failed in limits:
+            shard_error.add_note(
+                f"{failed} has a time limit of {limits[failed]:g} s in {shard_id}: "
+                f"{SCENARIO_TIME_LIMIT_FACTOR} times its {weights[failed]} s in "
+                f"scripts/pgso/shard-weights.json, at least "
+                f"{SCENARIO_TIME_LIMIT_FLOOR_SECONDS} s, and at most its corpus timeout"
+            )
+        raise shard_error from error
 
 
 def plan_shards(
@@ -1048,16 +1121,22 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     )
     instrumented_hash = str(instrumented.get("sha256"))
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            seed_paths.instrumented_binary,
-            output / "profiles" / "raw",
-            output / "profile.profdata",
-            toolchain=toolchain,
-            bun=bun,
-            startup_scenarios=startup_scenarios,
-            startup_profile_dir=startup_profile_dir,
+            weights,
+            lambda limited: run_corpus(
+                limited,
+                seed_paths.instrumented_binary,
+                output / "profiles" / "raw",
+                output / "profile.profdata",
+                toolchain=toolchain,
+                bun=bun,
+                startup_scenarios=startup_scenarios,
+                startup_profile_dir=startup_profile_dir,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1274,12 +1353,19 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "behavior", names)
     manifest_path = output / "manifest.json"
+    weights = load_shard_weights(arguments.weights).scenarios
     try:
-        result = run_behavior_corpus(
+        result = run_shard_scenarios(
+            arguments.shard_id,
             selected,
-            candidate_paths.candidate_binary,
-            output / "behavior",
-            bun=bun,
+            weights,
+            lambda limited: run_behavior_corpus(
+                limited,
+                candidate_paths.candidate_binary,
+                output / "behavior",
+                bun=bun,
+                control_binary=candidate_paths.control_binary,
+            ),
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -1303,10 +1389,30 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
         }
+        if error.control_check is not None:
+            payload["control_check"] = dataclasses.asdict(error.control_check)
+            _write_step_summary(
+                f"### {arguments.shard_id}: {error.control_check.scenario} failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {error.control_check.verdict}.\n"
+            )
         _write_json(manifest_path, payload)
         raise
     _write_json(manifest_path, payload)
     return manifest_path
+
+
+def _write_step_summary(text: str) -> None:
+    """Appends `text` to the GitHub Actions job summary, when there is one.
+    The summary only explains; a summary that cannot be written is said on
+    stderr and changes nothing else."""
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary:
+        return
+    try:
+        with open(summary, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    except OSError as error:
+        show(sys.stderr, f"Distributed PGSO could not write the job summary: {entry_text(str(error))}\n")
 
 
 def _measure_one(
@@ -1559,6 +1665,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--weights", type=pathlib.Path, default=DEFAULT_WEIGHTS)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -1569,7 +1676,6 @@ def _parser() -> argparse.ArgumentParser:
     _add_common(plan)
     plan.add_argument("--phase", choices=SHARD_PHASES, required=True)
     plan.add_argument("--target", choices=tuple(SHARD_COUNTS), required=True)
-    plan.add_argument("--weights", type=pathlib.Path, default=DEFAULT_WEIGHTS)
 
     training = subparsers.add_parser("train-shard")
     _add_common(training)

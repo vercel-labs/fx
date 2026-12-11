@@ -358,6 +358,24 @@ pub const unavailable_provider = Provider{
     .execute_fn = unavailable,
 };
 
+test "only a 4xx other than 429 is a refusal by the issuer" {
+    const cases = [_]struct { status: u16, refused: bool }{
+        .{ .status = 0, .refused = false },
+        .{ .status = 200, .refused = false },
+        .{ .status = 399, .refused = false },
+        .{ .status = 400, .refused = true },
+        .{ .status = 428, .refused = true },
+        .{ .status = 429, .refused = false },
+        .{ .status = 430, .refused = true },
+        .{ .status = 499, .refused = true },
+        .{ .status = 500, .refused = false },
+    };
+    for (cases) |case| {
+        const response: Response = .{ .disposition = .rejected, .body = &.{}, .status = case.status };
+        try std.testing.expectEqual(case.refused, response.refusedByIssuer());
+    }
+}
+
 test "response transfers owned bytes exactly once" {
     var response = Response{
         .disposition = .accepted,
