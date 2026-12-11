@@ -1938,6 +1938,12 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
         }
         self.mutex.unlock(zio);
+        // Only a stop that has something to wait for is the listed wait.
+        const known: ?input_loop_guard.KnownWaitScope = if (live_len > 0 or self.background.token.load(.acquire) != null)
+            input_loop_guard.beginKnownWait(.command_threads_stop)
+        else
+            null;
+        defer if (known) |scope| scope.end();
         if (builtin.is_test) {
             if (test_stop_window_hook) |hook| hook.run(hook.context);
         }

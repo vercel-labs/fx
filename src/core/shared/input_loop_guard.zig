@@ -7,7 +7,8 @@
 //! that the input loop reaches, the MCP host's waits for its owner thread, and
 //! the condition waits. With `FX_TEST_INPUT_LOOP_NETWORK_GUARD=1`, which the
 //! terminal tests set, the report is a panic, so any test that reaches such
-//! work fails.
+//! work fails. The waits fx has today are listed in `KnownWait`, each at its
+//! own site, and pass until their fixes remove them.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -18,7 +19,47 @@ const strict_env = "FX_TEST_INPUT_LOOP_NETWORK_GUARD";
 
 threadlocal var on_input_loop: bool = false;
 threadlocal var finished_waits: u32 = 0;
+threadlocal var known_wait: ?KnownWait = null;
+threadlocal var known_wait_waited: bool = false;
 threadlocal var reports_for_test: u32 = 0;
+threadlocal var stale_reports_for_test: u32 = 0;
+
+/// The waits on the input loop that fx has today, each named by the one site
+/// that wraps it in `beginKnownWait`, with the board bug that tracks its fix.
+/// A wait there passes. A wait anywhere else still panics in the terminal
+/// tests, and so does a listed site that no longer waits, so a fix removes
+/// its entry and its `beginKnownWait`. The list only shrinks: never add to it.
+pub const KnownWait = enum {
+    /// N902: a terminal reset inside tmux runs `tmux` and waits for it.
+    tmux_reset_clear,
+    /// N903: a sign-in runs the browser opener and waits for it.
+    sign_in_browser,
+    /// N904: `/copy` runs the clipboard tool.
+    copy_command_clipboard,
+    /// N904: a clipboard text read runs the clipboard tool.
+    paste_clipboard_read,
+    /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
+    mcp_sign_in_after_add,
+    /// N906: closing agents joins their worker threads (`stopSet`).
+    close_agent_workers,
+    /// N906: closing an instance joins its worker thread (`closeInContext`).
+    close_instance_worker,
+    /// N906: turning the subagent host off joins its slot threads.
+    subagent_slots_join,
+    /// N906: a close stops the commands, awaits their stops, and joins their
+    /// threads (`stopAllAndJoin`). Bounded since #5433.
+    command_threads_stop,
+    /// N907: a session close awaits the cancel marker task.
+    session_close_cancel_marker,
+    /// N908: a cancelled sign-in joins its poll thread.
+    sign_in_cancel_join,
+    /// N908: a provider switch joins the cancelled catalog fetch.
+    catalog_fetch_cancel_join,
+    /// N908: the token pass awaits a cancelled credits lookup.
+    credits_lookup_cancel,
+    /// N908: loading the transcript archive again awaits the cancelled read.
+    archive_read_cancel,
+};
 
 /// Marks the calling thread as the input loop until `leave`.
 pub fn enter() void {
@@ -35,6 +76,11 @@ pub fn leave() void {
 /// does a wait inside `beginFinishedWait`.
 pub fn noteBlockingWork(kind: []const u8) void {
     if (!on_input_loop or finished_waits > 0) return;
+    if (known_wait) |site| {
+        known_wait_waited = true;
+        debug_trace.logf("input_loop", "listed wait on input loop site={t} kind={s}", .{ site, kind });
+        return;
+    }
     if (comptime builtin.is_test) reports_for_test += 1;
     debug_trace.logf("input_loop", "blocking work on input loop kind={s}", .{kind});
     if (strict()) std.debug.panic("blocking work on the input loop: {s}", .{kind});
@@ -51,6 +97,35 @@ pub fn beginFinishedWait() FinishedWait {
 pub const FinishedWait = struct {
     pub fn end(_: FinishedWait) void {
         finished_waits -= 1;
+    }
+};
+
+/// Starts the listed wait `site` (`KnownWait`) on the input loop. Wrap only
+/// the call that waits, and call `end` right after it.
+pub fn beginKnownWait(site: KnownWait) KnownWaitScope {
+    if (!on_input_loop) return .{ .site = null, .outer = null, .outer_waited = false };
+    const scope: KnownWaitScope = .{ .site = site, .outer = known_wait, .outer_waited = known_wait_waited };
+    known_wait = site;
+    known_wait_waited = false;
+    return scope;
+}
+
+pub const KnownWaitScope = struct {
+    site: ?KnownWait,
+    outer: ?KnownWait,
+    outer_waited: bool,
+
+    /// Ends the listed wait. A site that did not wait is stale: in the
+    /// terminal tests that panics, so its fix removes the entry.
+    pub fn end(self: KnownWaitScope) void {
+        const site = self.site orelse return;
+        const waited = known_wait_waited;
+        known_wait = self.outer;
+        known_wait_waited = self.outer_waited or waited;
+        if (waited) return;
+        if (comptime builtin.is_test) stale_reports_for_test += 1;
+        debug_trace.logf("input_loop", "listed wait did not wait site={t}", .{site});
+        if (strict()) std.debug.panic("input loop wait {t} is listed but did not wait: remove it from input_loop_guard.KnownWait", .{site});
     }
 };
 
@@ -167,4 +242,64 @@ test "input loop guard passes task waits off the input loop" {
     var future = try io.concurrent(Work.run, .{});
     future.await(io);
     try std.testing.expectEqual(before, reports_for_test);
+}
+
+test "input loop guard passes a wait at its listed site and reports a site that did not wait" {
+    enter();
+    defer leave();
+    const reports = reports_for_test;
+    const stale = stale_reports_for_test;
+
+    const waited = beginKnownWait(.tmux_reset_clear);
+    noteBlockingWork("test");
+    waited.end();
+    try std.testing.expectEqual(reports, reports_for_test);
+    try std.testing.expectEqual(stale, stale_reports_for_test);
+
+    const dry = beginKnownWait(.tmux_reset_clear);
+    dry.end();
+    try std.testing.expectEqual(stale + 1, stale_reports_for_test);
+
+    noteBlockingWork("test");
+    try std.testing.expectEqual(reports + 1, reports_for_test);
+}
+
+test "input loop guard lists nothing off the input loop" {
+    const stale = stale_reports_for_test;
+    const dry = beginKnownWait(.tmux_reset_clear);
+    dry.end();
+    try std.testing.expectEqual(stale, stale_reports_for_test);
+}
+
+test "every listed input loop wait is named at exactly one site" {
+    const alloc = std.testing.allocator;
+    // Set by `zig build test`.
+    const root = @import("test_paths").source_root;
+    const io = std.testing.io;
+    var src = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
+    defer src.close(io);
+    var walker = try src.walk(alloc);
+    defer walker.deinit();
+    const names = @typeInfo(KnownWait).@"enum".field_names;
+    var sites: [names.len]usize = @splat(0);
+    var checked: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        if (std.mem.endsWith(u8, entry.path, "input_loop_guard.zig")) continue;
+        checked += 1;
+        const source = try src.readFileAlloc(io, entry.path, alloc, .limited(64 << 20));
+        defer alloc.free(source);
+        inline for (names, 0..) |name, index| {
+            sites[index] += std.mem.count(u8, source, "beginKnownWait(." ++ name ++ ")");
+        }
+    }
+    var wrong: usize = 0;
+    inline for (names, 0..) |name, index| {
+        if (sites[index] != 1) {
+            std.debug.print("input_loop_guard.KnownWait.{s} is named at {d} sites, not 1\n", .{ name, sites[index] });
+            wrong += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), wrong);
+    try std.testing.expect(checked > 500);
 }

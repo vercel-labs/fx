@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
@@ -340,7 +341,11 @@ pub fn Runtime(comptime App: type) type {
         fn readClipboardText(app: *App) !?[]u8 {
             // Test apps supply a fake reader so tests never read the real clipboard.
             if (comptime @hasDecl(App, "readClipboardText")) return app.readClipboardText(app.alloc);
-            if (comptime @hasDecl(App, "clipboard")) return app.clipboard().readText(app.alloc);
+            if (comptime @hasDecl(App, "clipboard")) {
+                const known = input_loop_guard.beginKnownWait(.paste_clipboard_read);
+                defer known.end();
+                return app.clipboard().readText(app.alloc);
+            }
             return null;
         }
 

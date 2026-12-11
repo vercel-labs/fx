@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
@@ -382,6 +383,8 @@ pub const TerminalState = struct {
             debug_trace.logf("resize", "tmux_clear_screen_failed pane={s} err={s}", .{ pane, @errorName(err) });
             return;
         };
+        const known = input_loop_guard.beginKnownWait(.tmux_reset_clear);
+        defer known.end();
         waitForTmuxScreenClear(alloc, pane);
         clearTmuxHistoryForPane(alloc, pane);
     }

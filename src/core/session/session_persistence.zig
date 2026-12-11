@@ -1883,7 +1883,11 @@ pub const TranscriptArchiveRead = struct {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const known = input_loop_guard.beginKnownWait(.archive_read_cancel);
+            future.await(io_mod.getIo());
+            known.end();
+        }
         debug_trace.logf("full_transcript_cache", "archive_read_dropped back={d} reason=cancelled turns={d}", .{ task.request.back, task.turns.items.len });
         task.deinit();
     }

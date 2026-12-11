@@ -128,7 +128,9 @@ pub const Lookup = struct {
             debug_trace.logf("credits", "lookup dropped reason=shutdown", .{});
         }
         task.cancel.store(true, .seq_cst);
+        const known = input_loop_guard.beginKnownWait(.credits_lookup_cancel);
         var result = task.finish();
+        known.end();
         result.deinit();
     }
 };

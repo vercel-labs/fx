@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -3179,7 +3180,10 @@ pub fn Runtime(comptime App: type) type {
         fn openSignInBrowser(app: *App) !void {
             const url = (try app.auth.signInBrowserUrlAlloc(app.alloc)) orelse return;
             defer app.alloc.free(url);
-            if (!try app.urlOpener().open(app.alloc, url)) {
+            const known = input_loop_guard.beginKnownWait(.sign_in_browser);
+            const opened = app.urlOpener().open(app.alloc, url);
+            known.end();
+            if (!try opened) {
                 debug_trace.logf("auth", "login browser launcher failed", .{});
             }
         }

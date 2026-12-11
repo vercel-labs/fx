@@ -1746,6 +1746,13 @@ pub fn Handlers(comptime App: type) type {
             return true;
         }
 
+        /// Copies one reply for `/copy`. True when the clipboard took it.
+        fn copyReply(app: *App, text: []const u8) bool {
+            const known = input_loop_guard.beginKnownWait(.copy_command_clipboard);
+            defer known.end();
+            return app.clipboard().copy(text) catch false;
+        }
+
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
@@ -1759,13 +1766,13 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             const copied = if (target.len == 0 or std.mem.eql(u8, target, "all"))
-                app.clipboard().copy(replies[0]) catch false
+                copyReply(app, replies[0])
             else blk: {
                 const targets = try copy_targets.collect(app.alloc, replies);
                 defer copy_targets.free(app.alloc, targets);
                 for (targets) |candidate| {
                     if (std.mem.eql(u8, candidate.name, target)) {
-                        break :blk app.clipboard().copy(candidate.text) catch false;
+                        break :blk copyReply(app, candidate.text);
                     }
                 }
                 try app.writeDomainNotice(.{

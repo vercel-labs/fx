@@ -1062,7 +1062,10 @@ pub const State = struct {
         }
         // Its address and outcome go to the transcript, as a typed login's do.
         sink.markTyped(name);
-        lease.host.runtime.login(name, mcp_verbs.canOpenBrowser()) catch |err| {
+        const known = input_loop_guard.beginKnownWait(.mcp_sign_in_after_add);
+        const signed_in = lease.host.runtime.login(name, mcp_verbs.canOpenBrowser());
+        known.end();
+        signed_in catch |err| {
             debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
             sink.mutex.lockUncancelable(io_mod.getIo());
             _ = sink.untype(name);
