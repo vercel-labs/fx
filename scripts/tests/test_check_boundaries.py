@@ -382,9 +382,9 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # mods-store reads the files it names without git, so it has no git
-        # error to show. session-store also names banned files, which the
-        # #5561 deep review found were needed before git was asked.
-        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "turn-settings"):
+        # error to show. The #5561 deep review: the reach, door and start
+        # rules needed their named files before git was asked.
+        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
