@@ -36,6 +36,13 @@ pub const Engine = struct {
         return false;
     }
 
+    /// `wants` for `ev`: any builtin, or any hook that matches either of its names.
+    pub fn wantsEvent(self: *const Engine, hooks: []const *const config.Hook, ev: event.Event) bool {
+        if (self.wants(hooks, ev.name, ev.match_value)) return true;
+        const alt = ev.alt_match_value orelse return false;
+        return self.wants(hooks, ev.name, alt);
+    }
+
     /// How many of `hooks` fit this event and match `match_value`. A caller that ran only the
     /// trusted hooks uses it to count the waiting ones it skipped.
     pub fn countMatching(hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) usize {
@@ -81,7 +88,9 @@ pub const Engine = struct {
         var stopped_by_cancel = false;
 
         for (hooks) |hook| {
-            if (!hookMatches(hook, ev.name, ev.match_value)) continue;
+            const on_name = hookMatches(hook, ev.name, ev.match_value);
+            const on_alt = if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
+            if (!on_name and !on_alt) continue;
             if (cancel) |flag| {
                 if (flag.load(.acquire)) {
                     stopped_by_cancel = true;
@@ -133,7 +142,7 @@ pub const Engine = struct {
             });
             const finished = self.host.now_ms(self.host.ctx);
 
-            const result: answer.Result = switch (ended) {
+            const given: answer.Result = switch (ended) {
                 .exited => |exited| if (exited.stdout_overflow)
                     failure(.output_too_large, null, "")
                 else
@@ -151,6 +160,10 @@ pub const Engine = struct {
                 .timed_out => failure(.timed_out, null, ""),
                 .cancelled => failure(.cancelled, null, ""),
             };
+            // A hook can always deny or ask; whether its allow stands is the event's rule (`Event.allow_stands`).
+            const on_permission = if (ev.alt_match_value != null) on_alt else on_name;
+            const allows = if (ev.allow_stands) |rule| rule(on_name, on_permission, hook.matcher.isExact()) else true;
+            const result = if (allows) given else withoutAllow(given);
 
             const elapsed = finished -| started;
             try results.append(arena, .{
@@ -192,6 +205,18 @@ fn hookMatches(hook: *const config.Hook, name: event.EventName, match_value: ?[]
         .tool_name => hook.matcher.matchesTool(value),
         else => hook.matcher.matches(value),
     };
+}
+
+/// `result` with an allow turned into no decision.
+fn withoutAllow(result: answer.Result) answer.Result {
+    var kept = result;
+    switch (kept) {
+        .answer => |*given| if (given.decision == .allow) {
+            given.decision = .proceed;
+        },
+        else => {},
+    }
+    return kept;
 }
 
 fn failure(kind: answer.FailureKind, exit_code: ?u8, detail: []const u8) answer.Result {
@@ -296,6 +321,58 @@ test "hooks run in order and their answers merge" {
     try std.testing.expectEqual(@as(usize, 2), outcome.ran);
     try std.testing.expectEqualStrings("one", fake.calls.items[0].argv[0]);
     try std.testing.expectEqualStrings("two", fake.calls.items[1].argv[0]);
+}
+
+test "a hook that matches either name fires, and its allow stands as the event's rule says" {
+    const alloc = std.testing.allocator;
+    const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
+    const deny = "{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\"}}";
+    // The rule fx gives an MCP tool (`permissions.mcpAllowStands`): the alias must match, and a matcher that is
+    // not a list of names must match the permission name too.
+    const mcp_rule = struct {
+        fn stands(on_name: bool, on_alt: bool, exact: bool) bool {
+            return on_name and (exact or on_alt);
+        }
+    }.stands;
+    const Case = struct { matcher: []const u8, stdout: []const u8, match_value: []const u8, alt: ?[]const u8, rule: bool = true, decision: answer.Decision };
+    const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
+    const long_s = "mcp_tttttttttttttttttttt-long-server-name-for-t";
+    for ([_]Case{
+        // A name list on the permission name alone does not allow a hashed alias; it denies.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .proceed },
+        .{ .matcher = "mcp_files_read_page", .stdout = deny, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .deny },
+        // With no rule, as for any other event, an allow on the second name stands.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .rule = false, .decision = .allow },
+        // A plain alias is its permission name too: a name list on it allows.
+        .{ .matcher = "mcp_files_read_page", .stdout = allow, .match_value = "mcp_files_read_page", .alt = null, .decision = .allow },
+        // A regular expression allows only when it matches both names.
+        .{ .matcher = "mcp_files_.*", .stdout = allow, .match_value = hashed, .alt = "mcp_files_read_page", .decision = .allow },
+        .{ .matcher = long_s ++ "_.*", .stdout = allow, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .proceed },
+        .{ .matcher = long_s ++ "_.*", .stdout = deny, .match_value = long_s ++ "_039eb2aa06e6c0cf", .alt = long_s ++ "he-gate-check-xyz_send_message", .decision = .deny },
+    }) |case| {
+        const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = case.stdout } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"by-name\"]}}]}}]}}}}", .{case.matcher});
+        defer alloc.free(text);
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        const ev: event.Event = .{
+            .name = .pre_tool_use,
+            .scope = testScope(),
+            .match_value = case.match_value,
+            .alt_match_value = case.alt,
+            .allow_stands = if (case.rule) mcp_rule else null,
+        };
+        try std.testing.expect(runner.wantsEvent(hooks, ev));
+        var outcome = try runner.run(alloc, hooks, ev, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+        try std.testing.expectEqual(case.decision, outcome.decision);
+    }
 }
 
 test "every hook gets the same input and environment" {

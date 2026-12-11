@@ -3498,7 +3498,7 @@ noinline fn writeRendererState(
         if (secrets.overflow) {
             masking.log(.visible_rows_overflow, "visible rows redacted: more than {d} secret values, so every row is [redacted]", .{text_utils.SecretValues.max_values});
         } else if (secrets.inexact) {
-            masking.log(.visible_rows_inexact, "visible rows redacted: a secret value's end is not known, so every row is [redacted]", .{});
+            masking.log(.visible_rows_inexact, "visible rows redacted: a secret value's edges are not known, so every row is [redacted]", .{});
         }
         try r.beginArray("visible_rows");
         var row: u16 = 1;
@@ -3763,10 +3763,10 @@ fn commandOutputBody(
         masking.log(.own_values_overflow, "command output entry {d} written as [redacted]: its line holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
         return "[redacted]";
     }
-    // A value whose end is not known can leave a piece in a wrapped row
+    // A value whose edges are not known can leave a piece in a wrapped row
     // that matches no edge of it.
     if (own.inexact) {
-        masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the end of a secret value in its line is not known", .{id});
+        masking.log(.own_values_inexact, "command output entry {d} written as [redacted]: the edges of a secret value in its line are not known", .{id});
         return "[redacted]";
     }
     const body = timelineText(arena, rows, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
@@ -3803,7 +3803,7 @@ fn entryBody(
         return "[redacted]";
     }
     if (own.inexact) {
-        masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the end of a secret value in it is not known", .{id});
+        masking.log(.own_values_inexact, "transcript entry {d} written as [redacted]: the edges of a secret value in it are not known", .{id});
         return "[redacted]";
     }
     return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
@@ -5616,6 +5616,35 @@ test "trace command output entry is written as redacted when its own line holds 
     defer trace.deinit();
     try std.testing.expectEqualStrings("[redacted]", try testString(try trace.one("transcript_entry"), "text"));
     try std.testing.expect(masking.logged.contains(.own_values_overflow));
+}
+
+test "trace command output entry shows no piece of a quoted password joined to the rest of its word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell joins the quoted part and the text after it into one word, so
+    // the value holds a quote. The second row starts with the quoted part's
+    // tail, the quote, and the rest of the word, which match no edge of it.
+    const line = "psql --password \"S3cretPre\"FixSuf9 -h db.example -U app";
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 16, line);
+    var entries = [_]TestTranscriptEntry{.{ .raw_bytes = .{
+        .id = 16,
+        .created_at_ms = 1_700_000_000_000,
+        .bytes = "│ psql --password \"S3\n│ cretPre\"FixSuf9 -h db.example\n│ -U app",
+        .class = .command_output,
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const text = try testString(try trace.one("transcript_entry"), "text");
+    try std.testing.expect(std.mem.find(u8, text, "cretPre") == null);
+    try std.testing.expect(std.mem.find(u8, text, "FixSuf9") == null);
+    try std.testing.expect(secrets.inexact);
 }
 
 test "trace command output entry shows no piece of a quoted password longer than the closing-quote search" {
