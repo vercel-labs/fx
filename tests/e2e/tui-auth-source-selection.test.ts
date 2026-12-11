@@ -5384,6 +5384,114 @@ tmuxTest(
   60_000,
 );
 
+// `/fork`'s question shows over a sign-in that opens under it, so a control
+// key the question drops, such as Ctrl+U, closes no sign-in behind it.
+tmuxTest(
+  "Ctrl+U on /fork's question keeps the sign-in that opened under it",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-signin-under-fork-question-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => {
+      releaseChild = resolve;
+    });
+    // Main hands a task to a subagent, whose reply waits for the test, and
+    // the subagent's report opens a turn of main's that is refused for its
+    // token.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("FORK_SIGN_IN_CHILD_DONE")) {
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      if (!body.includes("FORK_SIGN_IN_MAIN_TASK")) {
+        await childReleased;
+        return fakeGatewaySse([
+          { type: "text-delta", id: "child_done", delta: "FORK_SIGN_IN_CHILD_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (body.includes("FORK_SIGN_IN_SECOND")) {
+        return fakeGatewaySse([
+          { type: "text-delta", id: "second_done", delta: "FORK_SIGN_IN_SECOND_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "helper", message: "FORK_SIGN_IN_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "main_done", delta: "FORK_SIGN_IN_MAIN_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,shutdown",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("FORK_SIGN_IN_MAIN_TASK");
+    await session.waitForText("FORK_SIGN_IN_MAIN_DONE", TIMEOUT);
+    await session.sendText("FORK_SIGN_IN_SECOND");
+    await session.waitForText("FORK_SIGN_IN_SECOND_DONE", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/fork");
+    await session.waitForText("enter fork", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+
+    releaseChild();
+    await arrived;
+    releaseRefresh();
+    // The notice comes in the step that opens the team picker, which the
+    // question covers.
+    const covered = await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    expect(covered).toContain("Bring 1 subagent into the fork?");
+    expect(covered).not.toContain("Vercel team · Search:");
+
+    await session.sendKeys("C-u");
+    await waitForTrace(tracePath, "fork question ignored shortcut reason=not_an_answer");
+    await session.sendKeys("n");
+    const forked = await session.waitForPane(
+      (pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"),
+      TIMEOUT,
+    );
+    expect(forked).toContain("› Vercel Labs");
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 // The terminal's own paste event (OSC 5522) on that sign-in's key field
 // goes where a bracketed paste goes: to the key field on top, and the agent
 // list under it stays open with its search.
