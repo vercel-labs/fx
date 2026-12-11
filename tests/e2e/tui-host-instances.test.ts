@@ -1332,6 +1332,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         hold.mark();
         await session.sendText("LAUNCH_SUB_FROM_2");
         await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
+        // fx 2's turn can end before the helper sends its turn's request; its
+        // report's own turn shows that the helper's turn ran.
+        await session.waitForReplyAndTurnEnd("PARENT_2_REPORTED", 30_000);
       }).finally(() => hold?.check());
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
