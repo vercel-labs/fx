@@ -72,6 +72,52 @@ pub fn run(alloc: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     return runWithOutput(alloc, args, &output);
 }
 
+/// The grid a replay draws on, at the tape's own size. The caller owns it.
+fn replayGrid(alloc: Allocator, cols: u16, rows: u16) !vt_emulator.Grid {
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    // A tape holds what fx wrote to a terminal: an older fx, or a program in
+    // a hosted terminal, can write a link longer than the engine reads, which
+    // a terminal draws unlinked, so the replay does too instead of failing.
+    grid.over_limit = .drop;
+    return grid;
+}
+
+/// What one tape frame did to a replay's grid (`applyFrame`).
+const AppliedFrame = union(enum) {
+    /// The grid drew the frame's bytes.
+    stdout,
+    /// The grid took the frame's size.
+    resized,
+    /// The grid does not take the frame's size, so the replay ends there.
+    refused_size: struct { cols: u16, rows: u16 },
+    /// Nothing the grid draws: a marker, typed input, an interrupt, a kind
+    /// this fx does not know, or a resize too short to hold a size.
+    none,
+};
+
+/// Applies one tape frame to a replay's grid. `runWithOutput` and the
+/// replay fuzz target both replay through it.
+fn applyFrame(grid: *vt_emulator.Grid, frame: record_tape.ReplayFrame) !AppliedFrame {
+    switch (frame.kind) {
+        .stdout => {
+            try grid.feed(frame.payload);
+            return .stdout;
+        },
+        .resize => {
+            if (frame.payload.len < 4) return .none;
+            const cols = std.mem.readInt(u16, frame.payload[0..2], .little);
+            const rows = std.mem.readInt(u16, frame.payload[2..4], .little);
+            grid.resize(cols, rows) catch |err| switch (err) {
+                error.InvalidGridSize => return .{ .refused_size = .{ .cols = cols, .rows = rows } },
+                else => return err,
+            };
+            return .resized;
+        },
+        .marker, .stdin, .sigint => return .none,
+        _ => return .none,
+    }
+}
+
 fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) !u8 {
     const opts = parseArgs(args) catch |err| {
         return replyParseError(alloc, output, err, argsContainJson(args));
@@ -109,15 +155,11 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     var summary: std.Io.Writer.Allocating = .init(alloc);
     defer summary.deinit();
 
-    var grid = vt_emulator.Grid.init(alloc, parser.header.cols, parser.header.rows) catch |err| switch (err) {
+    var grid = replayGrid(alloc, parser.header.cols, parser.header.rows) catch |err| switch (err) {
         error.InvalidGridSize => return replyUnreplayableSize(alloc, output, opts.json, parser.header.cols, parser.header.rows, null),
         else => return err,
     };
     defer grid.deinit();
-    // A tape holds what fx wrote to a terminal: an older fx, or a program in
-    // a hosted terminal, can write a link longer than the engine reads, which
-    // a terminal draws unlinked, so the replay does too instead of failing.
-    grid.over_limit = .drop;
 
     if (opts.json) {
         try summary.writer.print(
@@ -154,25 +196,11 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
         frame_count += 1;
         elapsed_ms += frame.delta_ms;
 
-        switch (frame.kind) {
-            .stdout => {
-                stdout_bytes += frame.payload.len;
-                try grid.feed(frame.payload);
-            },
-            .resize => {
-                if (frame.payload.len >= 4) {
-                    const cols = std.mem.readInt(u16, frame.payload[0..2], .little);
-                    const rows = std.mem.readInt(u16, frame.payload[2..4], .little);
-                    grid.resize(cols, rows) catch |err| switch (err) {
-                        error.InvalidGridSize => return replyUnreplayableSize(alloc, output, opts.json, cols, rows, frame_count),
-                        else => return err,
-                    };
-                    resize_count += 1;
-                }
-            },
-            .marker => try markers.append(alloc, frame.payload),
-            .stdin, .sigint => {},
-            _ => {},
+        switch (try applyFrame(&grid, frame)) {
+            .stdout => stdout_bytes += frame.payload.len,
+            .resized => resize_count += 1,
+            .refused_size => |size| return replyUnreplayableSize(alloc, output, opts.json, size.cols, size.rows, frame_count),
+            .none => if (frame.kind == .marker) try markers.append(alloc, frame.payload),
         }
 
         if (opts.json) {
@@ -1121,4 +1149,160 @@ test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving re
     master.?.close(io_mod.getIo());
     master = null;
     try testing.expectEqual(@as(anyerror, error.TerminalHungUp), ProcessOutput.classifyWriteError(slave.handle, error.InputOutput));
+}
+
+/// The most bytes of a tape that the replay fuzz target reads.
+const replay_fuzz_buffer_bytes = 4096;
+
+/// Whether a replay's grid takes a size: both sides above zero, and within
+/// the grid limits (`terminal_contracts.gridSizeFits`).
+fn replaySizeFits(cols: u16, rows: u16) bool {
+    return cols > 0 and rows > 0 and terminal_contracts.gridSizeFits(cols, rows);
+}
+
+fn seedTapeHeader(comptime cols: u16, comptime rows: u16) []const u8 {
+    return record_tape.magic ++
+        std.mem.toBytes(std.mem.nativeToLittle(u16, cols)) ++
+        std.mem.toBytes(std.mem.nativeToLittle(u16, rows)) ++
+        std.mem.toBytes(std.mem.nativeToLittle(i64, 1_700_000_000_000)) ++
+        "\x01v";
+}
+
+fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
+    return std.mem.toBytes(std.mem.nativeToLittle(i32, 10)) ++
+        [_]u8{kind} ++
+        std.mem.toBytes(std.mem.nativeToLittle(u32, payload.len)) ++
+        payload;
+}
+
+/// A tape is bytes from outside (R3.2). What parses writes back the same.
+/// A replay of it, on the grid and through the frame step `runWithOutput`
+/// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits,
+/// stops at the first size that does not, and ends on the screen of a grid
+/// that the target feeds each frame itself; the round trip still reads every
+/// frame after a refused size.
+fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
+    const alloc = testing.allocator;
+    var buffer: [replay_fuzz_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var parser = record_tape.Parser.init(bytes) catch |err| switch (err) {
+        error.TapeTooShort, error.BadTapeMagic, error.TruncatedVersion => return,
+    };
+    const header = parser.header;
+
+    var again: std.Io.Writer.Allocating = .init(alloc);
+    defer again.deinit();
+    try again.writer.writeAll(record_tape.magic);
+    try again.writer.writeInt(u16, header.cols, .little);
+    try again.writer.writeInt(u16, header.rows, .little);
+    try again.writer.writeInt(i64, header.epoch_ms, .little);
+    try again.writer.writeByte(@intCast(header.version.len));
+    try again.writer.writeAll(header.version);
+
+    var grid: ?vt_emulator.Grid = replayGrid(alloc, header.cols, header.rows) catch |err| switch (err) {
+        error.InvalidGridSize => null,
+        else => return err,
+    };
+    defer if (grid) |*live| live.deinit();
+    try testing.expectEqual(replaySizeFits(header.cols, header.rows), grid != null);
+    if (grid) |*live| {
+        try testing.expectEqual(header.cols, live.cols);
+        try testing.expectEqual(header.rows, live.rows);
+    }
+    // A grid the target feeds itself, not through `applyFrame`, so a step
+    // that reports a frame it never applied ends on another screen.
+    var reference: ?vt_emulator.Grid = if (grid != null) try replayGrid(alloc, header.cols, header.rows) else null;
+    defer if (reference) |*ref| ref.deinit();
+
+    while (true) {
+        const frame = (parser.next() catch |err| switch (err) {
+            error.TruncatedFrameHeader, error.TruncatedFramePayload => break,
+        }) orelse break;
+        try again.writer.writeInt(i32, frame.delta_ms, .little);
+        try again.writer.writeByte(@backingInt(frame.kind));
+        try again.writer.writeInt(u32, @intCast(frame.payload.len), .little);
+        try again.writer.writeAll(frame.payload);
+
+        if (reference) |*ref| switch (frame.kind) {
+            .stdout => try ref.feed(frame.payload),
+            .resize => if (frame.payload.len >= 4) {
+                ref.resize(std.mem.readInt(u16, frame.payload[0..2], .little), std.mem.readInt(u16, frame.payload[2..4], .little)) catch |err| switch (err) {
+                    error.InvalidGridSize => {
+                        ref.deinit();
+                        reference = null;
+                    },
+                    else => return err,
+                };
+            },
+            else => {},
+        };
+        const live = if (grid) |*kept| kept else continue;
+        // The size a resize frame asks for, read here rather than from the
+        // step, so a step that skips or misreads it fails.
+        const wanted: ?[2]u16 = if (frame.kind == .resize and frame.payload.len >= 4) .{
+            std.mem.readInt(u16, frame.payload[0..2], .little),
+            std.mem.readInt(u16, frame.payload[2..4], .little),
+        } else null;
+        switch (try applyFrame(live, frame)) {
+            .stdout => try testing.expect(frame.kind == .stdout),
+            .resized => {
+                const size = wanted orelse return error.TestUnexpectedResult;
+                try testing.expect(replaySizeFits(size[0], size[1]));
+                try testing.expectEqual(size[0], live.cols);
+                try testing.expectEqual(size[1], live.rows);
+            },
+            .refused_size => |refused| {
+                const size = wanted orelse return error.TestUnexpectedResult;
+                try testing.expectEqual(size[0], refused.cols);
+                try testing.expectEqual(size[1], refused.rows);
+                try testing.expect(!replaySizeFits(refused.cols, refused.rows));
+                live.deinit();
+                grid = null;
+                if (reference) |*ref| ref.deinit();
+                reference = null;
+            },
+            .none => {
+                try testing.expect(frame.kind != .stdout);
+                try testing.expect(wanted == null);
+            },
+        }
+    }
+    // The bytes up to a cut final frame are the header and the whole frames.
+    try testing.expectEqualSlices(u8, bytes[0..parser.pos], again.written());
+    try testing.expectEqual(grid != null, reference != null);
+    if (grid) |*live| if (reference) |*ref| {
+        var snapshot: std.ArrayList(u8) = .empty;
+        defer snapshot.deinit(alloc);
+        var expected: std.ArrayList(u8) = .empty;
+        defer expected.deinit(alloc);
+        try live.snapshot(&snapshot);
+        try ref.snapshot(&expected);
+        try testing.expectEqualSlices(u8, expected.items, snapshot.items);
+    };
+}
+
+test "a replayed tape parses or is refused on fuzzed bytes, what parses writes back the same, and its grid keeps each size that fits" {
+    try testing.fuzz({}, fuzzReplayTape, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            seedTapeHeader(80, 24),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "hi \x1b[31mred\x1b[0m\r\n"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\x78\x00\x1e\x00") ++ seedTapeFrame(1, "wide \u{4f60}"),
+            // A wide character in the last of the most columns, with and
+            // without autowrap (#5419).
+            seedTapeHeader(65534, 4) ++ seedTapeFrame(1, "\x1b[1;65534H\u{4f60}\x1b[?7l\x1b[3;65534H\u{4f60}"),
+            seedTapeHeader(4, 65534) ++ seedTapeFrame(1, "\x1b[65534;1Hlast"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\xff\xff\x04\x00") ++ seedTapeFrame(1, "after"),
+            seedTapeHeader(65535, 4),
+            seedTapeHeader(4, 65535),
+            seedTapeHeader(0, 24),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(5, "marker") ++ seedTapeFrame(99, "unknown") ++ seedTapeFrame(4, "") ++ seedTapeFrame(2, "typed"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "cut")[0..7],
+            "FXTP\x02" ++ seedTapeHeader(80, 24)[5..],
+        }) ++ @import("fuzz_corpus").replay_tape.*),
+    });
+}
+
+test "every saved input of the replay_tape fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").replay_tape, replay_fuzz_buffer_bytes);
 }

@@ -7625,19 +7625,48 @@ describe("a subagent's wait shows in the view the person is on", () => {
     { list: "slash", typed: "/h", take: "Tab", row: (line: string) => line.startsWith("/") },
     { list: "file", typed: "@s1d", take: "Tab", row: (line: string) => line.startsWith("s1d-") },
     { list: "model", typed: "/model ", take: "Enter", row: (line: string) => /^[a-z]+\/[a-z0-9.-]+\b/.test(line) },
+    // The subagent's wait card takes Enter on its screen, and no other key
+    // takes a `$` row, so main's Enter takes it once main's card closed.
+    { list: "skill", typed: "$sk", take: "", row: (line: string) => line.startsWith("sk-") },
   ] as const;
+  // The skills the `$sk` list shows, in this order.
+  const S1D_SKILLS = ["sk-alpha", "sk-beta", "sk-gamma"];
   for (const { list, typed, take, row } of S1D_LISTS) {
     test(
       `S1d: a ${list} list highlights only the row the person moved to on that agent's draft, through the card and the agent list`,
       async () => {
         const childWaits = held();
         // The list's rows under the composer, top to bottom, and which one
-        // the list draws highlighted.
-        const rows = (escapes: string) =>
-          escapes.split("\n")
-            .map((line) => ({ plain: line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trim(), selected: line.includes("\x1b[1m\x1b[38;5;255m") }))
-            .filter((line) => row(line.plain))
-            .map((line) => ({ label: line.plain.split(/\s+/)[0]!, selected: line.selected }));
+        // the list draws highlighted: in the selected row's bright color.
+        // tmux writes a color only where it changes, so a row's color can
+        // come from the line before it.
+        const rows = (escapes: string) => {
+          let bright = false;
+          const found: { label: string; selected: boolean }[] = [];
+          for (const line of escapes.split("\n")) {
+            let plain = "";
+            let selected: boolean | undefined;
+            for (const part of line.split(/(\x1b\[[0-?]*[ -/]*[@-~])/)) {
+              if (!part.startsWith("\x1b[")) {
+                if (selected === undefined && part.trim() !== "") selected = bright;
+                plain += part;
+                continue;
+              }
+              if (!part.endsWith("m")) continue;
+              const params = part.slice(2, -1).split(";");
+              for (let i = 0; i < params.length; i += 1) {
+                if (params[i] === "" || params[i] === "0" || params[i] === "39") bright = false;
+                else if (params[i] === "38" && params[i + 1] === "5") {
+                  bright = params[i + 2] === "255";
+                  i += 2;
+                }
+              }
+            }
+            const trimmed = plain.trim();
+            if (row(trimmed)) found.push({ label: trimmed.split(/\s+/)[0]!, selected: selected ?? false });
+          }
+          return found;
+        };
         const waitForHighlight = async (wanted: (labels: string[], selected: string) => boolean) => {
           const deadline = Date.now() + 10_000;
           for (;;) {
@@ -7689,14 +7718,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
             await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
             await session.waitForPane((pane) => !pane.includes("Open reviewer's screen") && pane.includes("WAIT_S1D_CHILD") && !pane.includes("WAIT_S1D_MAIN_DONE"), 15_000);
             await waitForHighlight((_labels, selected) => selected === first);
-            await session.sendKeys(take);
-            if (list === "model") {
-              await session.waitForText(`Next turn will use ${first} (`, 10_000);
-            } else {
-              await session.waitForPane((pane) => composerContains(pane, list === "file" ? `@${first}` : first), 10_000);
+            if (take) {
+              await session.sendKeys(take);
+              if (list === "model") {
+                await session.waitForText(`Next turn will use ${first} (`, 10_000);
+              } else {
+                await session.waitForPane((pane) => composerContains(pane, list === "file" ? `@${first}` : first), 10_000);
+              }
+              const taken = await session.capturePane();
+              expect(taken).not.toContain(list === "model" ? `Next turn will use ${moved} (` : `${list === "file" ? "@" : ""}${moved}`);
             }
-            const taken = await session.capturePane();
-            expect(taken).not.toContain(list === "model" ? `Next turn will use ${moved} (` : `${list === "file" ? "@" : ""}${moved}`);
 
             // Back on main through the agent list, past the card the wait
             // shows there, main's list shows the row the person moved to.
@@ -7705,8 +7736,18 @@ describe("a subagent's wait shows in the view the person is on", () => {
             await session.sendKeys("Escape");
             await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
             await waitForHighlight((_labels, selected) => selected === moved);
+            if (list === "skill") {
+              // The card's Esc arms the guard that drops the one Enter after
+              // a card's answer (`dropEnterAfterCardAnswer`). Ctrl+E, with
+              // the cursor already at the end of the line, spends it.
+              await session.sendKeys("C-e");
+              await session.sendKeys("Enter");
+              await session.waitForPane((pane) => composerContains(pane, moved), 10_000);
+            }
           },
-          undefined,
+          (home) => {
+            if (list === "skill") for (const name of S1D_SKILLS) writeHostSwitchSkill(home, name);
+          },
           false,
           {},
           {

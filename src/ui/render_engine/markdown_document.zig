@@ -219,6 +219,16 @@ test "markdown document shows control bytes as text and trims blank edge rows" {
     try std.testing.expectEqualStrings("", empty);
 }
 
+// FXC-3828: a Markdown text's rows come from the reply wrap, so a zero-width
+// character that a break leaves alone, as between two spaces or after the
+// last break, makes no row of its own there either.
+test "markdown document rows hold no zero-width characters that a break left alone" {
+    const alloc = std.testing.allocator;
+    const rows = try renderRows(alloc, "abc \u{200b} de \u{0301}", 3, .{});
+    defer alloc.free(rows);
+    try std.testing.expectEqualStrings("  a\n  b\n  c\n  d\n  e", rows);
+}
+
 test "markdown document rows each close the styles and links they open" {
     const alloc = std.testing.allocator;
     const rows = try renderRows(
