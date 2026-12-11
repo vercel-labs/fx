@@ -164,8 +164,11 @@ class DownloadVerifiedTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertFalse(self.output.with_name(self.output.name + ".partial").exists())
 
-    def test_attempts_that_are_not_a_whole_number_of_at_least_one_fail_at_once(self) -> None:
-        for attempts in ("abc", "2.5", "0", "-1", "", " 3", "3 ", "1e3", "0x5"):
+    def test_attempts_that_are_not_a_whole_number_from_1_to_999_fail_at_once(self) -> None:
+        for attempts in (
+            "abc", "2.5", "0", "00", "01", "-1", "", " 3", "3 ", "1e3", "0x5",
+            "1000", "9223372036854775807", "99999999999999999999",
+        ):
             with self.subTest(attempts=attempts):
                 (self.tmp / "calls").unlink(missing_ok=True)
                 (self.tmp / "plan").write_text("fail\n" * 3)
@@ -176,7 +179,8 @@ class DownloadVerifiedTests(unittest.TestCase):
                     "DOWNLOAD_ATTEMPTS": attempts,
                     "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
                 }
-                # Before the check, abc and 2.5 retried for ever; the timeout ends such a run.
+                # Before the check, abc, 2.5, and the 20-digit value retried for
+                # ever; the timeout ends such a run.
                 result = subprocess.run(
                     ["bash", str(SCRIPT), URL, DIGEST, str(self.output)],
                     env=env, capture_output=True, text=True, check=False, timeout=30,
@@ -186,12 +190,12 @@ class DownloadVerifiedTests(unittest.TestCase):
                     self.assertEqual(1, result.returncode, result.stdout + result.stderr)
                     continue
                 self.assertEqual(2, result.returncode, result.stdout + result.stderr)
-                self.assertIn(f"::error::DOWNLOAD_ATTEMPTS must be a whole number of at least 1, not '{attempts}'", result.stderr)
+                self.assertIn(f"::error::DOWNLOAD_ATTEMPTS must be a whole number from 1 to 999, not '{attempts}'", result.stderr)
                 self.assertEqual(0, self.calls())
                 self.assertFalse(self.output.exists())
 
     def test_attempts_of_one_and_more_are_accepted(self) -> None:
-        for attempts, calls in (("1", 1), ("3", 3), ("10", 3)):
+        for attempts, calls in (("1", 1), ("3", 3), ("10", 3), ("999", 3)):
             with self.subTest(attempts=attempts):
                 (self.tmp / "calls").unlink(missing_ok=True)
                 self.output.unlink(missing_ok=True)
