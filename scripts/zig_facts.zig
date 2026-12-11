@@ -531,11 +531,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         if (!isMemEql(try source.resolve(call.ast.fn_expr))) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
-    std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
-        fn lessThan(_: void, a: struct { u32, Ast.Node.Index }, b: struct { u32, Ast.Node.Index }) bool {
-            return a[0] < b[0];
-        }
-    }.lessThan);
+    sortByLine(calls.items);
     for (calls.items, 0..) |entry, n| {
         if (n > 0) try out.writeByte(',');
         const node = entry[1];
