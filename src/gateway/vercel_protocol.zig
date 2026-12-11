@@ -2113,7 +2113,8 @@ test "pending review and model requests enforce the same prompt lanes" {
         .{ .role = .system, .content = "rules", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "{}" } },
         .{ .role = .system, .content = "rules", .permission_feedback = true },
     };
-    for (invalid) |instruction| {
+    for (invalid, 0..) |instruction, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const request = stream_provider.RequestData{
             .model = "review-model",
             .instructions = &.{instruction},
@@ -2383,6 +2384,7 @@ test "a model that takes one system message gets the leading instructions joined
         .{ .role = .tool, .content = "ok", .tool_call_id = "call_1", .tool_name = "read_file" },
     };
     for ([_]bool{ true, false }) |single| {
+        errdefer std.debug.print("failed case: single {}\n", .{single});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .single_system_message = single }, .auto);
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -2412,6 +2414,7 @@ test "Gateway request marks flagged system messages in the requested syntax only
     };
 
     for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
         const cached = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true, .cache_markers = markers }, .auto);
         defer alloc.free(cached);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cached, .{});
@@ -2446,7 +2449,8 @@ test "Gateway request marks flagged system messages in the requested syntax only
         .{ .cache_markers = .anthropic },
         .{ .cache_markers = .openai },
         .{ .cache_markers = .bedrock },
-    }) |options| {
+    }, 0..) |options, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, options, .auto);
         defer alloc.free(body);
         try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
@@ -2456,6 +2460,7 @@ test "Gateway request marks flagged system messages in the requested syntax only
 
     // Explicit prefix caching marks flagged system messages without Gateway auto tail caching.
     for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
         const prefix_only = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .explicit_prefix_caching = true, .cache_markers = markers }, .auto);
         defer alloc.free(prefix_only);
         try std.testing.expect(std.mem.find(u8, prefix_only, "\"caching\"") == null);
@@ -2560,6 +2565,7 @@ test "grouped tool results retain images and individual error status" {
         .{ .id = "labels", .name = "read_labels", .arguments_json = "{}" },
     };
     for ([_]types.PersistedToolStatus{ .success, .failure }) |status| {
+        errdefer std.debug.print("failed case: {t}\n", .{status});
         const messages = [_]ChatMessage{
             .{ .role = .assistant, .tool_calls = &calls },
             .{ .role = .tool, .tool_call_id = source_id, .tool_name = "capture", .content = "capture", .tool_result_status = status, .tool_result_memory = .{ .tool_images = &images } },

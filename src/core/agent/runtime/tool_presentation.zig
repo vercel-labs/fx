@@ -1838,8 +1838,13 @@ fn presentedToolResult(
     if (activity_kind != .command or !std.mem.eql(u8, call.name, "shell")) {
         return safe_result;
     }
-    return try managed_execution.modelOutputDelta(arena, safe_result) orelse
-        safe_result;
+    // The result parses in scratch, so the turn's arena, which frees nothing
+    // until the turn ends, keeps only the delta.
+    var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch.deinit();
+    const delta = try managed_execution.modelOutputDelta(scratch.allocator(), safe_result) orelse
+        return safe_result;
+    return try arena.dupe(u8, delta);
 }
 
 test "shell command presentation projects output delta without changing other results" {
@@ -1874,6 +1879,45 @@ test "shell command presentation projects output delta without changing other re
         "unchanged",
         try presentedToolResult(arena, read_call, .read, "unchanged"),
     );
+}
+
+test "a shell result's delta parses in scratch, so the turn keeps only the delta" {
+    const shell_call = ToolCall{ .id = "shell-result", .name = "shell", .arguments_json = "{}" };
+    // 64 KB of output in lines, each escaped in the result's JSON.
+    const line = text_utils.repeat("y", 99) ++ "\\n";
+    const result = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":6,\"output_delta\":\"" ++ text_utils.repeat(line, 640) ++ "\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const delta = try presentedToolResult(turn.allocator(), shell_call, .command, result);
+    try std.testing.expectEqual(@as(usize, 64_000), delta.len);
+    try std.testing.expectEqualStrings(text_utils.repeat("y", 99) ++ "\n", delta[0..100]);
+    try std.testing.expectEqual(delta.len, turn.requested_bytes);
+}
+
+test "a shell call's finish keeps in the turn only its delta and its row" {
+    const call = ToolCall{ .id = "shell-finish", .name = "shell", .arguments_json = "{\"command\":\"yes | head\"}" };
+    const line = text_utils.repeat("y", 99) ++ "\\n";
+    const result = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":6,\"output_delta\":\"" ++ text_utils.repeat(line, 640) ++ "\"}";
+    var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try finishExecutedToolStatus(
+        &hooks,
+        turn.allocator(),
+        5,
+        call,
+        true,
+        null,
+        .{ .status = .success, .model_output = result },
+        result,
+        .{ .output_bytes = result.len, .stored_output_bytes = result.len },
+        null,
+        &.{},
+    );
+    // The 64,000-byte delta and a small row; main kept the parse tree too.
+    try std.testing.expect(turn.requested_bytes < 64_000 + 4096);
 }
 
 pub const ToolOutcomeDecision = struct {

@@ -7561,7 +7561,10 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
-                    if (app.user_hooks) |*rt| rt.endSession(v2.id(), if (exiting) "exit" else "other");
+                    if (app.user_hooks) |*rt| {
+                        const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+                        rt.endSession(v2.id(), if (exiting) "exit" else "other", mode.label());
+                    }
                 }
             }
         }
