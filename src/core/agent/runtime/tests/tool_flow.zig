@@ -12683,6 +12683,8 @@ test "pushContextNotice drops only the line breaks that end a notice, with or wi
         .{ .name = "several line breaks", .text = "[context] skill descriptions shortened\n\n\n", .shown = "[context] skill descriptions shortened" },
         .{ .name = "a notice of two lines", .text = "[context] first line\n[context] second line\n", .shown = "[context] first line\n[context] second line" },
         .{ .name = "no line break", .text = "[context] skill descriptions shortened", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "a line break before the notice", .text = "\n[context] skill descriptions shortened\n", .shown = "\n[context] skill descriptions shortened" },
+        .{ .name = "a space before the last line break", .text = "[context] skill descriptions shortened \n", .shown = "[context] skill descriptions shortened " },
     };
     for (cases) |case| {
         // A host with no context notice of its own gets it as a system notice.
