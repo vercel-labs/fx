@@ -631,7 +631,7 @@ pub fn Runtime(comptime App: type) type {
         /// "Cancelling…" waits on it may say "Cancelled" (`finishCancelNotice`).
         /// An end that failed or was dropped records nothing.
         pub fn noteTurnEnd(agent: *AppAgent, turn_id: u64, saved: bool) void {
-            if (comptime !@hasField(@TypeOf(agent.worker), "turn_marks")) return;
+            if (comptime !@hasField(AppAgent, "worker") or !@hasField(@TypeOf(agent.worker), "turn_marks")) return;
             if (saved) agent.worker.turn_marks.noteFinal(turn_id);
         }
 
