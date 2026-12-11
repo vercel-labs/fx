@@ -1120,6 +1120,8 @@ pub const WorkerRuntime = struct {
     handed_off_turn_id: u64 = 0,
     /// When true, queued work will not start.
     turn_start_held: bool = false,
+    /// Test-only: sees the worker as a cancel wakes its waiters, under `worker_mutex`.
+    test_cancel_observer: if (builtin.is_test) ?*const fn (*WorkerRuntime) void else void = if (builtin.is_test) null else {},
     /// Set once by a host that applies each `finish_prompt` this worker
     /// pushes, and then calls `acknowledgeFinishCommitted` (the app's worker
     /// threads). While a finished turn's commit is unacknowledged, mail, or a
@@ -1381,6 +1383,11 @@ pub const WorkerRuntime = struct {
 
     pub fn requestStop(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.requestStopLocked();
+    }
+
+    fn requestStopLocked(self: *WorkerRuntime) void {
         self.worker_stop_requested = true;
         self.turn_wait.cancel();
         if (self.queued_context_compaction) |task| {
@@ -1388,12 +1395,21 @@ pub const WorkerRuntime = struct {
         }
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
-        self.worker_mutex.unlock(io_mod.getIo());
     }
 
+    /// Cancels the running turn and stops the worker in one step under `worker_mutex`, so the worker the cancel
+    /// wakes finds the stop with it and starts no queued prompt: whoever counts the queue after this call counts
+    /// every prompt that stays unsent (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
+    /// `mutant-cancel-then-stop`).
     pub fn requestShutdown(self: *WorkerRuntime) void {
-        self.markExplicitCancellation();
-        self.requestStop();
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        const processing = if (self.worker_processing) "true" else "false";
+        debug_trace.logf("worker", "shutdown requested processing={s} queued={d}", .{ processing, self.queuedWorkCountLocked() });
+        // The stop first: a worker that a step below wakes finds it set.
+        self.worker_stop_requested = true;
+        self.markExplicitCancellationLocked();
+        self.requestStopLocked();
     }
 
     /// Cancels the turn in flight without stopping the worker, which goes on
@@ -1420,13 +1436,10 @@ pub const WorkerRuntime = struct {
         self.markExplicitCancellationLocked();
     }
 
-    fn markExplicitCancellation(self: *WorkerRuntime) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.markExplicitCancellationLocked();
-    }
-
     fn markExplicitCancellationLocked(self: *WorkerRuntime) void {
+        if (comptime builtin.is_test) {
+            if (self.test_cancel_observer) |observe| observe(self);
+        }
         self.steering_cancel_turn_id = null;
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
@@ -2876,6 +2889,16 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.session_transition_held = true;
+    }
+
+    /// Holds turn starts for a session switch, as `holdSessionTransition`, and returns whether this call took the
+    /// hold. False when it was held already, by a switch that releases it itself.
+    pub fn takeSessionTransitionHold(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.session_transition_held) return false;
+        self.session_transition_held = true;
+        return true;
     }
 
     pub fn releaseSessionTransitionHold(self: *WorkerRuntime) void {
@@ -7550,6 +7573,30 @@ test "a subagent's continuation of a turn a restart stopped still queues while t
     continued.work_id = try alloc.dupe(u8, "fxop:main-work");
     continued.resumed.stop = .yielded;
     try runtime.admitInteractivePrompt(alloc, continued);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+test "a shutdown's cancel wakes the worker only with the stop already set, so it starts no queued prompt" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "queued behind the turn", "model"));
+    const Seen = struct {
+        var stopped_at_cancel: ?bool = null;
+        fn observe(worker: *WorkerRuntime) void {
+            stopped_at_cancel = worker.worker_stop_requested;
+        }
+    };
+    Seen.stopped_at_cancel = null;
+    runtime.test_cancel_observer = Seen.observe;
+
+    runtime.requestShutdown();
+
+    try std.testing.expectEqual(@as(?bool, true), Seen.stopped_at_cancel);
+    // The worker the cancel woke ends its turn and finds no prompt to start.
+    runtime.finishProcessing();
+    try std.testing.expect((try runtime.waitAndTakeNextPrompt(alloc)) == null);
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
