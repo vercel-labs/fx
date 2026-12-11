@@ -9,6 +9,7 @@ import {
   readQuiescence,
 } from "./render-lab/analyzer";
 import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
+import { tapeBytes } from "./render-lab/joined-stdout";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
 import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
 
@@ -253,6 +254,29 @@ test("render-lab analyzer flags excess gap before transient activity", () => {
   const failures = analyzeRun(manifest).failures.map((failure) => failure.invariant);
 
   expect(failures).toContain("activity-footer-extra-blank");
+});
+
+// FXC-4005: the startup tape check began after the first write that held a
+// whole frame commit, so a commit that two writes split put it off.
+test("render-lab analyzer starts the startup tape checks after a frame commit that two writes split", () => {
+  const commit = "\x1b[?2026h\x1b[?25la\x1b[?2026l";
+  const splitScroll = [{ kind: 1, payload: "\x1b[5;1H" }, { kind: 1, payload: "\n\n" }];
+  for (let cut = 1; cut < commit.length; cut += 1) {
+    outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
+    const manifest = writeAnalyzerFixture(outDir, ["content", ">"]);
+    manifest.scenario = "startup-overflow";
+    writeFileSync(manifest.tapePath, tapeBytes([{ kind: 1, payload: commit.slice(0, cut) }, { kind: 1, payload: commit.slice(cut) }, ...splitScroll]));
+    const failures = analyzeRun(manifest).failures.map((failure) => failure.invariant);
+    expect({ cut, flagged: failures.includes("tape-no-split-scroll") }).toEqual({ cut, flagged: true });
+    rmSync(outDir, { recursive: true, force: true });
+    outDir = null;
+  }
+  // Before any frame commit, the same writes are no split scroll.
+  outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-analyzer-test-"));
+  const manifest = writeAnalyzerFixture(outDir, ["content", ">"]);
+  manifest.scenario = "startup-overflow";
+  writeFileSync(manifest.tapePath, tapeBytes(splitScroll));
+  expect(analyzeRun(manifest).failures.map((failure) => failure.invariant)).not.toContain("tape-no-split-scroll");
 });
 
 test("render-lab analyzer treats thinking token counters as activity rows", () => {
