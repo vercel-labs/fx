@@ -187,9 +187,12 @@ function createRuntime(options) {
   // A character cut between two stderr chunks waits for the next chunk; the end of the stream flushes the rest.
   const stderrDecoder = new TextDecoder();
   const warnStderr = (text) => { if (text) console.warn(text); };
+  // Every exit closes steering, as an abort does: a normal end, `proc_exit`,
+  // or a module that threw.
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
+    closeSteering();
     // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
     try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
@@ -476,16 +479,19 @@ function createRuntime(options) {
     steering.length = 0;
     steeringBytes = 0;
     steeringHandoff = false;
-    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened or closed");
+    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
     yieldRequested = false;
   }
 
   // The running turn takes no more steering: a later steer is refused, and the
   // core's next pulse reads steering as closed and cancels the turn
   // (`sdk/tests/test-wasm-abort-effects.mjs`, `sdk/tests/test-core-steering-close.mjs`).
+  // Steers still queued stay until the engine withdraws them as the turn ends
+  // and hands them back, so the host sees that the model never had them
+  // (`tests/tla/sdk/DurableSteer.tla` HandBack); the next prompt's
+  // `openSteering()` drops any it left.
   function closeSteering() {
     steeringOpen = false;
-    clearSteering();
   }
 
   function queueSteering(text, id = "") {
@@ -511,8 +517,10 @@ function createRuntime(options) {
     return true;
   }
 
-  // Each message is its input id, a newline, then the text.
+  // Each message is its input id, a newline, then the text. A closed turn
+  // takes nothing: what waits is handed back as the turn ends.
   function steeringTake(outputPtr, outputCap) {
+    if (!steeringOpen) return 0;
     const entry = steering[0];
     if (!entry) return 0;
     const output = checkedBytes(outputPtr, outputCap);
@@ -1045,7 +1053,13 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
-    openSteering() { clearSteering(); steeringOpen = true; },
+    // A runtime that was aborted, exited, or took its last input never opens
+    // steering again, so a steer sent then is refused, not queued and lost.
+    openSteering() {
+      if (aborted || stdin.closed || exitCode !== null) return;
+      clearSteering();
+      steeringOpen = true;
+    },
     steer: queueSteering,
     withdrawSteering,
     // Ends the running turn at its next safe point; false when none runs.
@@ -1062,10 +1076,11 @@ function createRuntime(options) {
     },
     closeSteering,
     abortHostEffects,
+    // The first abort's error is the reason the host reads; a later abort
+    // keeps it. Steering closes as the runtime marks itself exited.
     abort(error) {
       aborted = true;
-      closeSteering();
-      outputError = error;
+      if (outputError === undefined) outputError = error;
       coreOutput?.close();
       abortHostEffects();
       stdin.close();
