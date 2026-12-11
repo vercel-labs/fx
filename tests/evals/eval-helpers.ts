@@ -820,7 +820,8 @@ export function fxEnvChanges(
 }
 
 /// `fxEnvChanges` for `door`, which refuses an `own` that is a copy of
-/// `inherited`: `own` is what the test sets on top of the environment.
+/// `inherited` or `fxChildEnv`'s output: `own` is what the test sets on top of
+/// the environment.
 function envChanges(
   door: string,
   own: Record<string, string | undefined>,
