@@ -108,13 +108,14 @@ STALE_ISSUE_TITLE = "Stale-profile PGSO check failed"
 # compiled as if it had no profile.
 _STALE_RECORD_WARNING = re.compile(
     r"warning: \S+: function (?:control flow|basic block count) change detected"
-    r" \((?:hash|counter) mismatch\) (\S+) Hash = \d+(?: up to \d+ count discarded)?",
+    r" \((?:hash|counter) mismatch\) (.+) Hash = \d+(?: up to \d+ count discarded)?",
     re.IGNORECASE,
 )
 # LLVM's warning, with `-pgo-warn-missing-function`, for a function the
-# profile has no record for.
+# profile has no record for. A Zig name can hold spaces, such as a generic's
+# arguments, so a name runs to the hash.
 _MISSING_RECORD_WARNING = re.compile(
-    r"warning: \S+: no profile data available for function (\S+) Hash = \d+(?: up to \d+ count discarded)?",
+    r"warning: \S+: no profile data available for function (.+) Hash = \d+(?: up to \d+ count discarded)?",
     re.IGNORECASE,
 )
 _TOTAL_FUNCTIONS = re.compile(r"(?m)^Total functions: (\d+)$")

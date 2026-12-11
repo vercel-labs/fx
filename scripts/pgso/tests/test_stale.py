@@ -48,6 +48,24 @@ class StaleWarningTests(unittest.TestCase):
         self.assertEqual({"mem.Allocator.free__func_16513"}, missing_names)
         self.assertEqual(RETURN_PATH, rest)
 
+    def test_a_name_with_spaces_is_read_whole(self) -> None:
+        # Lines LLVM 22 wrote on the Dec 11 night's own commit.
+        spaced = (
+            "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+            "core.auth.subscription_session.Store(.{ .auth_file_name = &.{ ... }[0..(...)], .mutation_lock_file_name ="
+            " &.{ ... }[0..(...)], .trace_label = &.{ ... }[0..(...)] },error.InvalidChatGptAuthSession,"
+            "error.ChatGptOAuthUnavailable).load",
+        )
+        stderr = "\n".join(
+            [f"warning: /home/runner/work/_temp/fx-pgso-stale/ir/pgso/fx.bc: no profile data available for function {name}"
+             " Hash = 381145081723147342 up to 0 count discarded" for name in spaced]
+            + [mismatch("Store(.{ .a = 1 }).load")]
+        )
+        mismatched, missing_names, rest = stale.split_stale_warnings(stderr)
+        self.assertEqual(set(spaced), missing_names)
+        self.assertEqual({"Store(.{ .a = 1 }).load"}, mismatched)
+        self.assertEqual("", rest)
+
     def test_a_warning_with_other_text_after_it_is_strict_stderr(self) -> None:
         for line in (mismatch("core.a") + " up to 12 count discarded and more", missing("core.b") + " extra"):
             with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
