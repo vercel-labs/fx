@@ -108,12 +108,35 @@ class TreatmentTests(unittest.TestCase):
         )
         self.assertEqual(("core.changed", "core.renamed__func_7"), found.unusable)
 
+    def test_a_renumbered_zig_generic_is_any_name_with_a_func_number(self) -> None:
+        for name in ("mem.Allocator.free__func_16513", "core.app.crash_panic.SimplePanic((function 'handle')).inactiveUnionField__func_2175",
+                     "Io.concurrent__func_402.TypeErased.start"):
+            self.assertTrue(stale.is_renumbered_generic(name), name)
+        for name in ("heap.ArenaAllocator.deinit", "core.func_table.lookup", "c.errno__func", "a__funcs_1"):
+            self.assertFalse(stale.is_renumbered_generic(name), name)
+
+    def test_the_share_counts_drift_and_leaves_renumbered_generics_apart(self) -> None:
+        found = records(
+            mismatched=("core.changed", "mem.free__func_9"),
+            missing_names=("core.new", "mem.free__func_12", "Io.print__func_27", "core.startup_cold"),
+            exempt=("core.startup_cold",),
+        )
+        # A mismatched generic changed its code, so it counts; a generic with
+        # no record only moved its number.
+        self.assertEqual(("Io.print__func_27", "mem.free__func_12"), found.renumbered)
+        self.assertEqual(("core.changed", "core.new", "mem.free__func_9"), found.drifted)
+        # Every one of them still gets a zero-count record.
+        self.assertEqual(("Io.print__func_27", "core.changed", "core.new", "mem.free__func_12", "mem.free__func_9"), found.unusable)
+        self.assertEqual(3 / 30, found.check_share(30))
+        many_renumbered = records(missing_names=[f"g__func_{index}" for index in range(50)])
+        self.assertEqual(0.0, many_renumbered.check_share(100))
+
     def test_the_share_counts_records_that_do_not_fit_and_functions_with_none(self) -> None:
         share = records(mismatched=("a",), missing_names=("b", "c"), exempt=("c",)).check_share(20)
         self.assertEqual(2 / 20, share)
         limit = int(100 * stale.MAX_STALE_MISMATCH_SHARE)
         records(missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
-        with self.assertRaisesRegex(PgsoError, f"{limit + 1} functions have no usable record"):
+        with self.assertRaisesRegex(PgsoError, f"{limit + 1} of 100 profiled functions drifted"):
             records(mismatched=["m"], missing_names=[f"f{index}" for index in range(limit)]).check_share(100)
         with self.assertRaisesRegex(PgsoError, "no functions"):
             records().check_share(0)
@@ -210,13 +233,13 @@ class TreatmentTests(unittest.TestCase):
 
 
 class FidelityTests(unittest.TestCase):
-    def manifests(self, *, stale_size: float, night_size: float, stale_sha: str = "a" * 40, night_sha: str = "a" * 40):
+    def manifests(self, *, stale_size: float, night_size: float, stale_sha: str = "a" * 40, night_sha: str = "a" * 40, night_source: str | None = None):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
         (root / "night").mkdir()
         built = {"evidence": {"source_sha": stale_sha, "night": {"source_sha": night_sha}, "candidate": {"size": {"size_mib": stale_size}}, "profile_use": {"share": 0.001}}}
-        night = {"evidence": {"identity": {"source_sha": night_sha}, "artifacts": {"candidate": {"size": {"size_mib": night_size}}}}}
+        night = {"evidence": {"identity": {"source_sha": night_source or night_sha}, "artifacts": {"candidate": {"size": {"size_mib": night_size}}}}}
         (root / "stale.json").write_text(json.dumps(built))
         (root / "night" / "manifest.json").write_text(json.dumps(night))
         return root / "stale.json", root / "night"
@@ -226,9 +249,11 @@ class FidelityTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "past the 0.050 MiB"):
             stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79))
 
-    def test_only_the_nights_own_commit_compares(self) -> None:
-        with self.assertRaisesRegex(PgsoError, "not the night's source commit"):
-            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40))
+    def test_only_the_nights_own_commit_compares_and_says_so_apart_from_size(self) -> None:
+        with self.assertRaisesRegex(PgsoError, "^wrong commit: the stale candidate was built from b{40}, not the night's source commit a{40}; .*sizes were not compared$"):
+            stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79, stale_sha="b" * 40))
+        with self.assertRaisesRegex(PgsoError, "^wrong night: "):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40, night_sha="b" * 40, night_source="a" * 40))
 
 
 class NightlyPathTests(unittest.TestCase):

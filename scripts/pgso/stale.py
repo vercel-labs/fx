@@ -32,8 +32,10 @@ Profile use then gives it the nightly's own cold treatment. Marking the
 functions in the IR instead changes the inliner's choices for their callers
 before profile use, and with them the callers' hashes. The night's
 startup-exempt functions get no record: the nightly removes theirs on
-purpose. The mode refuses a profile when functions without a usable record
-pass MAX_STALE_MISMATCH_SHARE of its functions. Every other line profile use
+purpose. The mode refuses a profile when the drifted functions, mismatched
+records and functions with no record that are not renumbered Zig generics
+(`<name>__func_<N>`, counted apart), pass MAX_STALE_MISMATCH_SHARE of its
+functions. Every other line profile use
 writes to stderr is judged by the nightly's own rule
 (`check_profile_use_stderr`). `fidelity` compares a stale
 candidate of a night's own source commit with the candidate that night built.
@@ -81,14 +83,24 @@ from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# The most functions of this commit that the night's profile may have no
-# usable record for, as a share of the profile's functions: a record whose
-# hash no longer matches, and a function with no record at all, such as a new
-# one or a Zig generic whose `__func_N` number moved. Past it, the profile has
-# drifted too far from the code for the candidate to show what the nightly
-# would build. Measured on Dec 11: a profile 508 commits old had 343 of 15,512
-# functions mismatched (2.2%), before functions with no record were counted.
+# The most functions of this commit whose code drifted from the night's
+# profile, as a share of the profile's functions: a record whose hash no longer
+# matches, and a function with no record that is not a renumbered Zig generic.
+# A generic named `<name>__func_<N>` with no record is counted apart: Zig
+# numbers generics anew as code elsewhere changes, so its record is there under
+# another number. Every function without a usable record still gets a
+# zero-count record. Past this share, the profile has drifted too far from the
+# code for the candidate to show what the nightly would build. Measured on
+# Dec 11: main's head against the Dec 11 profile had 207 mismatched, 2,826
+# renumbered generics, and 144 other functions with no record.
 MAX_STALE_MISMATCH_SHARE = 0.10
+
+# A Zig generic's instance name, which Zig numbers anew as other code changes.
+_RENUMBERED_GENERIC = re.compile(r"__func_\d+")
+
+
+def is_renumbered_generic(function: str) -> bool:
+    return _RENUMBERED_GENERIC.search(function) is not None
 
 # How close the stale candidate built on a night's own source commit, with that
 # night's profile, must come to the size of the candidate the night built.
@@ -172,19 +184,32 @@ class StaleRecords:
         no usable record, but the exempt ones."""
         return tuple(sorted((self.mismatched | self.missing) - self.exempt))
 
+    @property
+    def renumbered(self) -> tuple[str, ...]:
+        """The renumbered Zig generics with no record, counted apart from the
+        share."""
+        return tuple(sorted(name for name in self.missing - self.exempt - self.mismatched if is_renumbered_generic(name)))
+
+    @property
+    def drifted(self) -> tuple[str, ...]:
+        """The functions the share counts: every mismatched record, and every
+        other function with no record."""
+        return tuple(sorted(set(self.unusable) - set(self.renumbered)))
+
     def check_share(self, profiled_functions: int) -> float:
         if profiled_functions <= 0:
             raise PgsoError("the night's profile has no functions")
-        share = len(self.unusable) / profiled_functions
+        share = len(self.drifted) / profiled_functions
+        mismatched = len(self.mismatched - self.exempt)
         emit_progress(
-            f"stale profile: {len(self.unusable)} functions have no usable record"
-            f" ({len(self.mismatched - self.exempt)} mismatched, {len(self.missing - self.exempt)} with none)"
-            f" against {profiled_functions} profiled functions ({share:.1%})"
+            f"stale profile: {len(self.unusable)} functions have no usable record: {mismatched} mismatched,"
+            f" {len(self.drifted) - mismatched} with none, and {len(self.renumbered)} renumbered Zig generics with none;"
+            f" {len(self.drifted)} drifted of {profiled_functions} profiled functions ({share:.1%})"
         )
         if share > MAX_STALE_MISMATCH_SHARE:
             raise PgsoError(
-                f"{len(self.unusable)} functions have no usable record in the night's profile of {profiled_functions}"
-                f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%})"
+                f"{len(self.drifted)} of {profiled_functions} profiled functions drifted from the night's profile"
+                f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%}; {len(self.renumbered)} renumbered generics not counted)"
             )
         return share
 
@@ -435,6 +460,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
                 "profiled_functions": profiled_functions,
                 "mismatched_functions": len(records.mismatched - records.exempt),
                 "missing_functions": len(records.missing - records.exempt),
+                "renumbered_generics": len(records.renumbered),
+                "drifted_functions": len(records.drifted),
                 "unusable_functions": len(records.unusable),
                 "zero_records": added,
                 "functions_without_instrumentation": unknown,
@@ -480,8 +507,13 @@ def check_fidelity(stale_manifest: pathlib.Path, night_dir: pathlib.Path) -> str
         share = evidence["profile_use"]["share"]
     except (KeyError, TypeError):
         raise PgsoError("a manifest lacks the commit, the night, the candidate size, or the share") from None
-    if not (source_sha == night_sha == night_source):
-        raise PgsoError(f"the stale candidate is of {source_sha}, not the night's source commit {night_source}")
+    if night_sha != night_source:
+        raise PgsoError(f"wrong night: the stale candidate used the profile of {night_sha}, but the night given is of {night_source}; sizes not compared")
+    if source_sha != night_source:
+        raise PgsoError(
+            f"wrong commit: the stale candidate was built from {source_sha}, not the night's source commit {night_source};"
+            " fidelity compares only a build of the night's own commit, so sizes were not compared"
+        )
     gap = size - night_size
     summary = f"stale candidate {size:.3f} MiB, the night's {night_size:.3f} MiB ({gap:+.3f} MiB); {share:.2%} of functions without a usable record"
     if abs(gap) > MAX_FIDELITY_SIZE_GAP_MIB:
