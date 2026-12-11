@@ -1760,8 +1760,8 @@ test "app_bootstrap_runtime records a full-only session assembly record" {
     try std.testing.expect(std.mem.find(u8, record, "session: provider:") != null);
     try std.testing.expect(std.mem.endsWith(u8, record, " [full-only]\n"));
     try std.testing.expect(std.mem.find(u8, record, "model: model-x") != null);
-    try std.testing.expect(std.mem.find(u8, record, "skills: 0 in catalog") != null);
-    try std.testing.expect(std.mem.find(u8, record, "mcp: none") != null);
+    try std.testing.expect(std.mem.find(u8, record, "skills the model can open: 0") != null);
+    try std.testing.expect(std.mem.find(u8, record, "MCP servers: none") != null);
 }
 
 test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {
