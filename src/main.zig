@@ -941,6 +941,7 @@ const App = struct {
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
         app.main_agent.submission.launch_prompt = launch.initial_prompt;
+        app.main_agent.submission.launch_prompt_has_session = if (app.requested_resume) |target| target != .pick else true;
         launch.initial_prompt = null;
         errdefer if (app.main_agent.submission.launch_prompt) |prompt| alloc.free(prompt);
 

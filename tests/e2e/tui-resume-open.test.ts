@@ -1723,14 +1723,17 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-/// A plain `fx FOLDER_PWD` in the other folder whose session picker opens
-/// before its first frame: Super+R reaches the terminal before fx starts, and
-/// the shell starts fx only once the test wrote the gate file after typing it.
-async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> {
+/// A plain `fx FOLDER_PWD` in the other folder that reads `keys` before its
+/// first frame: they reach the terminal before fx starts, and the shell starts
+/// fx only once the test wrote the gate file after typing them. With
+/// `rawEnter`, the terminal passes Enter on as `\r`, as it does for a key
+/// typed after fx set the terminal up and before its first frame.
+async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: { rawEnter?: boolean } = {}): Promise<TmuxSession> {
   const gate = join(fixture.root, "start-fx");
   const waitForGate = `n=0; until [ -e ${shellQuote(gate)} ]; do n=$((n+1)); if [ "$n" -gt 200 ]; then echo "the gate never opened" >&2; exit 3; fi; sleep 0.05; done`;
+  const rawEnter = options.rawEnter ? "stty -icrnl; " : "";
   const active = await TmuxSession.create({
-    cmd: `sh -c ${shellQuote(`${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
+    cmd: `sh -c ${shellQuote(`${rawEnter}${waitForGate}; exec ${shellQuote(FX_BIN)} FOLDER_PWD`)}`,
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
@@ -1738,8 +1741,15 @@ async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> 
     height: 30,
     startupWaitMs: 0,
   });
-  await active.sendLiteral("\x1b[114;9u");
+  await active.sendLiteral(keys);
   writeFileSync(gate, "");
+  return active;
+}
+
+/// A plain launch whose session picker opens before its first frame, from a
+/// Super+R typed early.
+async function launchWithEarlyPicker(fixture: TwoFolders): Promise<TmuxSession> {
+  const active = await launchWithEarlyKeys(fixture, "\x1b[114;9u");
   await active.waitForPane((pane) => {
     const text = stripAnsi(pane);
     return text.includes("enter resume") && text.includes("FOLDER_START") && text.includes("OTHER_START");
@@ -1815,6 +1825,33 @@ test.skipIf(!tmuxAvailable())(
       await saveSessionIn(fixture, fixture.other, "OTHER_START");
       active = await launchWithEarlyPicker(fixture);
       await active.sendKeys("Escape");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.other);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a plain launch prompt waits, unsent, in the composer of the session a /new before the first frame opens (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys(fixture, "/new\r", { rawEnter: true });
+      await active.waitForPane((pane) => (lastComposerLine(stripAnsi(pane)) ?? "").includes("FOLDER_PWD"), TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      // A /new that had not run would hold the composer, and the prompt would not be in it.
+      expect(stripAnsi(await active.capturePane())).not.toContain("composer held text");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
       expect(pwdFolder(fixture)).toBe(fixture.other);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");

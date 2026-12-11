@@ -1571,6 +1571,12 @@ pub fn Runtime(comptime App: type) type {
             const run_pair = try laterInstanceRunPair(app, agent);
             defer if (run_pair) |pair| app.alloc.free(pair.model);
             try beginFresh(app, agent, .later, carried);
+            // A /new before the launch's first prompt went replaced the
+            // session it was for, so it waits in this one's composer, unsent,
+            // as for a session the person picks (D112).
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.launch_prompt != null) agent.submission.launch_prompt_waits = true;
+            }
             enableSessionStores(app, agent);
             if (run_pair) |pair| try keepRunPair(app, agent, pair);
             try finishLiveSessionTransition(app);
@@ -2539,10 +2545,10 @@ pub fn Runtime(comptime App: type) type {
         fn takeWaitingLaunchPrompt(agent: *AppAgent, session_id: []const u8) ?session_persistence.FolderRelaunch.Prompt {
             if (comptime !agents.hasAgentField(App, "submission")) return null;
             const prompt = agent.submission.launch_prompt orelse return null;
-            // A plain launch's prompt, which a picker opened before it went
-            // holds back, was for the new session the launch opened: a
-            // session of its own, as one the launch named is.
-            const named_session = agent.submission.launch_prompt_session.named() or !agent.submission.launch_prompt_waits;
+            // Set at launch, so a pick that moved the prompt to wait does not
+            // turn a plain launch's prompt into one the launch named no
+            // session for.
+            const named_session = agent.submission.launch_prompt_has_session;
             agent.submission.launch_prompt = null;
             agent.submission.launch_prompt_waits = false;
             const sends = agent.submission.launch_prompt_session.is(session_id);
@@ -18985,4 +18991,42 @@ test "a switch that fails before it left the session and cannot withdraw the pro
     try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "the session you left"));
     Runtime(TestApp).closeWritableSession(&app, app.agent());
     try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, sid));
+}
+
+/// An app that holds only a launch prompt's state.
+const LaunchPromptApp = struct {
+    main_agent: struct { submission: @import("../session/submission_state.zig").State = .{} } = .{},
+};
+
+/// The words a folder restart into `session_id` prints for the launch prompt
+/// `app` holds, which it does not send.
+fn launchPromptRestartReason(app: *LaunchPromptApp, session_id: []const u8) ![]const u8 {
+    const prompt = Runtime(LaunchPromptApp).takeWaitingLaunchPrompt(&app.main_agent, session_id) orelse return error.TestNoLaunchPrompt;
+    defer std.testing.allocator.free(prompt.text);
+    try std.testing.expect(!prompt.sends);
+    var relaunch = try session_persistence.FolderRelaunch.init("/other", session_id);
+    relaunch.unsent_named_session = prompt.named_session;
+    return relaunch.unsentReason();
+}
+
+test "a plain launch's prompt that a pick moved to wait restarts as for another session (D112)" {
+    var app: LaunchPromptApp = .{};
+    app.main_agent.submission.launch_prompt = try std.testing.allocator.dupe(u8, "PLAIN_PROMPT");
+    // The pick of a session the launch did not name, as `installPickedSession` does.
+    app.main_agent.submission.launch_prompt_waits = true;
+    try std.testing.expectEqualStrings(
+        "the first prompt of the launch was for another session, so it was not sent",
+        try launchPromptRestartReason(&app, "picked"),
+    );
+}
+
+test "a bare --resume's prompt restarts with the words that the launch named no session (D112)" {
+    var app: LaunchPromptApp = .{};
+    app.main_agent.submission.launch_prompt = try std.testing.allocator.dupe(u8, "BARE_PROMPT");
+    app.main_agent.submission.launch_prompt_has_session = false;
+    app.main_agent.submission.launch_prompt_waits = true;
+    try std.testing.expectEqualStrings(
+        "the launch named no session, so its first prompt was not sent",
+        try launchPromptRestartReason(&app, "picked"),
+    );
 }
