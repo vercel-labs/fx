@@ -114,6 +114,28 @@ pub fn loadModServersForProfile(
     return loaded_mods.configs;
 }
 
+/// The names of the trusted servers `workspace_root` configures
+/// (`loadNativeConfigs`): every one but a workspace server nobody approved or
+/// the person rejected. Read from their files without starting any. Each
+/// name and the slice are owned by `alloc`.
+pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyerror![][]u8 {
+    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    defer loaded.deinit(alloc);
+    var names: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    for (loaded.configs.items) |server| {
+        if (server.source == .workspace) if (server.workspace_admission) |admission| switch (admission) {
+            .pending, .rejected => continue,
+            .approved => {},
+        };
+        try names.append(alloc, try alloc.dupe(u8, server.name));
+    }
+    return names.toOwnedSlice(alloc);
+}
+
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
     return loadNativeConfigsStamped(alloc, workspace_root, null);
 }
