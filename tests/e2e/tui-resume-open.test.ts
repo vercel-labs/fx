@@ -7,7 +7,7 @@
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -1898,6 +1898,60 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
       expect(pwdFolder(fixture)).toBe(fixture.other);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a folder restart after an update replaced the running fx on disk starts the installed fx in the session's folder (D112)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const installDir = join(fixture.root, "install");
+      mkdirSync(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      active = await TmuxSession.create({
+        cmd: `${shellQuote(installedFx)} -r`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await active.sendKeys("Enter");
+      // A restart that cannot start says so on stderr, and the pane's fx ends.
+      const restarting = active;
+      await restarting.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return (!text.includes(folderQuestion(fixture.first)) && text.includes("FOLDER_STARTED") && hasEmptyComposer(text)) || !restarting.isAlive();
+      }, TIMEOUT);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await active.sendText("FOLDER_PWD");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("PWD_DONE"), TIMEOUT);
+      expect(pwdFolder(fixture)).toBe(fixture.first);
       passed = true;
     } finally {
       if (active) await active.kill();

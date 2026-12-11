@@ -37,6 +37,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
+const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const app_control_runtime = @import("app_control_runtime.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -654,11 +655,14 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    // As the upgrade relaunch reads it: once an update renamed the new fx over
+    // this one's file, Linux names it "<path> (deleted)", and the restart
+    // starts the fx installed at the path.
+    const exe_path = upgrade_helpers.currentExecutablePath(&exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     // `std.process.replace` keeps the process folder on Linux whatever its
     // `cwd` says, so the folder changes here.
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
-    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    const argv = relaunch.argv(alloc, exe_path) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
