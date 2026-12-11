@@ -41,12 +41,16 @@ const giveback = struct {
     var colors = std.atomic.Value(u8).init(0);
     /// A SIGCONT ended a suspend; the next push starts a new live area.
     var resumed = std.atomic.Value(bool).init(false);
-    var suspend_installed = false;
-    var old_suspend_action: std.posix.Sigaction = undefined;
-    /// The forecast for the stop `suspendHandler` raises, read when the
-    /// handler is installed, before any raise: the handler cannot trace, so
-    /// `restartAfterResume` traces it after the resume.
-    var stop_forecast: ?job_stop.StopDiscard = null;
+    /// While `suspendHandler` is installed: the action it replaced, and the
+    /// forecast for the stop it raises. The forecast is read at the install,
+    /// before any raise; the handler cannot trace, so `restartAfterResume`
+    /// traces it after the resume. Install and uninstall set and clear it
+    /// whole.
+    const SuspendInstall = struct {
+        old_action: std.posix.Sigaction,
+        stop_forecast: ?job_stop.StopDiscard,
+    };
+    var suspend_install: ?SuspendInstall = null;
 
     const foreground_bit: u8 = 1;
     const background_bit: u8 = 2;
@@ -67,20 +71,26 @@ const giveback = struct {
 
     fn installSuspend() void {
         if (comptime !handles_suspend) return;
-        if (suspend_installed) return;
+        if (suspend_install != null) return;
         // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
         // does, expects fx not to stop.
         const action = actionOf(suspendHandler);
-        old_suspend_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
-        suspend_installed = true;
-        stop_forecast = job_stop.forecastAtDefaultStop();
+        const old_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
+        suspend_install = .{ .old_action = old_action, .stop_forecast = job_stop.forecastAtDefaultStop() };
     }
 
     fn uninstallSuspend() void {
         if (comptime !handles_suspend) return;
-        if (!suspend_installed) return;
-        std.posix.sigaction(std.posix.SIG.TSTP, &old_suspend_action, null);
-        suspend_installed = false;
+        const install = suspend_install orelse return;
+        std.posix.sigaction(std.posix.SIG.TSTP, &install.old_action, null);
+        suspend_install = null;
+    }
+
+    /// The forecast for the stop the installed handler raises; null when it
+    /// is not installed.
+    fn stopForecast() ?job_stop.StopDiscard {
+        const install = suspend_install orelse return null;
+        return install.stop_forecast;
     }
 
     /// Gives the terminal back, stops fx as SIGTSTP does, and after SIGCONT
@@ -438,7 +448,7 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        if (giveback.stop_forecast) |reason| job_stop.trace("ask", reason);
+        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
         debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
         self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
     }
@@ -1009,6 +1019,38 @@ test "a SIGTSTP that fx ask's parent ignored stays ignored" {
     std.posix.sigaction(std.posix.SIG.TSTP, null, &current);
     giveback.uninstallSuspend();
     try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
+test "an install that returns early under an ignored SIGTSTP keeps no forecast from the install before it" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        // The child leads a session of its own, so the first install
+        // forecasts a discarded stop. It calls only sigaction(2), setsid(2),
+        // getpgrp(2), getsid(2), and _exit(2).
+        if (std.c.setsid() < 0) std.c._exit(3);
+        const default_stop = giveback.actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
+        giveback.installSuspend();
+        const first = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        const ignore = giveback.actionOf(std.posix.SIG.IGN);
+        std.posix.sigaction(std.posix.SIG.TSTP, &ignore, null);
+        giveback.installSuspend();
+        const second = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        if (first != .process_group_leads_session) std.c._exit(2);
+        std.c._exit(if (second == null) 0 else 1);
+    }
+    var status: c_int = undefined;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1) break;
+        if (std.posix.errno(waited) != .INTR) return error.WaitFailed;
+    }
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
 }
 
 test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
