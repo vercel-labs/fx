@@ -598,6 +598,7 @@ pub const Runtime = struct {
                 .transcript_body = transcript_body,
                 .scroll_plan = fixed.scroll_plan,
                 .document_append = transition.document_append,
+                .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
                 .activity_painter = if (activity_placement != .none)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
