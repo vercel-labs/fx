@@ -121,7 +121,7 @@ pub const TurnHooks = struct {
         return deps_mod.permissionModeForAction(self.captured_mode, root_live, child_live);
     }
 
-    pub fn scope(self: *const TurnHooks, mode: types.PermissionMode) hooks_engine.Scope {
+    fn scope(self: *const TurnHooks, mode: types.PermissionMode) hooks_engine.Scope {
         return .{
             .surface = self.surface,
             .session_id = self.session_id,
@@ -137,7 +137,7 @@ pub const TurnHooks = struct {
     }
 
     /// Whether a hook listens for this event (cheap; no process starts).
-    pub fn wants(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
+    fn wants(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
         if (comptime host_target.is_wasm) return false;
         if (!self.active()) return false;
         const runtime = self.runtime.?;
@@ -154,7 +154,7 @@ pub const TurnHooks = struct {
 
     /// Runs the hooks for one event. Null when none listens. The outcome is
     /// allocated with `arena`; its notices are already shown.
-    pub fn dispatch(
+    fn dispatch(
         self: *const TurnHooks,
         arena: std.mem.Allocator,
         name: hooks_engine.EventName,
@@ -206,7 +206,7 @@ pub const TurnHooks = struct {
     }
 
     /// Shows each notice of `outcome` as a system notice.
-    pub fn applyNotices(self: *const TurnHooks, arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) void {
+    fn applyNotices(self: *const TurnHooks, arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) void {
         if (comptime host_target.is_wasm) return;
         for (outcome.notices) |notice| {
             const text = noticeText(arena, notice) catch |err| {
