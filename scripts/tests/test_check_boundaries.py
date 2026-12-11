@@ -2464,10 +2464,12 @@ class ConstantWalkTests(unittest.TestCase):
             + "    _ = @field(w, " + " ++ ".join(['"a"'] * 6000) + ");\n"
             + '    _ = @field(w, "agent_turn_settings");\n'
             + "}\n"
-            # Two names that double their length at each step, past it.
-            + 'const d0 = if (c) "a" else "b";\n'
-            + "".join(f"const d{i} = d{i - 1} ++ d{i - 1};\n" for i in range(1, 17))
-            + "fn g(w: anytype) void {\n    _ = @field(w, d16);\n}\n"
+            # 256 names of 600 bytes joined to each other: 65536 names too long
+            # to keep, each of which costs one byte of the budget.
+            + "const half = "
+            + " ++ ".join([f'(if (c) "{"a" * 75}" else "{"b" * 75}")'] * 8)
+            + ";\n"
+            + "fn g(w: anytype) void {\n    _ = @field(w, half ++ half);\n}\n"
         )
         repo = Repo(self)
         repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
@@ -2476,12 +2478,12 @@ class ConstantWalkTests(unittest.TestCase):
         self.assertIn(b"src/core/session/speed.zig:3: ", result.stderr)
 
     def test_a_file_whose_joins_build_too_much_is_an_error(self) -> None:
-        # Each part doubles the names, up to max_joined, so each step builds
-        # 256 names one byte longer than the step before.
+        # Eight two-way parts give 256 names, and each "a" after them makes
+        # all 256 one byte longer, so each step builds more than the last.
         text = (
             "const c = true;\n"
             "fn f(w: anytype) void {\n"
-            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 1000) + ");\n"
+            + "    _ = @field(w, " + " ++ ".join(['(if (c) "a" else "b")'] * 8 + ['"a"'] * 1000) + ");\n"
             + "}\n"
         )
         repo = Repo(self)
@@ -2489,6 +2491,88 @@ class ConstantWalkTests(unittest.TestCase):
         result = repo.check("turn-settings")
         self.assertNotEqual(0, result.returncode, result.stderr)
         self.assertIn(b"src/core/session/speed.zig: its @field names join to more than 16777216 bytes", result.stderr)
+
+def decoys(count: int, last: str) -> str:
+    """An `if` chain of `count` other names, then `last` in its final else."""
+    return " else ".join(f'if (flag) "d{i}"' for i in range(count)) + f" else {last}"
+
+
+class CappedJoinTests(unittest.TestCase):
+    """A ++ that could give more names than zig_facts keeps fails the check
+    (vercel-labs/fx/85, RULES.md R4.2): the names past the cap could hold the
+    one a rule looks for, so a capped result never reads as whole."""
+
+    def cyclic_decoys(self, name: str) -> str:
+        # n fills with 256 decoys before t, later in the file, gives the name:
+        # flag picks t, so Zig reads no cycle.
+        return (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "{name}" else n) ++ "";\n'
+        )
+
+    def assert_capped(self, result: subprocess.CompletedProcess[bytes], path: str) -> None:
+        self.assertNotEqual(0, result.returncode, result.stderr)
+        self.assertIn(f"{path}: a ++ in its @field names can give more than 256 names".encode(), result.stderr)
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_turn_settings_check(self) -> None:
+        text = self.cyclic_decoys("agent_turn_settings") + "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_cycle_filled_with_decoys_before_the_field_name_fails_the_session_store_check(self) -> None:
+        text = self.cyclic_decoys("v2") + "fn f(s: anytype) void {\n    _ = @field(s, n);\n}\n"
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/acp/new.zig": text,
+                "src/core/session/session_sink.zig": "fn journalOf(sink: anytype) void {\n    switch (sink) {}\n}\n",
+            }
+        )
+        self.assert_capped(repo.check("session-store"), "src/acp/new.zig")
+
+    def test_a_full_cycle_member_is_read_again_when_a_later_one_gives_a_name(self) -> None:
+        # t gives only the field name: its way back to n joins n's names to
+        # one too long to keep. So n, full after the first pass, must be
+        # read again, and it then has 257 names.
+        text = (
+            "const flag = true;\n"
+            f"const n = ({decoys(256, 't')}) ++ \"\";\n"
+            f'const t = (if (flag) "agent_turn_settings" else (n ++ "{"x" * 1100}")) ++ "";\n'
+            "fn f(w: anytype) void {\n    _ = @field(w, n);\n}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_a_join_with_more_names_than_the_cap_fails_the_check(self) -> None:
+        text = (
+            "const flag = true;\n"
+            + "fn f(w: anytype) void {\n"
+            + "    _ = @field(w, (" + decoys(300, '"agent_turn_settings"') + ') ++ "");\n'
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        self.assert_capped(repo.check("turn-settings"), "src/core/session/speed.zig")
+
+    def test_every_field_name_a_rule_looks_for_is_shorter_than_a_dropped_join(self) -> None:
+        # zig_facts drops a joined name longer than max_name_bytes, which is
+        # safe only while no rule looks for a name that long.
+        source = (ROOT / "scripts" / "zig_facts.zig").read_text()
+        limit = int(re.search(r"^const max_name_bytes = (\d+);$", source, re.M).group(1))
+        names = [
+            name
+            for rules in check_boundaries.RULES.values()
+            for rule in rules
+            if isinstance(rule, check_boundaries.FieldSwitchScan)
+            for name in rule.fields
+        ]
+        self.assertTrue(names)
+        for name in names:
+            self.assertLess(len(name.encode()), limit, name)
+
 
 if __name__ == "__main__":
     unittest.main()
