@@ -79,6 +79,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        login_per_team: bool = False,
         **env: str,
     ) -> str:
         code, outputs, text = self.detect(**env)
@@ -91,6 +92,7 @@ class DetectCiNeedTests(unittest.TestCase):
                 "subagent": str(subagent).lower(),
                 "managed_execution": str(managed_execution).lower(),
                 "acp": str(acp).lower(),
+                "login_per_team": str(login_per_team).lower(),
             },
             outputs,
             text,
@@ -107,6 +109,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        login_per_team: bool = False,
     ) -> None:
         for path in paths:
             with self.subTest(path=path):
@@ -119,6 +122,7 @@ class DetectCiNeedTests(unittest.TestCase):
                     subagent=subagent,
                     managed_execution=managed_execution,
                     acp=acp,
+                    login_per_team=login_per_team,
                 )
                 self.assertIn(path, text)
                 self.base = self.git("rev-parse", "HEAD")
@@ -190,7 +194,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_native_keychain_needs_the_libfx_and_mcp_checks(self) -> None:
         self.commit_each((
             "src/core/hosts/native_keychain.zig",
-        ), libfx=True, mcp=True)
+        ), libfx=True, mcp=True, login_per_team=True)
 
     def test_other_host_and_mcp_fixture_files_keep_their_narrow_checks(self) -> None:
         self.commit_each((
@@ -250,7 +254,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.commit_each((
             "src/core/subagent/managed_owner.zig",
             "src/core/subagent/tool_host.zig",
-            "src/core/session/session_adapter.zig",
+            "src/core/session/session_sink.zig",
             "src/core/agent/worker_runtime.zig",
             "src/core/agent/runtime/parallel_execution.zig",
             "tests/tla/subagent/StopMessage.tla",
@@ -263,6 +267,29 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/session/write.test.ts",
             "tests/tla/drivers/session/live.test.ts",
         ), libfx=False, mcp=False, subagent=True)
+
+    def test_login_per_team_paths_need_only_that_check(self) -> None:
+        self.commit_each((
+            "src/core/auth/oauth_session.zig",
+            "src/core/auth/login_store.zig",
+            "tests/tla/auth/LoginPerTeam.tla",
+            "tests/tla/auth/LoginPerTeam-design-b.cfg",
+            "tests/tla/auth/check.sh",
+        ), libfx=False, mcp=False, login_per_team=True)
+
+    def test_the_session_log_writer_needs_the_subagent_and_login_per_team_checks(self) -> None:
+        # The session's login item (`login_type`) is written there.
+        self.commit_each((
+            "src/core/session/session_adapter.zig",
+        ), libfx=False, mcp=False, subagent=True, login_per_team=True)
+
+    def test_other_auth_callers_need_no_login_per_team_check(self) -> None:
+        self.write("src/core/app/app_auth_runtime.zig", "pub fn run() void {}\n")
+        self.write("tests/tla/drivers/auth/login-per-team.test.ts", "test\n")
+        self.write("tests/e2e/login-per-team.test.ts", "test\n")
+        self.commit("head")
+
+        self.assert_needs(libfx=False, mcp=False, login_per_team=False)
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
@@ -287,6 +314,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_shared_model_check_code_needs_each_check_that_loads_it(self) -> None:
         self.commit_each(
             ("tests/tla/lib/tlc.sh",), libfx=True, mcp=True, subagent=True, managed_execution=True, acp=True,
+            login_per_team=True,
         )
 
     def test_other_session_and_agent_files_need_no_subagent_check(self) -> None:
@@ -359,7 +387,8 @@ class DetectCiNeedTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
-        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
+        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True,
+            login_per_team=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/mcp/scenarios/u01-wire.mjs", "export {};\n")
@@ -390,6 +419,7 @@ class DetectCiNeedTests(unittest.TestCase):
             subagent=True,
             managed_execution=True,
             acp=True,
+            login_per_team=True,
             CI_NEED_REQUESTED="push to main",
         )
         self.assertIn("push to main", text)

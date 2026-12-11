@@ -2147,16 +2147,17 @@ test "model cache fetches with the stored token of a shared sign-in and never re
         try std.testing.expectEqualStrings("", catalog.sentToken(1));
         try std.testing.expect(runtime.outcome.loaded.?.anonymous_fallback_used);
     }
-    // Another team's stored login is never sent.
+    // Another team's sign-in is kept beside this team's login, which the
+    // fetch still reads: the other team's token is never sent.
     {
         try home.store("team-b-token", "team-b", stored_login_testing.far_future_ms);
         var runtime = Runtime.init(alloc, "/v1/models");
         defer runtime.deinit();
-        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "launch-token" };
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "revoked-token" };
         runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 1), catalog.calls);
-        try std.testing.expectEqualStrings("launch-token", catalog.sentToken(0));
+        try std.testing.expectEqualStrings("revoked-token", catalog.sentToken(0));
     }
 }
 

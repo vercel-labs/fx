@@ -2335,6 +2335,16 @@ pub const Session = struct {
     /// a later `beginCaptureTurn` drops them; a fresh turn after a
     /// supersede writes its starts again.
     captures: std.ArrayList(Capture) = .empty,
+    /// The login key the log names last (`login_type`), owned; read once
+    /// when `login_read` is false.
+    login_named: ?[]u8 = null,
+    login_read: bool = false,
+    /// The login key the host's next turn uses (`noteLoginKey`), owned. The
+    /// turn's first write names it when the log does not yet.
+    login_next: ?[]u8 = null,
+    /// The login key a resume found this chat on while the host's other
+    /// chats ran on another one (`pinLoginKey`), owned; null when none.
+    login_pinned: ?[]u8 = null,
     /// The token of the current capture turn (`CaptureTurn`), drawn from
     /// `capture_turns`; 0 when no capture turn is open.
     capture_turn: u64 = 0,
@@ -2889,6 +2899,9 @@ pub const Session = struct {
         self.prompt_blobs.deinit(alloc);
         self.clearCaptures();
         self.captures.deinit(alloc);
+        if (self.login_named) |key| alloc.free(key);
+        if (self.login_next) |key| alloc.free(key);
+        if (self.login_pinned) |key| alloc.free(key);
         self.clearContinuation();
         self.turn_numbers.deinit(alloc);
         if (self.language) |value| alloc.free(value);
@@ -2943,11 +2956,16 @@ pub const Session = struct {
         if (self.turn_open) try self.supersedeOpenTurn("failed_turn");
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
+        const login_item = try self.loginItemDue(arena.allocator());
+        errdefer if (login_item != null) {
+            self.login_read = false;
+        };
         var batch: std.ArrayList(sm.Event) = .empty;
         defer batch.deinit(self.alloc);
         try batch.append(self.alloc, .turn_started);
         if (self.markedContinuation()) |continuation| try batch.append(self.alloc, try continuedItem(arena.allocator(), continuation.extends(), continuation.crashes));
         try self.appendHeldStarts(self.alloc, &batch, opener);
+        if (login_item) |piece| try batch.append(self.alloc, .{ .item = piece });
         _ = try self.write(batch.items);
         self.startedTurn(opener);
     }
@@ -4462,6 +4480,13 @@ pub const Session = struct {
     /// `opener` is the capture token of the turn written, as for
     /// `openTurnLocked`.
     fn writePieces(self: *Session, a: Allocator, events: []const Event, encoded: []const []u8, tail: []const sm.Event, author: types.MessageAuthor, opener: u64) !void {
+        // Read before the write lock. A write that fails leaves the turn
+        // unopened, and the next first write reads the log again for the key
+        // it names.
+        const login_item = if (!self.turn_open) try self.loginItemDue(a) else null;
+        errdefer if (login_item != null) {
+            self.login_read = false;
+        };
         const io = io_mod.getIo();
         self.host.write_lock.lockUncancelable(io);
         defer self.host.write_lock.unlock(io);
@@ -4480,6 +4505,7 @@ pub const Session = struct {
             if (self.markedContinuation()) |continuation| try batch.append(a, try continuedItem(a, continuation.extends(), continuation.crashes));
             // Held start captures go with the line that starts the turn (D98).
             try self.appendHeldStarts(a, &batch, opener);
+            if (login_item) |piece| try batch.append(a, .{ .item = piece });
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
                 if (bytes.len > max_inline_piece_bytes) break true;
                 if (review) |data| if (data.len > max_inline_piece_bytes) break true;
@@ -4531,6 +4557,97 @@ pub const Session = struct {
         if (batch.items.len == 0) return;
         _ = try self.writeHeld(admitted, batch.items);
         if (!self.turn_open) self.startedTurn(opener);
+    }
+
+    /// The login key this session's turns use from the next one on, as the
+    /// host chose it (`oauth_session.processKey`). The next turn's first
+    /// write names it in a `login_type` item when the log does not name it
+    /// yet, so a resume keeps the chat on its own login.
+    pub fn noteLoginKey(self: *Session, key: []const u8) !void {
+        if (key.len == 0 or key.len > max_login_key_bytes) return error.InvalidArgument;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.login_next) |next| if (std.mem.eql(u8, next, key)) return;
+        const copy = try self.alloc.dupe(u8, key);
+        if (self.login_next) |next| self.alloc.free(next);
+        self.login_next = copy;
+    }
+
+    /// Holds this chat's turns on `key`, the key its log names, while the
+    /// host's other chats run on another one: a resume of one chat never
+    /// moves the others (`LoginPerTeam.tla` `NoSilentMove`). The host sends
+    /// none of its turns until its key is the host's again.
+    pub fn pinLoginKey(self: *Session, key: []const u8) !void {
+        if (key.len == 0 or key.len > max_login_key_bytes) return error.InvalidArgument;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const copy = try self.alloc.dupe(u8, key);
+        if (self.login_pinned) |pinned| self.alloc.free(pinned);
+        self.login_pinned = copy;
+    }
+
+    /// The key `pinLoginKey` holds this chat on, or null. Caller owns it.
+    pub fn pinnedLoginKey(self: *Session, alloc: Allocator) !?[]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const key = self.login_pinned orelse return null;
+        return try alloc.dupe(u8, key);
+    }
+
+    /// Lets this chat's turns go on with the host's key again.
+    pub fn unpinLoginKey(self: *Session) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.login_pinned) |pinned| self.alloc.free(pinned);
+        self.login_pinned = null;
+    }
+
+    /// Whether this chat's turns run on an fx login key: the host named one
+    /// for its next turn, or its log names one.
+    pub fn namesLoginKey(self: *Session) !bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.login_next != null) return true;
+        try self.readLoginNamedLocked();
+        return self.login_named != null;
+    }
+
+    /// The login key the log names last, or null when no turn named one, as
+    /// in every session an fx before login keys saved. Caller owns it.
+    pub fn savedLoginKey(self: *Session, alloc: Allocator) !?[]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        try self.readLoginNamedLocked();
+        const key = self.login_named orelse return null;
+        return try alloc.dupe(u8, key);
+    }
+
+    fn readLoginNamedLocked(self: *Session) !void {
+        if (self.login_read) return;
+        const found = try readNewestLoginKey(self.source(), self.alloc);
+        if (self.login_named) |key| self.alloc.free(key);
+        self.login_named = found;
+        self.login_read = true;
+    }
+
+    /// The `login_type` item a turn's first write takes, or null when the
+    /// host named no key or the log names this one already. The item counts
+    /// as named once it is in the batch (`writePieces` forgets that when the
+    /// write fails).
+    fn loginItemDue(self: *Session, a: Allocator) !?sm.Piece {
+        const key = self.login_next orelse return null;
+        self.readLoginNamedLocked() catch |err| {
+            // The turn goes on; a resume of it binds as a session with no key does.
+            debug_trace.logf("session", "event=sessions_v2_login_key_unread session={s} err={s} dropped=login_item", .{ self.id(), @errorName(err) });
+            return null;
+        };
+        if (self.login_named) |named| if (std.mem.eql(u8, named, key)) return null;
+        var out: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(LoginItem{ .key = key }, .{}, &out.writer);
+        const copy = try self.alloc.dupe(u8, key);
+        if (self.login_named) |named| self.alloc.free(named);
+        self.login_named = copy;
+        return .{ .type = login_type, .data = out.written() };
     }
 
     /// A turn started on disk for `opener`; it holds that capture token's
@@ -8247,7 +8364,7 @@ fn classifyForPageStart(entry: sm.Entry) PageStartLine {
                 .turn_completed, .interrupted => return .turn_end,
                 else => return .carries,
             };
-            const records = [_][]const u8{ recovery_type, closing_type, model_recovery_type, workspace_capture_type, child_report_type };
+            const records = [_][]const u8{ recovery_type, closing_type, model_recovery_type, workspace_capture_type, child_report_type, login_type };
             for (records) |record| if (std.mem.eql(u8, piece.type, record)) return .neutral;
             return .carries;
         },
@@ -8362,7 +8479,8 @@ noinline fn replay(
                     const is_record = std.mem.eql(u8, piece.type, recovery_type) or
                         std.mem.eql(u8, piece.type, own_resend_type) or
                         std.mem.eql(u8, piece.type, model_recovery_type) or
-                        std.mem.eql(u8, piece.type, closing_type);
+                        std.mem.eql(u8, piece.type, closing_type) or
+                        std.mem.eql(u8, piece.type, login_type);
                     if (!is_record) yield_item = false;
                     if (std.mem.eql(u8, piece.type, superseded_type)) {
                         superseded = true;
@@ -8387,6 +8505,8 @@ noinline fn replay(
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
                     // A model request's recovery status, for reading the log.
                     if (std.mem.eql(u8, piece.type, model_recovery_type)) continue;
+                    // The login key the turn sends with, which only a resume reads.
+                    if (std.mem.eql(u8, piece.type, login_type)) continue;
                     const ta = turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
                         // Kept for the whole turn: copies, not views of the page.
@@ -9134,7 +9254,7 @@ const YieldScan = struct {
 
     fn item(self: *YieldScan, item_type: []const u8) void {
         if (self.verdict != null) return;
-        if (std.mem.eql(u8, item_type, model_recovery_type) or std.mem.eql(u8, item_type, closing_type)) return;
+        if (std.mem.eql(u8, item_type, model_recovery_type) or std.mem.eql(u8, item_type, closing_type) or std.mem.eql(u8, item_type, login_type)) return;
         self.verdict = std.mem.eql(u8, item_type, yielded_type);
     }
 
@@ -9322,6 +9442,47 @@ const model_recovery_type = "model_recovery";
 /// status line named none, and fx before it wrote none. Older builds drop
 /// the piece as an unknown item.
 const own_resend_type = "own_resend";
+
+/// `{"key":"<login key>"}`: the turn from here on sends with this fx login
+/// key (`oauth_session.processKey`). A turn's first write names it when the
+/// log does not name it yet, and a resume reads the newest one
+/// (`readNewestLoginKey`). No reader of the conversation reads it. Older
+/// builds drop the piece as an unknown item.
+const login_type = "login";
+
+const LoginItem = struct { key: []const u8 };
+
+/// A login key is a team and an account id at most (`login_store`).
+const max_login_key_bytes = 512;
+
+/// The key of the newest `login_type` item of `src`'s log, or null. A
+/// newer fx's extra fields are ignored; an item that cannot be read is
+/// passed over, as an older one is. Caller owns the result.
+fn readNewestLoginKey(src: Source, alloc: Allocator) !?[]u8 {
+    var from: sm.From = .end;
+    while (true) {
+        var page = try src.readTo(alloc, from, .backward, replay_page_lines);
+        defer page.deinit();
+        const pa = page.arena.allocator();
+        for (page.entries) |entry| {
+            const body = entry.body orelse continue;
+            if (body != .item or !std.mem.eql(u8, body.item.type, login_type)) continue;
+            const data = try src.pieceData(pa, body.item);
+            const item = json_decode.text_only.parseFromSliceLeaky(LoginItem, pa, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    debug_trace.logf("session", "event=sessions_v2_login_item_unreadable session={s} dropped=login_item", .{src.id});
+                    continue;
+                },
+            };
+            if (item.key.len == 0 or item.key.len > max_login_key_bytes) continue;
+            return try alloc.dupe(u8, item.key);
+        }
+        if (page.damaged) return error.InvalidSessionFormat;
+        from = .{ .at = page.next orelse break };
+    }
+    return null;
+}
 
 /// What an `own_resend` item says. `cause` is in the arena it was read
 /// into, and null when the item has none fx may show.
@@ -26406,4 +26567,118 @@ test "a damaged line before an open input no longer stops its restore" {
     defer pending.deinit(testing.allocator);
     try testing.expectEqualSlices(u64, &.{input}, pending.ids);
     try testing.expectEqualStrings("keep me", pending.texts[0]);
+}
+
+test "a turn names its login key once, a resume reads the newest, and a compaction or a fork keeps it" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    // A session no turn named a key in, as every one saved before keys.
+    try testing.expectEqual(@as(?[]u8, null), try s.savedLoginKey(testing.allocator));
+    try s.noteLoginKey("acct_x.team_a");
+    try commitPlainTurn(s, "one");
+    try commitPlainTurn(s, "two");
+    // The second turn's key is the one the log names already.
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), login_type));
+    try s.noteLoginKey("acct_x.team_b");
+    try commitPlainTurn(s, "three");
+    try s.commitCompaction(.{ .summary = @constCast("one to three"), .removed_turn_count = 3, .compaction_count = 1 }, false, null);
+    try commitPlainTurn(s, "four");
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), login_type));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    {
+        const key = (try r.savedLoginKey(testing.allocator)).?;
+        defer testing.allocator.free(key);
+        try testing.expectEqualStrings("acct_x.team_b", key);
+    }
+    // A resumed turn on the same key names nothing again.
+    try r.noteLoginKey("acct_x.team_b");
+    try commitPlainTurn(r, "five");
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, login_type));
+
+    // A fork before the third turn keeps the key its copied turns named.
+    const points = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    const copy = try r.fork(testing.allocator, .{ .before_turn = points[2].turn, .workspace = "/w", .host = .app });
+    defer copy.close();
+    const forked = (try copy.savedLoginKey(testing.allocator)).?;
+    defer testing.allocator.free(forked);
+    try testing.expectEqualStrings("acct_x.team_a", forked);
+}
+
+test "a chat names its login key once a turn ran on one, and a pin holds its own key until it is let go" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try testing.expect(!try s.namesLoginKey());
+    try s.noteLoginKey("acct_x.team_a");
+    try testing.expect(try s.namesLoginKey());
+    try commitPlainTurn(s, "one");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The log names the key, with no turn of this resume yet.
+    try testing.expect(try r.namesLoginKey());
+    try testing.expectEqual(@as(?[]u8, null), try r.pinnedLoginKey(testing.allocator));
+    try r.pinLoginKey("acct_x.team_a");
+    {
+        const pinned = (try r.pinnedLoginKey(testing.allocator)).?;
+        defer testing.allocator.free(pinned);
+        try testing.expectEqualStrings("acct_x.team_a", pinned);
+    }
+    try testing.expectError(error.InvalidArgument, r.pinLoginKey(""));
+    r.unpinLoginKey();
+    try testing.expectEqual(@as(?[]u8, null), try r.pinnedLoginKey(testing.allocator));
+}
+
+test "a turn that names its login key reads back as the same turn with no key, and a write that fails names it again" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const plain = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer plain.close();
+    const keyed = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer keyed.close();
+    try keyed.noteLoginKey("team_a");
+    for ([_][]const u8{ "one", "two" }) |prompt| {
+        try commitPlainTurn(plain, prompt);
+        try commitPlainTurn(keyed, prompt);
+    }
+    var a = try plain.restore(testing.allocator);
+    defer a.deinit(testing.allocator);
+    var b = try keyed.restore(testing.allocator);
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(a.history.len, b.history.len);
+    for (a.history, b.history) |left, right| {
+        try testing.expectEqualStrings(left.assistant.user.text, right.assistant.user.text);
+        try testing.expectEqualStrings(left.assistant.assistant, right.assistant.assistant);
+    }
+    const points = try keyed.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    try testing.expectEqual(@as(usize, 2), points.len);
+
+    // The disk refuses the next turn's first write: the key is named by the
+    // turn that lands after it.
+    try keyed.noteLoginKey("team_b");
+    keyed.login_named = blk: {
+        // As if the item were in a batch that failed (`writePieces`).
+        if (keyed.login_named) |named| testing.allocator.free(named);
+        break :blk try testing.allocator.dupe(u8, "team_b");
+    };
+    keyed.login_read = false;
+    try commitPlainTurn(keyed, "three");
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, keyed.id(), login_type));
 }

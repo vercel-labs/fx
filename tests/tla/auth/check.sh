@@ -18,6 +18,40 @@
 # tests/tla/drivers/auth/ runs real fx along SharedLoginRefreshTrace.tla.
 #
 #
+# Model-check logins kept side by side per login key (LoginPerTeam.tla, run
+# through LoginPerTeamMC.tla; gen-login-per-team-cfgs.sh writes the configs),
+# FXC-3064: two fx processes, three chats, two keys. Design B is the landed
+# store: entries per key and an index under one lock, and the tokens once per
+# account in a credential under its own lock. The current-* configs are fx
+# before it, one record for every team, and must break the rule each names;
+# design-a (one item with every login, not built) and design-b must pass,
+# alone and with limits or an old fx (design-b: a team on each account;
+# design-b-limit: both teams on one account, with team picks); each mutant
+# plants one defect:
+#
+#   a-replace-store       a sign-in writes only its own entry as the item    NoLostLogin
+#   a-key-lock            a lock per key around the one shared item          NoLostLogin
+#   a-keyed-in-old-item   the keyed store reuses the old record's name       NoLostLogin
+#   b-stale-index         the index is written from a copy read before the
+#                         index lock                                         NoLostLogin
+#   b-watch-one-key       a process watches only its first chat's key        NoStuckChat
+#   b-watch-one-key-live  the same, as the liveness rule sees it             SignInReachesAll
+#   b-copy-legacy         migration copies the old record and keeps it       NoSpentRefresh
+#   b-unreadable-ended    a Keychain timeout marks the login ended           NoFalseEnded
+#   b-switch-all-every-chat  switch-all also moves chats that do not wait    NoSilentMove
+#   b-team-pick-copies-token  a team pick copies the token into a credential
+#                         of its own, so two teams redeem it                 NoSpentRefresh
+#   b-sign-in-writes-other-account  a sign-in of account Y writes account X's
+#                         credential                                         NoLostLogin
+#   b-legacy-fallback-any-key  the old record read in place, while the store
+#                         cannot open, serves a chat on another key          NoSilentMove
+#   b-resume-moves-process  a resume rebinds the process while another of
+#                         its chats has a key, which then sends on it        NoSilentMove
+#
+# tests/tla/drivers/auth/login-per-team.test.ts runs the built fx along
+# LoginPerTeamTrace.tla.
+#
+#
 # Model-check a Grok or Codex subscription login (src/core/auth/) and an MCP
 # login (src/mcp/auth/client.zig) with TLC and require each config's expected
 # verdict: how fx reads the saved expiry, and skew for MCP, and who holds the
@@ -65,15 +99,44 @@
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
+# With --ci <set> it checks the LoginPerTeam configs CI checks: "pr" is
+# design-b, design-b-limit, and every planted bug, on each pull request;
+# "main-1", "main-2", and "main-3" together are every LoginPerTeam config, on
+# each push to main. The other auth configs stay local.
+#
 # Usage:
 #   ./check.sh
+#   ./check.sh --ci pr
 #   ./check.sh SharedLoginRefresh SharedLoginRefresh-mutant-always-rotate
 #   ./check.sh refresh refresh-today-late-clear
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
+LPT=LoginPerTeam
+LPT_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
+$LPT-mutant-b-stale-index $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
+$LPT-mutant-b-copy-legacy $LPT-mutant-b-unreadable-ended $LPT-mutant-b-switch-all-every-chat
+$LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
+$LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process"
+if [ "${1:-}" = "--ci" ]; then
+    case "${2:-}" in
+    pr) configs="$LPT-design-b $LPT-design-b-limit $LPT_MUTANTS" ;;
+    main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
+$LPT-current-lines $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
+    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
+    main-3) configs="$LPT-design-a $LPT-design-a-limit $LPT-design-b $LPT_MUTANTS" ;;
+    *)
+        echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
+        exit 2
+        ;;
+    esac
+    # $configs is split on purpose: it holds the config names.
+    # shellcheck disable=SC2086
+    set -- $configs
+fi
+
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -84,6 +147,31 @@ SharedLoginRefresh SharedLoginRefresh-mutant-decide-outside-lock NoRedundantRota
 SharedLoginRefresh SharedLoginRefresh-mutant-adopt-expired AdoptOnlyLive
 SharedLoginRefresh SharedLoginRefresh-witness-shared-rotation NoSharedRotation
 SharedLoginRefresh SharedLoginRefresh-witness-adoption NoAdoption
+LoginPerTeamMC LoginPerTeam-current-stuck NoStuckChat
+LoginPerTeamMC LoginPerTeam-current-lost NoLostLogin
+LoginPerTeamMC LoginPerTeam-current-move NoSilentMove
+LoginPerTeamMC LoginPerTeam-current-lines OneLinePerProblem
+LoginPerTeamMC LoginPerTeam-design-a -
+LoginPerTeamMC LoginPerTeam-design-a-limit -
+LoginPerTeamMC LoginPerTeam-design-a-legacy -
+LoginPerTeamMC LoginPerTeam-design-b -
+LoginPerTeamMC LoginPerTeam-design-b-limit -
+LoginPerTeamMC LoginPerTeam-design-b-legacy -
+LoginPerTeamMC LoginPerTeam-mutant-a-replace-store NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-a-key-lock NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-a-keyed-in-old-item NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-b-stale-index NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key NoStuckChat
+LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key-live temporal
+LoginPerTeamMC LoginPerTeam-mutant-b-copy-legacy NoSpentRefresh
+LoginPerTeamMC LoginPerTeam-mutant-b-unreadable-ended NoFalseEnded
+LoginPerTeamMC LoginPerTeam-mutant-b-switch-all-every-chat NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-team-pick-copies-token NoSpentRefresh
+LoginPerTeamMC LoginPerTeam-mutant-b-sign-in-writes-other-account NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-b-legacy-fallback-any-key NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-resume-moves-process NoSilentMove
+LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -
 SubscriptionRefresh refresh-today-late-clear NoDoubleFree
 SubscriptionRefresh refresh-today-checked-deadline NoAbort

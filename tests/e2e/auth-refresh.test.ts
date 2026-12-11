@@ -23,6 +23,7 @@ import {
 } from "./tmux-helpers";
 import {
   bearer,
+  FX_LOGIN_TEAM_ID,
   rotateFxLogin,
   signInFxLoginToTeam,
   startFakeIssuer as startSharedFakeIssuer,
@@ -35,6 +36,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import {
   authPath,
   barrier,
+  savedLoginGone,
   refreshTokenFor,
   savedGeneration,
   seededRandom,
@@ -47,6 +49,7 @@ import {
   type SharedProvider,
 } from "./shared-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
+import { anyFxLoginStored, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
@@ -119,6 +122,26 @@ function writeFxLogin(
     { mode: 0o600 },
   );
   chmodSync(authPath, 0o600);
+}
+
+/// The login `writeFxLogin` seeds, saved in the login store as a new fx saves
+/// it, for a test that checks the stored bytes with no old record to move.
+function writeKeyedFxLogin(
+  home: string,
+  issuer = "https://vercel.com",
+  expiresAtMs = Date.now() - 60_000,
+): void {
+  signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: "expired-access-token",
+    refresh_token: "seeded-refresh-token",
+    expires_at_ms: expiresAtMs,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    team_id: "team_1",
+    team_slug: "example-team",
+  });
 }
 
 function startFakeOAuth(
@@ -735,7 +758,7 @@ test(
       ).toBe(0);
       expect(logoutResult.stdout).toBe("Signed out of fx.\n");
       expect(tokenRequestCount).toBe(1);
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
       const revocations = oauth.requests.filter(
         (request) => request.path === "/oauth/revoke",
       );
@@ -818,9 +841,7 @@ test(
       expect(oauth.requests[3].body).toContain("client_id=test-client");
       expect(oauth.requests[3].body).toContain("refresh_token=first-rotated-refresh-token");
 
-      const persisted = JSON.parse(
-        readFileSync(join(home, ".fx", "auth.json"), "utf8"),
-      );
+      const persisted = storedKeyedFxLogin(home)!;
       expect(persisted.access_token).toBe(RETRY_REFRESH_TOKEN);
       expect(persisted.refresh_token).toBe("second-rotated-refresh-token");
       expect(result.stdout).not.toContain(EXPIRED_REFRESH_TOKEN);
@@ -888,7 +909,7 @@ test(
   "fx ask does not refresh the login another fx signed in to another team when its request is rejected",
   async () => {
     const home = tempHome("fx-auth-other-team-");
-    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuer = startFakeIssuer({ refresh: () => "own-team-refresh" });
     writeSharedFxLogin(home, issuer.issuerUrl, "launch-token");
     let mainRequests = 0;
     // Another fx signs the shared login in to another team, and the gateway
@@ -918,9 +939,17 @@ test(
       });
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
-      expect(gateway.requests.map((request) => bearer(request.headers))).toEqual(["launch-token"]);
-      expect(issuer.refreshes).toHaveLength(0);
+      // The other team's sign-in is kept beside this team's login
+      // (`tests/tla/auth/LoginPerTeam.tla` NoLostLogin), so the refused token
+      // is this team's own: fx renews that login once and sends it once more.
+      // The other team's login is never sent and never redeemed.
+      expect(gateway.requests.map((request) => bearer(request.headers))).toEqual(["launch-token", "own-team-refresh"]);
+      expect(issuer.refreshes).toHaveLength(1);
+      expect(issuer.refreshes[0]!.body).toContain("refresh_token=seeded-refresh-token");
+      expect(issuer.refreshes[0]!.body).not.toContain("other-team-token");
       expect(storedFxLoginToken(home)).toBe("other-team-token");
+      expect(storedKeyedFxLogin(home, "team_other")?.refresh_token).toBe("other-team-token-refresh");
+      expect(storedKeyedFxLogin(home, FX_LOGIN_TEAM_ID)?.access_token).toBe("own-team-refresh");
     } finally {
       gateway.stop();
       issuer.stop();
@@ -935,9 +964,8 @@ test(
   async () => {
     const home = tempHome("fx-auth-expired-report-e2e-");
     const oauth = startFakeOAuth([EXPIRED_REFRESH_TOKEN]);
-    writeFxLogin(home, oauth.issuerUrl);
-    const authPath = join(home, ".fx", "auth.json");
-    const seededAuthFile = readFileSync(authPath, "utf8");
+    writeKeyedFxLogin(home, oauth.issuerUrl);
+    const seededStore = fxLoginStoreSnapshot(home);
     const env = {
       HOME: home,
       AI_GATEWAY_API_KEY: undefined,
@@ -972,7 +1000,7 @@ test(
 
       // A read-only diagnostic must neither contact the issuer nor rewrite the session.
       expect(oauth.requests).toEqual([]);
-      expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
+      expect(fxLoginStoreSnapshot(home)).toEqual(seededStore);
       expect(status.stdout).not.toContain("expired-access-token");
       expect(doctor.stdout).not.toContain("expired-access-token");
     } finally {
@@ -1192,9 +1220,7 @@ test(
       );
       expect(teams.stderr).toBe("");
 
-      const persisted = JSON.parse(
-        readFileSync(join(home, ".fx", "auth.json"), "utf8"),
-      );
+      const persisted = storedKeyedFxLogin(home);
       expect(persisted).toMatchObject({
         issuer: issuerA.issuerUrl,
         access_token: ISSUER_A_ACCESS_TOKEN,
@@ -1469,7 +1495,7 @@ test(
       expect(result.code, described(result)).not.toBe(0);
       expect(world.tokenRequests).toEqual([]);
       expect(tokensBy(world, "send")).toEqual({ p1: [0] });
-      expect(existsSync(authPath(world.home))).toBe(false);
+      expect(savedLoginGone(world.home)).toBe(true);
     }),
   SHARED_TIMEOUT,
 );
@@ -1482,7 +1508,7 @@ test(
       const result = await spawnSharedAsk(world, "p1").done;
       expect(result.code, described(result)).not.toBe(0);
       expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
-      expect(existsSync(authPath(world.home))).toBe(false);
+      expect(savedLoginGone(world.home)).toBe(true);
     }),
   SHARED_TIMEOUT,
 );
@@ -1697,7 +1723,7 @@ for (const provider of ["codex", "grok"] as const) {
         const result = await spawnSharedAsk(world, "p1").done;
         expect(result.code, described(result)).not.toBe(0);
         expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
-        expect(existsSync(authPath(world.home, provider))).toBe(false);
+        expect(savedLoginGone(world.home, provider)).toBe(true);
       }, provider),
     SHARED_TIMEOUT,
   );
@@ -1830,9 +1856,8 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
     const home = tempHome("fx-auth-refresh-stalled-connect-e2e-");
     const issuer = await startStalledListener();
     try {
-      writeFxLogin(home, issuer.url);
-      const authFile = join(home, ".fx", "auth.json");
-      const before = readFileSync(authFile);
+      writeKeyedFxLogin(home, issuer.url);
+      const before = fxLoginStoreSnapshot(home);
       const proc = bunSpawnFx(["ask", "--json", "--no-save", "hello"], {
         stdin: "ignore",
         stdout: "pipe",
@@ -1855,7 +1880,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
         const elapsedMs = Date.now() - interruptedAt;
         expect(exitCode).toBe(130);
         expect(elapsedMs).toBeLessThan(2_000);
-        expect(readFileSync(authFile).equals(before)).toBe(true);
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
       } finally {
         if (proc.exitCode === null) proc.kill("SIGKILL");
       }
@@ -2026,9 +2051,8 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
     const tracePath = join(home, "trace.log");
     try {
       const issuerUrl = `http://127.0.0.1:${issuer.port}`;
-      writeFxLogin(home, issuerUrl);
-      const authFile = join(home, ".fx", "auth.json");
-      const before = readFileSync(authFile);
+      writeKeyedFxLogin(home, issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const proc = spawnInterruptibleAsk(home, {
         FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
         FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
@@ -2045,7 +2069,7 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
         expect(trace).toContain("bounded termination cause=cancellation");
         expect(trace).not.toContain("abandoned_warm_flight");
         expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
-        expect(readFileSync(authFile).equals(before)).toBe(true);
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
       } finally {
         if (proc.exitCode === null) proc.kill("SIGKILL");
       }
@@ -2205,7 +2229,7 @@ test(
         const exitCode = await proc.exited;
         const elapsedMs = Date.now() - interruptedAt;
         expect(exitCode).toBe(130);
-        const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+        const saved = storedKeyedFxLogin(home)!;
         expect(saved.refresh_token).toBe("rotated-refresh-token");
         const trace = readFileSync(tracePath, "utf8");
         expect(trace).not.toContain("abandoned_warm_flight");
@@ -2435,9 +2459,8 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
       });
       afterTest.push(() => issuer.stop(true));
       const issuerUrl = `http://127.0.0.1:${issuer.port}`;
-      writeFxLogin(home, issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const seeded = readFileSync(authPath, "utf8");
+      writeKeyedFxLogin(home, issuerUrl);
+      const seeded = JSON.stringify(fxLoginStoreSnapshot(home));
       const tracePath = join(home, "trace.log");
       writeFileSync(tracePath, "");
       // Unused: keeps fx away from the real gateway.
@@ -2470,11 +2493,11 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
       expect(gateway.requests).toHaveLength(0);
       const trace = readFileSync(tracePath, "utf8");
       if (keeps) {
-        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+        expect(JSON.stringify(fxLoginStoreSnapshot(home))).toBe(seeded);
         expect(trace).not.toContain("retiring terminal");
         expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
       } else {
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(trace).toContain("retiring terminal");
       }
     },

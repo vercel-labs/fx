@@ -4,6 +4,8 @@ const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
+const jwt_claims = @import("jwt_claims.zig");
+const types = @import("../shared/types.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
@@ -77,10 +79,13 @@ pub const TokenSet = struct {
     expires_in: i64,
     scope: []u8,
     token_type: []u8,
+    /// The Vercel account the response's `id_token` names, if any.
+    account_id: ?[]u8 = null,
 
     pub fn deinit(self: *TokenSet, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.access_token);
         if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.account_id) |value| alloc.free(value);
         if (self.scope.len > 0) alloc.free(self.scope);
         if (self.token_type.len > 0) alloc.free(self.token_type);
         self.* = undefined;
@@ -408,13 +413,35 @@ pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     const refresh_token = try dupeOptionalString(alloc, object, "refresh_token");
     errdefer if (refresh_token) |value| secret.zeroAndFree(alloc, value);
     const expires_in = try requiredInteger(object, "expires_in");
+    const account_id = try accountOf(alloc, object);
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
         .expires_in = expires_in,
         .scope = scope,
         .token_type = token_type,
+        .account_id = account_id,
     };
+}
+
+/// The Vercel account a token response names: the `sub` claim of its
+/// `id_token`, or null when it has none that fx can use as a store name. The
+/// response came straight from the token endpoint over TLS, so fx files the
+/// login under it without checking the signature (OpenID Connect Core
+/// 3.1.3.7). It never fails a sign-in: a login with no account is kept by
+/// its team alone.
+fn accountOf(alloc: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    const value = object.get("id_token") orelse return null;
+    if (value != .string) return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJwt => return null,
+    };
+    defer claims.deinit();
+    const sub = claims.value.object.get("sub") orelse return null;
+    if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
+    return try alloc.dupe(u8, sub.string);
 }
 
 pub fn parseBrowserTokenSet(
@@ -1177,6 +1204,40 @@ const ReplyTransport = struct {
         return .{ .disposition = .accepted, .body = try alloc.dupe(u8, self.reply) };
     }
 };
+
+test "a token reply names its Vercel account by the id_token's sub, and a reply fx cannot file by it names none" {
+    const alloc = std.testing.allocator;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const Case = struct { claims: []const u8, account: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .claims = "{\"iss\":\"https://vercel.com\",\"sub\":\"user_X1\"}", .account = "user_X1" },
+        // A sub that is no store name, such as one with a dot or a path.
+        .{ .claims = "{\"sub\":\"a.b\"}", .account = null },
+        .{ .claims = "{\"sub\":\"../x\"}", .account = null },
+        .{ .claims = "{\"sub\":42}", .account = null },
+        .{ .claims = "{}", .account = null },
+    };
+    for (cases) |case| {
+        var payload: [256]u8 = undefined;
+        const reply = try alloc.print(
+            "{{\"access_token\":\"a\",\"refresh_token\":\"r\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"eyJhbGciOiJSUzI1NiJ9.{s}.c2ln\"}}",
+            .{encoder.encode(&payload, case.claims)},
+        );
+        defer alloc.free(reply);
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        if (case.account) |account| try std.testing.expectEqualStrings(account, set.account_id.?) else try std.testing.expect(set.account_id == null);
+    }
+    // A reply with no id_token, or one that is no JWT, still signs in.
+    for ([_][]const u8{
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"not-a-jwt\"}",
+    }) |reply| {
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        try std.testing.expect(set.account_id == null);
+    }
+}
 
 test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {

@@ -1,0 +1,28 @@
+%% One chat in LoginPerTeam.tla (design B), as the person sees it. States
+%% that behave the same are merged; each arrow names an event.
+stateDiagram-v2
+    [*] --> Working: chat starts on the team chosen last
+    Working --> Working: another chat signs in to another team
+    Working --> Working: a process renews this team's login
+    Working --> LoginEnded: renewal refused, or this team signed out
+    Working --> TeamLimit: the team reaches its limit
+    LoginEnded --> Working: one sign-in for this team, anywhere (watch, about 1 s)
+    LoginEnded --> LoginEnded: a sign-in for another team
+    LoginEnded --> TeamLimit: login back, then the team reaches its limit (line moves at next watch)
+    TeamLimit --> Working: the reset time comes
+    TeamLimit --> Working: you press s or a and pick a team
+    TeamLimit --> LoginEnded: the login ends or is signed out
+    Working --> Working: you pick another team with /setup
+
+    state "Today: stranded (rule NoStuckChat)" as Stranded
+    state "Today: login lost (rule NoLostLogin)" as Lost
+    Working --> Lost: today, another chat signs in to team B (the record is replaced)
+    Lost --> Stranded: today, the wait refuses team B and resends the refused token
+    Stranded --> Working: today, you sign in for team A in this chat, which strands the team B chats
+%% Shortest paths to a broken rule (TLC, current-* configs):
+%%   NoLostLogin: sign in for team B (begin, commit): 3 states
+%%   NoSilentMove: sign in in a chat of p1 (begin, commit): p1's other chat moves
+%%   OneLinePerProblem: sign in for team B, request fails: two lines
+%%   NoStuckChat: team B sign-in, chat on A stops, person signs in for A
+%% Left out: Keychain timeouts (a read that fails changes nothing), the old
+%% fx's record and its migration, Esc during a wait (the turn ends).

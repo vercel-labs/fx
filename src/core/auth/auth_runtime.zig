@@ -3064,6 +3064,10 @@ pub const Runtime = struct {
     startup_credential_task: ?*StartupCredentialTask = null,
     /// The launch source inventory waits for the first frame.
     startup_inventory_deferred: bool = false,
+    /// A resume bound the session's own fx login key while the launch read
+    /// ran (`reloadBoundFxLogin`), so the login that read finds is read
+    /// again for that key once it lands.
+    fx_login_rebound: bool = false,
     google_plan_label_buf: [288]u8 = undefined,
     google_plan_label_len: usize = 0,
     google_plan_current_label_buf: [304]u8 = undefined,
@@ -3110,7 +3114,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 47) {
+            if (@typeInfo(Self).@"struct".field_names.len != 48) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3158,6 +3162,7 @@ pub const Runtime = struct {
         storage.provider_preparation = null;
         storage.startup_credential_task = null;
         storage.startup_inventory_deferred = false;
+        storage.fx_login_rebound = false;
         storage.google_plan_label_buf = undefined;
         storage.google_plan_label_len = 0;
         storage.google_plan_current_label_buf = undefined;
@@ -4560,6 +4565,31 @@ pub const Runtime = struct {
             .authority;
     }
 
+    /// How a login read again from the store differs from the selected one.
+    /// It is the selected login once more, so not a change of authority,
+    /// only when it is of the same account and the same team: the same team
+    /// id, or the same slug when one of them names no id, as an old login
+    /// saved with only the slug that a sign-in saved again with the id. Any
+    /// other team or account is a change of authority, which fx never takes
+    /// without the person's choice (`LoginPerTeam.tla` `NoSilentMove`).
+    pub fn storedCredentialChange(
+        self: *const Self,
+        credential: credentials.Credential,
+    ) auth_transition.CredentialChange {
+        const change = self.preparedCredentialChange(credential);
+        if (change != .authority) return change;
+        const selected = self.selected_credential orelse return change;
+        if (selected.source != .fx_login or credential.source != .fx_login) return change;
+        if (!sameGatewayTeam(selected, credential)) return change;
+        // An account fx learned since the selected login was read is the
+        // same login; a different one is not.
+        if (selected.accountId()) |account| {
+            const other = credential.accountId() orelse return change;
+            if (!std.mem.eql(u8, account, other)) return change;
+        }
+        return .secret_only;
+    }
+
     fn selectSourceWithLoader(
         self: *Self,
         alloc: Allocator,
@@ -4821,6 +4851,32 @@ pub const Runtime = struct {
         var credential = loaded;
         defer credential.deinit(alloc);
         return self.adoptPreparedCredential(alloc, &credential);
+    }
+
+    /// Reads the selected fx login again after a resume bound the session's
+    /// own login key (`oauth_session.bindKey`). When that key holds no
+    /// login, the selection drops, so the next prompt asks for a sign-in and
+    /// never sends another key's login (`LoginPerTeam.tla` `NoSilentMove`).
+    /// A launch read still running is read again once it lands
+    /// (`takeFxLoginRebound`).
+    pub fn reloadBoundFxLogin(self: *Self, alloc: Allocator) !auth_transition.CredentialChange {
+        if (self.startupCredentialPending()) self.fx_login_rebound = true;
+        if (self.credentialSource() != .fx_login) return .none;
+        const loaded = (try credentials.loadSource(alloc, self.oauth_transport, self.secret_store, .fx_login)) orelse {
+            debug_trace.logf("auth", "fx login dropped reason=bound_key_has_no_login", .{});
+            self.dropSelectedCredential(alloc);
+            return .authority;
+        };
+        var credential = loaded;
+        defer credential.deinit(alloc);
+        return self.adoptPreparedCredential(alloc, &credential);
+    }
+
+    /// True once after `reloadBoundFxLogin` ran while the launch read did.
+    pub fn takeFxLoginRebound(self: *Self) bool {
+        const rebound = self.fx_login_rebound;
+        self.fx_login_rebound = false;
+        return rebound;
     }
 
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
@@ -5157,6 +5213,15 @@ fn gatewaySourceAtIndex(sources: SourceSet, wanted_index: usize) ?credentials.So
         index += 1;
     }
     return null;
+}
+
+/// Whether two fx logins name one team: the same team id, or the same slug
+/// when one of them names no id.
+fn sameGatewayTeam(left: credentials.Credential, right: credentials.Credential) bool {
+    if (left.team_id != null and right.team_id != null) return std.mem.eql(u8, left.team_id.?, right.team_id.?);
+    const left_slug = left.team_slug orelse return false;
+    const right_slug = right.team_slug orelse return false;
+    return std.mem.eql(u8, left_slug, right_slug);
 }
 
 fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.CredentialAuthorityFacts {
@@ -5702,6 +5767,60 @@ test "auth runtime adoption distinguishes secret rotation from authority change"
         auth_transition.CredentialChange.authority,
         runtime.adoptPreparedCredential(alloc, &moved_team),
     );
+}
+
+test "a login read again from the store keeps its key when only how its team reads changed, and nothing else" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // An old login saved with only the team slug.
+    var old = try makeTestCredential(alloc, "token-a", .fx_login, null, "example-team");
+    defer old.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &old);
+
+    // The same key read again after a sign-in saved the team id too.
+    var same_key = try makeTestCredential(alloc, "token-b", .fx_login, "team_123", "example-team");
+    defer same_key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.preparedCredentialChange(same_key));
+    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(same_key));
+
+    // Another source is still a change of authority.
+    var key = try makeTestCredential(alloc, "token-c", .stored_key, null, null);
+    defer key.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(key));
+}
+
+test "a login read again from the store of another team or another account is a change of authority" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var selected = try makeTestCredential(alloc, "token-a", .fx_login, "team_a", "a-slug");
+    defer selected.deinit(alloc);
+    selected.account_id = try alloc.dupe(u8, "user_x");
+    _ = runtime.adoptCredential(alloc, &selected);
+
+    // Team B's login of the same account: never sent for team A's chats.
+    var team_b = try makeTestCredential(alloc, "token-b", .fx_login, "team_b", "b-slug");
+    defer team_b.deinit(alloc);
+    team_b.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(team_b));
+
+    // Team A's login of another account.
+    var other_account = try makeTestCredential(alloc, "token-y", .fx_login, "team_a", "a-slug");
+    defer other_account.deinit(alloc);
+    other_account.account_id = try alloc.dupe(u8, "user_y");
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(other_account));
+
+    // Team A's login that names no account, such as an old record.
+    var no_account = try makeTestCredential(alloc, "token-old", .fx_login, "team_a", "a-slug");
+    defer no_account.deinit(alloc);
+    try std.testing.expectEqual(auth_transition.CredentialChange.authority, runtime.storedCredentialChange(no_account));
+
+    // Team A's renewed login of the same account.
+    var renewed = try makeTestCredential(alloc, "token-a2", .fx_login, "team_a", "a-slug");
+    defer renewed.deinit(alloc);
+    renewed.account_id = try alloc.dupe(u8, "user_x");
+    try std.testing.expectEqual(auth_transition.CredentialChange.secret_only, runtime.storedCredentialChange(renewed));
 }
 
 test "auth runtime exposes one current Gateway credential for prompt admission" {

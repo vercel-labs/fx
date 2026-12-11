@@ -24,6 +24,7 @@ import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "
 import { readWholeTape } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
+import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -279,13 +280,14 @@ function writeSeededGrokLogin(
   chmodSync(authPath, 0o600);
 }
 
-/** Waits until `fx login` saved the login it acquired, and returns it. */
-async function waitForSavedLogin(path: string): Promise<Record<string, string | number>> {
+/** Waits until `fx login` saved the login it acquired as the login store's
+ * last choice, and returns it. */
+async function waitForSavedLogin(testHome: string): Promise<Record<string, string | number>> {
   const deadline = Date.now() + TIMEOUT;
   while (true) {
-    const saved = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
+    const saved = storedKeyedFxLogin(testHome);
     if (saved?.access_token === ACQUIRED_LOGIN_TOKEN) return saved;
-    if (Date.now() > deadline) throw new Error(`fx login saved no new login in ${path}`);
+    if (Date.now() > deadline) throw new Error(`fx login saved no new login in ${testHome}/.fx: ${JSON.stringify(fxLoginStoreSnapshot(testHome))}`);
     await Bun.sleep(25);
   }
 }
@@ -339,7 +341,7 @@ async function retireLoginWithFxAsk(
     timeoutMs: TIMEOUT,
   });
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
-  expect(existsSync(join(testHome, ".fx", "auth.json"))).toBe(false);
+  expect(anyFxLoginStored(testHome)).toBe(false);
 }
 
 /** The environment of an `fx logout` or `fx teams` run, with a trace. */
@@ -408,6 +410,34 @@ function writeSeededFxLogin(
   }
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
+}
+
+/** The login `writeSeededFxLogin` seeds, saved in the login store as a new fx
+ * saves it, for a test that compares the stored bytes, or changes the stored
+ * login, with no old record to move first. */
+function writeKeyedSeededFxLogin(
+  testHome: string,
+  expiresAtMs = Date.now() + 60 * 60 * 1000,
+  issuer = "https://vercel.com",
+  teamId?: string,
+): void {
+  signInKeyedFxLogin(testHome, {
+    issuer,
+    client_id: "test-client",
+    access_token: LOGIN_TOKEN,
+    refresh_token: "seeded-refresh-token",
+    expires_at_ms: expiresAtMs,
+    scope: "openid",
+    token_type: "Bearer",
+    ...(teamId ? { team_id: teamId, team_slug: "example-internal-team" } : {}),
+  });
+}
+
+/** The login fx reads now: the login store's last choice. */
+function savedFxLogin(testHome: string): Record<string, string | number> {
+  const saved = storedKeyedFxLogin(testHome);
+  if (!saved) throw new Error(`no fx login is stored: ${JSON.stringify(fxLoginStoreSnapshot(testHome))}`);
+  return saved;
 }
 
 async function startFx(
@@ -1785,8 +1815,11 @@ for (const otherProvider of ["codex", "grok"] as const) {
     });
     await session.waitForComposer(TIMEOUT);
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "fx login");
-    const authPath = join(home, ".fx", "auth.json");
-    linkSync(authPath, join(home, "login.alias"));
+    // fx moved the seeded login into the login store at start; a second
+    // link makes its tokens' file one fx no longer reads.
+    const credentialPath = fxLoginCredentialPath(home)!;
+    expect(credentialPath).not.toBeNull();
+    linkSync(credentialPath, join(home, "login.alias"));
     await session.sendText("/logout");
     const result = await session.waitForPane(
       (pane) => pane.includes("Signed out of fx.") || pane.includes(`Signed out of ${otherProvider === "codex" ? "Codex" : "Grok"}.`),
@@ -1794,7 +1827,8 @@ for (const otherProvider of ["codex", "grok"] as const) {
     );
     expect(result).toContain("Signed out of fx.");
     expect(readFileSync(otherPath, "utf8")).toBe(otherCredential);
-    expect(existsSync(authPath)).toBe(false);
+    expect(existsSync(credentialPath)).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
@@ -2229,7 +2263,7 @@ test("Vercel CLI keeps an issuer authorization denial distinct from persistence 
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("authorization denied");
   expect(result.stderr).not.toContain("Credential could not be saved");
-  expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+  expect(anyFxLoginStored(home)).toBe(false);
   expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(0);
 }, TIMEOUT);
 
@@ -2330,9 +2364,11 @@ test("Vercel CLI reports a post-authorization save failure without claiming auth
     tokenDelayMs: 300,
     teams: [{ id: "team_fixture", slug: "fixture", name: "Fixture" }],
   });
-  writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_fixture");
-  const authPath = join(home, ".fx", "auth.json");
-  const previous = readFileSync(authPath, "utf8");
+  // The saved login is another team's: the sign-in files its own login
+  // under Fixture's key, beside it.
+  writeKeyedSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_old");
+  const newEntryPath = join(home, ".fx", "logins", "team_fixture.json");
+  const previous = fxLoginStoreSnapshot(home);
   const login = runFx(["login", "vercel"], { env: {
     HOME: home,
     AI_GATEWAY_API_KEY: ENV_TOKEN,
@@ -2347,13 +2383,16 @@ test("Vercel CLI reports a post-authorization save failure without claiming auth
   const deadline = Date.now() + 10_000;
   while (!oauth.requests.some((request) => request.path === "/oauth/token") && Date.now() < deadline) await Bun.sleep(5);
   expect(oauth.requests.some((request) => request.path === "/oauth/token")).toBe(true);
-  chmodSync(authPath, 0o400);
+  // The new login cannot be saved: a folder holds the place of its entry.
+  mkdirSync(newEntryPath, { mode: 0o700 });
+  writeFileSync(join(newEntryPath, "occupied"), "");
   const result = await login;
+  rmSync(newEntryPath, { recursive: true, force: true });
   expect(result.code).toBe(1);
   expect(result.stderr).toContain("Credential could not be saved");
   expect(result.stderr).not.toContain("authorization denied");
   expect(result.stdout).not.toContain("Signed in");
-  expect(readFileSync(authPath, "utf8")).toBe(previous);
+  expect(fxLoginStoreSnapshot(home)).toEqual(previous);
   expect(gateway.requests).toHaveLength(0);
 }, TIMEOUT);
 
@@ -2963,13 +3002,7 @@ tmuxTest(
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
     // The new sign-in is saved with the team the person had.
-    const authPath = join(home, ".fx", "auth.json");
-    const deadline = Date.now() + TIMEOUT;
-    let saved = JSON.parse(readFileSync(authPath, "utf8"));
-    while (saved.access_token !== ACQUIRED_LOGIN_TOKEN && Date.now() < deadline) {
-      await Bun.sleep(25);
-      saved = JSON.parse(readFileSync(authPath, "utf8"));
-    }
+    const saved = await waitForSavedLogin(home);
     expect(saved.access_token).toBe(ACQUIRED_LOGIN_TOKEN);
     expect(saved.team_id).toBe("team_456");
     expect(saved.team_slug).toBe("other-team");
@@ -3009,13 +3042,7 @@ tmuxTest(
     await session.waitForText("› Vercel Labs", TIMEOUT);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
-    const authPath = join(home, ".fx", "auth.json");
-    const deadline = Date.now() + TIMEOUT;
-    let saved = JSON.parse(readFileSync(authPath, "utf8"));
-    while (saved.access_token !== ACQUIRED_LOGIN_TOKEN && Date.now() < deadline) {
-      await Bun.sleep(25);
-      saved = JSON.parse(readFileSync(authPath, "utf8"));
-    }
+    const saved = await waitForSavedLogin(home);
     expect(saved.access_token).toBe(ACQUIRED_LOGIN_TOKEN);
     expect(saved.team_id ?? null).toBeNull();
     expect(saved.team_slug ?? null).toBeNull();
@@ -3055,7 +3082,7 @@ tmuxTest(
     const picker = await session.waitForPane((pane) => pane.includes("› 2. Other Team (other-team) (current)"), TIMEOUT);
     expect(picker).not.toContain("Vercel Labs (vercel-labs) (current)");
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(authPath);
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_456");
     expect(saved.team_slug).toBe("other-team");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3088,7 +3115,7 @@ for (const [label, savedTeam] of [
       const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs)"), TIMEOUT);
       expect(picker).not.toContain("(current)");
       await session.sendKeys("Enter");
-      const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+      const saved = await waitForSavedLogin(home);
       expect(saved.team_id).toBe("team_123");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -3138,7 +3165,7 @@ tmuxTest(
     await session.sendKeys("Down");
     expectPicked(await session.waitForPane((pane) => pickerLines(pane).some((line) => line.includes("› 2. Other Team")), TIMEOUT), 2);
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_456");
     expect(saved.team_slug).toBe("other-team");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3190,7 +3217,7 @@ for (const [label, name, drawCols, firstRow] of [
     if (!label) expect(lines[0]!.length).toBeLessThanOrEqual(49);
     expect(lines[1]).toBe("  › 2. Other Team (other-team)");
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_456");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -3222,7 +3249,7 @@ tmuxTest(
     await session.sendKeys("Escape");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("fx login: no provider selected\n");
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
   },
   60_000,
 );
@@ -3269,7 +3296,7 @@ tmuxTest(
     const picker = await session.waitForPane((pane) => pane.includes("› 2. Other Team (other-team) (current)"), TIMEOUT);
     expect(picker).not.toContain("Vercel Labs (vercel-labs) (current)");
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_456");
     expect(saved.team_slug).toBe("other-team");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3285,7 +3312,6 @@ tmuxTest(
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teamsStatus: 500 });
-    const authPath = join(home, ".fx", "auth.json");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
     await session.waitForComposer(TIMEOUT);
@@ -3301,7 +3327,7 @@ tmuxTest(
     const notice = await session.waitForText("Your Vercel teams could not be loaded", TIMEOUT);
     expect(notice).toContain("The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
-    expect(existsSync(authPath)).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     // Vercel granted the login before its team list failed: fx revokes it quietly.
     await waitForRevocations(oauth, 2);
     expect(completedRevocations(oauth)).toEqual([
@@ -3328,7 +3354,6 @@ tmuxTest(
       teamsStatus: 500,
       approveDeviceCode: () => approved,
     });
-    const authPath = join(home, ".fx", "auth.json");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
     await session.waitForComposer(TIMEOUT);
@@ -3344,12 +3369,12 @@ tmuxTest(
     // A /login with a usable saved login lists that login's teams and does
     // not sign in again, so the saved login comes from another fx process,
     // such as `fx login` in another terminal, while this sign-in waits.
-    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_old");
-    const before = readFileSync(authPath, "utf8");
+    writeKeyedSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_old");
+    const before = fxLoginStoreSnapshot(home);
     approved = true;
     // The sign-in ends with a notice about the team list, saved login or not.
     const notice = await session.waitForText("Vercel teams could", TIMEOUT);
-    expect(readFileSync(authPath, "utf8")).toBe(before);
+    expect(fxLoginStoreSnapshot(home)).toEqual(before);
     expect(notice).toContain("Your Vercel teams could not be loaded. The current credential is unchanged.");
     expect(oauth.requests.some((request) => request.path === "/v2/teams")).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3382,7 +3407,7 @@ tmuxTest(
     const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs)"), TIMEOUT);
     expect(picker).not.toContain("(current)");
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_123");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -3400,7 +3425,7 @@ tmuxTest(
     const tracePath = join(home, "logout-trace.log");
     const logout = await runFx(["logout", "vercel"], { env: logoutEnv(home, oauth.issuerUrl, tracePath), timeoutMs: TIMEOUT });
     expect(logout.code, `stdout: ${logout.stdout}\nstderr: ${logout.stderr}`).toBe(0);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     const trace = readFileSync(tracePath, "utf8");
     expect(trace).toContain("kept team not forgotten err=");
     expect(trace).not.toContain("kept team forgotten reason=");
@@ -3433,7 +3458,7 @@ tmuxTest(
     const tracePath = join(home, "teams-trace.log");
     const teams = await runFx(["teams"], { env: logoutEnv(home, oauth.issuerUrl, tracePath), timeoutMs: TIMEOUT });
     expect(teams.code, `stdout: ${teams.stdout}\nstderr: ${teams.stderr}`).not.toBe(0);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(JSON.parse(readFileSync(keptTeamPath(home), "utf8"))).toEqual({ team_id: "team_456", team_slug: "example-internal-team" });
     const trace = readFileSync(tracePath, "utf8");
     expect(trace).toContain("retired fx login team kept");
@@ -3466,7 +3491,7 @@ for (const [label, contents, mode] of [
       const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs)"), TIMEOUT);
       expect(picker).not.toContain("(current)");
       await session.sendKeys("Enter");
-      const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+      const saved = await waitForSavedLogin(home);
       expect(saved.team_id).toBe("team_123");
       const trace = readFileSync(tracePath, "utf8");
       expect(trace).toContain("kept team ignored reason=");
@@ -3496,7 +3521,7 @@ tmuxTest(
       timeoutMs: TIMEOUT,
     });
     expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     const trace = readFileSync(tracePath, "utf8");
     expect(trace).toContain("retired fx login team not kept err=");
     expect(trace).not.toContain("other-team");
@@ -3516,7 +3541,7 @@ tmuxTest(
         const env = askEnv(roundHome, roundGateway, roundOauth.issuerUrl);
         const runs = await Promise.all([0, 1, 2].map(() => runFx(["ask", "--no-save", "Answer on my usual team."], { env, timeoutMs: TIMEOUT })));
         for (const run of runs) expect(run.code, `round ${round}: ${run.stderr}`).not.toBe(0);
-        expect(existsSync(join(roundHome, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(roundHome)).toBe(false);
         expect(JSON.parse(readFileSync(keptTeamPath(roundHome), "utf8"))).toEqual({
           team_id: "team_456",
           team_slug: "example-internal-team",
@@ -3549,10 +3574,9 @@ tmuxTest(
     const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs)"), TIMEOUT);
     expect(picker).not.toContain("(current)");
     await session.sendKeys("Enter");
-    const authPath = join(home, ".fx", "auth.json");
     const deadline = Date.now() + TIMEOUT;
-    while (JSON.parse(readFileSync(authPath, "utf8")).team_id !== "team_123" && Date.now() < deadline) await Bun.sleep(25);
-    expect(JSON.parse(readFileSync(authPath, "utf8")).team_id).toBe("team_123");
+    while (storedKeyedFxLogin(home)?.team_id !== "team_123" && Date.now() < deadline) await Bun.sleep(25);
+    expect(savedFxLogin(home).team_id).toBe("team_123");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -3574,7 +3598,7 @@ tmuxTest(
     const picker = await session.waitForPane((pane) => pane.includes("› 1. Vercel Labs (vercel-labs) (current)"), TIMEOUT);
     expect(picker).not.toContain("Other Team (other-team) (current)");
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_123");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -3652,7 +3676,7 @@ tmuxTest(
     await session.waitForText("Select a Vercel team for AI Gateway", TIMEOUT);
     await session.waitForPane((pane) => pane.includes("› 2. Other Team (other-team) (current)"), TIMEOUT);
     await session.sendKeys("Enter");
-    const saved = await waitForSavedLogin(join(home, ".fx", "auth.json"));
+    const saved = await waitForSavedLogin(home);
     expect(saved.team_id).toBe("team_456");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -4489,7 +4513,7 @@ tmuxTest(
     // for a device code.
     await Bun.sleep(5_500);
     expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -4538,7 +4562,7 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
 
     expect(session.isAlive()).toBe(true);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(await session.captureFullScrollback()).not.toContain("Signed in to Vercel.");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -7302,10 +7326,7 @@ tmuxTest(
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "fx login");
     expect(savedCredentialSource(home)).toBe("fx_login");
 
-    const savedAuth = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")) as {
-      team_id?: string;
-      team_slug?: string;
-    };
+    const savedAuth = savedFxLogin(home);
     expect(savedAuth.team_id).toBe("team_123");
     expect(savedAuth.team_slug).toBe("vercel-labs");
 
@@ -7390,7 +7411,6 @@ tmuxTest(
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-lifecycle-"));
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
-    const authPath = join(home, ".fx", "auth.json");
     gateway = startFakeGateway([
       fakeGatewayFinalText(ENV_RESPONSE),
       fakeGatewayFinalText(LOGIN_RESPONSE),
@@ -7405,8 +7425,8 @@ tmuxTest(
       Number.POSITIVE_INFINITY,
       { teams: [{ id: "team_123", slug: "vercel-labs", name: "Vercel Labs" }] },
     );
-    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
-    const seededAuthFile = readFileSync(authPath, "utf8");
+    writeKeyedSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    const seededStore = fxLoginStoreSnapshot(home);
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
     const initial = await session.waitForComposer(TIMEOUT);
@@ -7418,21 +7438,18 @@ tmuxTest(
     await session.waitForText(ENV_RESPONSE, TIMEOUT);
     expect(gateway.requests).toHaveLength(1);
     expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
-    expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
+    expect(fxLoginStoreSnapshot(home)).toEqual(seededStore);
 
     await selectFxLoginCredential(session);
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "fx login");
-    const selectedAuth = JSON.parse(readFileSync(authPath, "utf8")) as {
-      team_id?: string;
-      team_slug?: string;
-    };
+    const selectedAuth = savedFxLogin(home);
     expect(selectedAuth.team_id).toBe("team_123");
     expect(selectedAuth.team_slug).toBe("vercel-labs");
     await session.sendText("use the selected login credential");
     await session.waitForText(LOGIN_RESPONSE, TIMEOUT);
     expect(gateway.requests).toHaveLength(2);
     expect(gateway.requests[1].headers.get("authorization")).toBe(`Bearer ${LOGIN_TOKEN}`);
-    expect(JSON.parse(readFileSync(authPath, "utf8")).team_slug).toBe("vercel-labs");
+    expect(savedFxLogin(home).team_slug).toBe("vercel-labs");
 
     const firstRunOutput = await session.captureFullScrollback();
     const firstRunStderr = readFileSync(stderrPath, "utf8");
@@ -7442,7 +7459,7 @@ tmuxTest(
     // The switch above is remembered, so the restart keeps fx login rather than
     // letting AI_GATEWAY_API_KEY reclaim it through precedence.
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "fx login");
-    expect(JSON.parse(readFileSync(authPath, "utf8")).team_slug).toBe("vercel-labs");
+    expect(savedFxLogin(home).team_slug).toBe("vercel-labs");
     await session.sendText("use the remembered credential after restart");
     await session.waitForReplyAndTurnEnd(RESTART_RESPONSE, TIMEOUT);
     expect(gateway.requests).toHaveLength(3);
@@ -7485,17 +7502,12 @@ tmuxTest(
     expect(oauth.requests[oauthBase + 3].authorization).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
     expect(oauth.requests[oauthBase + 1].clientId).toBe("test-client");
     expect(oauth.requests[oauthBase + 2].clientId).toBe("test-client");
-    const acquiredAuth = JSON.parse(readFileSync(authPath, "utf8")) as {
-      issuer: string;
-      client_id: string;
-      access_token: string;
-      refresh_token: string;
-    };
+    const acquiredAuth = savedFxLogin(home);
     expect(acquiredAuth.issuer).toBe(oauth.issuerUrl);
     expect(acquiredAuth.client_id).toBe("test-client");
     expect(acquiredAuth.access_token).toBe(ACQUIRED_LOGIN_TOKEN);
     expect(acquiredAuth.refresh_token).toBe("acquired-refresh-token");
-    expect(statSync(authPath).mode & 0o777).toBe(0o600);
+    expect(statSync(fxLoginCredentialPath(home)!).mode & 0o777).toBe(0o600);
     expect(
       (await session.captureFullScrollback()).match(/Signed in to Vercel\./g) ?? [],
     ).toHaveLength(1);
@@ -7510,7 +7522,7 @@ tmuxTest(
     const signOuts = await scrollbackCount(session, "Signed out of fx.");
     await session.sendText("/logout");
     await waitForNewScrollbackText(session, "Signed out of fx.", signOuts);
-    expect(existsSync(authPath)).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     // The issuer revocation runs after the local sign-out, off the input loop.
     await waitForRevocations(oauth, revokedBefore + 2);
     expect(await session.captureFullScrollback()).not.toContain("remote session could not be revoked");
@@ -7716,7 +7728,6 @@ test(
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-login-client-fallback-"));
     writeSeededFxLogin(home);
-    const authPath = join(home, ".fx", "auth.json");
     gateway = startFakeGateway([]);
     oauth = startFakeOAuth(
       ACQUIRED_LOGIN_TOKEN,
@@ -7769,17 +7780,12 @@ test(
     expect(tokenRequests).toHaveLength(1);
     expect(tokenRequests[0].clientId).toBe(fallbackClientId);
 
-    const persisted = JSON.parse(readFileSync(authPath, "utf8")) as {
-      client_id: string;
-      access_token: string;
-      team_id?: string;
-      team_slug?: string;
-    };
+    const persisted = savedFxLogin(home);
     expect(persisted.client_id).toBe(fallbackClientId);
     expect(persisted.access_token).toBe(ACQUIRED_LOGIN_TOKEN);
     expect(persisted.team_id).toBe("team_123");
     expect(persisted.team_slug).toBe("vercel-labs");
-    expect(statSync(authPath).mode & 0o777).toBe(0o600);
+    expect(statSync(fxLoginCredentialPath(home)!).mode & 0o777).toBe(0o600);
     expect(savedCredentialSource(home)).toBe("fx_login");
     expect(gateway.modelRequests).toHaveLength(1);
     expect(gateway.modelRequests[0]!.headers.get("authorization")).toBe(
@@ -7826,12 +7832,7 @@ test(
     expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
     expect(result.stdout).toContain("Selected Vercel team: Vercel Labs (vercel-labs).");
     expect(savedCredentialSource(home)).toBe("fx_login");
-    const persisted = JSON.parse(
-      readFileSync(join(home, ".fx", "auth.json"), "utf8"),
-    ) as {
-      team_id?: string;
-      team_slug?: string;
-    };
+    const persisted = savedFxLogin(home);
     expect(persisted.team_id).toBe("team_123");
     expect(persisted.team_slug).toBe("vercel-labs");
     // The check when the list loads, the pick's request, and the switch's.
@@ -7879,11 +7880,7 @@ test(
     expect(result.stdout).not.toContain("Selected Vercel team");
     expect(result.stderr).toContain("selected team could not access AI Gateway");
     expect(savedCredentialSource(home)).toBeUndefined();
-    const persisted = JSON.parse(
-      readFileSync(join(home, ".fx", "auth.json"), "utf8"),
-    ) as {
-      team_id?: string;
-    };
+    const persisted = savedFxLogin(home);
     expect(persisted.team_id).toBe("team_old");
   },
   60_000,
@@ -7915,7 +7912,7 @@ test("fx logout clears a remembered fx login source", async () => {
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
   expect(result.stdout).toContain("Signed out of fx.");
   expect(savedCredentialSource(home)).toBeUndefined();
-  expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+  expect(anyFxLoginStored(home)).toBe(false);
 });
 
 test("fx models does not retry anonymously for an explicit credential", async () => {
@@ -11117,9 +11114,8 @@ test(
   "fx login bounds invalid OAuth client fallback to two device requests",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-login-client-fallback-failure-"));
-    writeSeededFxLogin(home);
-    const authPath = join(home, ".fx", "auth.json");
-    const seededAuthFile = readFileSync(authPath, "utf8");
+    writeKeyedSeededFxLogin(home);
+    const seededStore = fxLoginStoreSnapshot(home);
     oauth = startFakeOAuth(
       ACQUIRED_LOGIN_TOKEN,
       undefined,
@@ -11159,7 +11155,7 @@ test(
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe("fx login: failed to sign in\n");
     expect(result.stderr).not.toContain(oauth.providerDetail);
-    expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
+    expect(fxLoginStoreSnapshot(home)).toEqual(seededStore);
   },
   60_000,
 );
@@ -11168,9 +11164,8 @@ test(
   "fx login does not fall back for another OAuth device error",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-login-client-no-fallback-"));
-    writeSeededFxLogin(home);
-    const authPath = join(home, ".fx", "auth.json");
-    const seededAuthFile = readFileSync(authPath, "utf8");
+    writeKeyedSeededFxLogin(home);
+    const seededStore = fxLoginStoreSnapshot(home);
     oauth = startFakeOAuth(
       ACQUIRED_LOGIN_TOKEN,
       undefined,
@@ -11207,7 +11202,7 @@ test(
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe("fx login: failed to sign in\n");
     expect(result.stderr).not.toContain(oauth.providerDetail);
-    expect(readFileSync(authPath, "utf8")).toBe(seededAuthFile);
+    expect(fxLoginStoreSnapshot(home)).toEqual(seededStore);
   },
   60_000,
 );
@@ -11325,7 +11320,7 @@ tmuxTest(
     expect(
       loggedOut.match(/remote session could not be revoked/g) ?? [],
     ).toHaveLength(1);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
 
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
 
@@ -11402,7 +11397,7 @@ tmuxTest(
     session = null;
     // Shutdown gives the revocation 2 seconds, then cancels it.
     expect(Date.now() - quitAt).toBeLessThan(5_000);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -11423,7 +11418,7 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/logout");
     await session.waitForText("Signed out of fx.", 1_000);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     const draft = "TYPING_WHILE_LOGOUT_REVOKES";
     await session.sendLiteral(draft);
     await session.waitForPane((pane) => pane.includes(draft), 1_000);
@@ -11481,7 +11476,7 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/logout");
     await session.waitForText("Signed out of fx.", TIMEOUT);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
 
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     await session.sendText("prove the active API key was unchanged");
@@ -11510,6 +11505,7 @@ tmuxTest(
     await session.sendText("/logout");
     const loggedOut = await session.waitForText("Signed out of fx.", TIMEOUT);
     expect(existsSync(authPath)).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
 
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
     expect(oauth.requests).toEqual([]);
@@ -11540,7 +11536,10 @@ tmuxTest(
       AI_GATEWAY_API_KEY: undefined,
     });
     await session.waitForComposer(TIMEOUT);
-    const authPath = join(fxDir, "auth.json");
+    // fx moved the seeded login into the login store at start: a folder in
+    // place of its tokens' file makes the sign-out's removal fail.
+    const authPath = fxLoginCredentialPath(home)!;
+    expect(authPath.startsWith(join(fxDir, "credentials"))).toBe(true);
     rmSync(authPath);
     mkdirSync(authPath, { mode: 0o700 });
 
@@ -12007,11 +12006,14 @@ tmuxTest(
     stderrPath = join(home, "stderr.log");
     writeFileSync(stderrPath, "");
     gateway = startFakeGateway([]);
-    const authPath = join(home, ".fx", "auth.json");
+    // fx moved the seeded login into the login store before it renews it:
+    // the renewal's save fails on its tokens' file, which it cannot write.
+    let credentialPath: string | null = null;
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
       tokenDelayMs: 5_000,
       beforeRefreshResponse() {
-        chmodSync(authPath, 0o400);
+        credentialPath = fxLoginCredentialPath(home!);
+        chmodSync(credentialPath!, 0o400);
       },
     });
     writeSeededFxLogin(home, Date.now() - 60_000, oauth.issuerUrl);
@@ -12033,7 +12035,9 @@ tmuxTest(
 
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
     expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
-    expect(existsSync(authPath)).toBe(false);
+    expect(credentialPath).not.toBeNull();
+    expect(existsSync(credentialPath!)).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -12389,7 +12393,7 @@ tmuxTest(
     expect(firstFailure).not.toContain("Choose another source");
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(anyFxLoginStored(home)).toBe(false);
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       "GET /.well-known/openid-configuration",
       "POST /oauth/token",
@@ -13302,12 +13306,11 @@ for (const outcome of ["cancel", "failure"] as const) {
       teams: [{ id: "team_next", slug: "next-team", name: "Next Team" }],
     });
     chatgptOauth = startFakeChatGptOAuth();
-    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_previous");
+    writeKeyedSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_previous");
     writeSeededChatGptLogin(home, chatgptOauth.accessToken);
     const settingsPath = join(home, ".fx", "settings.json");
-    const authPath = join(home, ".fx", "auth.json");
     writeFileSync(settingsPath, JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol", gateway: "openai/gpt-5.6-sol" } }));
-    const beforeAuth = readFileSync(authPath, "utf8");
+    const beforeAuth = fxLoginStoreSnapshot(home);
     try {
       session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, FX_SOUND: "0" });
       await session.waitForComposer(TIMEOUT);
@@ -13325,7 +13328,7 @@ for (const outcome of ["cancel", "failure"] as const) {
       await session.waitForPane(() => entered === 2, 5000);
       await session.sendLiteral("team draft");
       await session.waitForText("team draft", 1500);
-      expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+      expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
       if (outcome === "cancel") {
         await session.sendKeys("C-c");
         await session.waitForText("Provider preparation cancelled.", 1500);
@@ -13338,11 +13341,11 @@ for (const outcome of ["cancel", "failure"] as const) {
           "AI Gateway did not answer for Next Team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.",
         ), TIMEOUT);
       }
-      expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+      expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
       expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
       await chooseTeam();
       await session.waitForText("Changed Vercel team to Next Team", TIMEOUT);
-      expect(JSON.parse(readFileSync(authPath, "utf8")).team_id).toBe("team_next");
+      expect(savedFxLogin(home).team_id).toBe("team_next");
       expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("gateway");
       expect(JSON.parse(readFileSync(settingsPath, "utf8")).models.gateway).toBe("openai/gpt-5.6-sol");
       await session.sendText("Use the validated team.");
@@ -13367,12 +13370,11 @@ tmuxTest("a Vercel team choice names an AI Gateway catalog fx could not connect 
     teams: [{ id: "team_next", slug: "next-team", name: "Next Team" }],
   });
   chatgptOauth = startFakeChatGptOAuth();
-  writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_previous");
+  writeKeyedSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_previous");
   writeSeededChatGptLogin(home, chatgptOauth.accessToken);
   const settingsPath = join(home, ".fx", "settings.json");
-  const authPath = join(home, ".fx", "auth.json");
   writeFileSync(settingsPath, JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol" } }));
-  const beforeAuth = readFileSync(authPath, "utf8");
+  const beforeAuth = fxLoginStoreSnapshot(home);
   session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
     ...chatgptOauth.env,
     FX_TEST_GATEWAY_MODELS_URL: await refusedLoopbackUrl("/coding-agent/v1/models"),
@@ -13395,7 +13397,7 @@ tmuxTest("a Vercel team choice names an AI Gateway catalog fx could not connect 
     "fx could not reach AI Gateway to check Next Team, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.",
   );
   expect(transcript).not.toContain("Changed Vercel team");
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
   expect(readFileSync(stderrPath, "utf8")).toBe("");
 }, TIMEOUT);
@@ -14251,11 +14253,10 @@ async function startTeamReadiness(
   const { fake, asked } = teamReadinessGateway(answers);
   gateway = fake;
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, { teams, ...oauthOptions });
-  writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, savedTeam);
-  const authPath = join(home, ".fx", "auth.json");
+  writeKeyedSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, savedTeam);
   const settingsPath = join(home, ".fx", "settings.json");
   writeFileSync(settingsPath, JSON.stringify({ provider: "gateway", models: { gateway: FAKE_GATEWAY_MODEL } }));
-  const beforeAuth = readFileSync(authPath, "utf8");
+  const beforeAuth = fxLoginStoreSnapshot(home);
   // Without the models URL override fx builds the URL from the base URL, so
   // the fake sees each request's `?teamId=`.
   session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath?.(home), {
@@ -14264,7 +14265,7 @@ async function startTeamReadiness(
     FX_TEST_GATEWAY_MODELS_URL: undefined,
     ...envOverrides,
   }, undefined, undefined, launchArgs);
-  return { asked, authPath, settingsPath, beforeAuth, traceDir };
+  return { asked, settingsPath, beforeAuth, traceDir };
 }
 
 /** `/login`, then vercel, then oauth: the team column on the saved login. */
@@ -14279,19 +14280,20 @@ async function openTeamColumnFromLogin(firstSlug: string): Promise<void> {
   await session!.waitForText(firstSlug, TIMEOUT);
 }
 
-function savedTeamId(authPath: string): string | undefined {
-  return JSON.parse(readFileSync(authPath, "utf8")).team_id;
+/** The team of the login fx chose last in the login store. */
+function savedTeamId(testHome: string): string | undefined {
+  return storedKeyedFxLogin(testHome)?.team_id;
 }
 
 tmuxTest("/login offers a team AI Gateway serves, not a saved team it refuses, and /trace says why", async () => {
-  const { authPath, settingsPath, traceDir } = await startTeamReadiness({ team_saved: [403], team_next: ["ok"] });
+  const { settingsPath, traceDir } = await startTeamReadiness({ team_saved: [403], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
   // The refused team is marked before the person picks.
   await session!.waitForPane((pane) => /saved-team.*no access/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Next Team", TIMEOUT);
   expect(collapsedText(await session!.captureFullScrollback())).not.toContain("cannot use AI Gateway");
-  expect(savedTeamId(authPath)).toBe("team_next");
+  expect(savedTeamId(home!)).toBe("team_next");
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).credential_source).toBe("fx_login");
   await session!.sendText("Use the team fx offered.");
   await session!.waitForReplyAndTurnEnd("TEAM_READY_OK", TIMEOUT);
@@ -14307,20 +14309,20 @@ tmuxTest("/login offers a team AI Gateway serves, not a saved team it refuses, a
 }, 60_000);
 
 tmuxTest("/login keeps a saved team that AI Gateway was only busy for", async () => {
-  const { authPath } = await startTeamReadiness({ team_saved: [429, "ok"], team_next: ["ok"] });
+  await startTeamReadiness({ team_saved: [429, "ok"], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Saved Team", TIMEOUT);
   const transcript = collapsedText(await session!.captureFullScrollback());
   expect(transcript).not.toContain("cannot use AI Gateway");
   expect(transcript).not.toContain("could not be validated");
-  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(savedTeamId(home!)).toBe("team_saved");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("/login switches to a team AI Gateway never answers for, with a warning", async () => {
   let trace = "";
-  const { authPath } = await startTeamReadiness({ team_saved: [503] }, [SAVED_TEAM], SAVED_TEAM.id, {}, [], {}, (testHome) => (trace = join(testHome, "trace.log")));
+  await startTeamReadiness({ team_saved: [503] }, [SAVED_TEAM], SAVED_TEAM.id, {}, [], {}, (testHome) => (trace = join(testHome, "trace.log")));
   await openTeamColumnFromLogin("saved-team");
   await session!.waitForPane((pane) => /saved-team.*AI Gateway busy/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
@@ -14329,14 +14331,14 @@ tmuxTest("/login switches to a team AI Gateway never answers for, with a warning
   ), TIMEOUT);
   // The pick's own check keeps the HTTP status in the trace.
   await waitForTrace(trace, "team catalog failed category=gateway_unavailable http_status=503", 5000);
-  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(savedTeamId(home!)).toBe("team_saved");
   await session!.sendText("Answer on the busy team.");
   await session!.waitForReplyAndTurnEnd("TEAM_READY_OK", TIMEOUT);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("picking a team AI Gateway refuses says why and keeps the team list open", async () => {
-  const { authPath, beforeAuth } = await startTeamReadiness({ team_saved: ["ok"], team_next: [403] });
+  const { beforeAuth } = await startTeamReadiness({ team_saved: ["ok"], team_next: [403] });
   await openTeamColumnFromLogin("next-team");
   await session!.waitForPane((pane) => /next-team.*no access/.test(pane), TIMEOUT);
   await session!.sendKeys("Down");
@@ -14346,42 +14348,42 @@ tmuxTest("picking a team AI Gateway refuses says why and keeps the team list ope
   ), TIMEOUT);
   // The list stays open, so the next choice is one key away.
   await session!.waitForPane((pane) => pane.includes("saved-team") && pane.includes("next-team"), TIMEOUT);
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("when no team can use AI Gateway, one notice gives each reason and the API key stays", async () => {
-  const { authPath, beforeAuth, settingsPath } = await startTeamReadiness({ team_saved: [403], team_next: ["empty"] });
+  const { beforeAuth, settingsPath } = await startTeamReadiness({ team_saved: [403], team_next: ["empty"] });
   await openTeamColumnFromLogin("next-team");
   await session!.waitForPane((pane) => collapsedText(pane).includes("None of your Vercel teams can use AI Gateway with this login."), TIMEOUT);
   const transcript = collapsedText(await session!.captureFullScrollback());
   expect(transcript).toContain("Saved Team: no access (HTTP 403)");
   expect(transcript).toContain("Next Team: no models");
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).credential_source).toBeUndefined();
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("a team the list marks limited is never offered and never sent to AI Gateway", async () => {
   const limited: FakeTeam = { ...SAVED_TEAM, limited: true, limitedBy: ["scope"], saml: { enforced: true } };
-  const { asked, authPath } = await startTeamReadiness({ team_next: ["ok"] }, [limited, NEXT_TEAM]);
+  const { asked } = await startTeamReadiness({ team_next: ["ok"] }, [limited, NEXT_TEAM]);
   await openTeamColumnFromLogin("next-team");
   await session!.waitForPane((pane) => /saved-team.*needs SSO sign-in/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Next Team", TIMEOUT);
-  expect(savedTeamId(authPath)).toBe("team_next");
+  expect(savedTeamId(home!)).toBe("team_next");
   expect(asked.team_saved ?? 0).toBe(0);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("/login finds the saved team on the second page of teams", async () => {
   const teams: FakeTeam[] = Array.from({ length: 25 }, (_, i) => ({ id: `team_${i + 1}`, slug: `team-${i + 1}`, name: `Team ${i + 1}` }));
-  const { authPath } = await startTeamReadiness({}, teams, "team_25", { teamsPageSize: 20 });
+  await startTeamReadiness({}, teams, "team_25", { teamsPageSize: 20 });
   // The list opens on the saved team, so its window shows row 25.
   await openTeamColumnFromLogin("team-25");
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Team 25", TIMEOUT);
-  expect(savedTeamId(authPath)).toBe("team_25");
+  expect(savedTeamId(home!)).toBe("team_25");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
@@ -14389,7 +14391,7 @@ tmuxTest("Esc while fx checks the teams drops the late answers and changes nothi
   let answer!: (value: number | "ok" | "empty") => void;
   const held = new Promise<number | "ok" | "empty">((resolve) => { answer = resolve; });
   const debugTrace = (testHome: string) => join(testHome, "debug-trace.log");
-  const { asked, authPath, beforeAuth } = await startTeamReadiness(
+  const { asked, beforeAuth } = await startTeamReadiness(
     { team_saved: [held], team_next: [held] }, undefined, undefined, {}, [], { FX_TRACE_SCOPES: "auth,provider" }, debugTrace,
   );
   await session!.waitForComposer(TIMEOUT);
@@ -14411,19 +14413,19 @@ tmuxTest("Esc while fx checks the teams drops the late answers and changes nothi
   expect(pane).not.toContain("saved-team");
   expect(pane).not.toContain("cannot use AI Gateway");
   expect(pane).not.toContain("Changed Vercel team");
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("fx teams offers a team AI Gateway serves and marks the one it refuses", async () => {
-  const { authPath } = await startTeamReadiness({ team_saved: [403], team_next: ["ok"] }, undefined, undefined, {}, ["teams"]);
+  await startTeamReadiness({ team_saved: [403], team_next: ["ok"] }, undefined, undefined, {}, ["teams"]);
   // The default is the team AI Gateway serves, not the saved team it refuses.
   await session!.waitForPane((pane) => /saved-team.*no access/.test(pane) && /› 2\. Next Team/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
   // `fx teams` exits after the choice, and its pane goes with it.
   expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
   session = null;
-  expect(savedTeamId(authPath)).toBe("team_next");
+  expect(savedTeamId(home!)).toBe("team_next");
 }, 60_000);
 
 // Internal Playground is a SAML team that the login is not signed in to: the
@@ -14477,7 +14479,7 @@ async function startPlaygroundCase(ssoLiftsLimit: boolean, labsLost = false, new
 }
 
 tmuxTest("an SSO sign-in that costs another team's access names that team", async () => {
-  const { approve, authPath, tempHome } = await startPlaygroundCase(true, true);
+  const { approve, tempHome } = await startPlaygroundCase(true, true);
   try {
     await openTeamColumnFromLogin("labs-team");
     await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
@@ -14489,7 +14491,7 @@ tmuxTest("an SSO sign-in that costs another team's access names that team", asyn
     expect(collapsedText(await session!.captureFullScrollback())).toContain(
       "With the new login, fx cannot use this team as before: Labs Team (labs-team): needs SSO sign-in.",
     );
-    expect(savedTeamId(authPath)).toBe(PLAYGROUND.id);
+    expect(savedTeamId(home!)).toBe(PLAYGROUND.id);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
@@ -14497,7 +14499,7 @@ tmuxTest("an SSO sign-in that costs another team's access names that team", asyn
 }, 60_000);
 
 tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with no second /login", async () => {
-  const { opener, approve, authPath, traceDir, tempHome } = await startPlaygroundCase(true);
+  const { opener, approve, traceDir, tempHome } = await startPlaygroundCase(true);
   try {
     await openTeamColumnFromLogin("labs-team");
     await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
@@ -14518,7 +14520,7 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     expect(opened.searchParams.get("code")).toBe("TEST-CODE");
     approve();
     await session!.waitForText("Changed Vercel team to Internal Playground", TIMEOUT);
-    const saved = JSON.parse(readFileSync(authPath, "utf8"));
+    const saved = savedFxLogin(home!);
     expect(saved.team_id).toBe(PLAYGROUND.id);
     expect(saved.access_token).toBe(ACQUIRED_LOGIN_TOKEN);
     expect(oauth!.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
@@ -14539,7 +14541,7 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
 }, 60_000);
 
 tmuxTest("an SSO sign-in that leaves the team limited keeps the old login and says so", async () => {
-  const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(false);
+  const { approve, beforeAuth, tempHome } = await startPlaygroundCase(false);
   try {
     await openTeamColumnFromLogin("labs-team");
     await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
@@ -14550,7 +14552,7 @@ tmuxTest("an SSO sign-in that leaves the team limited keeps the old login and sa
     await session!.waitForPane((pane) => collapsedText(pane).includes(
       "The sign-in finished, but Vercel still limits Internal Playground (internal-playground) for this login. Ask a team owner to check your SAML access. The current team is unchanged.",
     ), TIMEOUT);
-    expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+    expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
     // fx revokes the login it did not keep: its refresh and access tokens.
     expect(oauth!.requests.filter((request) => request.path === "/oauth/revoke")).toHaveLength(2);
     // A login fx revokes checks no other team.
@@ -14591,12 +14593,12 @@ async function signInToPlayground(approve: () => void, traceDir: string, ended: 
 }
 
 tmuxTest("an SSO sign-in whose new login AI Gateway refuses checks no other team and records the team once", async () => {
-  const { approve, authPath, beforeAuth, traceDir, tempHome } = await startPlaygroundCase(true, false, 403);
+  const { approve, beforeAuth, traceDir, tempHome } = await startPlaygroundCase(true, false, 403);
   try {
     const rows = await signInToPlayground(approve, traceDir, (pane) => pane.includes(
       "Internal Playground (internal-playground) cannot use AI Gateway: this login has no access to the team (HTTP 403).",
     ));
-    expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+    expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
     // fx revokes the login it did not keep: its refresh and access tokens.
     expect(oauth!.requests.filter((request) => request.path === "/oauth/revoke")).toHaveLength(2);
     // Only the team's own check; Labs Team is not asked with a login fx revokes.
@@ -14609,10 +14611,10 @@ tmuxTest("an SSO sign-in whose new login AI Gateway refuses checks no other team
 }, 60_000);
 
 tmuxTest("an SSO sign-in that AI Gateway is busy for keeps the login and records the team once", async () => {
-  const { approve, authPath, traceDir, tempHome } = await startPlaygroundCase(true, false, 503);
+  const { approve, traceDir, tempHome } = await startPlaygroundCase(true, false, 503);
   try {
     const rows = await signInToPlayground(approve, traceDir, (pane) => pane.includes("Changed Vercel team to Internal Playground"));
-    expect(savedTeamId(authPath)).toBe(PLAYGROUND.id);
+    expect(savedTeamId(home!)).toBe(PLAYGROUND.id);
     // The sign-in's own check, with every try, and no second row with tries=0.
     expect(rows).toEqual(["team_check team=1 outcome=busy reason=passing http_status=503 tries=2"]);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -14622,7 +14624,7 @@ tmuxTest("an SSO sign-in that AI Gateway is busy for keeps the login and records
 }, 60_000);
 
 tmuxTest("Esc during the SSO sign-in stops it, and a late approval changes nothing", async () => {
-  const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(true);
+  const { approve, beforeAuth, tempHome } = await startPlaygroundCase(true);
   try {
     await openTeamColumnFromLogin("labs-team");
     await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
@@ -14635,7 +14637,7 @@ tmuxTest("Esc during the SSO sign-in stops it, and a late approval changes nothi
     await session!.sendText("/status");
     await session!.waitForText("Auth", TIMEOUT);
     expect(collapsedText(await session!.captureFullScrollback())).not.toContain("Changed Vercel team");
-    expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+    expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
@@ -14650,7 +14652,7 @@ function loginRevocations(): Array<{ tokenTypeHint: string; validForm: boolean }
 
 /** Esc while fx lists the teams with a login Vercel just granted: fx keeps
  * the old login and revokes the new one at the issuer, without a notice. */
-async function cancelGrantedSignIn(approve: () => void, authPath: string, beforeAuth: string | null, release: () => void): Promise<void> {
+async function cancelGrantedSignIn(approve: () => void, beforeAuth: Record<string, string> | null, release: () => void): Promise<void> {
   await session!.waitForText("TEST-CODE", TIMEOUT);
   approve();
   await session!.waitForPane(() => oauth!.requests.some((request) => request.path === "/v2/teams" && request.authorization === `Bearer ${ACQUIRED_LOGIN_TOKEN}`), TIMEOUT);
@@ -14663,8 +14665,8 @@ async function cancelGrantedSignIn(approve: () => void, authPath: string, before
   await session!.waitForPane(() => loginRevocations().length >= 2, TIMEOUT);
   expect(loginRevocations().map((revocation) => revocation.tokenTypeHint).sort()).toEqual(["access_token", "refresh_token"]);
   expect(loginRevocations().every((revocation) => revocation.validForm)).toBe(true);
-  if (beforeAuth === null) expect(existsSync(authPath)).toBe(false);
-  else expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  if (beforeAuth === null) expect(anyFxLoginStored(home!)).toBe(false);
+  else expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   // Nothing stays kept once the issuer confirmed both revocations.
   const kept = join(home!, ".fx", "auth-revocations.json");
   await session!.waitForPane(() => !existsSync(kept) || !readFileSync(kept, "utf8").includes("acquired-refresh-token"), TIMEOUT);
@@ -14678,13 +14680,13 @@ async function cancelGrantedSignIn(approve: () => void, authPath: string, before
 tmuxTest("Esc after Vercel granted an SSO sign-in revokes that new login and keeps the old one", async () => {
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
-  const { approve, authPath, beforeAuth, tempHome } = await startPlaygroundCase(true, false, "ok", held);
+  const { approve, beforeAuth, tempHome } = await startPlaygroundCase(true, false, "ok", held);
   try {
     await openTeamColumnFromLogin("labs-team");
     await session!.waitForPane((pane) => /internal-playground.*needs SSO sign-in/.test(pane), TIMEOUT);
     await session!.sendKeys("Up");
     await session!.sendKeys("Enter");
-    await cancelGrantedSignIn(approve, authPath, beforeAuth, release);
+    await cancelGrantedSignIn(approve, beforeAuth, release);
   } finally {
     release();
     rmSync(tempHome, { recursive: true, force: true });
@@ -14711,14 +14713,14 @@ tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => 
     await session.sendKeys("Enter");
     await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
     await session.sendKeys("Enter");
-    await cancelGrantedSignIn(() => { approved = true; }, join(home, ".fx", "auth.json"), null, release);
+    await cancelGrantedSignIn(() => { approved = true; }, null, release);
   } finally {
     release();
   }
 }, 60_000);
 
 tmuxTest("a team whose model list comes back unreadable is busy, not refused", async () => {
-  const { authPath } = await startTeamReadiness({ team_saved: ["garbled"], team_next: ["ok"] });
+  await startTeamReadiness({ team_saved: ["garbled"], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
   // A 200 that fx cannot read is no answer: the team is asked again, then marked busy.
   await session!.waitForPane((pane) => /saved-team.*AI Gateway busy/.test(pane), TIMEOUT);
@@ -14730,7 +14732,7 @@ tmuxTest("a team whose model list comes back unreadable is busy, not refused", a
   await session!.waitForText("Changed Vercel team to Saved Team", TIMEOUT);
   // The pick's own request is unreadable too, so fx switches and warns.
   await session!.waitForPane((pane) => collapsedText(pane).includes("fx could not reach AI Gateway to check Saved Team."), TIMEOUT);
-  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(savedTeamId(home!)).toBe("team_saved");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
@@ -14739,22 +14741,22 @@ tmuxTest("a team page larger than 1 MiB still lists its teams", async () => {
   const padded = (team: FakeTeam, n: number) => ({ ...team, description: `${n} ` + "x".repeat(60_000) }) as unknown as FakeTeam;
   const teams = [padded(SAVED_TEAM, 0), ...Array.from({ length: 19 }, (_, n) => padded({ id: `team_pad${n}`, slug: `pad-${n}`, name: `Pad ${n}` }, n + 1))];
   expect(JSON.stringify({ teams }).length).toBeGreaterThan(1024 * 1024);
-  const { authPath } = await startTeamReadiness({ team_saved: ["ok"] }, teams);
+  await startTeamReadiness({ team_saved: ["ok"] }, teams);
   await openTeamColumnFromLogin("saved-team");
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Saved Team", TIMEOUT);
   expect(collapsedText(await session!.captureFullScrollback())).not.toContain("temporarily unavailable");
-  expect(savedTeamId(authPath)).toBe("team_saved");
+  expect(savedTeamId(home!)).toBe("team_saved");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on Enter", async () => {
   const teams: FakeTeam[] = Array.from({ length: 150 }, (_, i) => ({ id: `team_${i + 1}`, slug: `team-${i + 1}`, name: `Team ${i + 1}` }));
-  const { authPath } = await startTeamReadiness({}, teams, "team_140", { teamsPageSize: 20 });
+  await startTeamReadiness({}, teams, "team_140", { teamsPageSize: 20 });
   await openTeamColumnFromLogin("team-140");
   await session!.sendKeys("Enter");
   await session!.waitForText("Changed Vercel team to Team 140 (team-140).", TIMEOUT);
-  expect(savedTeamId(authPath)).toBe("team_140");
+  expect(savedTeamId(home!)).toBe("team_140");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
@@ -14770,11 +14772,10 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503) {
   oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
     teams: [{ id: "team_busy", slug: "busy-team", name: "Busy Team" }, { id: "team_ok", slug: "ok-team", name: "Ok Team" }],
   });
-  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_busy");
+  writeKeyedSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_busy");
   const settingsPath = join(home, ".fx", "settings.json");
   writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
-  const authPath = join(home, ".fx", "auth.json");
-  const beforeAuth = readFileSync(authPath, "utf8");
+  const beforeAuth = fxLoginStoreSnapshot(home);
   const tracePath = join(home, "trace.log");
   const result = await runFx(["teams"], {
     env: {
@@ -14799,41 +14800,41 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503) {
   // The pick's own check keeps the HTTP status in the trace.
   const trace = readFileSync(tracePath, "utf8");
   const traced = trace.includes("team catalog failed category=gateway_unavailable http_status=503");
-  return { result, authPath, beforeAuth, settingsPath, traced, trace };
+  return { result, beforeAuth, settingsPath, traced, trace };
 }
 
 test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
-  const { result, authPath, traced } = await runTeamsOnBusyTeam("gateway");
+  const { result, traced } = await runTeamsOnBusyTeam("gateway");
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
   expect(traced).toBe(true);
   expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
   expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
-  expect(savedTeamId(authPath)).toBe("team_busy");
+  expect(savedTeamId(home!)).toBe("team_busy");
   expect(savedCredentialSource(home!)).toBe("fx_login");
 }, 60_000);
 
 test("fx teams writes the list check's refusal to FX_TRACE_LOG", async () => {
-  const { result, authPath, trace } = await runTeamsOnBusyTeam("gateway", 403);
+  const { result, trace } = await runTeamsOnBusyTeam("gateway", 403);
   // The list refuses the saved team, so Enter takes the team AI Gateway serves.
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
   expect(result.stdout).toContain("Busy Team (busy-team) (no access");
-  expect(savedTeamId(authPath)).toBe("team_ok");
+  expect(savedTeamId(home!)).toBe("team_ok");
   // The row names the team by its place in the list, never by its id or name.
   expect(trace).toContain("team check team=1 outcome=refused reason=no_access http_status=403 tries=1");
 }, 60_000);
 
 test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
-  const { result, authPath, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex");
+  const { result, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex");
   expect(result.code).toBe(1);
   expect(traced).toBe(true);
   expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
 }, 60_000);
 
 tmuxTest("a 401 on one team marks that team and never says to sign in again", async () => {
-  const { authPath } = await startTeamReadiness({ team_saved: [401], team_next: ["ok"] });
+  await startTeamReadiness({ team_saved: [401], team_next: ["ok"] });
   await openTeamColumnFromLogin("next-team");
   await session!.waitForPane((pane) => /saved-team.*no access \(HTTP 401\)/.test(pane), TIMEOUT);
   await session!.sendKeys("Enter");
@@ -14841,17 +14842,17 @@ tmuxTest("a 401 on one team marks that team and never says to sign in again", as
   const transcript = collapsedText(await session!.captureFullScrollback());
   expect(transcript).not.toContain("/login");
   expect(transcript).not.toContain("sign in again");
-  expect(savedTeamId(authPath)).toBe("team_next");
+  expect(savedTeamId(home!)).toBe("team_next");
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
 tmuxTest("a 401 on every team says the login is refused and to run /login", async () => {
-  const { authPath, beforeAuth } = await startTeamReadiness({ team_saved: [401], team_next: [401] });
+  const { beforeAuth } = await startTeamReadiness({ team_saved: [401], team_next: [401] });
   await openTeamColumnFromLogin("next-team");
   await session!.waitForPane((pane) => collapsedText(pane).includes(
     "AI Gateway did not accept this fx login for any team (HTTP 401). Run /login to sign in again.",
   ), TIMEOUT);
-  expect(readFileSync(authPath, "utf8")).toBe(beforeAuth);
+  expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
   expect(readFileSync(stderrPath!, "utf8")).toBe("");
 }, 60_000);
 
