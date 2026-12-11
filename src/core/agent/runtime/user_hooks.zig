@@ -10,6 +10,7 @@ const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
 const permissions = @import("../../permissions/permissions.zig");
+const mcp_tool_names = @import("../../mcp/tool_names.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
@@ -183,7 +184,9 @@ pub const TurnHooks = struct {
             if (match_value != null and std.mem.eql(u8, permission.name, match_value.?)) null else permission.name
         else
             null;
-        if (!runtime.wants(name, match_value, self.trust_required) and
+        // An MCP tool's hook can also name an alias an older fx gave it; the engine
+        // decides that (`older_name`), so only a call of another tool returns early.
+        if (mcp == null and !runtime.wants(name, match_value, self.trust_required) and
             !(alt != null and runtime.wants(name, alt, self.trust_required))) return null;
 
         const event = hooks_engine.Event{
@@ -191,6 +194,8 @@ pub const TurnHooks = struct {
             .scope = self.scope(self.reportedMode(arena)),
             .match_value = match_value,
             .alt_match_value = alt,
+            // A hook written for the alias an older fx cut short or numbered still runs, to deny or ask.
+            .older_name = if (mcp != null) mcp_tool_names.olderFxAliasOf else null,
             // The alias names one tool; the permission name can be several tools', so it only denies or asks.
             .allow_stands = if (mcp != null) permissions.mcpAllowStands else null,
             .fields = fields,
