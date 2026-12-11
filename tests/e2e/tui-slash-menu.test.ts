@@ -7861,6 +7861,35 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
     TEST_TIMEOUT,
   );
 
+  // Polls the frames until the list draws `expected` highlighted.
+  async function waitForHighlightedSkill(open: TmuxSession, expected: string) {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      const highlighted = highlightedSkill(await open.capturePaneEscapes());
+      if (highlighted === expected) return;
+      if (Date.now() > deadline) throw new Error(`the $ list highlights "${highlighted}", not "${expected}"`);
+      await Bun.sleep(25);
+    }
+  }
+
+  test(
+    "a $ word typed while another $ list shows starts its own list on its first row",
+    async () => {
+      const { fixture, open } = await start(false);
+      // With no query yet, the list starts at the fx skill.
+      await open.sendLiteralText("$");
+      await waitForHighlightedSkill(open, "workflow-helper");
+      await open.sendKeys("Down");
+      await waitForHighlightedSkill(open, "zig-best-practices");
+      // A `$` right after the first starts another `$` word, a new query.
+      await open.sendLiteralText("$");
+      await open.waitForPane((pane) => composerContains(pane, "$$") && listRow(pane, "workflow-helper"), 5_000);
+      await waitForHighlightedSkill(open, "workflow-helper");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "a cursor move that leaves a $ word's matches closes the list, so Enter sends the text",
     async () => {
