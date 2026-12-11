@@ -2068,20 +2068,31 @@ fn writeTailMask(arena: std.mem.Allocator, out: *std.ArrayList(u8), line_ends: *
 /// secrets `maskSecrets` finds and the parts of secrets after a line break
 /// that `maskSecretTailsAfterBreaks` masks, both found in `text` itself and
 /// masked once, so neither reads the other's `[redacted]` and loses a key,
-/// a flag, or a command that a secret needs; then a secret that a cut marker
+/// a flag, or a command that a secret needs. In a JSON document every part
+/// stays in the string it starts in. Then a secret that a cut marker
 /// ends, as `maskSecretsCutShort` masks it. Returns `text` when it masks
 /// nothing; otherwise the result is allocated in `arena`.
 pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var found_tails: std.ArrayList(MaskRange) = .empty;
+    _ = try secretTails(arena, text, &found_tails);
+    // In a JSON document each tail is cut to the whole units of the string it
+    // starts in before the join, as `SecretSpans` cuts its own spans, so a
+    // tail that a cut payload lets run on never joins a later string's secret
+    // into a part that is then cut short. The tails come in order.
+    var reader: SegmentReader = .init(text);
     var tails: std.ArrayList(MaskRange) = .empty;
-    _ = try secretTails(arena, text, &tails);
+    for (found_tails.items) |tail| {
+        if (tail.start < reader.pos) continue;
+        if (!reader.advanceTo(tail.start)) reader = .plainAt(text, tail.start);
+        const whole: SecretSpan = .{ .prefix_end = tail.start, .value_len = tail.end - tail.start, .kind = "tool_text" };
+        const kept = reader.inJsonString(whole) orelse continue;
+        try tails.append(arena, .{ .start = kept.prefix_end, .end = kept.prefix_end + kept.value_len, .closes_quote = tail.closes_quote });
+    }
     var spans: SecretSpans = .{ .text = text };
     var next_span = spans.next();
     var t: usize = 0;
     var out: std.ArrayList(u8) = .empty;
     var written: usize = 0;
-    // In a JSON document no part leaves the string it starts in or splits an
-    // escape, as `SecretSpans` keeps its own spans.
-    var reader: SegmentReader = .init(text);
     while (true) {
         const span_range: ?MaskRange = if (next_span) |span| .{ .start = span.prefix_end, .end = span.prefix_end + span.value_len } else null;
         const tail_range: ?MaskRange = if (t < tails.items.len) tails.items[t] else null;
@@ -2104,11 +2115,6 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
         }
         if (range.start < written) range.start = written;
         if (range.end <= range.start) continue;
-        if (!reader.advanceTo(range.start)) reader = .plainAt(text, range.start);
-        const whole: SecretSpan = .{ .prefix_end = range.start, .value_len = range.end - range.start, .kind = "tool_text" };
-        const kept = reader.inJsonString(whole) orelse continue;
-        range.start = kept.prefix_end;
-        range.end = kept.prefix_end + kept.value_len;
         const start = range.start;
         try out.appendSlice(arena, text[written..start]);
         try out.appendSlice(arena, redaction_marker);
@@ -5037,6 +5043,21 @@ test "a split token's tail stays masked when a password or cookie field follows 
         const masked = try toolTextForTest(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "S3cret") == null);
         if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
+    }
+}
+
+test "a tail in a cut JSON payload does not hide a later string's secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nAPI_KEY='abc\",\"env\":{\"DB_PASSWORD\":\"PwS3cret\",\"x\":\"" ++ head ++ "\"},\"cwd\":\"/tmp/aaaa",
+        "{\"command\":\"echo " ++ head ++ "\\nTAIL1234 'abc\",\"env\":{\"DB_PASSWORD\":\"PwS3cret\"},\"cwd\":\"/tmp/aaaa",
+    }) |input| {
+        const masked = try toolTextForTest(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, "PwS3cret") == null);
+        try std.testing.expect(std.mem.find(u8, masked, repeat("A", 40)) == null);
     }
 }
 
