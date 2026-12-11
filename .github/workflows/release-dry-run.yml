@@ -191,7 +191,7 @@ jobs:
             ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
           if-no-files-found: error
 
-  # Release's sign-macos-arm64 checks the candidate before it signs it. This
+  # Release's sign-macos checks the candidate before it signs it. This
   # job runs those checks and stops before signing, which needs the
   # apple-signing approval.
   check-macos-arm64:
@@ -228,13 +228,16 @@ jobs:
           "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" --version
           "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" help >/dev/null
 
-  # Release's build-macos-x86_64 without its signing and notarization, which
-  # need the apple-signing approval.
+  # Release's build-macos-x86_64, on Linux as there, without the client
+  # secret. Signing needs the apple-signing approval, so the Intel Mac below
+  # runs the unsigned binary.
   build-macos-x86_64:
     needs: select
     name: Build macos-x86_64 (unsigned)
-    runs-on: macos-15-intel
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -251,6 +254,40 @@ jobs:
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
 
+      - name: Check the unsigned Intel binary
+        run: |
+          file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
+          grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
+
+      - name: Upload the unsigned Intel binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: zig-out/bin/fx
+          retention-days: 7
+          if-no-files-found: error
+
+  smoke-macos-x86_64:
+    needs: build-macos-x86_64
+    name: Smoke-test macos-x86_64 (unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require native Intel host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Download the unsigned Intel binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
       - name: Smoke-test the unsigned Intel binary
         run: |
           ./zig-out/bin/fx --version
@@ -266,6 +303,7 @@ jobs:
       - package-linux
       - check-macos-arm64
       - build-macos-x86_64
+      - smoke-macos-x86_64
     name: Report the result
     # Only a run on main reports, so a dispatch on a branch cannot open or
     # close the issue.
