@@ -3940,6 +3940,7 @@ pub fn Runtime(comptime App: type) type {
         /// screen are the rows Enter takes from.
         fn syncSkillsMenu(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
+            defer keepSkillHighlightWithDraft(app);
             const editor = &app.input_runtime.edit_state;
             if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
                 app.skills.menuTextChanged(editor.input.items);
@@ -3960,8 +3961,10 @@ pub fn Runtime(comptime App: type) type {
         /// list open for the text before it closes, because its range is in
         /// that text, and this draft's own `$` word at the cursor opens its
         /// list, unless Esc or a recall hid it for this draft or a menu
-        /// searches with the composer. A `/skills` list is left to its own
-        /// close.
+        /// searches with the composer. The list highlights the skill this
+        /// draft's list highlighted on that word when the skill is still
+        /// among its rows, and its first row otherwise. A `/skills` list is
+        /// left to its own close.
         pub fn syncSkillListToDraft(app: *App) void {
             // This sync covers a draft a menu gave back too.
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "takeDraftGivenBack")) _ = app.input_runtime.takeDraftGivenBack();
@@ -3970,7 +3973,46 @@ pub fn Runtime(comptime App: type) type {
                 if (!app.skills.menu.origin.isMention()) return;
                 app.skills.closeMenu();
             }
-            _ = openSkillMentionFromText(app);
+            if (!openSkillMentionFromText(app)) return;
+            const kept = app.input_runtime.picker.skillHighlight();
+            const target = app.skills.menu.target;
+            if (kept != null and target != null and kept.?.start == target.?.start) {
+                app.skills.highlightMenuSkill(app.input_runtime.edit_state.input.items, kept.?.path, kept.?.window_start);
+            }
+            keepSkillHighlightWithDraft(app);
+        }
+
+        /// A new skill catalog came in: the open skills menu lists its rows
+        /// for the composer text, and a `$` list goes on highlighting the
+        /// skill its draft keeps while the catalog still lists it, and its
+        /// first row once the catalog drops it, so a catalog that adds or
+        /// removes skills never moves the highlight to a neighbour.
+        pub fn skillCatalogChanged(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            const text = app.input_runtime.edit_state.input.items;
+            app.skills.menuTextChanged(text);
+            if (!app.skills.menu.active or !app.skills.menu.origin.isMention()) return;
+            if (app.input_runtime.picker.skillHighlight()) |kept| app.skills.highlightMenuSkill(text, kept.path, kept.window_start);
+            keepSkillHighlightWithDraft(app);
+        }
+
+        /// The `$` list's highlight belongs to its draft
+        /// (`picker_state.DraftLists.skill_highlight_path`), so it moves with
+        /// the draft wherever the draft goes, as the other lists' do. After
+        /// each change of the list in the composer, the draft keeps the skill
+        /// it highlights, or nothing while no `$` list shows.
+        pub fn keepSkillHighlightWithDraft(app: *App) void {
+            if (comptime !@hasField(App, "skills")) return;
+            const picker = &app.input_runtime.picker;
+            const menu = &app.skills.menu;
+            if (!menu.active or !menu.origin.isMention()) return picker.forgetSkillHighlight();
+            const target = menu.target orelse return picker.forgetSkillHighlight();
+            const skill = app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items) orelse return picker.forgetSkillHighlight();
+            picker.keepSkillHighlight(app.alloc, .{ .start = target.start, .path = skill.path, .window_start = menu.window_start }) catch {
+                // Without memory for the path, the list shows its first row
+                // when the draft comes back, as for a new `$` word.
+                picker.forgetSkillHighlight();
+            };
         }
 
         /// A menu that set the person's draft aside gave it back

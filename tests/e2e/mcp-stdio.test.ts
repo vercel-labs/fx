@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isProcessAlive } from "./process-alive";
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -13,6 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -3011,7 +3013,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     config.mcp[name] = config.mcp.fixture;
     delete config.mcp.fixture;
     writeFileSync(configPath, JSON.stringify(config));
-    return `mcp_${name.replace(/[^A-Za-z0-9_-]/g, "_")}_echo`;
+    return aliasOf(name, "echo");
   }
 
   function startAliasGateway(alias: string, finalText: string, classifierDecision?: "caution") {
@@ -3144,12 +3146,20 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     );
   }
 
-  // The alias of `tool` on `server`, as fx spells it: every byte outside
-  // letters, digits, "_", and "-" becomes "_", cut at 64 bytes
-  // (src/core/mcp/tool_names.zig).
+  // The alias of `tool` on `server`, the only server configured, as fx
+  // gives it (src/core/mcp/tool_names.zig): `mcp_<server>_<tool>` when both
+  // are only letters, digits, "_", and "-" and it fits in 64 bytes, and
+  // otherwise the start of that name, with every other byte written "_",
+  // then "_" and 16 hex digits of the SHA-256 of `<server's byte
+  // length>:<server><tool>`. A plain name that ends in "_" and 16 hex digits
+  // is hashed too.
   function aliasOf(server: string, tool: string): string {
+    const safe = /^[A-Za-z0-9_-]+$/;
+    const plain = `mcp_${server}_${tool}`;
+    if (safe.test(server) && safe.test(tool) && plain.length <= 64 && !/_[0-9a-f]{16}$/.test(plain)) return plain;
     const spell = (text: string) => Array.from(new TextEncoder().encode(text)).map((byte) => (byte < 128 && /[A-Za-z0-9_-]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : "_")).join("");
-    return `mcp_${spell(server)}_${spell(tool)}`.slice(0, 64);
+    const identity = Buffer.concat([Buffer.from(`${Buffer.byteLength(server)}:`), Buffer.from(server), Buffer.from(tool)]);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`;
   }
 
   // Serves the fixture as `server`, with `environment` added to its own.
@@ -3218,7 +3228,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     { label: "a unicode tool", server: "fixture", tool: "café_list", decision: "clear", row: "└ Used Fixture to café list" },
     { label: "a unicode server", server: "ünï", tool: "echo", decision: "clear", row: "└ Used ünï to echo" },
     { label: "a unicode server, held", server: "ünï", tool: "echo", decision: "caution", row: "└ Didn't use ünï to echo · safety caution" },
-    { label: "a tool whose alias is cut at 64 bytes", server: "fixture", tool: "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", decision: "clear", row: "└ Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
+    { label: "a tool whose plain alias is past 64 bytes", server: "fixture", tool: "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", decision: "clear", row: "└ Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
   ];
   for (const call of namedCalls) {
     test.skipIf(!tmuxAvailable())(
@@ -3424,15 +3434,16 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
   );
 
   test.skipIf(!tmuxAvailable())(
-    "the TUI names a tool whose alias took a _2 for a name another tool had, live and after a resume",
+    "the TUI names a tool whose plain alias another tool's name spells too, live and after a resume",
     async () => {
       const root = createRoot("tui-named-call-collision", MODERN_FIXTURE, { expectedElicitation: "both" });
-      // get.item and get_item both spell mcp_fixture_get_item, so the second
-      // in the list is mcp_fixture_get_item_2.
+      // get.item and get_item both spell mcp_fixture_get_item. Only get_item
+      // needs no change, so it keeps that name though the list has get.item
+      // first, and get.item takes its hashed alias.
       const tool = (name: string) => ({ name, description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
       const list = { resultType: "complete", tools: [tool("get.item"), tool("get_item")], ttlMs: 60_000, cacheScope: "public" };
       configureFixtureServer(root, "fixture", { FX_MCP_LIST_REPLY: `"result":${JSON.stringify(list)}` });
-      await expectNamedCallRow(root, "mcp_fixture_get_item_2", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
+      await expectNamedCallRow(root, "mcp_fixture_get_item", "clear", "└ Used Fixture to get item", "Used Fixture to get item");
       const calls = readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call");
       expect(calls.map((entry) => (entry.message.params as { name?: string }).name)).toEqual(["get_item"]);
     },
@@ -7219,17 +7230,22 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
           : fakeGatewayFinalText("BRIDGE_TTY_DONE");
       });
     }
-    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+    // Each run's own gateway, stopped with the run, so none stays open when a test runs twice.
+    const runGateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
-      cwd: root.workspace,
-      env: { ...fixtureEnv(root, gateway), ...env },
-      timeoutMs: 80_000,
-    });
-    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
-    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
-    return seen;
+    try {
+      const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, runGateway), ...env },
+        timeoutMs: 80_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+      return seen;
+    } finally {
+      runGateway.stop();
+    }
   };
 
   test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
@@ -7287,22 +7303,25 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 120_000);
 
-  test("a new fx starts at once and leaves a folder whose live file is a FIFO or a link", async () => {
+  test("a new fx starts at once and leaves a folder whose live file is a FIFO, a link, or a second name", async () => {
     const root = bridgeRoot("bridge-sweep-hostile");
     // A short folder of the test's own as the temp folder, so a socket path fits and the sweep sees only this test's.
     const base = mkdtempSync("/tmp/fxsw-");
     const outside = join(base, "outside");
     writeFileSync(outside, "outside-original");
-    // Two folders of this user's with a socket, so each looks like a killed fx's: one whose live file is a FIFO
-    // that no process writes, which a plain open waits on forever, and one whose live file is a link outside.
+    // Three folders of this user's with a socket, so each looks like a killed fx's: one whose live file is a FIFO
+    // that no process writes, which a plain open waits on forever, one whose live file is a link outside, and one
+    // whose live file is a second name of a file outside, which no bridge makes (`wire.openLiveFile`).
     const fifoFolder = join(base, "fx-mcp-00000000000000f1");
     const linkFolder = join(base, "fx-mcp-00000000000000f2");
-    const listeners = [fifoFolder, linkFolder].map((folder) => {
+    const secondNameFolder = join(base, "fx-mcp-00000000000000f3");
+    const listeners = [fifoFolder, linkFolder, secondNameFolder].map((folder) => {
       mkdirSync(folder, { mode: 0o700 });
       return Bun.listen({ unix: join(folder, "s"), socket: { data() {} } });
     });
     expect(Bun.spawnSync(["mkfifo", join(fifoFolder, "live")]).exitCode).toBe(0);
     symlinkSync(outside, join(linkFolder, "live"));
+    linkSync(outside, join(secondNameFolder, "live"));
     const runGateway = startFakeGateway([
       fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
       fakeGatewayFinalText("HOSTILE_LIVE_DONE"),
@@ -7317,6 +7336,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         expect(existsSync(join(folder, "s"))).toBe(true);
         expect(lstatSync(join(folder, "live")).isFile()).toBe(false);
       }
+      // The second name stays, as its folder's socket does, and the file it names keeps both names.
+      expect(existsSync(join(secondNameFolder, "s"))).toBe(true);
+      expect(lstatSync(join(secondNameFolder, "live")).nlink).toBe(2);
       expect(readFileSync(outside, "utf8")).toBe("outside-original");
     } finally {
       runGateway.stop();

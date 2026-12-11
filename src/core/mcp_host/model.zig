@@ -92,6 +92,21 @@ pub const Catalog = struct {
             .lists = lists,
         };
         for (lists) |*l| l.* = .{ .token = c.serial() };
+        errdefer {
+            c.names.deinit();
+            gpa.free(lists);
+        }
+        try c.namesServe(servers);
+    }
+
+    /// Tells the name registry which servers are trusted, which decides which
+    /// tools keep their plain alias (`tool_names.Registry`): every server but
+    /// a workspace server nobody approved or the person rejected, so a
+    /// repository cannot change a trusted tool's alias.
+    fn namesServe(c: *Catalog, servers: []const config.Server) Allocator.Error!void {
+        const names = try c.gpa.alloc([]const u8, servers.len);
+        defer c.gpa.free(names);
+        try c.names.setServers(trustedServerNames(names, servers));
     }
 
     pub fn deinit(c: *Catalog) void {
@@ -108,6 +123,7 @@ pub const Catalog = struct {
     pub fn reload(c: *Catalog, done: runtime_mod.Reloaded) Allocator.Error!void {
         const servers = c.runtime.servers();
         std.debug.assert(servers.len == done.kept.len);
+        try c.namesServe(servers);
         const lists = try c.gpa.alloc(List, servers.len);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
@@ -115,8 +131,11 @@ pub const Catalog = struct {
             l.* = .{ .token = c.serial() };
             if (!kept) continue;
             for (c.servers, c.lists) |old, *from| if (from.token != 0 and std.mem.eql(u8, old.name, s.name)) {
-                l.* = from.*;
-                from.token = 0;
+                // A list whose tools the new servers name another way starts again, so its old names reach no tool.
+                if (c.namesStay(s.name, from.*)) {
+                    l.* = from.*;
+                    from.token = 0;
+                }
                 break;
             };
         }
@@ -125,6 +144,16 @@ pub const Catalog = struct {
         c.servers = servers;
         c.lists = lists;
         if (done.dropped) _ = c.generation.fetchAdd(2, .acq_rel);
+    }
+
+    /// Whether every tool of server `server`'s `list` keeps its alias with the servers the registry has now.
+    fn namesStay(c: *Catalog, server: []const u8, list: List) bool {
+        for (list.tools) |tool| {
+            const now = c.names.name(c.gpa, c.builtins, server, tool.original_name) catch return false;
+            defer c.gpa.free(now);
+            if (!std.mem.eql(u8, now, tool.prefixed_name)) return false;
+        }
+        return true;
     }
 
     fn currentGeneration(c: *const Catalog) u64 {
@@ -164,7 +193,7 @@ pub const Catalog = struct {
     /// tool context.
     pub fn runtimeCapabilities(c: *Catalog) tool_mcp_runtime.RuntimeCapabilities {
         const ops = Operations(Catalog);
-        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
+        return .{ .context = c, .has_tool = ops.hasTool, .tool_name = ops.toolName, .permission = ops.permission, .validate_tool = ops.validateTool, .call_tool = ops.callTool };
     }
 
     /// Points a tool context's MCP operations at this catalog. Every surface
@@ -184,6 +213,7 @@ pub const Catalog = struct {
         tc.mcp_ctx = source;
         tc.mcp_has_tool = ops.hasTool;
         tc.mcp_tool_name = ops.toolName;
+        tc.mcp_permission = ops.permission;
         tc.mcp_access_changed = ops.accessChanged;
         tc.mcp_validate_tool = ops.validateTool;
         tc.mcp_call_tool = ops.callTool;
@@ -288,6 +318,8 @@ pub const Catalog = struct {
         access: Access,
         cancel: Cancel,
     ) !tool_mcp_runtime.SearchResult {
+        // As `toolSchema`: a search cancelled before it starts starts no server.
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         // A subagent's view from before the servers changed finds none of them, and says why.
         if (c.accessChanged(access)) return .{ .model_output = try tool_search.writeServersChanged(alloc, tool_mcp_runtime.servers_changed_reason) };
         const servers = c.currentServers();
@@ -364,7 +396,7 @@ pub const Catalog = struct {
             return c.whyUnavailableLocked(alloc, name, access);
         };
         if (!c.allowsLocked(access, found.server, name)) return null;
-        if (permissions.rulesDenyAllTargetsForPermission(permission_rules, name)) return null;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return null;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
         defer if (instructions) |text| alloc.free(text);
         var projection = try selected_schema.project(alloc, found.tool.*, instructions, limits);
@@ -395,7 +427,7 @@ pub const Catalog = struct {
             const instructions = try c.runtime.instructions(alloc, s.name);
             defer if (instructions) |text| alloc.free(text);
             for (l.tools) |*tool| {
-                if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) continue;
+                if (try tool_search.rulesHide(alloc, permission_rules, s.name, tool)) continue;
                 if (!c.allowsLocked(access, i, tool.prefixed_name)) continue;
                 try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits);
             }
@@ -418,7 +450,7 @@ pub const Catalog = struct {
         defer c.mutex.unlock(c.io);
         const found = c.findLocked(name) orelse return .unavailable;
         if (!c.allowsLocked(access, found.server, name)) return .unavailable;
-        if (permissions.rulesDenyAllTargetsForPermission(permission_rules, name)) return .unavailable;
+        if (try tool_search.rulesHide(alloc, permission_rules, c.servers[found.server].name, found.tool)) return .unavailable;
         const current = c.bindingLocked(found.server, found.tool.*);
         if (std.meta.eql(known_binding, current)) return .current;
         const instructions = try c.runtime.instructions(alloc, c.servers[found.server].name);
@@ -497,7 +529,9 @@ pub const Catalog = struct {
                 errdefer alloc.free(name);
                 const owner_server = try alloc.dupe(u8, s.name);
                 errdefer alloc.free(owner_server);
-                try tools.append(alloc, .{ .name = name, .server_name = owner_server });
+                const permission_name = try tool_names.permissionNameOf(alloc, s.name, tool.original_name);
+                errdefer alloc.free(permission_name);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
@@ -578,7 +612,7 @@ pub const Catalog = struct {
             // No list has held this name, so it can't say which server does: any server whose name prefixes it may,
             // and each is loaded until one does.
             .unknown => for (servers) |s| {
-                if (s.held != null or !tool_names.matchesServer(name, s.name)) continue;
+                if (s.held != null or !tool_names.couldOwn(name, s.name)) continue;
                 try c.refresh(s.name, cancel);
                 if (c.known(name)) return;
             },
@@ -603,11 +637,12 @@ pub const Catalog = struct {
         return .gone;
     }
 
-    /// The one server whose name prefixes `name`; none when no server does or when two or more do.
+    /// The one server that could have given `name` (`tool_names.couldOwn`); none when no server could or when two or
+    /// more could.
     fn onlyPrefixMatch(servers: []const config.Server, name: []const u8) ?usize {
         var only: ?usize = null;
         for (servers, 0..) |s, i| {
-            if (!tool_names.matchesServer(name, s.name)) continue;
+            if (!tool_names.couldOwn(name, s.name)) continue;
             if (only != null) return null;
             only = i;
         }
@@ -664,6 +699,19 @@ pub const Catalog = struct {
         };
     }
 
+    /// The permission names (`tool_names.permissionNameOf`) of the tools of the loaded lists, so a rule that names
+    /// one of them is never taken for an older fx's name of a tool. All in `alloc`.
+    pub fn permissionNames(c: *Catalog, alloc: Allocator) Allocator.Error![]const []const u8 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        var out: collections.List([]const u8) = .empty;
+        for (c.servers, c.lists) |s, l| {
+            if (l.state != .loaded) continue;
+            for (l.tools) |tool| try out.append(alloc, try tool_names.permissionNameOf(alloc, s.name, tool.original_name));
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     /// Who serves `name`, for an editor's tool-call display; null when no
     /// loaded list has it. Owned by the caller.
     pub fn toolIdentity(c: *Catalog, alloc: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
@@ -675,6 +723,79 @@ pub const Catalog = struct {
         const tool = try alloc.dupe(u8, found.tool.original_name);
         errdefer alloc.free(tool);
         return .{ .server = server, .tool = tool, .title = try catalog_state.displayTitle(alloc, found.tool.*) };
+    }
+
+    /// What the catalog knows of the tool alias `name` names, for the checks that deny, ask, or hide it: its
+    /// permission name (`tool_names.permissionNameOf`) from its server and its own name, never from `name`, and its
+    /// exact identity. No allow reads this: an allow is keyed on the alias alone (`permissions.mcpRuleDecision`). A
+    /// list that could hold `name` and does not is read again first, unless its server failed or needs a login, so
+    /// no lookup waits on a server that is down. A missing tool carries the words a toolbox open of it gives: why
+    /// its server is unavailable, or none when `access` may not hear it. Everything is owned by `alloc`.
+    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+        c.ensureResolvable(name) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const found = c.findLocked(name) orelse {
+            if (access != .unrestricted and permissions.rulesDenyAllTargetsForPermission(rules, name)) return .{ .missing = null };
+            const why = try c.whyUnavailableLocked(alloc, name, access);
+            return .{ .missing = if (why) |answer| answer.rejected.model_output else null };
+        };
+        const server = c.servers[found.server].name;
+        const permission_name = try tool_names.permissionNameOf(alloc, server, found.tool.original_name);
+        errdefer alloc.free(permission_name);
+        const alias = try alloc.dupe(u8, name);
+        errdefer alloc.free(alias);
+        const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ server.len, server, found.tool.original_name });
+        return .{ .found = .{ .name = permission_name, .alias = alias, .identity = identity } };
+    }
+
+    /// Of `names`, the ones that are an MCP tool's permission name and not its alias, so an allow that names one
+    /// exactly no longer runs that tool and asks; `/permissions` warns about them. A name a listed tool has is judged
+    /// by the lists; any other by the trusted servers' names alone (`tool_names.namesNoAlias`), as `fx permissions`
+    /// does. Borrowed from `names`; the slice is owned by `alloc`.
+    pub fn permissionOnlyNames(c: *Catalog, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const trusted = try alloc.alloc([]const u8, c.servers.len);
+        defer alloc.free(trusted);
+        const servers = trustedServerNames(trusted, c.servers);
+        var only: std.ArrayList([]const u8) = .empty;
+        errdefer only.deinit(alloc);
+        for (names) |name| {
+            if (c.findLocked(name) != null) continue;
+            const by_permission = found: {
+                for (c.lists, c.servers) |l, s| {
+                    if (l.state != .loaded) continue;
+                    for (l.tools) |tool| if (tool_names.permissionNameIs(name, s.name, tool.original_name)) break :found true;
+                }
+                break :found tool_names.namesNoAlias(name, servers);
+            };
+            if (by_permission) try only.append(alloc, name);
+        }
+        return only.toOwnedSlice(alloc);
+    }
+
+    /// Reads again each list that could hold `name` and does not, unless its server failed or needs a login.
+    fn ensureResolvable(c: *Catalog, name: []const u8) !void {
+        if (c.known(name)) return;
+        const servers = c.currentServers();
+        switch (c.ownerOf(servers, name)) {
+            .server => |i| if (servers[i].held == null and c.listAnswers(servers[i].name)) try c.refresh(servers[i].name, null),
+            .gone => {},
+            .unknown => for (servers) |s| {
+                if (s.held != null or !tool_names.couldOwn(name, s.name) or !c.listAnswers(s.name)) continue;
+                try c.refresh(s.name, null);
+                if (c.known(name)) return;
+            },
+        }
+    }
+
+    /// Whether server `server`'s list was never asked for or came back: its server neither failed nor needs a login.
+    fn listAnswers(c: *Catalog, server: []const u8) bool {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const i = c.indexLocked(server) orelse return false;
+        return c.lists[i].state == .unknown or c.lists[i].state == .loaded;
     }
 
     /// `allowsLocked` for a tool in a loaded list; false when none has it.
@@ -777,6 +898,12 @@ pub const Catalog = struct {
                     debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
                     continue;
                 },
+                // The name it would get is another tool's or a built-in's: it gets none rather than another tool's.
+                error.McpToolNameTaken => {
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    if (try c.names.firstRefusal(server_name, parsed.name)) c.runtime.noticeToolLeftOut(server_name, parsed.name);
+                    continue;
+                },
             };
             try out.append(a, .{
                 .original_name = parsed.name,
@@ -857,6 +984,54 @@ pub const Catalog = struct {
         return null;
     }
 };
+
+/// The names of the servers that may shape tool aliases, in `out`, which
+/// holds `servers.len`: every server but a workspace server nobody approved
+/// or the person rejected. A disabled server or one held for a variable
+/// stays, since the person trusts it. Borrows the names.
+fn trustedServerNames(out: [][]const u8, servers: []const config.Server) []const []const u8 {
+    var count: usize = 0;
+    for (servers) |s| {
+        if (!shapesNames(s)) continue;
+        out[count] = s.name;
+        count += 1;
+    }
+    return out[0..count];
+}
+
+test "a workspace server nobody approved, or one rejected, never shapes a trusted tool's alias" {
+    const server = struct {
+        fn of(name: []const u8, held: ?config.Held) config.Server {
+            return .{ .name = name, .source = .workspace, .scope = .workspace, .transport = .stdio, .url = null, .command = "x", .callback_port = null, .held = held };
+        }
+    };
+    const servers = [_]config.Server{
+        server.of("files", null),
+        server.of("files_dev", .waiting_for_approval),
+        server.of("files_old", .rejected),
+        server.of("off", .disabled),
+        server.of("keyed", .missing_env),
+    };
+    var out: [servers.len][]const u8 = undefined;
+    const names = trustedServerNames(&out, &servers);
+    try testing.expectEqual(@as(usize, 3), names.len);
+    try testing.expectEqualStrings("files", names[0]);
+    try testing.expectEqualStrings("off", names[1]);
+    try testing.expectEqualStrings("keyed", names[2]);
+
+    var registry = tool_names.Registry.init(testing.allocator);
+    defer registry.deinit();
+    try registry.setServers(names);
+    const alias = try registry.name(testing.allocator, .{}, "files", "delete");
+    defer testing.allocator.free(alias);
+    try testing.expectEqualStrings("mcp_files_delete", alias);
+}
+
+/// Whether `s` is trusted: every server but a workspace server nobody approved or the person rejected.
+fn shapesNames(s: config.Server) bool {
+    const held = s.held orelse return true;
+    return held != .waiting_for_approval and held != .rejected;
+}
 
 /// What a search page says to do about a server that needs a login. A command prints the page's message as it is,
 /// so it gets the sentence `toolbox {open}` says; the model gets the step to take, then to search again.
@@ -1076,6 +1251,13 @@ fn Operations(comptime Source: type) type {
             return .{ .server = identity.server, .tool = identity.tool };
         }
 
+        fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access) Allocator.Error!tool_mcp_runtime.PermissionLookup {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return .no_catalog;
+            defer source.releaseCatalog(c);
+            return c.permissionOf(alloc, name, rules, access);
+        }
+
         fn accessChanged(raw: *anyopaque, access: Access) bool {
             const source = sourceOf(raw);
             const c = source.acquireCatalog() orelse return false;
@@ -1206,6 +1388,39 @@ test "an instance's server filter allows the tools of its servers and refuses th
     const query = try lexical_relevance.prepare("echo");
     const found = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, refused, null);
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
+}
+
+test "a search cancelled before it starts starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const query = try lexical_relevance.prepare("echo");
+    try testing.expectError(error.Cancelled, c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, &cancel));
+    // The runtime takes its requests in turn, so once a later one is
+    // answered, a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(runtime_mod.State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
 }
 
 test "a call that names no reader gets the model's envelope, not a command's data" {
@@ -1999,8 +2214,9 @@ test "a tool name is blamed on the server it is bound to, or the one server that
     defer arena.deinit();
     const a = arena.allocator();
 
-    // linear_dev's own tool is found.
-    const listed = (try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)).?;
+    // The two names overlap, so their tools have hashed aliases (`tool_names.Registry`). linear_dev's own tool is found.
+    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
+    const listed = (try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)).?;
     try testing.expect(listed == .selected);
     // A name that linear_dev's list lacks could be `gone` of linear_dev or `dev_gone` of linear. No list or alias binds it,
     // so it is blamed on neither, though `linear` has a reason.
@@ -2011,18 +2227,19 @@ test "a tool name is blamed on the server it is bound to, or the one server that
 
     // A name the registry bound goes to its server alone, whichever server's name comes first. linear_dev listed `vanished`
     // once and its list is loaded, so nothing keeps it from the model and `linear` is not asked.
-    _ = try c.names.name(a, .{}, "linear_dev", "vanished");
-    _ = try c.names.name(a, .{}, "linear", "dev_kept");
-    try testing.expect((try c.toolSchema(a, "mcp_linear_dev_vanished", .{}, .{}, .unrestricted, null)) == null);
-    // `linear` listed `dev_kept` once, so the same spelling is bound to `linear`, which is held.
-    try testing.expectEqualStrings(held, (try c.toolSchema(a, "mcp_linear_dev_kept", .{}, .{}, .unrestricted, null)).?.rejected.model_output);
+    const vanished = try c.names.name(a, .{}, "linear_dev", "vanished");
+    const dev_kept = try c.names.name(a, .{}, "linear", "dev_kept");
+    try testing.expect(!std.mem.eql(u8, vanished, dev_kept));
+    try testing.expect((try c.toolSchema(a, vanished, .{}, .{}, .unrestricted, null)) == null);
+    // `linear` listed `dev_kept` once, so its name is bound to `linear`, which is held.
+    try testing.expectEqualStrings(held, (try c.toolSchema(a, dev_kept, .{}, .{}, .unrestricted, null)).?.rejected.model_output);
 
     // The login case: the same names with `linear` waiting for a login.
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
     c.lists[0].state = .needs_login;
     try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_gone", .unrestricted)) == null);
-    try testing.expect((try c.whyUnavailableLocked(a, "mcp_linear_dev_vanished", .unrestricted)) == null);
+    try testing.expect((try c.whyUnavailableLocked(a, vanished, .unrestricted)) == null);
     const login = (try c.whyUnavailableLocked(a, "mcp_linear_list", .unrestricted)).?;
     try testing.expectEqualStrings("MCP server 'linear' needs a login. Ask the user to run fx mcp login linear in a terminal, then try again.", login.rejected.model_output);
 }
@@ -2063,7 +2280,8 @@ test "a name no list holds refreshes each server whose name could own it, and a 
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    // Both serve `echo`: linear's tool is `mcp_linear_echo`, and linear_dev's is `mcp_linear_dev_echo`.
+    // Both serve `echo`. Their names overlap, so each `echo` has a hashed alias, and linear_dev's starts with
+    // `mcp_linear_dev_echo`, which either server could have given.
     const configs = [_]mcp_contract.McpServerConfig{
         .{ .name = "linear", .command = f.server },
         .{ .name = "linear_dev", .command = f.server },
@@ -2071,6 +2289,7 @@ test "a name no list holds refreshes each server whose name could own it, and a 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
     {
         // Nothing binds the name, so `linear` is asked first and does not hold it, and `linear_dev` is asked next and does.
         var r: Runtime = undefined;
@@ -2079,8 +2298,8 @@ test "a name no list holds refreshes each server whose name could own it, and a 
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        try c.ensure("mcp_linear_dev_echo", null);
-        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try c.ensure(dev_echo, null);
+        try testing.expect(c.known(dev_echo));
         try testing.expect(c.lists[0].state == .loaded);
         try testing.expect(c.lists[1].state == .loaded);
     }
@@ -2092,12 +2311,139 @@ test "a name no list holds refreshes each server whose name could own it, and a 
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
-        try c.ensure("mcp_linear_dev_echo", null);
-        try testing.expect(c.known("mcp_linear_dev_echo"));
+        try testing.expectEqualStrings(dev_echo, try c.names.name(a, .{}, "linear_dev", "echo"));
+        try c.ensure(dev_echo, null);
+        try testing.expect(c.known(dev_echo));
         try testing.expect(c.lists[0].state != .loaded);
         try testing.expect(c.lists[1].state == .loaded);
     }
+}
+
+test "a hashed alias of a server whose list is not loaded yet loads that list, and only the servers that could own it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The server's name is too long for `mcp_<server>_echo`, so its `echo` has a hashed alias, which holds only the
+    // start of the server's name. `other` could not own it, so its list stays unloaded.
+    const long = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-_d16c149611474174";
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "other", .command = f.server },
+        .{ .name = long, .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try c.ensure(hashed, null);
+    try testing.expect(c.known(hashed));
+    try testing.expect(c.lists[0].state != .loaded);
+    try testing.expect(c.lists[1].state == .loaded);
+}
+
+test "an exact allow name that is a listed tool's permission name and not its alias is one to warn about, and an alias is not" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const long = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+    const hashed = "mcp_alias-cut-repro-server-name-that-is-longer-_d16c149611474174";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = long, .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try c.ensure(hashed, null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const permission_name = "mcp_" ++ long ++ "_echo";
+    const only = try c.permissionOnlyNames(arena.allocator(), &.{ hashed, permission_name, "mcp_other_tool" });
+    try testing.expectEqual(@as(usize, 1), only.len);
+    try testing.expectEqualStrings(permission_name, only[0]);
+}
+
+test "a server added later that overlaps one already loaded leaves the old plain alias to no tool" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a: mcp_contract.McpServerConfig = .{ .name = "a", .command = f.server };
+    // `mcp_a_echo` could now name `a`'s `echo` or a tool of `a_echo`.
+    const a_echo: mcp_contract.McpServerConfig = .{ .name = "a_echo", .command = f.server };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &.{a}, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    try c.ensure("mcp_a_echo", null);
+    try testing.expect(c.known("mcp_a_echo"));
+
+    try c.reload(try r.reload(&.{ a, a_echo }, &f.inherited));
+    try c.ensure("mcp_a_echo", null);
+    try testing.expect(!c.known("mcp_a_echo"));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect((try c.toolSchema(arena.allocator(), "mcp_a_echo", .{}, .{}, .unrestricted, null)) == null);
+    // `a`'s `echo` has its hashed alias now, and the old name still belongs to `a`, so no other server takes it.
+    try testing.expectEqualStrings("a", c.names.serverName("mcp_a_echo").?);
+    var c_names_loaded: usize = 0;
+    for (c.lists) |l| {
+        if (l.state != .loaded) continue;
+        for (l.tools) |tool| {
+            try testing.expect(!std.mem.eql(u8, tool.prefixed_name, "mcp_a_echo"));
+            c_names_loaded += 1;
+        }
+    }
+    try testing.expect(c_names_loaded > 0);
+}
+
+test "servers whose names overlap give their tools two hashed aliases in either order, and neither names the other's tool" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // `mcp_a_b_c` would name `a`'s `b_c` and `a_b`'s `c` alike.
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "a", .command = f.server },
+        .{ .name = "a_b", .command = f.server },
+    };
+    const b_c = [_]runtime_mod.Tool{.{ .name = "b_c", .raw = "{\"name\":\"b_c\",\"inputSchema\":{\"type\":\"object\"}}" }};
+    const c_tool = [_]runtime_mod.Tool{.{ .name = "c", .raw = "{\"name\":\"c\",\"inputSchema\":{\"type\":\"object\"}}" }};
+    var seen: [2][2][]const u8 = undefined;
+    for ([_]bool{ false, true }, 0..) |a_first, run| {
+        var r: Runtime = undefined;
+        try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+        defer r.deinit();
+        var c: Catalog = undefined;
+        try c.init(testing.allocator, testing.io, &r, .{});
+        defer c.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var of_a: []McpTool = undefined;
+        var of_a_b: []McpTool = undefined;
+        if (a_first) {
+            of_a = try c.build(a, "a", &b_c);
+            of_a_b = try c.build(a, "a_b", &c_tool);
+        } else {
+            of_a_b = try c.build(a, "a_b", &c_tool);
+            of_a = try c.build(a, "a", &b_c);
+        }
+        try testing.expectEqual(@as(usize, 1), of_a.len);
+        try testing.expectEqual(@as(usize, 1), of_a_b.len);
+        try testing.expect(!std.mem.eql(u8, of_a[0].prefixed_name, of_a_b[0].prefixed_name));
+        try testing.expect(!std.mem.eql(u8, of_a[0].prefixed_name, "mcp_a_b_c"));
+        try testing.expect(!std.mem.eql(u8, of_a_b[0].prefixed_name, "mcp_a_b_c"));
+        try testing.expectEqualStrings("a", c.names.serverName(of_a[0].prefixed_name).?);
+        try testing.expectEqualStrings("a_b", c.names.serverName(of_a_b[0].prefixed_name).?);
+        try testing.expect(c.names.serverName("mcp_a_b_c") == null);
+        seen[run] = .{ try testing.allocator.dupe(u8, of_a[0].prefixed_name), try testing.allocator.dupe(u8, of_a_b[0].prefixed_name) };
+    }
+    defer for (seen) |pair| for (pair) |name| testing.allocator.free(name);
+    try testing.expectEqualStrings(seen[0][0], seen[1][0]);
+    try testing.expectEqualStrings(seen[0][1], seen[1][1]);
 }
 
 test "a name the registry bound to a server a reload dropped belongs to no server: nothing is loaded or blamed for it" {
@@ -2108,8 +2454,9 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
     defer arena.deinit();
     const a = arena.allocator();
     {
-        // `linear` loads, and its name prefixes `mcp_linear_dev_echo`, which the registry binds to `linear_dev`. A reload
-        // drops `linear_dev`, so the name is no tool of any server now. Looking for it must not load `linear`'s list.
+        // `linear` loads, and its name prefixes linear_dev's `echo`'s hashed alias, which the registry binds to
+        // `linear_dev`. A reload drops `linear_dev`, so the name is no tool of any server now. Looking for it must not
+        // load `linear`'s list.
         const linear: mcp_contract.McpServerConfig = .{ .name = "linear", .command = f.server };
         const linear_dev: mcp_contract.McpServerConfig = .{ .name = "linear_dev", .command = f.server };
         var r: Runtime = undefined;
@@ -2118,12 +2465,12 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        const dev_echo = try c.names.name(a, .{}, "linear_dev", "echo");
         try c.reload(try r.reload(&.{linear}, &f.inherited));
         try testing.expect(c.lists[0].state != .loaded);
-        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        try testing.expect((try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)) == null);
         try testing.expect(c.lists[0].state != .loaded);
-        try testing.expect(!c.known("mcp_linear_dev_echo"));
+        try testing.expect(!c.known(dev_echo));
     }
     {
         // The same with `linear` held for a variable that is not set: it has a reason, and the name is not blamed on it.
@@ -2136,9 +2483,9 @@ test "a name the registry bound to a server a reload dropped belongs to no serve
         var c: Catalog = undefined;
         try c.init(testing.allocator, testing.io, &r, .{});
         defer c.deinit();
-        _ = try c.names.name(a, .{}, "linear_dev", "echo");
+        const dev_echo = try c.names.name(a, .{}, "linear_dev", "echo");
         try c.reload(try r.reload(&.{linear}, &f.inherited));
-        try testing.expect((try c.toolSchema(a, "mcp_linear_dev_echo", .{}, .{}, .unrestricted, null)) == null);
+        try testing.expect((try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)) == null);
         // A name only `linear` could own still hears why it is held.
         const held = (try c.toolSchema(a, "mcp_linear_list", .{}, .{}, .unrestricted, null)).?;
         try testing.expectEqualStrings("MCP server 'linear' needs FX_MCP_HOST_TEST_UNSET set before fx starts.", held.rejected.model_output);
