@@ -45,6 +45,7 @@ RestoreReplay restore-mutant-one-escape-per-channel RestoreMatchesRetint
 RestoreReplay restore-mutant-color-only-retint RestoreMatchesRetint
 RestoreReplay restore-mutant-tail-keeps-closes RestoreMatchesRetint
 RestoreReplay restore-mutant-stale-gate RestoreMatchesRetint
+RestoreReplay restore-mutant-clear-on-state RestoreMatchesRetint
 RestoreReplay restore-mutant-attribute-close-is-closingfor FloorIsDirect
 RestoreReplay restore-mutant-reopen-pushes FloorIsDirect
 EOF

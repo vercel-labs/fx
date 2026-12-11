@@ -22,9 +22,14 @@
 (* from a reset either way. A flip rebuilds the tracked state from the     *)
 (* retinted log, so the gate reads what the restore would draw.            *)
 (*                                                                         *)
-(* The log's byte bound is out of scope: a log past it collapses to the    *)
-(* tracked state's opens, which a flip maps color by color, as before      *)
-(* FXC-3667; tests in src/ui/assistant/pacer.zig pin that.                 *)
+(* The pacer clears its log after an SGR that leaves nothing in it that    *)
+(* can still matter (Spent): the style is the default and the retint's     *)
+(* span stack is empty, so neither the restore nor the tail's close        *)
+(* pairing reads it (FXC-3759). The replies hold no line end and never     *)
+(* fill the stack, which end a span without its close; the pacer keeps     *)
+(* its log after either. The log's byte bound is out of scope: a log past  *)
+(* it collapses to the tracked state's restore, which a flip maps color by *)
+(* color; tests in src/ui/assistant/pacer.zig pin those three.             *)
 (*                                                                         *)
 (* The floor is the whole reply rewritten through each flip, as if it had  *)
 (* been drawn before them. RestoreMatchesRetint: the cells shown so far    *)
@@ -55,6 +60,9 @@
 (*                        drops a color the new open does not set, so the  *)
 (*                        gate can close while the log still draws a       *)
 (*                        style, as #5375 did                              *)
+(*   "clear_on_state"     the log clears whenever the style is the         *)
+(*                        default, though an outer span whose close is     *)
+(*                        still to come is open                            *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -228,7 +236,7 @@ Retint(text, from, to) == Rewrite(text, from, to, TRUE, <<>>, <<>>)
 \* strictly, as a heading draws its color again after inline code and ends
 \* its bold with a plain ESC[22m, so a span can end without its own close.
 
-LogAfter(lg, tok) ==
+Logged(lg, tok) ==
     CASE tok.k \in {"open", "sgr", "plain", "attr"} -> Append(lg, tok)
       [] tok.k = "reset" -> <<>>
       [] OTHER -> lg
@@ -249,6 +257,17 @@ StackAfter(text, from, to, stack) ==
 
 \* The tail's close pairing starts with the spans the log leaves open.
 LogSeed(lg, from, to) == StackAfter(lg, from, to, <<>>)
+
+\* A log that holds nothing that can still matter: replayed from a reset it
+\* draws the default style, and it leaves the retint no open span, whose
+\* close a flip would rewrite. The stack's shape does not depend on the
+\* themes, only its new closes do.
+Spent(lg) ==
+    /\ StyleAfter(lg, Default) = Default
+    /\ (Variant = "clear_on_state" \/ StackAfter(lg, "A", "A", <<>>) = <<>>)
+
+\* The pacer's log after one more token: it starts again empty once spent.
+LogAfter(lg, tok) == LET next == Logged(lg, tok) IN IF Spent(next) THEN <<>> ELSE next
 
 \* A flip that gives an entry only the new color, with the old attributes.
 ColorOnly(tok, from, to) ==

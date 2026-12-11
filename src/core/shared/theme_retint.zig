@@ -210,6 +210,13 @@ const OpenSpans = struct {
 pub const Retint = struct {
     spans: OpenSpans = .{},
 
+    /// Whether every span this pass saw open since the last line break or
+    /// reset ended at its close: none is still open, and none left the
+    /// stack at its bound, whose close would stay as it is.
+    pub fn closedEverySpan(self: *const Retint) bool {
+        return self.spans.len == 0 and !self.spans.dropped;
+    }
+
     /// Writes `bytes` to `out` with each escape of `map` rewritten, as
     /// `rewrite` does, going on from the spans earlier calls left open.
     /// Returns whether anything changed.
@@ -366,6 +373,21 @@ fn sgrParameters(escape: []const u8) SgrParameters {
 /// that are not one whole SGR reset nothing.
 pub fn resetOf(escape: []const u8) Reset {
     return sgrParameters(escape).reset;
+}
+
+/// Whether the span stack pairs the closes after `escape`, one whole SGR,
+/// alike whether a flip's map rewrites it or leaves it alone: a map's open
+/// ends at `closingFor` of itself, and an SGR the map leaves alone ends there
+/// only when it sets something `closingFor` ends, or at its own off code when
+/// it sets one attribute alone (`Retint.noteUnmapped`). A reader that runs
+/// the stack with no map has the stack of any flip only when every slot
+/// escape it read pairs alike. A plain close is in no map.
+pub fn pairsAlikeMappedOrNot(escape: []const u8) bool {
+    const len = sgrLen(escape) orelse return false;
+    if (len != escape.len) return false;
+    if (shared_theme.isPlainClose(escape)) return true;
+    const parameters = sgrParameters(escape);
+    return parameters.reset == .none and parameters.sets_closed_by_closing_for and attributeClose(escape) == null;
 }
 
 /// What a parameter with colon subparameters sets, as tmux 3.6 reads one
@@ -757,6 +779,19 @@ test "resetOf reads only a whole SGR, and anything else as no reset" {
     for ([_][]const u8{ "", "\x1b", "\x1b[", "\x1b[0", "m", "[0m", "\x1b[0mx", "\x1b]0m", "\x1b[>0m" }) |bytes| {
         errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(bytes, .lower)});
         try std.testing.expectEqual(Reset.none, resetOf(bytes));
+    }
+}
+
+test "an SGR pairs its closes alike mapped or not only when it sets a color or bold or italic, with no reset and no lone attribute" {
+    for ([_][]const u8{ "\x1b[38;5;1m", "\x1b[1;38;5;2m", "\x1b[48;5;3m", "\x1b[3;4m", "\x1b[39m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expect(pairsAlikeMappedOrNot(escape));
+    }
+    // A lone attribute, a style closingFor does not end, a reset, two SGRs,
+    // or no SGR at all.
+    for ([_][]const u8{ "\x1b[1m", "\x1b[4m", "\x1b[2;4m", "\x1b[0;38;5;1m", "\x1b[38;5;1m\x1b[1m", "", "\x1b[38;5;1" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expect(!pairsAlikeMappedOrNot(escape));
     }
 }
 
