@@ -83,8 +83,28 @@ function braceDelta(code: string): number {
 // `extern` and its library name, `inline` or `noinline`.
 const functionStart = /^\s*(?:pub\s+)?(?:(?:export|extern|inline|noinline)\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
-// A brace that opens a type, such as `error{`, `struct {` or `union(enum) {`.
-const typeBraceOpener = /\b(?:error|struct|union|enum|opaque)\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*$/;
+const typeKeywordAtEnd = /\b(?:error|struct|union|enum|opaque)$/;
+
+/**
+ * Whether `before`, the code before a brace, makes it a brace that opens a
+ * type, such as `error{`, `struct {`, `union(enum) {` or
+ * `packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {`: a type's
+ * keyword, then its parentheses at any depth.
+ */
+function opensType(before: string): boolean {
+  let end = before.trimEnd().length;
+  if (before[end - 1] === ")") {
+    let depth = 0;
+    let index = end - 1;
+    for (; index >= 0; index -= 1) {
+      if (before[index] === ")") depth += 1;
+      else if (before[index] === "(" && --depth === 0) break;
+    }
+    if (index < 0) return false;
+    end = before.slice(0, index).trimEnd().length;
+  }
+  return typeKeywordAtEnd.test(before.slice(0, end));
+}
 
 /** The part of a function signature read so far, from its name on. */
 type Signature = {
@@ -116,7 +136,7 @@ function readSignature(signature: Signature, code: string, from: number): number
     } else if (signature.parens > 0) {
       continue;
     } else if (character === "{") {
-      if (signature.typeBraces === 0 && !typeBraceOpener.test(signature.afterParams.slice(0, -1))) return index;
+      if (signature.typeBraces === 0 && !opensType(signature.afterParams.slice(0, -1))) return index;
       signature.typeBraces += 1;
     } else if (character === "}") {
       signature.typeBraces = Math.max(0, signature.typeBraces - 1);
@@ -124,6 +144,9 @@ function readSignature(signature: Signature, code: string, from: number): number
       return "prototype";
     }
   }
+  // A line break parts two words as a space does, such as `packed` at the end
+  // of a line and `struct` at the start of the next.
+  if (signature.paramsClosed) signature.afterParams += " ";
   return null;
 }
 
@@ -275,8 +298,10 @@ function scanFile(root: string, path: string): Site[] {
     }
 
     // A function starts at the brace that opens its body, which can be lines
-    // after its name.
-    const functionMatch = functionStart.exec(code);
+    // after its name. A method of a struct in a parameter's type or in the
+    // return type is part of the signature being read, not a function of its own.
+    const inSignatureType = signature !== null && (signature.parens > 0 || signature.typeBraces > 0);
+    const functionMatch = inSignatureType ? null : functionStart.exec(code);
     if (functionMatch) {
       signature = { name: functionMatch[1]!, parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" };
     }
