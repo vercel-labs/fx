@@ -2065,8 +2065,10 @@ async function blocksInsideCompaction(fixture: Fixture, gateway: any, id: string
   try {
     expect((await ask(probe, gateway, args, extraEnv)).code).toBe(0);
     const text = readFileSync(join(storeRoot(probe.home), id, "log.jsonl"), "utf8");
-    const start = text.lastIndexOf('{"v":1', text.indexOf('"kind":"compacted"'));
-    expect(start).toBeGreaterThan(0);
+    // The line's start, whatever format version its header has.
+    const kind = text.indexOf('"kind":"compacted"');
+    expect(kind).toBeGreaterThan(0);
+    const start = text.lastIndexOf("\n", kind) + 1;
     const length = text.indexOf("\n", start) - start;
     expect(length).toBeGreaterThan(8 * SH_LIMIT_BLOCK);
     return Math.floor((start + length / 2) / SH_LIMIT_BLOCK);
@@ -2244,6 +2246,129 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 4);
+
+// A long turn that two crashes stop: the first while a compaction inside it
+// runs, the second right after the resume's own compaction landed and before
+// the turn's continuation was on disk. Its saved record M1 must still hold
+// the whole turn (`tests/tla/compaction/OpenTurnParts.tla` `SavedTurnExact`,
+// `open-turn-parts-design-b`).
+
+const doubleCrashPrompt = "Run the double crash job.";
+const doubleCrashSecondPrompt = "Run the double crash second job.";
+const doubleCrashModel = "fixture/double-crash";
+
+test.skipIf(!tmuxAvailable())("a long turn that crashes during a compaction, and again after the resume's compaction, saves its record whole", async () => {
+  const fixture = createFixture("fx-v2-double-crash-");
+  // Each step reads a file of its own, so its line in M1 names it.
+  const fileLine = "Double crash file line. ".repeat(250);
+  for (let n = 1; n <= 80; n += 1) writeFileSync(join(fixture.workspace, `dc-${n}.txt`), `DC_FILE_${n}\n${fileLine}\n`);
+  type Phase = "first" | "resumed" | "finishing" | "second" | "done";
+  let phase: Phase = "first";
+  let steps = 0;
+  let finishingSteps = 0;
+  let compactions = 0;
+  let resumedCompactions = 0;
+  let secondCompactions = 0;
+  const holds: Hold[] = [];
+  let firstHeld: () => void = () => {};
+  const firstHold = new Promise<void>((resolve) => (firstHeld = resolve));
+  let secondHeld: () => void = () => {};
+  const secondHold = new Promise<void>((resolve) => (secondHeld = resolve));
+  const hold = (then: () => void) => {
+    const held: Hold = { started: false, cancelled: false };
+    holds.push(held);
+    then();
+    return heldReply(held, "");
+  };
+  // Each reply reports the request's size as its usage, as a provider does,
+  // so a resume sizes the stopped turn by it and compacts before it sends.
+  const step = (body: string) => {
+    steps += 1;
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `dc_${steps}`, toolName: "read_file", input: { path: `dc-${steps}.txt` } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: Math.ceil(body.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+  };
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You write compaction notes")) {
+      compactions += 1;
+      // The first run dies while its fourth compaction waits on its notes.
+      if (phase === "first" && compactions === 4) return hold(firstHeld);
+      if (phase === "resumed") resumedCompactions += 1;
+      if (phase === "second") secondCompactions += 1;
+      return fakeGatewayFinalText("Double crash notes.");
+    }
+    if (body.includes(doubleCrashSecondPrompt) && phase !== "first" && phase !== "resumed") {
+      phase = "second";
+      // A compaction in the second job folds the long turn whole, and so saves M1.
+      if (secondCompactions > 0) {
+        phase = "done";
+        return fakeGatewayFinalText("DOUBLE_CRASH_SECOND_DONE");
+      }
+      return step(body);
+    }
+    if (phase === "first") return step(body);
+    // The resume compacts first; the request after its compaction never returns.
+    if (phase === "resumed") return resumedCompactions > 0 ? hold(secondHeld) : step(body);
+    if (phase === "finishing") {
+      finishingSteps += 1;
+      if (finishingSteps > 4) return fakeGatewayFinalText("DOUBLE_CRASH_DONE");
+      return step(body);
+    }
+    return fakeGatewayFinalText("DOUBLE_CRASH_UNEXPECTED");
+  }, { models: [{ id: doubleCrashModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const appEnv = {
+    FX_MODEL: doubleCrashModel,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_PERMISSION_MODE: "full-access",
+  };
+  try {
+    const app = await startApp(fixture, gateway, [], true, appEnv);
+    await app.session.sendText(doubleCrashPrompt);
+    await firstHold;
+    const id = onlySessionId(fixture.home);
+    Bun.spawnSync(["kill", "-9", String(app.session.processPid())]);
+    await app.session.kill();
+
+    phase = "resumed";
+    const resumed = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await secondHold;
+    // The resume's compaction is in the log before the turn's continuation.
+    await waitForLog(fixture, id, '"crashes":1');
+    Bun.spawnSync(["kill", "-9", String(resumed.session.processPid())]);
+    await resumed.session.kill();
+    const kinds = logLines(fixture.home, id).filter((line) => ["compacted", "turn_started", "turn_interrupted"].includes(line.kind));
+    const stopped = kinds.findIndex((line) => line.kind === "turn_interrupted");
+    expect(kinds.slice(stopped, stopped + 3).map((line) => [line.kind, line.kind === "compacted" ? (line as any).turn ?? null : (line as any).turn])).toEqual([
+      ["turn_interrupted", 1],
+      ["compacted", null],
+      ["turn_started", 2],
+    ]);
+
+    phase = "finishing";
+    const finished = await startApp(fixture, gateway, ["--resume", id], false, appEnv);
+    await finished.session.waitForText("DOUBLE_CRASH_DONE", TIMEOUT * 2);
+    await finished.session.waitForComposer(TIMEOUT);
+    const longTurnSteps = steps;
+    await finished.session.sendText(doubleCrashSecondPrompt);
+    await finished.session.waitForText("DOUBLE_CRASH_SECOND_DONE", TIMEOUT * 2);
+    await quitApp(finished);
+
+    const recordPath = compactionRecordPath(fixture.home, id, "compacted-M1.txt");
+    expect(recordPath).toBeDefined();
+    const record = readFileSync(recordPath!, "utf8");
+    expect(record).toContain(doubleCrashPrompt);
+    // Every step of the long turn is in its record once, in order.
+    const read = [...record.matchAll(/\[T\d+ read_file: dc-(\d+)\.txt/g)].map((match) => Number(match[1]));
+    expect(read).toEqual(Array.from({ length: longTurnSteps }, (_, index) => index + 1));
+    expect(record).toContain("DOUBLE_CRASH_DONE");
+    expect(record).not.toContain("This saved turn is partial");
+  } finally {
+    for (const held of holds) held.release?.();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 8);
 
 /// The fault fixture's session opened from a second workspace once its own is
 /// gone, so the session moves there (D112): the turn's runtime context then

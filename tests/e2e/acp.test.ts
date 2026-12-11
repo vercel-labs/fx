@@ -6860,6 +6860,37 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP SessionEnd after session/set_mode reports the mode the session ends in",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-session-end-mode-");
+      const endPayload = join(root.root, "session-end.json");
+      await trustCompactHooks(root, {
+        SessionEnd: [{ hooks: [{ type: "command", command: `cat > '${endPayload}.part' && mv '${endPayload}.part' '${endPayload}'` }] }],
+      });
+      const gateway = startFakeGateway([finalText("ACP_MODE_TURN_DONE")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" } });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        // SessionEnd covers a session that had a turn in this process.
+        expect((await noticeTurn(client, "One turn first.")).stopReason).toBe("end_turn");
+        const switched = await client.request("session/set_mode", { modeId: "full-access" }, 90) as { error?: unknown };
+        expect(switched.error).toBeUndefined();
+        // End of input ends the server, which runs SessionEnd under its exit budget before it exits.
+        (client as any).proc.stdin!.end();
+        expect(await client.waitForExit(15_000)).toBe(0);
+
+        const end = JSON.parse(readFileSync(endPayload, "utf8"));
+        expect(`${end.hook_event_name} ${end.permission_mode}`).toBe("SessionEnd full-access");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP /compact runs PostCompact with the manual trigger after the compaction commits",
     async () => {
       const root = createIsolatedRoot("fx-acp-compact-post-hook-");
