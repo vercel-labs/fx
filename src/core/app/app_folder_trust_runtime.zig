@@ -8,6 +8,7 @@
 //! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (R3.9).
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -195,7 +196,11 @@ fn confirm(app: anytype, state: *State) !void {
 /// draws the footer again.
 pub fn collect(app: anytype, state: *State) !bool {
     const job = state.finished() orelse return false;
-    defer state.finish(job);
+    defer {
+        const finished_wait = input_loop_guard.beginFinishedWait();
+        state.finish(job);
+        finished_wait.end();
+    }
     switch (job.result) {
         .none => {},
         .review => |found| {

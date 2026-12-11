@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
@@ -302,7 +303,9 @@ pub const State = struct {
         if (outcome != .cancelled) if (self.host_reload.readStamp()) |stamp| {
             self.host_config_stamp = stamp;
         };
+        const finished_wait = input_loop_guard.beginFinishedWait();
         self.host_reload.finish();
+        finished_wait.end();
         self.applyReload(outcome, .start_servers);
         self.hostChanged();
         self.host_reload_due = self.host_reload_again;

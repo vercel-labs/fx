@@ -4,6 +4,7 @@
 //! the screen; `src/core/app/app_session_runtime.zig` runs it.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1201,7 +1202,9 @@ pub const SessionPickerOpen = struct {
         const task = self.task orelse return null;
         if (task.stage == .replay) return null;
         if (!task.done.load(.acquire)) return null;
+        const finished_wait = input_loop_guard.beginFinishedWait();
         task.await();
+        finished_wait.end();
         return task;
     }
 
@@ -1846,7 +1849,11 @@ pub const TranscriptArchiveRead = struct {
     pub fn completed(self: *TranscriptArchiveRead) ?*Task {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         return task;
     }
@@ -2061,7 +2068,11 @@ pub const PendingInputRestore = struct {
             .idle, .queued => return null,
         };
         if (!task.done.load(.acquire)) return null;
-        if (task.future) |*future| future.await(io_mod.getIo());
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         task.future = null;
         self.state = .idle;
         return task;

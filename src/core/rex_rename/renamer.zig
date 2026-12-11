@@ -4,6 +4,7 @@
 //! that arrives while a call runs waits, and only the newest one is used.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -154,7 +155,9 @@ pub const Renamer = struct {
 
     fn startTask(self: *Renamer) void {
         // The queue marked the last task as ended, so it is ending or has ended.
+        const finished_wait = input_loop_guard.beginFinishedWait();
         self.awaitTask();
+        finished_wait.end();
         self.future = io_mod.getIo().concurrent(run, .{self}) catch |err| {
             debug_trace.logf(trace_scope, "rename task did not start error={s}", .{@errorName(err)});
             const io = io_mod.getIo();

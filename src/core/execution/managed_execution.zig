@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
@@ -1948,6 +1949,7 @@ pub const Runtime = struct {
             "background command work awaited at shutdown err={s}",
             .{@errorName(err)},
         );
+        if (live_len > 0) input_loop_guard.noteBlockingWork("thread_join");
         for (live[0..live_len]) |entry| {
             self.joinEntry(entry);
             self.releaseEntry(entry);

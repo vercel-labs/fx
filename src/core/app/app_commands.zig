@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
@@ -463,7 +464,11 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectHookVerbFacts(app: *App) !void {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
-            defer app.hook_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait();
+                app.hook_job.finish();
+                finished_wait.end();
+            }
             // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
             if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
@@ -576,7 +581,11 @@ pub fn Handlers(comptime App: type) type {
         pub fn collectTraceFacts(app: *App) !void {
             if (comptime !@hasField(App, "trace_job")) return;
             const result = app.trace_job.finished() orelse return;
-            defer app.trace_job.finish();
+            defer {
+                const finished_wait = input_loop_guard.beginFinishedWait();
+                app.trace_job.finish();
+                finished_wait.end();
+            }
             app.shell.render_requests.request(.footer);
             if (result.outcome == .build_failed) return write_trace_notice(app, .@"error", "Failed to build trace.");
             const disposition = traceDisposition(result.outcome) orelse return;

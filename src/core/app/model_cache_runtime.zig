@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
@@ -1298,7 +1299,10 @@ pub const Runtime = struct {
         const thread = self.thread;
         self.thread = null;
         self.mutex.unlock(io_mod.getIo());
-        if (thread) |handle| handle.join();
+        if (thread) |handle| {
+            input_loop_guard.noteBlockingWork("thread_join");
+            handle.join();
+        }
     }
 
     fn finishThreadIfDone(self: *Self) void {

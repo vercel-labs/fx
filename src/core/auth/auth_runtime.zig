@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
@@ -3622,7 +3623,9 @@ pub const Runtime = struct {
         self.team_list_task = null;
         const selection = task.selection;
         task.selection = error.TeamListTaken;
+        const finished_wait = input_loop_guard.beginFinishedWait();
         task.deinit();
+        finished_wait.end();
         return selection;
     }
 
@@ -4763,6 +4766,8 @@ pub const Runtime = struct {
         for (self.remote_revocation_tasks.items, 0..) |task, index| {
             if (!task.done.isSet()) continue;
             _ = self.remote_revocation_tasks.swapRemove(index);
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            defer finished_wait.end();
             return task.finish();
         }
         return null;

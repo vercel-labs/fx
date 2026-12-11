@@ -1,4 +1,5 @@
 const std = @import("std");
+const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -479,6 +480,12 @@ pub const Load = struct {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
         self.task = null;
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            task.future = null;
+        }
         return task;
     }
 
@@ -672,6 +679,12 @@ pub const WindowLoad = struct {
         const task = self.task orelse return null;
         if (!task.done.load(.acquire)) return null;
         self.task = null;
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            task.future = null;
+        }
         return task;
     }
 };

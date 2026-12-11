@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -1377,7 +1378,11 @@ pub const HookGate = struct {
     pub fn take(self: *HookGate) ?Result {
         const job = self.current orelse return null;
         if (!job.done.load(.acquire)) return null;
-        if (job.future) |*future| future.await(io_mod.getIo());
+        if (job.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait();
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
         self.current = null;
         const outcome: Outcome = if (job.cancel.load(.acquire)) .cancelled else if (job.decision.refusal != null) .refused else .allowed;
         var context = job.decision.context;

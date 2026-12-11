@@ -3,6 +3,7 @@
 //! and shutdown cancels it and awaits its bounded requests.
 
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -70,7 +71,9 @@ pub const Lookup = struct {
         const task = self.task orelse return null;
         if (!task.done.isSet()) return null;
         self.task = null;
+        const finished_wait = input_loop_guard.beginFinishedWait();
         var result = task.finish();
+        finished_wait.end();
         result.epoch = self.epoch;
         return result;
     }
