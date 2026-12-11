@@ -2694,9 +2694,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Forks before the selected prompt and puts its text in the composer.
-        /// Enter on `/fork`'s prompts (`bring` null), or the answer to its
-        /// question whether the fork takes copies of the subagents (D97).
+        /// Forks at the selected row: before a prompt, which puts its text in
+        /// the composer, or as the session stands, which leaves the composer
+        /// as it is (D116). Enter on `/fork`'s rows (`bring` null), or the
+        /// answer to its question whether the fork takes copies of the
+        /// subagents (D97).
         fn submitForkMenuSelection(app: *App, agent: *AppAgent, bring: ?bool, max_input_len: usize) !bool {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
@@ -2710,10 +2712,12 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return true;
             };
-            // The menu asks its question first.
-            const prompt = forked orelse {
-                app.shell.render_requests.request(.footer);
-                return true;
+            const prompt = switch (forked) {
+                .before_prompt => |text| text,
+                .menu_open, .as_it_stands => {
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                },
             };
             defer app.alloc.free(prompt);
             if (prompt.len > max_input_len) {

@@ -5466,6 +5466,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("/fork");
     await session.waitForText("enter fork", TIMEOUT);
+    // Up from the row below the newest prompt to that prompt (D116).
+    await session.sendKeys("Up");
     await session.sendKeys("Enter");
     await session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
 

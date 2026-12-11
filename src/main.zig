@@ -2355,7 +2355,7 @@ const App = struct {
         InstancesAppRuntime.restoreGroup(self);
     }
 
-    pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !?[]u8 {
+    pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !SessionAppRuntime.ForkMenuOutcome {
         return SessionAppRuntime.submitForkMenu(self, agent, bring);
     }
 
@@ -15583,7 +15583,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
     for (points) |point| if (std.mem.eql(u8, point.prompt, "turn N")) {
         turn_n = point.turn;
     };
-    const offered = try tp.parent.forkChildren(alloc, turn_n.?);
+    const offered = try tp.parent.forkChildren(alloc, .{ .before_turn = turn_n.? });
     defer session_adapter.freeChildren(alloc, offered);
     try std.testing.expectEqual(@as(usize, 0), offered.len);
 }
@@ -19247,6 +19247,8 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
 
     try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
     try std.testing.expect(persistence.fork_menu.active());
+    // Up from the row below the newest prompt (D116) to the prompt itself.
+    try sendTerminalBytes(&app, "\x1b[A");
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
     try std.testing.expect(app.model_cache.thread == null);
@@ -19256,6 +19258,58 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(!std.mem.eql(u8, sid, persistence.v2.?.id()));
     try std.testing.expectEqualStrings("run $de", app.input_runtime.edit_state.input.items);
     try expectSkillListAt(&app, "run ".len);
+}
+
+test "Enter on /fork's row below the newest prompt forks every turn with its reply and leaves the composer empty (D116)" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try test_session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const sid = blk: {
+        var model = "test-model".*;
+        const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer writer.close();
+        try writer.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("the last prompt") },
+            .assistant = @constCast("the last reply"),
+        } }, types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, writer.id());
+    };
+    defer alloc.free(sid);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.deinit();
+    app.workspace_root = try alloc.dupe(u8, home);
+    // As above: a catalog fetched just now, so the fork's warmup starts no fetch.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const persistence = &app.main_agent.session_persistence;
+    persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+
+    try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
+    try std.testing.expect(persistence.fork_menu.active());
+    try sendTerminalBytes(&app, "\r");
+
+    errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
+    try std.testing.expect(!persistence.fork_menu.active());
+    const fork = persistence.v2.?;
+    try std.testing.expect(!std.mem.eql(u8, sid, fork.id()));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    var restored = try fork.durableState(alloc, home);
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), restored.state.history.len);
+    try std.testing.expectEqualStrings("the last reply", restored.state.history[0].assistant.assistant);
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {

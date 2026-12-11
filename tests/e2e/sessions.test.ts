@@ -3133,15 +3133,19 @@ test.skipIf(!tmuxAvailable())(forkLayoutTest, async () => {
     expect(wide.rows.some((row) => /^ {5}\S/.test(row) && !row.includes("Fork layout four"))).toBe(true);
     expect(wide.rows).toContain("  3  Fork layout three");
     expect(wide.rows).toContain("     Fork layout four after blanks");
-    // Exactly one blank row between prompts, none inside a prompt, and no lone "…".
+    // Exactly one blank row between prompts, none inside a prompt, and no lone
+    // "…"; the last blank row comes before the unnumbered row below the
+    // newest prompt (D116).
     const body = wide.rows.slice(2);
     expect(body.filter((row) => row.trim() === "…")).toEqual([]);
     const blanks = body.flatMap((row, index) => (row.trim() === "" ? [index] : []));
-    expect(blanks.length).toBe(2);
-    for (const [gap, number] of blanks.map((index, n) => [index, n + 2] as const)) {
+    expect(blanks.length).toBe(3);
+    for (const [gap, number] of blanks.slice(0, -1).map((index, n) => [index, n + 2] as const)) {
       expect(body[gap - 1]!.trim()).not.toBe("");
       expect(body[gap + 1]!.startsWith(`  ${number}  `)).toBe(true);
     }
+    expect(body.at(-1)).toBe("     Fork at this exact point");
+    expect(body.at(-2)).toBe("");
     expect(wide.hint).toBe("↑↓ navigate     enter fork     esc close");
 
     // Shift+Tab with the menu open must not switch the permission mode behind it.
@@ -3202,10 +3206,13 @@ test.skipIf(!tmuxAvailable())(forkShrinkTest, async () => {
     }
     await app.session.waitForStableComposer();
 
-    // /fork opens on the newest prompt, with every prompt on screen. A move
-    // while they all fit keeps the list's window at its first prompt.
+    // /fork opens on the row below the newest prompt (D116), with every
+    // prompt on screen. A move while they all fit keeps the list's window at
+    // its first prompt.
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await waitForRows(app.session, (rows) => rows.length === 7 && !rows.some((row) => row.selected));
+    await app.session.sendKeys("Up");
     await waitForRows(app.session, (rows) => rows.length === 7 && rows.at(-1)!.selected);
     await app.session.sendKeys("Up");
     await waitForRows(app.session, (rows) => rows.find((row) => row.selected)?.number === 6);
@@ -3256,11 +3263,13 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    // The row below the newest prompt is selected as the menu opens (D116).
     expect(await forkMenuRows(app.session)).toEqual([
       { text: "Fork prompt one.", selected: false },
       { text: "Fork prompt two.", selected: false },
-      { text: "Fork prompt three.", selected: true },
+      { text: "Fork prompt three.", selected: false },
     ]);
+    await app.session.sendKeys("Up");
     await app.session.sendKeys("Up");
     expect((await forkMenuRows(app.session)).map((row) => row.selected)).toEqual([false, true, false]);
     await app.session.sendKeys("Enter");
@@ -3305,6 +3314,88 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
   }
 }, TIMEOUT * 4);
 
+const forkAsItStandsTest = "/fork opens on a row below the newest prompt that forks the chat as it stands, with the last reply, an empty composer, and the same model, and both chats resume";
+test.skipIf(!tmuxAvailable())(forkAsItStandsTest, async () => {
+  const fixture = createFixture("fx-v2-app-fork-as-it-stands-");
+  const trace = join(fixture.root, "app.wiring.log");
+  const gateway = replyToLatest([
+    ["Stands prompt one.", "STANDS_ONE"],
+    ["Stands prompt two.", "STANDS_LAST_REPLY"],
+    ["A next prompt in the fork.", "STANDS_IN_FORK"],
+    ["A next prompt in the source.", "STANDS_IN_SOURCE"],
+  ]);
+  try {
+    const app = await startApp(fixture, gateway, [], true, wiringTrace(trace));
+    for (const [prompt, answer] of [["Stands prompt one.", "STANDS_ONE"], ["Stands prompt two.", "STANDS_LAST_REPLY"]]) {
+      await app.session.sendText(prompt!);
+      await app.session.waitForReplyAndTurnEnd(answer!, TIMEOUT);
+    }
+    // A rename after the last reply: the fork takes it too (D116).
+    await app.session.sendText("/rename Stands source");
+    await app.session.waitForText('renamed to "Stands source"', TIMEOUT);
+    await app.session.waitForStableComposer();
+    const source = onlySessionId(fixture.home);
+    const sourcePath = join(storeRoot(fixture.home), source, "log.jsonl");
+    const sourceLog = readFileSync(sourcePath);
+
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    // The new row sits below the newest prompt, unnumbered, and is selected.
+    const menu = inlineMenu(await app.session.capturePaneGrid());
+    expect(menu.rows.slice(-3)).toEqual(["  2  Stands prompt two.", "", "     Fork at this exact point"]);
+    const escapes = (await app.session.capturePaneEscapes()).split("\n");
+    expect(escapes.find((line) => line.includes("Fork at this exact point"))).toContain("\x1b[1m");
+    expect(escapes.find((line) => line.includes("Stands prompt two.") && !line.includes("┃"))).not.toContain("\x1b[1m");
+    await app.session.sendKeys("Enter");
+
+    // The fork shows the whole chat, the last reply too, and puts nothing back.
+    const forked = await app.session.waitForPane((pane) => {
+      const lines = pane.split("\n");
+      const label = lines.lastIndexOf(FORK_RESUME_LABEL);
+      return label >= 0 && lines[label + 1] === `fx --resume ${source}` && !pane.includes("enter fork") && hasEmptyComposer(pane);
+    }, TIMEOUT);
+    expectForkNoticeAfterReplay((await app.session.captureFullScrollback()).split("\n"), "STANDS_LAST_REPLY", "Stands source (fork)", source);
+    const ids = savedSessionIds(fixture.home);
+    expect(ids.length).toBe(2);
+    const fork = ids.find((id) => id !== source)!;
+    expect(logLines(fixture.home, fork).filter((line) => line.kind === "turn_committed").length).toBe(2);
+    const forkLog = readFileSync(join(storeRoot(fixture.home), fork, "log.jsonl"), "utf8");
+    expect(forkLog).toContain("STANDS_LAST_REPLY");
+    expect(storedTitles(fixture, fork).slice(-2)).toEqual(["Stands source", "Stands source (fork)"]);
+    // The fork wrote nothing into the source.
+    expect(readFileSync(sourcePath).subarray(0, sourceLog.length).equals(sourceLog)).toBe(true);
+
+    // The next prompt goes on in the fork, with the whole chat and the same model.
+    await app.session.sendText("A next prompt in the fork.");
+    await app.session.waitForReplyAndTurnEnd("STANDS_IN_FORK", TIMEOUT);
+    const forkRequest = gateway.requests.at(-1)!;
+    expect(forkRequest.body).toContain("STANDS_LAST_REPLY");
+    expect(forkRequest.headers.get("ai-language-model-id")).toBe(FAKE_GATEWAY_MODEL);
+    await quitApp(app);
+
+    // Both chats resume: the fork with its own turn, the source as it was.
+    for (const [id, shown, prompt, answer] of [
+      [fork, "STANDS_IN_FORK", "A next prompt in the fork.", null],
+      [source, "STANDS_LAST_REPLY", "A next prompt in the source.", "STANDS_IN_SOURCE"],
+    ] as const) {
+      const again = await startApp(fixture, gateway, ["--resume", id]);
+      expect(await scrollbackContains(again.session, shown)).toContain("STANDS_ONE");
+      if (answer) {
+        await again.session.sendText(prompt);
+        await again.session.waitForReplyAndTurnEnd(answer, TIMEOUT);
+        expect(gateway.requests.at(-1)!.body).not.toContain("A next prompt in the fork.");
+      }
+      await quitApp(again);
+    }
+    for (const id of savedSessionIds(fixture.home)) expectWholeLog(fixture, id);
+    expectNoV1Sessions(fixture);
+  } finally {
+    keepRunForOfflineCheck(fixture, forkAsItStandsTest, [trace]);
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
 const forkBusyChildTest = "/fork switches to the fork while a subagent of the source is still working";
 test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
   const fixture = createFixture("fx-v2-app-fork-busy-child-");
@@ -3342,6 +3433,7 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork busy prompt two.");
     await app.session.sendKeys("Enter");
     try {
       await waitForForkNotice(app.session, source, "Fork busy prompt two.");
@@ -3476,6 +3568,7 @@ test.skipIf(!tmuxAvailable())("/fork stops a subagent waiting on a long shell co
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork shell prompt two.");
     const started = Date.now();
     await app.session.sendKeys("Enter");
     try {
@@ -3536,6 +3629,7 @@ test.skipIf(!tmuxAvailable())("a fork that stopped a working subagent leaves its
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork stop prompt two.");
     await app.session.sendKeys("Enter");
     try {
       await waitForForkNotice(app.session, source, "Fork stop prompt two.");
@@ -3886,6 +3980,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
       const sessions = savedSessionIds(fixture.home).length;
       await app.session.sendText("/fork");
       await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+      await selectForkPrompt(app.session, "Copy prompt four.");
       await app.session.sendKeys("Enter");
       // The newest prompt, the fourth, comes after both subagents were made.
       const asked = await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
@@ -4126,6 +4221,7 @@ test.skipIf(!tmuxAvailable())("a fork of a long session ends with its notice and
 
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Long fork prompt two.");
     await app.session.sendKeys("Enter");
     // The notice and the command are on screen, not only in the scrollback.
     await waitForForkNotice(app.session, source, "Long fork prompt two.");
@@ -4412,6 +4508,7 @@ test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_captu
     await app.session.waitForStableComposer();
     await app.session.sendText("/fork");
     await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Fork capture two.");
     await app.session.sendKeys("Enter");
     await waitForForkNotice(app.session, source, "Fork capture two.");
     const fork = savedSessionIds(fixture.home).find((id) => id !== source)!;

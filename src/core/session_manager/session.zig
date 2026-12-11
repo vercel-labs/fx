@@ -2374,6 +2374,10 @@ pub const ForkPoint = union(enum) {
     turn: u64,
     /// The last turn that ended before any damage (`fx session recover`, D15).
     last_good,
+    /// The session as it stands: its last line before any damage where no
+    /// turn is open, so a setting after the last turn comes too and a turn
+    /// that runs stays out. A close line is never the end (D116).
+    now,
 };
 
 const ForkOptions = struct {
@@ -2788,7 +2792,9 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
     const line1_end = line1.offset + line1.bytes.len;
     var before_first_turn: ForkPointFound = .{ .seq = 1, .end = line1_end, .line1_end = line1_end, .ts_ms = line1.header.ts_ms };
     var turn_seen = false;
+    var turn_open = false;
     var last_end: ?ForkPointFound = null;
+    var last_idle = before_first_turn;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     while (true) {
@@ -2800,7 +2806,10 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
         const here: ForkPointFound = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .line1_end = line1_end, .ts_ms = line.header.ts_ms };
         const kind = line.header.kind orelse continue;
         switch (kind) {
-            .turn_started => turn_seen = true,
+            .turn_started => {
+                turn_seen = true;
+                turn_open = true;
+            },
             .item, .set => {
                 _ = arena.reset(.retain_capacity);
                 const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
@@ -2819,15 +2828,18 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
                     else => unreachable,
                 };
                 last_end = here;
+                turn_open = false;
                 if (at == .turn and at.turn == turn) return here;
             },
             else => {},
         }
         if (!turn_seen) before_first_turn = here;
+        if (!turn_open and kind != .closed) last_idle = here;
     }
     return switch (at) {
         .turn => |turn| if (turn == 0) before_first_turn else error.InvalidForkPoint,
         .last_good => last_end orelse error.InvalidForkPoint,
+        .now => last_idle,
     };
 }
 
@@ -5168,6 +5180,43 @@ const session_tests = struct {
         try closeAndDestroy(zero);
         try expectKinds(&t, zero_id, &.{ .session_created, .closed });
         try testing.expectError(error.NotFound, session_mod.openFork(&t.env, .{ .source = "missing", .at = .last_good, .workspace = "/w", .host = .app }));
+    }
+
+    fn forkNowKinds(t: *TestEnv, source: []const u8) ![]schema.Kind {
+        const f = try session_mod.openFork(&t.env, .{ .source = source, .at = .now, .workspace = "/w", .host = .app });
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(f);
+        return t.kinds(fork_id);
+    }
+
+    test "a fork now holds every line up to a running turn, and no close line of its source (D116)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{.{ .set = .{ .key = .title, .value = "\"after the reply\"" } }});
+
+        // Between turns: the setting written after the last turn comes too.
+        const idle = try forkNowKinds(&t, id);
+        defer gpa.free(idle);
+        try testing.expectEqualSlices(schema.Kind, &.{ .session_created, .turn_started, .item, .turn_committed, .set, .closed }, idle);
+
+        // A turn that runs stays out: the fork ends where it started.
+        _ = try s.append(&.{ .turn_started, item });
+        const running = try forkNowKinds(&t, id);
+        defer gpa.free(running);
+        try testing.expectEqualSlices(schema.Kind, idle, running);
+
+        // A closed source: its close line is not the fork's, which has its own.
+        _ = try s.append(&.{.turn_committed});
+        try closeAndDestroy(s);
+        const closed = try forkNowKinds(&t, id);
+        defer gpa.free(closed);
+        try testing.expectEqualSlices(schema.Kind, &.{ .session_created, .turn_started, .item, .turn_committed, .set, .turn_started, .item, .turn_committed, .closed }, closed);
     }
 
     test "recover: a damaged source forks up to its last good turn, untouched" {

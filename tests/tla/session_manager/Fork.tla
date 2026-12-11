@@ -91,10 +91,12 @@ SetBlob(s, b) ==
     /\ lg' = [lg EXCEPT ![s] = Append(@, E("set", b))]
     /\ UNCHANGED <<st, links, base, lost>>
 
-\* open(.fork{src, at}): only at a turn boundary, and only over lines
-\* whose blobs the source still has (`.last_good` ends before the first
-\* that names a lost one, D39). Line 1 is new; lines 2..at are copied
-\* unchanged; every source blob is hard-linked.
+\* open(.fork{src, at}): only at a turn boundary, a line where no turn is
+\* open, and only over lines whose blobs the source still has (`.last_good`
+\* ends before the first that names a lost one, D39). `.turn` ends at a
+\* turn's end; `.now` at the last such line, so a setting after the last
+\* turn comes too (D116). Line 1 is new; lines 2..at are copied unchanged;
+\* every source blob is hard-linked.
 Fork(src, f, at) ==
     /\ st[src] = "live"
     /\ st[f] = "none"

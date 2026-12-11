@@ -2862,19 +2862,16 @@ pub fn Runtime(comptime App: type) type {
             startPendingResume(app, agent);
         }
 
-        /// Opens `/fork`'s menu of the session's prompts, newest selected,
-        /// or says why it cannot (D58).
+        /// Opens `/fork`'s menu of the session's prompts with the row below
+        /// the newest one selected, which forks the session as it stands
+        /// (D116), or says why it cannot (D58).
         pub fn openForkMenu(app: *App, agent: *AppAgent) !void {
             const v2 = agent.session_persistence.v2 orelse return app.writeDomainNotice(.{
                 .topic = "session",
                 .tone = .warning,
                 .body = "/fork needs a saved session",
             }, true);
-            if (agent.stream.active) return app.writeDomainNotice(.{
-                .topic = "session",
-                .tone = .neutral,
-                .body = "/fork is available once the current turn finishes",
-            }, true);
+            if (agent.stream.active) return writeForkWaitsForTurn(app);
             const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // A damaged line hides prompts the menu would offer; the
@@ -2896,21 +2893,45 @@ pub fn Runtime(comptime App: type) type {
             }
             const menu = &agent.session_persistence.fork_menu;
             menu.close(app.alloc);
-            menu.* = .{ .points = points, .selected = points.len - 1 };
+            menu.* = .{ .points = points, .selected = points.len };
             app.shell.render_requests.request(.footer);
         }
 
+        /// A turn's lines are whole only once it ends, so a fork of the
+        /// session as it stands waits for it, as `/fork` itself does (D116).
+        fn writeForkWaitsForTurn(app: *App) !void {
+            return app.writeDomainNotice(.{
+                .topic = "session",
+                .tone = .neutral,
+                .body = "/fork is available once the current turn finishes",
+            }, true);
+        }
+
+        pub const ForkMenuOutcome = union(enum) {
+            /// The menu stays open: it asks its question, or the fork waits
+            /// for the running turn to end.
+            menu_open,
+            /// Forked before a prompt: its text, for the composer; caller owns it.
+            before_prompt: []u8,
+            /// Forked as the session stands; the composer keeps what it holds.
+            as_it_stands,
+        };
+
         /// Enter on `/fork`'s menu, and the answer to its question (D97). On
-        /// the prompts, Enter (`bring` null) asks whether the fork takes
-        /// copies of the subagents the session had at the chosen prompt, or
-        /// forks at once when it had none to copy. The answer forks with a
-        /// copy of each of them or of none. Returns the chosen prompt's text
-        /// for the composer once it forked, else null; caller owns it.
-        pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !?[]u8 {
+        /// the rows, Enter (`bring` null) asks whether the fork takes copies
+        /// of the subagents the session had at the chosen point, or forks at
+        /// once when it had none to copy. The answer forks with a copy of
+        /// each of them or of none. The row below the newest prompt forks
+        /// only while no turn runs, and says so otherwise (D116).
+        pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !ForkMenuOutcome {
             const menu = &agent.session_persistence.fork_menu;
+            if (menu.target() == .now and agent.stream.active) {
+                try writeForkWaitsForTurn(app);
+                return .menu_open;
+            }
             if (menu.question) |children| {
-                const yes = bring orelse return null;
-                if (!yes) return try forkBeforeSelectedPrompt(app, agent, &.{});
+                const yes = bring orelse return .menu_open;
+                if (!yes) return try forkAtSelection(app, agent, &.{});
                 var arena = std.heap.ArenaAllocator.init(app.alloc);
                 defer arena.deinit();
                 var copies: std.ArrayList(session_adapter.Session.ChildCopy) = .empty;
@@ -2918,27 +2939,32 @@ pub fn Runtime(comptime App: type) type {
                     if (!subagent_child_state.copyableAtFork(child)) continue;
                     try copies.append(arena.allocator(), try subagent_child_state.forkCopy(arena.allocator(), child));
                 }
-                return try forkBeforeSelectedPrompt(app, agent, copies.items);
+                return try forkAtSelection(app, agent, copies.items);
             }
             const source = agent.session_persistence.v2 orelse return error.SessionStoreUnavailable;
-            const children = try source.forkChildren(app.alloc, menu.points[menu.selected].turn);
+            const children = try source.forkChildren(app.alloc, menu.target());
             if (copyableCount(children) == 0) {
                 session_adapter.freeChildren(app.alloc, children);
-                return try forkBeforeSelectedPrompt(app, agent, &.{});
+                return try forkAtSelection(app, agent, &.{});
             }
             menu.question = children;
             app.shell.render_requests.request(.footer);
-            return null;
+            return .menu_open;
         }
 
-        /// Forks the session before the fork menu's selected prompt, with
-        /// `copies` of its subagents (D97), and switches to the fork, which
-        /// opens before the source closes (D58). Returns that prompt's text
-        /// for the composer; caller owns it.
-        fn forkBeforeSelectedPrompt(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) ![]u8 {
+        /// Forks the session at the fork menu's selected row, with `copies`
+        /// of its subagents (D97), and switches to the fork, which opens
+        /// before the source closes (D58). A fork before a prompt gives back
+        /// that prompt's text for the composer, which the caller owns.
+        fn forkAtSelection(app: *App, agent: *AppAgent, copies: []const session_adapter.Session.ChildCopy) !ForkMenuOutcome {
             const menu = &agent.session_persistence.fork_menu;
             const points = menu.points;
-            const point = points[menu.selected];
+            const at = menu.target();
+            const outcome: ForkMenuOutcome = switch (at) {
+                .before_turn => .{ .before_prompt = try app.alloc.dupe(u8, points[menu.selected].prompt) },
+                .now => .as_it_stands,
+            };
+            errdefer if (outcome == .before_prompt) app.alloc.free(outcome.before_prompt);
             // `copies` borrow the question's children until the fork is made.
             const question = menu.question;
             menu.* = .{};
@@ -2947,20 +2973,18 @@ pub fn Runtime(comptime App: type) type {
             const source = agent.session_persistence.v2 orelse return error.SessionStoreUnavailable;
             const source_id = try app.alloc.dupe(u8, source.id());
             defer app.alloc.free(source_id);
-            const prompt = try app.alloc.dupe(u8, point.prompt);
-            errdefer app.alloc.free(prompt);
             // A fork takes the preferences the source had at its fork point.
             // When they saved no model, it forks only while its provider has
             // one now, as a resume does (`resumeModel`); the refusal comes
             // before the fork exists and before the source closes
             // (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
             {
-                var fork_preferences = try source.forkPreferences(app.alloc, point.turn);
+                var fork_preferences = try source.forkPreferences(app.alloc, at);
                 defer fork_preferences.deinit(app.alloc);
                 if (try resumeModel(app, agent, fork_preferences)) |model| app.alloc.free(model);
             }
             const fork = try source.fork(app.alloc, .{
-                .before_turn = point.turn,
+                .at = at,
                 .workspace = app.workspace_root,
                 .host = .app,
                 .title = cachedSessionTitle(agent),
@@ -2983,7 +3007,7 @@ pub fn Runtime(comptime App: type) type {
             try noteStoppedSubagentTasks(app, agent);
             noteSwitchDroppedPrompts(app, agent);
             noteSwitchSaveFailure(app, agent);
-            return prompt;
+            return outcome;
         }
 
         /// Makes `v2` the open session, taking ownership, and restores the app
@@ -10223,7 +10247,7 @@ test "v2 ultrafast resume applies process overrides without persisting them" {
     }
 }
 
-test "/fork waits for the turn and a prompt, then opens on the newest prompt (D58)" {
+test "/fork waits for the turn and a prompt, then opens on the row below the newest prompt (D58, D116)" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10258,7 +10282,57 @@ test "/fork waits for the turn and a prompt, then opens on the newest prompt (D5
     const menu = &app.agent().session_persistence.fork_menu;
     try std.testing.expectEqual(@as(usize, 3), menu.points.len);
     try std.testing.expectEqualStrings("first", menu.points[0].prompt);
+    try std.testing.expectEqual(menu.points.len, menu.selected);
+    try std.testing.expect(menu.target() == .now);
+    menu.move(-1);
     try std.testing.expectEqualStrings("third", menu.points[menu.selected].prompt);
+}
+
+test "/fork's row below the newest prompt waits for a running turn, then forks every turn with its reply and gives nothing to the composer (D116)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    for ([_][]const u8{ "first", "second" }) |prompt| {
+        try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast(prompt) },
+            .assistant = @constCast("the last reply"),
+        } }, types.ConversationLanguage.default());
+    }
+    const source_id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
+    defer alloc.free(source_id);
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+
+    // A turn that started while the menu was open, such as one a subagent's
+    // report opened: the row waits for it, and the menu stays.
+    app.agent().stream.active = true;
+    try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
+    try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
+
+    app.agent().stream.active = false;
+    try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .as_it_stands);
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
+    const fork = app.agent().session_persistence.v2.?;
+    try std.testing.expect(!std.mem.eql(u8, source_id, fork.id()));
+    var restored = try fork.durableState(alloc, paths.workspace);
+    defer restored.deinit(alloc);
+    const history = restored.state.history;
+    try std.testing.expectEqual(@as(usize, 2), history.len);
+    try std.testing.expectEqualStrings("second", history[1].assistant.user.text);
+    try std.testing.expectEqualStrings("the last reply", history[1].assistant.assistant);
 }
 
 test "/fork on a session with a damaged line says why it can't list the prompts, and fx goes on (D39)" {
@@ -18352,7 +18426,7 @@ test "session switch keeps deferred save-failure notice on screen once after cle
 
     try Runtime(SwitchSaveNoticeApp).openForkMenu(&app, app.agent());
     const chosen = try Runtime(SwitchSaveNoticeApp).submitForkMenu(&app, app.agent(), null);
-    if (chosen) |text| app.alloc.free(text);
+    if (chosen == .before_prompt) app.alloc.free(chosen.before_prompt);
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 }
 
