@@ -2738,12 +2738,27 @@ print('{{"pass": "merge-similar-cold"}}')""",
         self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
 
         populated_checks_log = self.root / "populated-checks.txt"
+        google_checks_log = self.root / "google-checks.txt"
         fake_bin = self.root / "fake-instrumented-fx"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
+            "import json, os, pathlib, stat, sys\n"
             "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
-            "if '-populated-' in pat:\n"
+            "if 'status-google-populated-' in pat:\n"
+            "    assert os.environ.get('FX_DISABLE_KEYCHAIN') == '1', os.environ\n"
+            "    assert os.environ.get('FX_PROVIDER') == 'google', os.environ\n"
+            "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
+            "    assert stat.S_IMODE(fx_home.stat().st_mode) == 0o700, oct(fx_home.stat().st_mode)\n"
+            "    gpath = fx_home / 'google-auth.json'\n"
+            "    assert gpath.is_file(), gpath\n"
+            "    assert stat.S_IMODE(gpath.stat().st_mode) == 0o600, oct(gpath.stat().st_mode)\n"
+            "    gdata = json.loads(gpath.read_text(encoding='utf-8'))\n"
+            "    sub = gdata.get('active_account_sub')\n"
+            "    assert gdata.get('schema_version') == 1 and sub in gdata.get('accounts', {}), gdata\n"
+            "    assert len(gdata['accounts'][sub]['dpop_private_key']) == 43, gdata\n"
+            f"    with pathlib.Path({str(google_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
+            "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "elif '-populated-' in pat:\n"
             "    fx_home = pathlib.Path(os.environ['FX_HOME'])\n"
             "    assert (fx_home / 'sessions' / 'benchmark-session-00' / 'session.json').is_file(), fx_home\n"
             "    settings = json.loads((fx_home / 'settings.json').read_text(encoding='utf-8'))\n"
@@ -2751,6 +2766,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "    assert settings.get('workspaces'), settings\n"
             "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
             "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
+            "    assert mcp['mcpServers'].get('sample-http', {}).get('type') == 'http', mcp\n"
             "    assert (pathlib.Path.cwd() / '.fx.json').is_file(), pathlib.Path.cwd()\n"
             f"    with pathlib.Path({str(populated_checks_log)!r}).open('a', encoding='utf-8') as f:\n"
             "        f.write(' '.join(sys.argv[1:]) + '\\n')\n"
@@ -2765,15 +2781,28 @@ print('{{"pass": "merge-similar-cold"}}')""",
         fake_repo = self.root / "fake-repo"
         (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
         (fake_repo / "benchmarks" / "first_frame.py").write_text(
-            "import os, pathlib, sys\n"
+            "import json, os, pathlib, sys\n"
             f"with pathlib.Path({str(tui_invocations_log)!r}).open('a', encoding='utf-8') as f:\n"
             "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "envs = {}\n"
             "for i, a in enumerate(sys.argv):\n"
-            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
-            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
-            "        if '%m-%p-%c.profraw' in pat:\n"
-            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
-            "            out.write_bytes(b'tui-raw')\n",
+            "    if a == '--env' and i + 1 < len(sys.argv):\n"
+            "        k, _, v = sys.argv[i + 1].partition('=')\n"
+            "        envs[k] = v\n"
+            "pat = envs.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'tui-populated-mcp-' in pat:\n"
+            "    assert '--isolated-home' not in sys.argv, sys.argv\n"
+            "    cwd = pathlib.Path(sys.argv[sys.argv.index('--cwd') + 1])\n"
+            "    assert (cwd / '.fx.json').is_file(), cwd\n"
+            "    fx_home = pathlib.Path(envs['FX_HOME'])\n"
+            "    assert pathlib.Path(envs['HOME']) == fx_home.parent, envs\n"
+            "    mcp = json.loads((fx_home / 'mcp.json').read_text(encoding='utf-8'))\n"
+            "    assert 'sample-stdio' in mcp.get('mcpServers', {}), mcp\n"
+            "    assert mcp['mcpServers'].get('sample-http', {}).get('type') == 'http', mcp\n"
+            "    assert (fx_home / 'sessions' / 'benchmark-session-00' / 'session.json').is_file(), fx_home\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'tui-raw')\n",
             encoding="utf-8",
         )
         (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
@@ -2838,7 +2867,7 @@ print('{{"pass": "merge-similar-cold"}}')""",
             out_path.read_text(encoding="utf-8"),
         )
         merged_inputs = merged_inputs_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(12, len(merged_inputs), merged_inputs)
+        self.assertEqual(15, len(merged_inputs), merged_inputs)
         for tag in (
             "completion-zsh-",
             "mcp-help-",
@@ -2850,8 +2879,11 @@ print('{{"pass": "merge-similar-cold"}}')""",
             "config-populated-json-",
             "mcp-list-populated-json-",
             "mcp-list-populated-text-",
+            "status-google-populated-json-",
+            "status-google-populated-text-",
             "tui-first-frame-",
             "tui-debug-record-",
+            "tui-populated-mcp-",
         ):
             self.assertTrue(any(tag in item for item in merged_inputs), (tag, merged_inputs))
         populated_ran = populated_checks_log.read_text(encoding="utf-8").splitlines()
@@ -2867,12 +2899,104 @@ print('{{"pass": "merge-similar-cold"}}')""",
             ],
             populated_ran,
         )
+        google_ran = google_checks_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(["status --json", "status"], google_ran)
         tui_invocations = tui_invocations_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(2, len(tui_invocations), tui_invocations)
+        self.assertEqual(3, len(tui_invocations), tui_invocations)
+        self.assertIn("--isolated-home", tui_invocations[0])
         self.assertNotIn("FX_DEBUG_RECORD=1", tui_invocations[0])
+        self.assertIn("--isolated-home", tui_invocations[1])
         self.assertIn("--env FX_DEBUG_RECORD=1", tui_invocations[1])
+        self.assertNotIn("--isolated-home", tui_invocations[2])
+        self.assertIn("--cwd ", tui_invocations[2])
+        self.assertIn("tui-populated-mcp-", tui_invocations[2])
         summary = json.loads((self.paths.logs / "cold-rodata-probes-summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(12, summary["raw_profiles"])
+        self.assertEqual(15, summary["raw_profiles"])
+
+    def test_cold_rodata_exclude_fails_closed_when_populated_tui_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-ok-cli-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-pop-tui"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text(
+            "import os, pathlib, sys\n"
+            "for i, a in enumerate(sys.argv):\n"
+            "    if a == '--env' and i + 1 < len(sys.argv) and sys.argv[i+1].startswith('LLVM_PROFILE_FILE='):\n"
+            "        pat = sys.argv[i+1].split('=', 1)[1]\n"
+            "        if 'tui-populated-mcp-' in pat:\n"
+            "            sys.exit(0)\n"
+            "        if '%m-%p-%c.profraw' in pat:\n"
+            "            out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "            out.write_bytes(b'tui-raw')\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaisesRegex(PgsoError, "tui-populated-mcp"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
+
+    def test_cold_rodata_exclude_fails_closed_when_google_status_probe_writes_no_profile(self) -> None:
+        from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
+
+        self.paths.no_merge_functions.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.no_merge_functions.write_text("bench.executed\n", encoding="utf-8")
+
+        fake_bin = self.root / "fake-silent-google-fx"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pat = os.environ.get('LLVM_PROFILE_FILE', '')\n"
+            "if 'status-google-populated-json-' in pat:\n"
+            "    sys.exit(0)\n"
+            "if '%m-%p-%c.profraw' in pat:\n"
+            "    out = pathlib.Path(pat.replace('%m', 'mod').replace('%p', str(os.getpid())).replace('%c', ''))\n"
+            "    out.write_bytes(b'raw')\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        fake_repo = self.root / "fake-repo-silent-google"
+        (fake_repo / "benchmarks").mkdir(parents=True, exist_ok=True)
+        (fake_repo / "benchmarks" / "session_list_fixture.py").write_text(
+            "import pathlib, sys\n"
+            "home = pathlib.Path(sys.argv[sys.argv.index('--home') + 1])\n"
+            "(home / '.fx' / 'sessions').mkdir(parents=True, exist_ok=True)\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "benchmarks" / "first_frame.py").write_text("pass\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(PgsoError, "status-google-populated-json"):
+            collect_cold_rodata_exclude_functions(
+                self.toolchain,
+                self.paths,
+                no_merge_functions=self.paths.no_merge_functions,
+                instrumented_binary=fake_bin,
+                repo_root=fake_repo,
+            )
 
     def test_cold_rodata_exclude_fails_closed_when_populated_probe_writes_no_profile(self) -> None:
         from scripts.pgso.pipeline import collect_cold_rodata_exclude_functions
