@@ -310,13 +310,19 @@ pub const CommandSegmentIterator = struct {
         }
         if (self.content_width == 0) return error.CommandDoesNotFit;
 
-        const line_end = std.mem.findScalar(u8, self.remaining, '\n') orelse
+        var line_end = std.mem.findScalar(u8, self.remaining, '\n') orelse
             self.remaining.len;
-        const line = self.remaining[0..line_end];
-        if (line.len == 0) {
+        if (line_end == 0) {
             self.consumeHardLine(line_end);
             return "";
         }
+        // Rows of only zero-width characters go with the break after them
+        // (`display_width.zeroWidthRowsLen`). After a break the rest of the
+        // line has none left, so this skips only at a line's start.
+        const skipped = display_width.zeroWidthRowsLen(self.remaining[0..line_end], self.content_width, true);
+        self.remaining = self.remaining[skipped..];
+        line_end -= skipped;
+        const line = self.remaining[0..line_end];
 
         const hard_cut = text_utils.prefixTerminalSafeByWidth(
             line,
@@ -337,14 +343,15 @@ pub const CommandSegmentIterator = struct {
         if (segment.len == line.len) {
             self.consumeHardLine(line_end);
         } else {
-            const untrimmed = line[segment.len..];
-            const trimmed = display_width.trimBreakWhitespace(untrimmed);
-            if (trimmed.len == 0) {
-                // Only break spaces were left before the line's end, so it
-                // ends this row too, and no blank row follows.
+            const trimmed = display_width.trimBreakWhitespace(line[segment.len..]);
+            const rest = trimmed[display_width.zeroWidthRowsLen(trimmed, self.content_width, false)..];
+            if (rest.len == 0) {
+                // Only break spaces, and zero-width characters that the break
+                // left alone, were left before the line's end, so it ends
+                // this row too, and no blank row follows.
                 self.consumeHardLine(line_end);
             } else {
-                self.remaining = self.remaining[segment.len + untrimmed.len - trimmed.len ..];
+                self.remaining = self.remaining[line_end - rest.len ..];
             }
         }
         return segment;
@@ -2698,6 +2705,25 @@ test "a command's rows leave no blank row when only spaces come between a cut an
     try std.testing.expectEqualStrings("aaaa bbbb", (try segments.next()).?);
     try std.testing.expectEqualStrings("cccc", (try segments.next()).?);
     try std.testing.expect((try segments.next()) == null);
+}
+
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a row of its own, which drew blank.
+test "a command's rows leave no blank row for a mark that a break leaves alone" {
+    const Case = struct { command: []const u8, rows: []const []const u8 };
+    const cases = [_]Case{
+        .{ .command = "ab \u{301} cd", .rows = &.{ "ab", "cd" } },
+        .{ .command = "ab \u{301}\ncd", .rows = &.{ "ab", "cd" } },
+        .{ .command = "\u{301} cd", .rows = &.{"cd"} },
+        // A line of only marks keeps its row, as an empty line does.
+        .{ .command = "ab\n\u{301}\ncd", .rows = &.{ "ab", "\u{301}", "cd" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("command {f}\n", .{std.zig.fmtString(case.command)});
+        var segments = CommandSegmentIterator.initContentWidth(case.command, 2);
+        for (case.rows) |row| try std.testing.expectEqualStrings(row, (try segments.next()).?);
+        try std.testing.expect((try segments.next()) == null);
+    }
 }
 
 test "inline command panel wraps the complete target before its controls" {
