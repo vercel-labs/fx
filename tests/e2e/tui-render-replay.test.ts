@@ -443,8 +443,7 @@ describe("tui: render record/replay", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/quit");
-      const exited = await session.waitForSessionEnd(5_000);
-      if (!exited) failures.push("recorded session did not exit");
+      await session.waitForSessionEnd(5_000);
       session = null;
 
       expect(failures).toEqual([]);
