@@ -848,6 +848,12 @@ fn composeWireFrame(
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
 
     if (!repaint_window.isEmpty()) {
+        // The link the terminal holds: the model's until the first band,
+        // which closes it, and none after that, since a band leaves no link
+        // open. Neither model takes the band bytes, so each band gets it
+        // from here, and a close goes out only while a link is open
+        // (FXC-3804).
+        var held_link = previous_for_diff.current_style.hyperlink_id;
         if (full_repaint) {
             var clear_baseline = try cloneAuthoritativeShadow(
                 input.surface.alloc,
@@ -866,12 +872,14 @@ fn composeWireFrame(
                     const clear_start = wire_frame.written().len;
                     try writeBandClears(&wire_frame.writer, row, row);
                     try clear_baseline.feed(wire_frame.written()[clear_start..]);
-                    try vt_emulator.Grid.diffBand(clear_baseline, target.*, row, row, &wire_frame.writer);
+                    try vt_emulator.Grid.diffBandHoldingLink(clear_baseline, target.*, row, row, held_link, &wire_frame.writer);
+                    held_link = 0;
                 }
             }
         } else {
             for (repaint_window.ranges()) |range| {
-                try vt_emulator.Grid.diffBand(previous_for_diff.*, target.*, range.top, range.bottom, &wire_frame.writer);
+                try vt_emulator.Grid.diffBandHoldingLink(previous_for_diff.*, target.*, range.top, range.bottom, held_link, &wire_frame.writer);
+                held_link = 0;
             }
         }
     }
@@ -2676,6 +2684,172 @@ test "an append after a full row writes no link close while no link is open" {
     try std.testing.expect(result.is_committed());
     // Neither the screen nor the append holds a link.
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]8;") == null);
+}
+
+/// The OSC 8 closes and the closes written with no link open in `bytes`,
+/// for a terminal that holds a link before them when `link_open`.
+fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
+    var open = link_open;
+    var all: usize = 0;
+    var lone: usize = 0;
+    var rest = bytes;
+    while (std.mem.find(u8, rest, "\x1b]8;")) |at| {
+        const body_and_rest = rest[at + "\x1b]8;".len ..];
+        const end = std.mem.find(u8, body_and_rest, "\x1b\\") orelse break;
+        const body = body_and_rest[0..end];
+        const semicolon = std.mem.findScalar(u8, body, ';') orelse body.len;
+        if (semicolon + 1 >= body.len) {
+            all += 1;
+            if (!open) lone += 1;
+            open = false;
+        } else {
+            open = true;
+        }
+        rest = body_and_rest[end + "\x1b\\".len ..];
+    }
+    return .{ .all = all, .lone = lone };
+}
+
+test "a full repaint closes a link the terminal holds once, before its first row" {
+    // FXC-3804: each row of a full repaint started from the link the
+    // terminal held before the frame, so every row after the first closed it
+    // again with no link open.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    for ([_][]const u8{ "X", "\x1b[32mX\x1b[0m" }) |suffix| {
+        errdefer std.debug.print("suffix {any}\n", .{suffix});
+        // A row one column short of the edge, so the append needs no wrap
+        // restore, and the screen ends in an open link.
+        const seed = "A\r\nB\r\nC\r\n123456" ++ open;
+        const prefix = "A\nB\nC\n123456";
+        const raw = try std.mem.concat(alloc, u8, &.{ prefix, suffix, "\nY\nZ\nW\n" });
+        defer alloc.free(raw);
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        try previous.feed(seed);
+        var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, prefix.len, raw.len, true);
+        defer prepared.deinit(alloc);
+        try std.testing.expect(!prepared.start_pending_wrap);
+        const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = previous.cursor_col, .start_pending_wrap = prepared.start_pending_wrap };
+        var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+        defer movement.deinit(alloc);
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(result.full_repaint);
+        const closes = countLinkCloses(sink.bytes.items, true);
+        try std.testing.expectEqual(@as(usize, 1), closes.all);
+        try std.testing.expectEqual(@as(usize, 0), closes.lone);
+        // The terminal shows what the model says, links too.
+        var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer physical.deinit();
+        try physical.feed(seed);
+        try physical.feed(sink.bytes.items);
+        try std.testing.expect(physical.sameVisibleState(previous));
+    }
+}
+
+test "a diff frame of two bands closes a link the terminal holds once" {
+    // FXC-3804: the second band started from the link the terminal held
+    // before the frame, which the first band had closed.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    const seed = "r1\r\nr2\r\nr3\r\nr4" ++ open;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    const plan = testPlan();
+    var surface = try makeSurface(alloc, previous, plan);
+    defer surface.deinit();
+    // The rows between the two bands keep what they show, as a kept band
+    // in the middle of a frame does.
+    var window = paint_plan.FrameRepaintWindow{};
+    try window.set.append(.{ .reason = .owned_band_change, .top = 2, .bottom = 2 });
+    try window.set.append(.{ .reason = .owned_band_change, .top = 4, .bottom = 4 });
+    var metrics: Metrics = .{};
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = window,
+        .synchronized_update = true,
+        .history_reset_uses_ris = false,
+        .paste_events_enabled = true,
+        .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
+        .document_append = .{},
+        .terminal_transition = .none,
+        .prepared_movement = null,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    const closes = countLinkCloses(sink.bytes.items, true);
+    try std.testing.expectEqual(@as(usize, 1), closes.all);
+    try std.testing.expectEqual(@as(usize, 0), closes.lone);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(seed);
+    try physical.feed(sink.bytes.items);
+    try std.testing.expect(physical.sameVisibleState(previous));
+}
+
+test "a diff frame of two bands keeps a held style on its later band while it closes a held link once" {
+    // From #5528's gate: the later band took the frame's held bold as its
+    // pen once its link was 0, so its first bold cell wrote no SGR, though
+    // the first band had reset the terminal's style.
+    const alloc = std.testing.allocator;
+    const open = "\x1b]8;;https://example.com\x1b\\";
+    const seed = "r1\r\nr2\r\nr3\r\nr4\x1b[1m" ++ open;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    const plan = testPlan();
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(plan.transcript_band.top, 1, "hi", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "\x1b[1mYG", .footer, .same_owner);
+    surface.cursor_target = .{ .row = plan.footer_band.top, .col = 1, .visible = true };
+    var window = paint_plan.FrameRepaintWindow{};
+    try window.set.append(.{ .reason = .owned_band_change, .top = 2, .bottom = 2 });
+    try window.set.append(.{ .reason = .owned_band_change, .top = 4, .bottom = 4 });
+    var metrics: Metrics = .{};
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = window,
+        .synchronized_update = true,
+        .history_reset_uses_ris = false,
+        .paste_events_enabled = true,
+        .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
+        .document_append = .{},
+        .terminal_transition = .none,
+        .prepared_movement = null,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    errdefer std.debug.print("frame {f}\n", .{std.zig.fmtString(sink.bytes.items)});
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    const closes = countLinkCloses(sink.bytes.items, true);
+    try std.testing.expectEqual(@as(usize, 1), closes.all);
+    try std.testing.expectEqual(@as(usize, 0), closes.lone);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(seed);
+    try physical.feed(sink.bytes.items);
+    for ([_]u16{ 1, 2 }) |col| {
+        const cell = physical.cellAt(4, col).?;
+        try std.testing.expect(previous.cellAt(4, col).?.style.flags.bold);
+        try std.testing.expect(cell.style.flags.bold);
+        try std.testing.expectEqual(@as(u32, 0), cell.style.hyperlink_id);
+    }
+    try std.testing.expect(physical.sameVisibleState(previous));
 }
 
 test "append pending wrap sink boundary controls and accepted prefixes" {

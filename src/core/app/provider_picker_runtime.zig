@@ -140,7 +140,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
-            const text = editor.input.items;
+            return queryOf(app, command);
+        }
+
+        /// The column `command`, the composer's `/provider` command, is in,
+        /// whether its list shows or Esc hid it.
+        fn queryOf(app: *App, command: picker_state.ProviderCommand) Query {
+            const text = app.input_runtime.edit_state.input.items;
             var words: [picker_columns.provider_word_count]picker_columns.Word = undefined;
             const word_count = picker_columns.leadingWords(text, command.args_start, &words);
             var facts: picker_columns.ProviderWordFacts = .{};
@@ -586,7 +592,7 @@ pub fn Runtime(comptime App: type) type {
         /// Opens `/provider google api-key` directly on the masked key field,
         /// for a worker. The line borrows the composer, so the person's draft
         /// waits aside until the prompt closes, saved or not
-        /// (`closeGoogleApiKeyPrompt`).
+        /// (`closeKeyColumn`).
         pub fn openGoogleApiKeyPrompt(app: *App) !void {
             if (comptime !supported(App)) return;
             // First: opening the field closes the menus that set a draft
@@ -594,36 +600,93 @@ pub fn Runtime(comptime App: type) type {
             app.auth.openGoogleApiKeyPickerInline(app.alloc);
             app.input_runtime.picker.key_field_open = true;
             app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
-            errdefer _ = closeGoogleApiKeyPrompt(app);
+            errdefer _ = closeKeyColumn(app);
             const provider_slug = provider_catalog.find(.google).slug;
             const method_slug = provider_picker_catalog.methodSlug(.api_key);
             try setComposerText(app, "{s}{s} {s} ", .{ picker_state.provider_prefix, provider_slug, method_slug });
             app.shell.render_requests.request(.footer);
         }
 
-        /// Closes a worker's Gemini API key prompt: leaves its key field, as
-        /// Esc does, and gives back the draft it set aside. Every way the
-        /// prompt ends comes here: Esc, another surface that takes the
-        /// composer (`app_commands.giveBackModelPickerDraft`), Ctrl+C, Ctrl+D,
-        /// and a saved or failed key (`closeKeyColumn`), an edit that removes
-        /// its line while the key saves (`app_input_runtime.settleModelPickerDraft`),
-        /// and an error as it opens. A save in flight goes on; its end finds
-        /// the field closed and leaves the composer alone. False when the
-        /// prompt holds no draft.
-        pub fn closeGoogleApiKeyPrompt(app: *App) bool {
-            if (comptime !supported(App)) return false;
-            abandon(app);
-            if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return false;
-            app.shell.render_requests.request(.footer);
-            return true;
+        /// Whether the composer holds the key column's line as the column
+        /// wrote it, `/provider <provider> api-key `, its list shown or hidden
+        /// by Esc. An edit to the line makes the text the person's.
+        fn keyLineHoldsComposer(app: *App) bool {
+            if (!app.input_runtime.picker.key_field_open) return false;
+            const command = picker_state.rawProviderCommand(&app.input_runtime.edit_state) orelse return false;
+            const query = queryOf(app, command);
+            return query.stage == .api_key and query.query.len == 0;
         }
 
-        /// Whether the key column's `/provider ... api-key` line still holds
-        /// the composer.
-        pub fn keyLineHoldsComposer(app: *App) bool {
+        /// Closes the key column: its masked field, its line in the composer,
+        /// and the draft a worker's Gemini key prompt set aside, which comes
+        /// back in the line's place. Every way the column ends comes here, so
+        /// the line goes when the field goes: an ended entry, a saved or
+        /// failed key, or an edit to the line while the key saves
+        /// (`settleKeyColumn`), another surface that takes the composer or
+        /// sets it aside, such as the agent list, a model picker, or a query
+        /// menu (`app_commands.closeComposerMenus`), the sign-in picker's
+        /// close (`input_completion_runtime.closeAuthPicker`), Ctrl+X over a
+        /// prompt that covers the field, Esc on the `/provider` list, every
+        /// agent switch, and an error as a prompt opens. The line never
+        /// rides in a draft set aside, so nothing has to find it there later.
+        /// A save in flight goes on, and its end finds the column closed and
+        /// touches no composer, which may be another agent's by then. Text
+        /// that replaced the line stays. True when the column was open or a
+        /// draft came back.
+        pub fn closeKeyColumn(app: *App) bool {
             if (comptime !supported(App)) return false;
+            const line_held = keyLineHoldsComposer(app);
             const picker = &app.input_runtime.picker;
-            return picker.key_field_open and picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) == .provider;
+            const was_open = picker.key_field_open;
+            if (was_open) {
+                app.auth.cancelInlineApiKeyEntry(app.alloc);
+                picker.key_field_open = false;
+                app.shell.render_requests.request(.footer);
+            }
+            if (app.input_runtime.modelPickerHoldingDraft() == .google_api_key) {
+                const borrowed_bytes = app.input_runtime.edit_state.input.items.len;
+                if (!line_held and borrowed_bytes > 0) {
+                    debug_trace.logf("input", "key column closed; discarding borrowed composer bytes={d} picker=google_api_key to restore the draft", .{borrowed_bytes});
+                }
+                if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return was_open;
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
+            if (line_held) app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            return was_open;
+        }
+
+        /// Closes the key column once its field takes no more keys, as while
+        /// its key saves, for a surface that takes the composer
+        /// (`app_commands.closeComposerMenus`). A field that still takes keys
+        /// is the sign-in picker's, and closes with it
+        /// (`input_completion_runtime.closeAuthPicker`), which also drops a
+        /// prompt that waited for the sign-in. True when the column closed.
+        pub fn closeKeyColumnPastEntry(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            if (keyFieldTakesKeys(app)) return false;
+            return closeKeyColumn(app);
+        }
+
+        /// Whether the key column's masked field still takes keys, so its
+        /// line holds the composer and nothing else may write there until
+        /// the field closes.
+        pub fn keyFieldTakesKeys(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            return app.auth.apiKeyInlineActive();
+        }
+
+        /// Closes the key column once nothing holds it open: the field took
+        /// its last key (Enter, Esc, Ctrl+C, or Ctrl+D) and no save runs, or
+        /// its line left the composer. While a key saves, the line stays to
+        /// say so. Runs after every key, so text read with Ctrl+C lands in the
+        /// draft that comes back, and on every tick, so a save's end retires it.
+        pub fn settleKeyColumn(app: *App) void {
+            if (comptime !supported(App)) return;
+            if (!app.input_runtime.picker.key_field_open) return;
+            const in_use = app.auth.apiKeyInlineActive() or app.auth.apiKeySaveInFlight();
+            if (in_use and keyLineHoldsComposer(app)) return;
+            _ = closeKeyColumn(app);
         }
 
         /// Opens one of the api-key stages under the `api-key` argument: the
@@ -645,14 +708,18 @@ pub fn Runtime(comptime App: type) type {
             const stable_prefix = try app.alloc.dupe(u8, prefix);
             defer app.alloc.free(stable_prefix);
 
-            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = stage == .api_key;
             if (stage == .api_key) {
+                // First: opening the field closes the surfaces that hold the
+                // composer, with any key column open before (`auth.picker_opening`),
+                // which would take this column's line too.
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
                     .google => app.auth.openGoogleApiKeyPickerInline(app.alloc),
                 }
             }
+            errdefer if (stage == .api_key) app.auth.cancelInlineApiKeyEntry(app.alloc);
+            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
+            app.input_runtime.picker.key_field_open = stage == .api_key;
             app.shell.render_requests.request(.footer);
         }
 
@@ -688,35 +755,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Lets go of the picker's state outside the draft: the team list it
+        /// loaded and the key column.
         pub fn abandon(app: *App) void {
             if (comptime !supported(App)) return;
             app.auth.releaseLoadedTeamSelection(app.alloc);
-            if (!app.input_runtime.picker.key_field_open) return;
-            app.auth.cancelInlineApiKeyEntry(app.alloc);
-            app.input_runtime.picker.key_field_open = false;
-        }
-
-        /// Retires the key column once the entry it was showing has ended, so a
-        /// saved or cancelled key does not leave the breadcrumb behind.
-        pub fn closeKeyColumn(app: *App) void {
-            if (comptime !supported(App)) return;
-            const picker = &app.input_runtime.picker;
-            if (!picker.key_field_open) return;
-            if (app.auth.apiKeyInlineActive()) return;
-            // Enter pops the entry stage before the save thread finishes; the
-            // column stays to say "saving the key..." until the result lands.
-            if (app.auth.apiKeySaveInFlight()) return;
-            // A worker's key prompt set the person's draft aside, and it
-            // comes back in place of the line.
-            if (app.input_runtime.modelPickerHoldingDraft() == .google_api_key) {
-                _ = closeGoogleApiKeyPrompt(app);
-                return;
-            }
-            picker.key_field_open = false;
-            // Text that replaced the breadcrumb while the key saved stays.
-            if (picker.inlinePickerTriggerKind(&app.input_runtime.edit_state) != .provider) return;
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            app.shell.render_requests.request(.footer);
+            _ = closeKeyColumn(app);
         }
 
         /// A configured connection commits like a built-in provider. The auth
@@ -2050,25 +2094,75 @@ test "the key column retires when its entry ends and leaves other text alone" {
 
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expectEqual(ProviderPickerStage.api_key, rt.columnQuery(&app).?.stage);
 
     app.auth.key_entry_active = false;
     app.auth.save_in_flight = true;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(app.input_runtime.picker.key_field_open);
 
     app.auth.save_in_flight = false;
-    rt.closeKeyColumn(&app);
+    rt.settleKeyColumn(&app);
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // Text typed while the key saved is the person's, so it stays.
-    try app.input_runtime.textReplacementState().replace(alloc, "hello");
+    // Text typed while the key saved is the person's, so it stays, even when
+    // it reads as a `/provider` command: the edit closed the column.
+    for ([_][]const u8{ "hello", "/provider vercel", "/provider vercel api-key x", "/login vercel api-key" }) |typed| {
+        try app.input_runtime.textReplacementState().replace(alloc, typed);
+        app.input_runtime.picker.key_field_open = true;
+        app.auth.save_in_flight = true;
+        rt.settleKeyColumn(&app);
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        app.auth.save_in_flight = false;
+        rt.settleKeyColumn(&app);
+        try std.testing.expectEqualStrings(typed, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "closing the key column while its key saves takes the line, and the save's end touches nothing" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider google api-key ");
     app.input_runtime.picker.key_field_open = true;
-    rt.closeKeyColumn(&app);
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
-    try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.auth.save_in_flight);
+
+    // Another composer's text, once the save ends.
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.auth.save_in_flight = false;
+    rt.settleKeyColumn(&app);
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+}
+
+test "the key line counts as the column's while Esc hides its list, so the close still takes it" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
+    try std.testing.expect(rt.columnQuery(&app) == null);
+
+    // The hidden list keeps the column open while the key saves.
+    rt.settleKeyColumn(&app);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
@@ -2119,9 +2213,10 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         },
         .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
         .down => rt.navigate(app, 1, list_window.default_max_picker_rows),
+        // As `input_completion_runtime.dismissVisibleInlinePicker` does.
         .escape => if (rt.hasQuery(app)) {
-            rt.abandon(app);
             app.input_runtime.picker.dismissInlinePicker(editor, .provider);
+            rt.abandon(app);
         },
     }
 }
@@ -2152,11 +2247,11 @@ const WalkStep = enum { picker_key, composer_edit, key_field_key, teams_arrived,
 
 /// One step a person or fx can take: a key in the key field while it is open,
 /// a team list or key save that finishes, a picker key, or a composer edit.
-/// Then the tick that retires a key column whose entry ended
-/// (`collectApiKeySaveFacts`).
+/// Then the settle that every key and tick runs, which retires a key column
+/// whose entry ended or whose line left (`settleKeyColumn`).
 fn applyRandomStepForTest(app: *ColumnTestApp, random: std.Random, pieces: []const []const u8) !WalkStep {
     const rt = Runtime(ColumnTestApp);
-    defer rt.closeKeyColumn(app);
+    defer rt.settleKeyColumn(app);
     if (app.auth.key_entry_active) {
         applyRandomKeyFieldKeyForTest(app, random);
         return .key_field_key;

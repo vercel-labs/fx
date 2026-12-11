@@ -474,6 +474,26 @@ pub const State = struct {
         return .{ .state = self, .host = h };
     }
 
+    /// Of `names`, the ones a listed tool has as its permission name and not
+    /// as its alias (`Catalog.permissionOnlyNames`), for the warning
+    /// `/permissions` gives about an exact allow of one. In `alloc`, which
+    /// should be an arena; empty when there is no host.
+    pub fn permissionOnlyNames(self: *State, alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionOnlyNames(alloc, names);
+    }
+
+    /// The permission names of the tools the catalog has listed, for the
+    /// warnings `/permissions` gives about rules that name an MCP tool the way
+    /// an older fx did. In `alloc`, which should be an arena; empty when there
+    /// is no host.
+    pub fn permissionNames(self: *State, alloc: Allocator) Allocator.Error![]const []const u8 {
+        const lease = self.leaseHost() orelse return &.{};
+        defer lease.deinit();
+        return lease.host.catalog.permissionNames(alloc);
+    }
+
     /// Who serves the MCP tool `name` (`Catalog.toolIdentity`), copied into
     /// `alloc`; null when there is no host or no loaded list has it.
     pub fn toolIdentity(self: *State, alloc: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
@@ -644,6 +664,10 @@ pub const State = struct {
                 .not_saved => |n| {
                     const server = safeText(aa, n.server, 160);
                     const text = a.print("Couldn't save {s}'s new login: {s}. It keeps working here, but after a restart {s} needs a login again.", .{ server, safeText(aa, n.reason, 240), server }) catch return;
+                    sink.pushLocked(text, true);
+                },
+                .tool_left_out => |n| {
+                    const text = a.print("fx left out {s}'s tool {s}: the name fx would give it already names another tool, so the model can't use it.", .{ safeText(aa, n.server, 160), safeText(aa, n.tool, 160) }) catch return;
                     sink.pushLocked(text, true);
                 },
             }

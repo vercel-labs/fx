@@ -3324,6 +3324,41 @@ pub const Runtime = struct {
         );
     }
 
+    /// Highlights the row of the skill at `path` among the open menu's rows
+    /// for `text`, the composer text, with the list's first row at
+    /// `window_start` while that row still shows. When no row lists that
+    /// skill, the menu highlights its first row: never the skill that took
+    /// the row of the one that left.
+    pub fn highlightMenuSkill(self: *Runtime, text: []const u8, path: []const u8, window_start: usize) void {
+        if (!self.menu.active) return;
+        const display_index = self.menuDisplayIndexOfPath(text, path) orelse {
+            self.menu.selected_index = 0;
+            self.menu.window_start = 0;
+            return;
+        };
+        self.menu.selected_index = display_index;
+        self.menu.window_start = list_window.updateEdgeStart(
+            window_start,
+            self.menuItemCount(text),
+            display_index,
+            skill_menu_max_visible_rows,
+        );
+    }
+
+    fn menuDisplayIndexOfPath(self: *const Runtime, text: []const u8, path: []const u8) ?usize {
+        if (self.menu_index_ready) {
+            for (self.menu_index.actual_indices.items, 0..) |actual_index, display_index| {
+                if (actual_index < self.items.len and std.mem.eql(u8, self.items[actual_index].path, path)) return display_index;
+            }
+            return null;
+        }
+        var view = SkillMenuView.init(self.items, self.menu.source_filter, self.menu.query(text));
+        while (view.next()) |entry| {
+            if (std.mem.eql(u8, self.items[entry.actual_index].path, path)) return entry.display_index;
+        }
+        return null;
+    }
+
     pub fn selectedMenuSkill(self: *const Runtime, text: []const u8) ?Skill {
         if (!self.menu.active) return null;
         const item_count = self.menuItemCount(text);

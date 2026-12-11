@@ -3500,8 +3500,10 @@ pub fn Runtime(comptime App: type) type {
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
             // SwitchAway, OpenFromCard, ThemeNotWedged). Help, `/effort`, and
             // `/usage` close too, with no key, so each gives its draft back to
-            // the agent leaving and never shows over the next one's (R3.8).
-            if (comptime @hasDecl(App, "closeComposerMenusForSwitch")) app.closeComposerMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
+            // the agent leaving and never shows over the next one's (R3.8),
+            // and so do `/status`, `/permissions`, `/statusline`, and
+            // `/workspace`, which showed the screen that leaves.
+            if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
             // The sign-in picker and its key field take every key on screen,
             // so they close before another agent's draft shows.
             if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();

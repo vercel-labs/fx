@@ -88,6 +88,23 @@ const reveal_drain_window_ns: i128 = 100 * std.time.ns_per_ms;
 const reveal_rate_window_ns: i128 = 100 * std.time.ns_per_ms;
 const reveal_finish_window_ns: i128 = 100 * std.time.ns_per_ms;
 const max_rate_samples: usize = 64;
+/// The frames that start inside the drain window: W in
+/// `tests/tla/assistant_stream/StreamTail.tla`, whose trace check sets it
+/// the same way.
+const reveal_window_frames: i128 = @divCeil(reveal_drain_window_ns, reveal_frame_ns);
+/// How long a queued step, a tail slot or a word with none, waits before
+/// it shows. StreamTail.tla shows a step that waited W - 1 reveals on the
+/// next one (`ExpiredPrefixLen`, `BoundedStall`), and a tick reveals at most
+/// once a frame, so such a step waited at least this long; at one reveal a
+/// frame it is that same reveal.
+const reveal_age_cap_ns: i128 = (reveal_window_frames - 1) * reveal_frame_ns;
+const max_word_arrivals: usize = 64;
+
+/// Words of the backlog with no tail slot that arrived on one tick.
+const WordArrival = struct {
+    words: usize,
+    at_ns: i128,
+};
 
 const RateSample = struct {
     at_ns: i128,
@@ -856,6 +873,11 @@ pub const AssistantPacer = struct {
     /// with them, so they show again at once, never typed twice.
     tail_words_shown: usize = 0,
     prev_word_backlog: usize = 0,
+    /// When the word backlog's words arrived, oldest first, while no tail
+    /// slot paces the reply, so a word waits no longer than a slot does
+    /// (`reveal_age_cap_ns`).
+    word_arrivals: [max_word_arrivals]WordArrival = undefined,
+    word_arrival_count: usize = 0,
 
     pub fn deinit(self: *AssistantPacer, alloc: Allocator) void {
         self.pending.deinit(alloc);
@@ -1129,7 +1151,7 @@ pub const AssistantPacer = struct {
         var count: usize = 0;
         for (self.tail_slots.items) |slot| {
             const arrived_ns = slot.arrived_ns orelse break;
-            if (now_ns - arrived_ns >= reveal_drain_window_ns) {
+            if (now_ns - arrived_ns >= reveal_age_cap_ns) {
                 count += 1;
             } else {
                 break;
@@ -1138,7 +1160,54 @@ pub const AssistantPacer = struct {
         return count;
     }
 
+    /// Makes `word_arrivals` hold `backlog` words: words that left the
+    /// backlog by another way than a reveal leave from its front, and words
+    /// that came arrived now. A word that finds the list full joins the
+    /// newest arrival, whose older time makes it show sooner, never later.
+    fn noteWordBacklog(self: *AssistantPacer, backlog: usize, now_ns: i128) void {
+        var held: usize = 0;
+        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| held += arrival.words;
+        if (held > backlog) {
+            self.dropOldestWords(held - backlog);
+        } else if (backlog > held) {
+            if (self.word_arrival_count == max_word_arrivals) {
+                self.word_arrivals[max_word_arrivals - 1].words += backlog - held;
+            } else {
+                self.word_arrivals[self.word_arrival_count] = .{ .words = backlog - held, .at_ns = now_ns };
+                self.word_arrival_count += 1;
+            }
+        }
+    }
+
+    fn dropOldestWords(self: *AssistantPacer, count: usize) void {
+        var left = count;
+        var dropped: usize = 0;
+        while (left > 0 and dropped < self.word_arrival_count) {
+            const arrival = &self.word_arrivals[dropped];
+            if (arrival.words > left) {
+                arrival.words -= left;
+                break;
+            }
+            left -= arrival.words;
+            dropped += 1;
+        }
+        const kept = self.word_arrival_count - dropped;
+        @memmove(self.word_arrivals[0..kept], self.word_arrivals[dropped..self.word_arrival_count]);
+        self.word_arrival_count = kept;
+    }
+
+    fn expiredWordCount(self: *const AssistantPacer, now_ns: i128) usize {
+        var count: usize = 0;
+        for (self.word_arrivals[0..self.word_arrival_count]) |arrival| {
+            if (now_ns - arrival.at_ns < reveal_age_cap_ns) break;
+            count += arrival.words;
+        }
+        return count;
+    }
+
     pub fn dropTail(self: *AssistantPacer) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1147,7 +1216,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     /// The screen cleared the live tail, so none of its words show.
@@ -1229,6 +1297,7 @@ pub const AssistantPacer = struct {
         self.rate_samples.clearRetainingCapacity();
         self.arrived_tail_steps = 0;
         self.prev_word_backlog = 0;
+        self.word_arrival_count = 0;
     }
 
     fn pruneRateSamples(self: *AssistantPacer, now_ns: i128) void {
@@ -1313,6 +1382,7 @@ pub const AssistantPacer = struct {
         defer self.last_tick_ns = now_ns;
 
         self.stampUnstampedTailSlots(now_ns);
+        try self.showShownWordsAtOnce(cb);
         const tail_count = self.tail_slots.items.len;
         const emittable_len_at_entry = if (tail_count == 0 and self.pending.items.len > 0)
             self.emittablePrefixLen()
@@ -1334,7 +1404,12 @@ pub const AssistantPacer = struct {
 
         const rate_for_reveal = self.currentWindowRate(now_ns);
         try self.recordRateSample(alloc, now_ns, arrived);
-        if (tail_count == 0) self.traceWordsQueued(arrived);
+        if (tail_count == 0) {
+            self.traceWordsQueued(arrived);
+            self.noteWordBacklog(word_backlog_at_entry, now_ns);
+        } else {
+            self.word_arrival_count = 0;
+        }
 
         if (self.pending.items.len == 0 and tail_count == 0) {
             self.prev_word_backlog = 0;
@@ -1410,7 +1485,7 @@ pub const AssistantPacer = struct {
                 );
             }
         } else {
-            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, 0);
+            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, self.expiredWordCount(now_ns));
             const k = @min(word_backlog_at_entry, plan.steps);
             if (k == 0) {
                 self.prev_word_backlog = word_backlog_at_entry;
@@ -1421,6 +1496,7 @@ pub const AssistantPacer = struct {
             if (emit_len > 0) {
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = word_backlog_at_entry - k;
+                self.dropOldestWords(k);
                 try self.emitLen(cb, emit_len);
                 debug_trace.logf(
                     "pacer",
@@ -1472,6 +1548,21 @@ pub const AssistantPacer = struct {
         self.writeHeldModelCalls(alloc, cb);
         self.fireDeferredFinish(now_ns, cb);
         self.resetRevealRate();
+    }
+
+    /// Committed text with no step after it, whose first words the shown tail
+    /// already showed, shows those words at once, as a chunk's text does
+    /// (`appendChunk`), so a line never types itself twice. It counts the
+    /// words and does not compare them: the worker commits the line the tail
+    /// showed, closed, so its first words are the tail's.
+    fn showShownWordsAtOnce(self: *AssistantPacer, cb: TickCallbacks) !void {
+        if (self.tail_slots.items.len > 0 or self.tail_words_shown == 0) return;
+        const emittable = self.pending.items[0..self.emittablePrefixLen()];
+        const shown_words = @min(self.tail_words_shown, countPendingWords(emittable));
+        const len = prefixBytesForWords(emittable, shown_words);
+        if (len == 0) return;
+        try self.emitLen(cb, len);
+        self.prev_word_backlog -|= shown_words;
     }
 
     /// Shows the due step's tail: cut while its chunk still reveals, whole at
@@ -1625,6 +1716,9 @@ pub const AssistantPacer = struct {
         }
 
         try cb.emit_fn(cb.emit_ctx, self.pending.items[0..len]);
+        // Committed text replaces the screen's tail (`store.zig`
+        // `streamAssistantChunk`), so no tail word shows until a step does.
+        self.tail_words_shown = 0;
         self.updateSgrFromEmitted(self.pending.items[0..len]);
         self.consume(len);
     }
@@ -1736,6 +1830,8 @@ pub const AssistantPacer = struct {
 
     /// A tail shows the text before it, so it goes with that text.
     fn dropTailWithText(self: *AssistantPacer, reason: []const u8) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1744,7 +1840,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, reason, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     fn consume(self: *AssistantPacer, byte_count: usize) void {
@@ -1936,6 +2031,52 @@ test "a chunk of many words after a shown tail queues at most 32 steps" {
     try std.testing.expect(pacer.tail_slots.items.len <= max_steps_per_chunk);
     _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
     try std.testing.expectEqualStrings(text.items, cap.emitted.items);
+}
+
+test "a tail that the screen let go of leaves no words shown for the next chunk" {
+    // From #5423's deep review: after a tail showed whole, a block, a cancel,
+    // or committed text cleared it from the screen, but the pacer still
+    // counted its words as shown, so the next tail showed in one frame.
+    const alloc = std.testing.allocator;
+    const tail_words = 12;
+    for ([_]enum { drop_tail, clear, discard, committed_text }{ .drop_tail, .clear, .discard, .committed_text }) |release| {
+        errdefer std.debug.print("release {t}\n", .{release});
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
+        const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+        switch (release) {
+            .drop_tail => pacer.dropTail(),
+            .clear => pacer.clear(alloc),
+            .discard => pacer.discardPendingText(),
+            .committed_text => {
+                try pacer.enqueue(alloc, "done\n");
+                _ = try drainPacerWithFrameTicks(&pacer, alloc, end_ns, cap.callbacks());
+            },
+        }
+        try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
+        try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
+    }
+}
+
+test "committed text whose words the tail showed shows at once when no step follows it" {
+    // From #5423's deep review: a block, such as a rule, holds the next
+    // tail until this text shows, and typing the shown words again cost a
+    // frame for each, so the held tail aged past its window and showed whole.
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 12 });
+    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    const line = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
+    try pacer.enqueue(alloc, line ++ "\n");
+    try pacer.tick(alloc, end_ns, cap.callbacks());
+    try std.testing.expect(std.mem.startsWith(u8, cap.emitted.items, line));
 }
 
 test "a tail of 8 KB or more shows whole in one step" {
@@ -4844,6 +4985,113 @@ test "without tail slots, tick releases whole words at revealSteps pace" {
     try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
     for (words[k1 .. k1 + k2]) |w| expected_len += w.len;
     try std.testing.expectEqual(expected_len, cap.emitted.items.len);
+}
+
+/// Each queued step's age in reveals, oldest first, as the trace check of
+/// `tests/tla/assistant_stream/StreamTailTrace.tla` reads a run. Test helper.
+const RevealAges = struct {
+    ages: [64]usize = undefined,
+    len: usize = 0,
+
+    fn queue(self: *RevealAges, count: usize) void {
+        for (0..count) |_| {
+            self.ages[self.len] = 0;
+            self.len += 1;
+        }
+    }
+
+    /// Fails unless a reveal of `k` queued steps keeps `RevealInBounds`: at
+    /// least ceil(backlog / W), at least the steps that waited W - 1
+    /// reveals, and at most the backlog. Then the rest wait one reveal more.
+    fn reveal(self: *RevealAges, k: usize) !void {
+        const w: usize = @intCast(reveal_window_frames);
+        var expired: usize = 0;
+        for (self.ages[0..self.len]) |age| {
+            if (age < w - 1) break;
+            expired += 1;
+        }
+        try std.testing.expect(k <= self.len);
+        try std.testing.expect(k >= @divCeil(self.len, w));
+        try std.testing.expect(k >= expired);
+        @memmove(self.ages[0 .. self.len - k], self.ages[k..self.len]);
+        self.len -= k;
+        for (self.ages[0..self.len]) |*age| age.* += 1;
+    }
+};
+
+test "words with no tail slot show by their seventh reveal, as StreamTail.tla's age cap says, also when the frame timer fires just short of a frame" {
+    // FXC-3823: paced-trace fixture (b) broke `RevealInBounds` under load. A
+    // frame tick that came 15.9 ms after a reveal waited for the next wake,
+    // the burst's rate left its 100 ms window, and words with no tail slot
+    // had no age cap, so the last two waited eight reveals.
+    const alloc = std.testing.allocator;
+    const burst = "pb01 pb02 pb03 pb04 pb05 pb06 pb07 pb08 pb09 pb10 pb11 pb12\n\n";
+    const Reveal = struct { at_us: i128, k: usize };
+    var regular: [14]i128 = undefined;
+    for (&regular, 0..) |*at, index| at.* = @as(i128, @intCast(index)) * 16_000;
+    var short_frames: [24]i128 = undefined;
+    for (0..12) |index| {
+        const reveal_us = @as(i128, @intCast(index)) * (15_900 + 13_000);
+        short_frames[2 * index] = reveal_us;
+        short_frames[2 * index + 1] = reveal_us + 15_900;
+    }
+    const Schedule = struct { name: []const u8, ticks_us: []const i128, reveals: []const Reveal };
+    for ([_]Schedule{
+        // One tick a frame: the same reveals as before the age cap.
+        .{ .name = "one tick a frame", .ticks_us = &regular, .reveals = &.{
+            .{ .at_us = 0, .k = 2 },      .{ .at_us = 16_000, .k = 2 }, .{ .at_us = 32_000, .k = 2 },
+            .{ .at_us = 48_000, .k = 2 }, .{ .at_us = 64_000, .k = 2 }, .{ .at_us = 80_000, .k = 2 },
+        } },
+        // The frame timer fires 15.9 ms after each reveal, and the next wake
+        // comes 13 ms later: the words that waited 96 ms show at once.
+        .{ .name = "timer short of a frame", .ticks_us = &short_frames, .reveals = &.{
+            .{ .at_us = 0, .k = 2 },      .{ .at_us = 28_900, .k = 2 },  .{ .at_us = 57_800, .k = 2 },
+            .{ .at_us = 86_700, .k = 2 }, .{ .at_us = 115_600, .k = 4 },
+        } },
+    }) |schedule| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, burst);
+        var ages = RevealAges{};
+        ages.queue(12);
+        var reveals: [12]Reveal = undefined;
+        var reveal_count: usize = 0;
+        var shown: usize = 0;
+        errdefer std.debug.print("{s}: reveal {d}\n", .{ schedule.name, reveal_count + 1 });
+        for (schedule.ticks_us) |at_us| {
+            try pacer.tick(alloc, at_us * std.time.ns_per_us, cap.callbacks());
+            const now_shown = std.mem.count(u8, cap.emitted.items, "pb");
+            if (now_shown == shown) continue;
+            try ages.reveal(now_shown - shown);
+            reveals[reveal_count] = .{ .at_us = at_us, .k = now_shown - shown };
+            reveal_count += 1;
+            shown = now_shown;
+        }
+        try std.testing.expectEqual(@as(usize, 12), shown);
+        try std.testing.expectEqualSlices(Reveal, schedule.reveals, reveals[0..reveal_count]);
+    }
+}
+
+test "a tail slot that waited six frames shows on this reveal, as StreamTail.tla's age cap says" {
+    // FXC-3823: the cap was the 100 ms drain window, a frame past W - 1
+    // reveals, so at one reveal a frame a slot that waited six reveals,
+    // 96 ms, could stay hidden on its seventh.
+    const alloc = std.testing.allocator;
+    const now_ns: i128 = 10 * std.time.ns_per_s;
+    for ([_]struct { waited_ns: i128, shown: u64 }{
+        .{ .waited_ns = reveal_age_cap_ns, .shown = 3 },
+        .{ .waited_ns = reveal_age_cap_ns - reveal_frame_ns, .shown = 1 },
+    }) |case| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = StepJumpCapture{};
+        // A tail that grows by a word each time, so each is a step of its own.
+        for (1..4) |id| try pacer.setTailAt(alloc, id, now_ns - case.waited_ns, .{ .words = id });
+        try pacer.tick(alloc, now_ns, cap.callbacks());
+        try std.testing.expectEqual(case.shown, cap.last_tail_id);
+    }
 }
 
 const StepJumpCapture = struct {

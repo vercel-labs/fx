@@ -7057,10 +7057,15 @@ pub const TranscriptRuntime = struct {
         debug_trace.logf("scroll", "session_scrollback_handoff_cancel remaining_rows={d} reason={s}", .{ pending.remaining_rows, reason });
     }
 
+    /// `keep_terminal_background` goes to the handoff's frame
+    /// (`frame_builder.BuildFrameOptions.keep_terminal_background`), so the
+    /// frame keeps the terminal's background while a read of it waits to
+    /// ask, as the app's frames do.
     pub fn commitVisibleTranscriptBeforeFreshSession(
         self: *TranscriptRuntime,
         alloc: Allocator,
         metrics: *Metrics,
+        keep_terminal_background: bool,
     ) !void {
         if (self.pending_session_scrollback_handoff == null) {
             if (!self.has_committed_frame) return;
@@ -7148,7 +7153,7 @@ pub const TranscriptRuntime = struct {
             alloc,
             self,
             metrics,
-            .{ .plan = plan, .body = .none, .scroll_plan = scroll_plan },
+            .{ .plan = plan, .body = .none, .scroll_plan = scroll_plan, .keep_terminal_background = keep_terminal_background },
         );
         const receipt = result.scrollCommit(scroll_plan);
         if (receipt.unplanned_terminal_scroll_rows != 0) return error.InvalidFrameScrollPlan;
@@ -12013,7 +12018,12 @@ pub const TranscriptRuntime = struct {
         activity_overlay_active: bool,
     ) !TransitionTarget {
         var target = TransitionTarget.init(prepared, scroll_facts);
-        switch (self.transcript_commit_state) {
+        // A frame that resets the terminal writes the whole retained flow,
+        // so its own target owns the history and the debts: the anchor's or
+        // a receipt's count rows the terminal held before the reset, also
+        // when an earlier try of the reset got no byte and left a receipt
+        // (`tests/tla/flow_ledger/FlowLedger.tla` Replay, ReplayRefused).
+        if (!self.terminal_reset_pending) switch (self.transcript_commit_state) {
             .stable => |anchor| {
                 target.history_visual_offset = writtenAfterAcceptedRows(
                     anchor.history_visual_offset,
@@ -12277,7 +12287,7 @@ pub const TranscriptRuntime = struct {
                     accepted_semantic_progress_rows,
                 );
             },
-        }
+        };
         if (self.installedFlowStartsUnwritten()) {
             target.history_visual_offset = 0;
             target.history_catchup_pending = target.visual_offset > 0;

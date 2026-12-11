@@ -235,10 +235,15 @@ def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
     return environment
 
 
+class PipelineCancelled(PgsoError):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
+    on past one failed item, such as a measure job, stops for this one."""
+
+
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
-    """Turns SIGINT and SIGTERM on the main thread into PgsoError for the
-    block. The handler tells each command that runs off the main thread
+    """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
+    PgsoError, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own
@@ -247,7 +252,7 @@ def cancellation_guard() -> Iterator[None]:
     def cancel(signum: int, _frame: object) -> None:
         child_process.pass_on(signum)
         handlers.restore()
-        raise PgsoError(f"pipeline cancelled by {signal.Signals(signum).name}")
+        raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
 
     handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
     with handlers:

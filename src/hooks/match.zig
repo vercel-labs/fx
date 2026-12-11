@@ -25,6 +25,12 @@ pub const Matcher = struct {
         self.* = undefined;
     }
 
+    /// Whether the matcher names its values one by one, a list such as `Edit|Write`, so it matches only names it
+    /// spells out in full; false for `*` and a regular expression.
+    pub fn isExact(self: *const Matcher) bool {
+        return self.kind == .names;
+    }
+
     /// Whether `value` matches. Allocates nothing; safe to call from many threads at once.
     pub fn matches(self: *const Matcher, value: []const u8) bool {
         return switch (self.kind) {

@@ -335,9 +335,15 @@ pub const Notice = union(enum) {
     login_dropped: struct { server: []const u8, reason: login_words.Reason },
     /// A new login couldn't be saved: it works in this process only.
     not_saved: struct { server: []const u8, reason: []const u8 },
+    /// A listed tool got no name, because the name fx would give it is another
+    /// tool's or a built-in's (`tool_names.Registry.name`), so the model can't
+    /// use it. Sent once per tool, on the thread that loaded the list.
+    tool_left_out: struct { server: []const u8, tool: []const u8 },
 };
 
-/// Called on the owner thread; the slices in a notice are valid for the call.
+/// Called on the owner thread, but `tool_left_out` on the thread that loaded
+/// the list, so a sink locks what it keeps; the slices in a notice are valid
+/// for the call.
 pub const Notify = struct {
     context: *anyopaque,
     notice: *const fn (context: *anyopaque, notice: Notice) void,
@@ -915,6 +921,11 @@ pub const Runtime = struct {
         /// The last saved credential this server had or tried, so a stale
         /// one isn't taken twice.
         tried: ?[32]u8 = null,
+        /// The saved credential a sign-in replaced while that sign-in's save failed: the one this
+        /// server had or tried before it. The store may still hold it, and a refresh takes it as no
+        /// newer login; once it is gone, another fx logged out of it, and the refresh signs out
+        /// (`tests/tla/mcp_host/SharedLogins.tla` `seen`, LogoutStays).
+        replaced: ?[32]u8 = null,
         /// A save failed, and the user heard so.
         not_saved: bool = false,
         /// Its tools were asked for again with a login read after a 401, so
@@ -3185,6 +3196,11 @@ pub const Runtime = struct {
         if (r.options.notify) |n| n.notice(n.context, notice);
     }
 
+    /// Tells the surface that server `server`'s tool `tool` got no name.
+    pub fn noticeToolLeftOut(r: *Runtime, server: []const u8, tool: []const u8) void {
+        r.notify(.{ .tool_left_out = .{ .server = server, .tool = tool } });
+    }
+
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
@@ -3528,9 +3544,10 @@ pub const Runtime = struct {
         if (saved) |c| {
             defer secret.zeroAndFree(r.gpa, c);
             if (try r.take(f.server, c)) debug_trace.logf("mcp", "MCP refresh replaced server={s} reason=another fx refreshed", .{s.name});
-        } else if (r.flags[f.server].tried != null) {
-            // This fx's saved login is gone. Refreshing would save it back and
-            // undo that (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays).
+        } else if (r.flags[f.server].tried != null or r.flags[f.server].replaced != null) {
+            // This fx's saved login is gone, or the one its sign-in replaced.
+            // Refreshing would save a login back and undo the logout that removed
+            // it (`tests/tla/mcp_host/SharedLogins.tla` LogoutStays, EndedElsewhere).
             if (f.lock) |*l| l.release();
             f.lock = null;
             return r.signOutAfterLoginGone(f.server);
@@ -3574,8 +3591,10 @@ pub const Runtime = struct {
     /// failed. Both start empty: a login saved before this one is not the one the engine holds now,
     /// so a save that can't write leaves `tried` empty, and a logout revokes the saved login too.
     fn saveSignedIn(r: *Runtime, i: usize) !void {
+        const before = r.flags[i].tried;
         r.setLoginFlags(i, .{ .signed_in = true });
         try r.saveCredential(i);
+        if (r.flags[i].not_saved) r.flags[i].replaced = before;
     }
 
     /// The flags of a server whose saved login another fx removed: signed out
@@ -3638,6 +3657,12 @@ pub const Runtime = struct {
         return std.mem.eql(u8, &tried, &credentials.digest(saved));
     }
 
+    /// Whether `saved` is the login server `i`'s sign-in replaced but couldn't save over.
+    fn replacedBy(r: *const Runtime, i: usize, saved: []const u8) bool {
+        const replaced = r.flags[i].replaced orelse return false;
+        return std.mem.eql(u8, &replaced, &credentials.digest(saved));
+    }
+
     fn retryRefreshes(r: *Runtime) void {
         for (r.refreshes.items) |*f| if (!f.sent) r.tryRefresh(f) catch |err| {
             debug_trace.logf("mcp", "MCP refresh not started server={s} err={s}", .{ r.resolved.servers[f.server].name, @errorName(err) });
@@ -3694,7 +3719,7 @@ pub const Runtime = struct {
     /// and another fx then logged out of it or dropped it. It signs out as a
     /// refresh does (`signOutAfterLoginGone`), not only at its next refresh.
     fn lostHeldLogin(taken: Taken, flags: Flags) bool {
-        return taken == .none_saved and flags.signed_in and flags.tried != null;
+        return taken == .none_saved and flags.signed_in and (flags.tried != null or flags.replaced != null);
     }
 
     /// Whether server `i` needs a login once `pickUpLogin` has looked at the
@@ -3710,7 +3735,7 @@ pub const Runtime = struct {
     /// `saved` given to server `i`, as `takeSaved` does.
     fn take(r: *Runtime, i: usize, saved: []const u8) !bool {
         const s = r.resolved.servers[i];
-        if (r.holds(i, saved)) return false;
+        if (r.holds(i, saved) or r.replacedBy(i, saved)) return false;
         r.flags[i].tried = credentials.digest(saved);
         // One the server can't use isn't a login: the server still needs one.
         if (!try r.engine.useCredential(s.name, saved)) {
@@ -3831,6 +3856,7 @@ fn signInEvent(notice: Notice) ?struct { server: []const u8, kind: sign_in_event
         // Its `needs_login` came just before and left the event.
         .login_dropped => null,
         .not_saved => |saved| .{ .server = saved.server, .kind = .not_saved },
+        .tool_left_out => null,
     };
 }
 
@@ -6289,6 +6315,16 @@ test "a server that still holds its login signs out when the saved copy is gone,
     try testing.expect(!Runtime.lostHeldLogin(.unread, stepped_up));
     // A login this fx dropped itself is gone from it already; one it never saved isn't its own.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .tried = digest }));
+    try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
+}
+
+test "a server whose sign-in replaced a saved login it couldn't save over signs out when that login is gone" {
+    const digest: [32]u8 = @splat(7);
+    // A stepped-up login from a sign-in whose save failed: no saved login is its own, but it replaced one.
+    const replaced: Runtime.Flags = .{ .needs_login = true, .signed_in = true, .replaced = digest };
+    try testing.expect(Runtime.lostHeldLogin(.none_saved, replaced));
+    try testing.expect(!Runtime.lostHeldLogin(.kept_out, replaced));
+    // One that replaced nothing can't tell a logout from a store that was empty.
     try testing.expect(!Runtime.lostHeldLogin(.none_saved, .{ .needs_login = true, .signed_in = true }));
 }
 
