@@ -2442,15 +2442,16 @@ describe("gateway stream lifecycle", () => {
 
       expect(limited.code).toBe(0);
       expect(limitedJson.output).toContain("CONTEXT_LIMIT_ASK_COMPLETE");
-      expect(limited.stderr).toContain("project instruction file");
+      expect(limited.stderr).toContain("Project instructions in \"");
       expect(limited.stderr).toContain("skill description");
       // A context notice ends its line once, on stderr and in the JSON notices.
-      expect(limited.stderr).not.toMatch(/skill descriptions shortened[^\n]*\n\n/);
+      expect(limited.stderr).not.toMatch(/skill descriptions? (was|were) cut[^\n]*\n\n/);
       for (const notice of (limitedJson as { notices?: Array<{ text: string }> }).notices ?? []) {
         expect(notice.text).not.toMatch(/\n$/);
       }
       expect(limited.stderr).toContain('name="skill_chunk_bytes" action="blocked"');
-      expect(limited.stderr).toContain("source=workspace settings");
+      expect(limited.stderr).toContain("limit set in this workspace's settings");
+      expect(limited.stderr).not.toContain("source=workspace settings");
       expect(gateway.requestCount()).toBe(1);
       const limitedPrompt = promptText(gateway.requests[0]!.body);
       const limitedRequest = gatewayRequest(gateway.requests[0]!.body);
@@ -2493,7 +2494,7 @@ describe("gateway stream lifecycle", () => {
       expect(unlimited.code).toBe(0);
       expect(unlimitedJson.output).toContain("CONTEXT_LIMIT_ASK_COMPLETE");
       expect(unlimited.stderr).toContain("skill description");
-      expect(unlimited.stderr).not.toContain("project instruction file");
+      expect(unlimited.stderr).not.toContain("Project instructions in \"");
       expect(unlimited.stderr).not.toContain("skill resource");
       expect(gateway.requestCount()).toBe(2);
       const unlimitedPrompt = promptText(gateway.requests[1]!.body);
@@ -2864,10 +2865,10 @@ describe("gateway stream lifecycle", () => {
           );
         }
         const compactScrollback = await tui.captureFullScrollback();
-        expect(compact).not.toContain("project instruction file");
-        expect(compact).not.toContain("toolbox menu shortened");
-        expect(compactScrollback).not.toContain("project instruction file");
-        expect(compactScrollback).not.toContain("toolbox menu shortened");
+        expect(compact).not.toContain("Project instructions in \"");
+        expect(compact).not.toContain("The list of skills and tools for the model was cut");
+        expect(compactScrollback).not.toContain("Project instructions in \"");
+        expect(compactScrollback).not.toContain("The list of skills and tools for the model was cut");
         expect(gateway.requestCount()).toBe(1);
         expect(promptText(gateway.requests[0]!.body)).toContain(
           "project_instruction_file_bytes",
@@ -2876,12 +2877,12 @@ describe("gateway stream lifecycle", () => {
         await tui.sendKeys("C-o");
         const full = await tui.waitForPane(
           (text) =>
-            text.includes("project instruction file") &&
-            text.includes("toolbox menu shortened"),
+            text.includes("Project instructions in \"") &&
+            text.includes("The list of skills and tools for the model was cut"),
           15_000,
         );
-        expect(full.indexOf("project instruction file")).toBeLessThan(
-          full.indexOf("toolbox menu shortened"),
+        expect(full.indexOf("Project instructions in \"")).toBeLessThan(
+          full.indexOf("The list of skills and tools for the model was cut"),
         );
         // A notice line leads with its time, then its topic.
         expect(full).toMatch(/\d{2}:\d{2}:\d{2} · context:/);
@@ -2896,12 +2897,12 @@ describe("gateway stream lifecycle", () => {
         const restored = await tui.waitForPane(
           (text) =>
             text.includes("CONTEXT_LIMIT_FIRST_COMPLETE") &&
-            !text.includes("project instruction file") &&
-            !text.includes("toolbox menu shortened"),
+            !text.includes("Project instructions in \"") &&
+            !text.includes("The list of skills and tools for the model was cut"),
           15_000,
         );
-        expect(restored).not.toContain("project instruction file");
-        expect(restored).not.toContain("toolbox menu shortened");
+        expect(restored).not.toContain("Project instructions in \"");
+        expect(restored).not.toContain("The list of skills and tools for the model was cut");
 
         await tui.sendText("verify the bounded project context again");
         await tui.waitForReplyAndTurnEnd("CONTEXT_LIMIT_SECOND_COMPLETE", 30_000);
@@ -2910,18 +2911,18 @@ describe("gateway stream lifecycle", () => {
         await tui.resizeWindow(123, 34);
         const resizedCompact = await tui.capturePane();
         expect(resizedCompact).toContain("CONTEXT_LIMIT_SECOND_COMPLETE");
-        expect(resizedCompact).not.toContain("project instruction file");
-        expect(resizedCompact).not.toContain("toolbox menu shortened");
+        expect(resizedCompact).not.toContain("Project instructions in \"");
+        expect(resizedCompact).not.toContain("The list of skills and tools for the model was cut");
 
         await tui.sendKeys("C-o");
         const finalFull = await tui.waitForPane(
           (text) =>
-            text.includes("project instruction file") &&
-            text.includes("toolbox menu shortened"),
+            text.includes("Project instructions in \"") &&
+            text.includes("The list of skills and tools for the model was cut"),
           15_000,
         );
-        expect(finalFull.split("project instruction file").length - 1).toBe(1);
-        expect(finalFull.split("toolbox menu shortened").length - 1).toBe(1);
+        expect(finalFull.split("Project instructions in \"").length - 1).toBe(1);
+        expect(finalFull.split("The list of skills and tools for the model was cut").length - 1).toBe(1);
         await tui.sendKeys("C-o");
 
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -2943,7 +2944,7 @@ describe("gateway stream lifecycle", () => {
         const replay = replayFrames.stdout.toString();
         expect(replay).toContain("CONTEXT_LIMIT_FIRST_COMPLETE");
         expect(replay).toContain("CONTEXT_LIMIT_SECOND_COMPLETE");
-        expect(replay).toContain("toolbox menu shortened");
+        expect(replay).toContain("The list of skills and tools for the model was cut");
       } finally {
         if (tui) await tui.kill();
         gateway.stop();
@@ -2976,9 +2977,10 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("PROJECT_OMISSION_ASK_COMPLETE");
-      expect(result.stderr).toContain("reason=oversized rule file");
-      expect(result.stderr).toContain("reason=selection cap");
-      expect(result.stderr).toContain("[context] project instructions");
+      expect(result.stderr).toContain(" (too large); ");
+      expect(result.stderr).toContain(" (too many files apply); ");
+      expect(result.stderr).toContain("fx left out the project instructions in \"");
+      expect(result.stderr).not.toContain("reason=");
       expect(gateway.requests).toHaveLength(2);
       expect(promptText(gateway.requests[0]!.body)).toContain(
         'reason="oversized rule file"',
@@ -3021,28 +3023,28 @@ describe("gateway stream lifecycle", () => {
         await tui.sendText("inspect the deeply scoped target");
         const compact = await tui.waitForReplyAndTurnEnd("PROJECT_OMISSION_TUI_COMPLETE", 30_000);
         const compactScrollback = await tui.captureFullScrollback();
-        expect(compact).not.toContain("reason=oversized rule file");
-        expect(compact).not.toContain("reason=selection cap");
-        expect(compactScrollback).not.toContain("reason=oversized rule file");
-        expect(compactScrollback).not.toContain("reason=selection cap");
+        expect(compact).not.toContain(" (too large); ");
+        expect(compact).not.toContain(" (too many files apply); ");
+        expect(compactScrollback).not.toContain(" (too large); ");
+        expect(compactScrollback).not.toContain(" (too many files apply); ");
         expect(gateway.requests).toHaveLength(2);
 
         await tui.sendKeys("C-o");
         const full = await tui.waitForPane(
           (text) =>
-            text.includes("reason=oversized rule file") &&
-            text.includes("reason=selection cap"),
+            text.includes(" (too large); ") &&
+            text.includes(" (too many files apply); "),
           15_000,
         );
-        expect(full.indexOf("reason=oversized rule file")).toBeLessThan(
-          full.indexOf("reason=selection cap"),
+        expect(full.indexOf(" (too large); ")).toBeLessThan(
+          full.indexOf(" (too many files apply); "),
         );
         await tui.sendKeys("C-o");
         await tui.waitForPane(
           (text) =>
             text.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
-            !text.includes("reason=oversized rule file") &&
-            !text.includes("reason=selection cap"),
+            !text.includes(" (too large); ") &&
+            !text.includes(" (too many files apply); "),
           15_000,
         );
         expect(readFileSync(stderrPath, "utf8")).toBe("");

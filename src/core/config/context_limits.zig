@@ -70,7 +70,39 @@ pub const Source = enum {
             .command_line => "command line",
         };
     }
+
+    /// Where the value came from, as a notice for a person says it.
+    pub fn phrase(self: Source) []const u8 {
+        return switch (self) {
+            .compiled_default => "set by default",
+            .user_global => "set in your settings",
+            .user_workspace => "set in this workspace's settings",
+            .command_line => "set on the command line",
+        };
+    }
 };
+
+/// Writes "300 bytes, the skill_catalog_bytes limit set on the command line",
+/// the words a notice uses for a limit that cut or left something out.
+pub fn writeLimit(writer: *std.Io.Writer, name: Name, amount: usize, unit: []const u8, source: Source) std.Io.Writer.Error!void {
+    try writer.print("{d} {s}, the {s} limit {s}", .{ amount, unit, @tagName(name), source.phrase() });
+}
+
+/// Writes "; change it with --context-limit <name>=BYTES|off".
+pub fn writeChangeHint(writer: *std.Io.Writer, name: Name) std.Io.Writer.Error!void {
+    try writer.print("; change it with --context-limit {s}=BYTES|off", .{@tagName(name)});
+}
+
+test "a limit reads in words, with where its value came from" {
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeLimit(&writer, .skill_catalog_bytes, 300, "bytes", .command_line);
+    try writeChangeHint(&writer, .skill_catalog_bytes);
+    try std.testing.expectEqualStrings(
+        "300 bytes, the skill_catalog_bytes limit set on the command line; change it with --context-limit skill_catalog_bytes=BYTES|off",
+        writer.buffered(),
+    );
+}
 
 pub const Value = union(enum) {
     bytes: usize,
