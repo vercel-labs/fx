@@ -9,9 +9,9 @@
 //! menu answers every key and closes" in `app_input_runtime.zig` walks each
 //! one.
 //!
-//! The fork menu, the sign-in picker, and a `$` skill list are not composer
-//! menus: the first two read no search, and the last searches with part of
-//! the draft, not the whole composer. They still share the footer's menu
+//! The fork menu, its question, the sign-in picker, and a `$` skill list are
+//! not composer menus: the first three read no search, and the last searches
+//! with part of the draft, not the whole composer. They still share the footer's menu
 //! block, and `Surface` puts all of them in one order. The footer draws the
 //! first open one (`src/ui/footer/surface_frame.zig`), and the keys go to
 //! that same one (`Menus(App).top`), so what the screen shows is what the
@@ -23,9 +23,13 @@ const agents = @import("../agents/agents.zig");
 /// The surfaces that share the footer's menu block, the one on top first.
 /// The footer draws only the first open one, and the keys go to it.
 pub const Surface = enum {
+    /// `/fork`'s question whether the fork takes copies of the session's
+    /// subagents (D97). It is a prompt, as a question or an approval is, so
+    /// it covers the sign-in picker too until it is answered.
+    fork_question,
     /// The sign-in picker. A request or a background step can open it over
-    /// a menu that keeps its own draft (`own_draft_menus`), the fork menu, or
-    /// a `$` skill list, and it covers them until it closes.
+    /// a menu that keeps its own draft (`own_draft_menus`), the fork menu's
+    /// list, or a `$` skill list, and it covers them until it closes.
     sign_in,
     /// The agent list, which shows each agent it highlights. It covers every
     /// menu, and the prompts of the agent it shows.
@@ -37,6 +41,7 @@ pub const Surface = enum {
     help,
     /// The session picker of the agent whose composer it is.
     sessions,
+    /// `/fork`'s list of prompts, before it asks its question.
     fork,
     /// `/model` and the Ctrl+P catalog.
     model,
@@ -46,10 +51,10 @@ pub const Surface = enum {
     skills,
 
     /// The composer menu this surface is, or null for the sign-in picker and
-    /// the fork menu.
+    /// the fork menu and its question.
     pub fn composerMenu(self: Surface) ?ComposerMenu {
         return switch (self) {
-            .sign_in, .fork => null,
+            .fork_question, .sign_in, .fork => null,
             inline else => |surface| @field(ComposerMenu, @tagName(surface)),
         };
     }
@@ -113,10 +118,15 @@ pub const ComposerMenuSet = std.EnumSet(ComposerMenu);
 
 /// Help, `/effort`, `/usage`, and the agent list keep the draft they set
 /// aside themselves; the others set it aside in the input runtime. The
-/// sign-in picker opening and an agent switch close only the others
-/// (`App.closeComposerMenusOf`): the agent list switches the agent it shows
-/// while it stays open.
+/// sign-in picker opening closes only the others
+/// (`App.closeComposerMenusOf`), and it covers these until it closes.
 pub const own_draft_menus = ComposerMenuSet.initMany(&.{ .agents, .help, .effort, .usage });
+
+/// An agent switch closes every other menu, help, `/effort`, and `/usage`
+/// too, so each gives its draft back to the agent that leaves
+/// (`App.closeComposerMenusForSwitch`): the agent list switches the agent it
+/// shows while it stays open.
+pub const agent_switch_keeps = ComposerMenuSet.initOne(.agents);
 
 pub fn Menus(comptime App: type) type {
     return struct {
@@ -143,7 +153,8 @@ pub fn Menus(comptime App: type) type {
         }
 
         /// The menu that holds the composer when it is also on top, so it
-        /// takes the keys. Null under the sign-in picker or the fork menu.
+        /// takes the keys. Null under the sign-in picker or the fork menu or
+        /// its question.
         pub fn keyMenu(app: *App, agent: anytype) ?ComposerMenu {
             const surface = top(app, agent) orelse return null;
             return surface.composerMenu();
@@ -180,8 +191,12 @@ pub fn Menus(comptime App: type) type {
         fn surfaceOpen(app: *App, agent: anytype, surface: Surface) bool {
             return switch (surface) {
                 .sign_in => signInPickerShows(app, agent),
+                .fork_question => if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.fork_menu.asking()
+                else
+                    false,
                 .fork => if (comptime agents.hasAgentField(App, "session_persistence"))
-                    agent.session_persistence.fork_menu.active()
+                    agent.session_persistence.fork_menu.active() and !agent.session_persistence.fork_menu.asking()
                 else
                     false,
                 inline else => |menu_surface| isOpen(app, agent, comptime menu_surface.composerMenu().?),

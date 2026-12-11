@@ -6090,6 +6090,8 @@ test "steering that stops a reply on the wire joins its step, so a one-step turn
 
     try expectSteeringJoinedTheStep(&hooks, &gateway, &steps, 2, "STEER_MID_REPLY");
     try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_REPLY", "STEER_MID_REPLY" });
+    // The stopped reply's text and the steered reply are two answers.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
 }
 
 test "two steers that each stop a reply on the wire both join its step, so a one-step turn answers them" {
@@ -6263,6 +6265,9 @@ fn expectSteeredAfterEarlierText(hooks: *const FakeAgentRuntimeDeps, gateway: *c
         if (std.mem.find(u8, shown, "EARLIER_RUN_TEXT") != null) break true;
     } else false);
     try expectNewlineBeforeText(hooks, "STEERED_DONE");
+    // The earlier run's text and the steered reply are two answers, so a
+    // host that joins answer text starts the reply as a new one.
+    try std.testing.expect(test_support.answerBreakBetweenTexts(hooks));
     try std.testing.expectEqual(@as(?u32, null), hooks.model_calls.items[0].recovered_on_try);
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
@@ -10238,6 +10243,137 @@ test "processQueuedPrompt stops for review when uncertain tool reconciliation re
     const checkpoint = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(session_codec.RecoveryToolState.uncertain, checkpoint.tool_state);
     try std.testing.expectEqual(@as(usize, 2), checkpoint.consumed_provider_attempts);
+}
+
+test "processQueuedPrompt starts a new answer after a provider-run tool in the middle of a reply" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, tool: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "code execution", .tool = "code_execution" },
+        .{ .name = "a web search", .tool = "exa_search" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const calls = [_]ToolCall{.{
+            .id = "provider_tool_1",
+            .name = case.tool,
+            .arguments_json = "{}",
+            .provider_result = "{\"result\":\"2\"}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{.{
+            .chunks = &.{"Let me compute."},
+            .streamed_tool_starts = &calls,
+            .streamed_provider_results = &calls,
+            .chunks_after_tool_starts = &.{"The answer is 2."},
+            .content = "Let me compute.The answer is 2.",
+            .tool_calls = &calls,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
+    }
+}
+
+test "processQueuedPrompt puts a paragraph break in the reply's text after a tool with no row" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, before: []const []const u8, after: []const []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "plain text", .before = &.{"Let me compute."}, .after = &.{"The answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "text that ends its line", .before = &.{"Let me compute.\n"}, .after = &.{"The answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a break that the text brings", .before = &.{"Let me compute."}, .after = &.{"\n\nThe answer is 2."}, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a line break in a chunk of its own", .before = &.{"Let me compute."}, .after = &.{ "\n", "\nThe answer is 2." }, .expected = "Let me compute.\n\nThe answer is 2." },
+        .{ .name = "a CRLF split over two chunks", .before = &.{"Let me compute."}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\r\n\nThe answer is 2." },
+        .{ .name = "text that ends its line, then a CRLF split over two chunks", .before = &.{"Let me compute.\n"}, .after = &.{ "\r", "\nThe answer is 2." }, .expected = "Let me compute.\n\r\nThe answer is 2." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const calls = [_]ToolCall{.{
+            .id = "provider_tool_1",
+            .name = "code_execution",
+            .arguments_json = "{}",
+            .provider_result = "{\"result\":\"2\"}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{.{
+            .chunks = case.before,
+            .streamed_tool_starts = &calls,
+            .streamed_provider_results = &calls,
+            .chunks_after_tool_starts = case.after,
+            .content = "Let me compute.The answer is 2.",
+            .tool_calls = &calls,
+            .finish_reason = .stop,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        // The source is what ACP, `fx ask` and the saved reply read; the
+        // rendered text is what the TUI, a terminal and a subagent show.
+        const source = try std.mem.join(alloc, "", hooks.assistant_sources.items);
+        defer alloc.free(source);
+        try std.testing.expectEqualStrings(case.expected, source);
+        const rendered = try std.mem.join(alloc, "", hooks.texts.items);
+        defer alloc.free(rendered);
+        // The rendered text drops a carriage return and keeps its line break.
+        const shown = try std.mem.replaceOwned(u8, alloc, case.expected, "\r", "");
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, rendered, shown) != null);
+        // No flush cuts a `\r\n` apart, or a terminal shows the `\r`.
+        for (hooks.texts.items) |text| try std.testing.expect(!std.mem.endsWith(u8, text, "\r"));
+        // The saved reply, which `fx ask --json` gives as `final_output`.
+        try std.testing.expectEqualStrings(case.expected, hooks.finish_assistant_text.?);
+    }
+}
+
+test "processQueuedPrompt ends a failed turn with an answer break after its text" {
+    const alloc = std.testing.allocator;
+    const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
+    const malformed: FakeCompletion = .{
+        .chunks = &.{"Let me read it."},
+        .content = "Let me read it.",
+        .tool_calls = &failed,
+        .finish_reason = .provider_error,
+        .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+    };
+    const Case = struct { name: []const u8, replies: []const FakeCompletion, step_limit: u32 };
+    const cases = [_]Case{
+        .{ .name = "a cut reply that ends the turn", .step_limit = 1, .replies = &.{
+            .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length },
+        } },
+        .{ .name = "three unreadable tool calls", .step_limit = 8, .replies = &.{ malformed, malformed, malformed } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var gateway = FakeGateway.init(alloc, case.replies);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.agent_step_limit = case.step_limit;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        // A later turn, such as one for a subagent's report, starts a new
+        // answer only after a break that follows this turn's last text.
+        const texts = hooks.assistant_sources.items.len;
+        try std.testing.expect(texts > 0);
+        const breaks = hooks.answer_break_at.items;
+        try std.testing.expect(breaks.len > 0);
+        try std.testing.expectEqual(texts, breaks[breaks.len - 1]);
+    }
 }
 
 test "a provider-run search row ends when its result streams in, before the answer after it" {

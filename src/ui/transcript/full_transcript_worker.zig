@@ -463,7 +463,7 @@ pub const Load = struct {
 
     pub fn schedule(self: *Load, source: Source) !void {
         if (self.task != null) return error.FullTranscriptPageWorkerBusy;
-        try self.start(source);
+        try self.start(source, false);
     }
 
     pub fn busy(self: *const Load) bool {
@@ -499,9 +499,11 @@ pub const Load = struct {
             full_transcript_page.sameSurface(task.source.request, request);
     }
 
-    fn start(self: *Load, source: Source) !void {
+    /// Starts a build. A test asks for its stop at once with `stopped`, so the
+    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
-        task.* = .{ .source = source };
+        task.* = .{ .source = source, .cancel_requested = .init(stopped) };
         if (comptime builtin.single_threaded) {
             task.run();
             self.task = task;
@@ -625,11 +627,23 @@ pub const WindowLoad = struct {
         capability: ?*session_child_store.SessionChildCapability,
     ) !void {
         if (self.task != null) return error.FullTranscriptWindowWorkerBusy;
+        try self.start(request, projection, capability, false);
+    }
+
+    /// Starts a window build; `stopped` as `Load.start` says.
+    fn start(
+        self: *WindowLoad,
+        request: WindowRequest,
+        projection: *full_transcript_screen.Projection,
+        capability: ?*session_child_store.SessionChildCapability,
+        stopped: bool,
+    ) !void {
         const task = try std.heap.c_allocator.create(WindowTask);
         task.* = .{
             .request = request,
             .projection = projection,
             .capability = capability,
+            .cancel_requested = .init(stopped),
         };
         if (comptime builtin.single_threaded) {
             task.run();
@@ -691,8 +705,7 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     var load: Load = .{};
     defer load.deinit();
-    try load.schedule(try longSourceForTest(4_000));
-    load.cancelActive();
+    try load.start(try longSourceForTest(4_000), true);
 
     const task = awaitCompletedForTest(&load);
     defer task.deinit();
@@ -711,13 +724,12 @@ test "a window build asked to stop ends at its next checkpoint with no window" {
 
     var load: WindowLoad = .{};
     defer load.deinit();
-    try load.schedule(.{
+    try load.start(.{
         .page_request = source.request,
         .target_offset = 0,
         .start_row = 0,
         .row_count = 30_000,
-    }, &projection, null);
-    load.cancelActive();
+    }, &projection, null, true);
 
     const task = awaitCompletedForTest(&load);
     defer task.deinit();

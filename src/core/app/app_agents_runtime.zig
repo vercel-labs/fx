@@ -1248,6 +1248,32 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Writes a semantic domain notice to `agent`'s own transcript: directly
+        /// when `agent` is on screen, or by swapping in its `ScreenSlot` via
+        /// `visitScreen` when hidden. Returns without writing if `agent` is no
+        /// longer open.
+        pub fn writeNoticeForAgent(app: *App, agent: *AppAgent, notice: types.SemanticNotice, record: bool) !void {
+            if (agent == agents.screenAgentOf(app)) {
+                try app.writeDomainNotice(notice, record);
+                return;
+            }
+            if (comptime !@hasField(App, "screen_owner")) return;
+            const screen: *ScreenSlot = if (agent == &app.main_agent and firstOpen(app))
+                &app.main_screen
+            else for (app.child_agents.items) |child| {
+                if (agent == &child.agent) break &child.screen;
+            } else return;
+            const Payload = struct {
+                notice: types.SemanticNotice,
+                record: bool,
+
+                fn run(self: @This(), visited: *App, _: *agents.Agent) anyerror!void {
+                    try visited.writeDomainNotice(self.notice, self.record);
+                }
+            };
+            try visitScreen(app, agent, screen, Payload{ .notice = notice, .record = record }, Payload.run);
+        }
+
         /// True when the hidden `child` has events for the loop to handle or
         /// assistant text left to pace out.
         pub fn hasPendingWork(child: *ChildAgent) bool {
@@ -3278,8 +3304,10 @@ pub fn Runtime(comptime App: type) type {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
             }
+            // Each worker stops, its cancel and its stop in one step, before any thread is joined below, so none
+            // starts a queued prompt that `dropSet` then misses (`tests/tla/submit_gate/SubmitGate.tla`
+            // NoSilentDrop, `mutant-join-before-stop`, `mutant-cancel-then-stop`).
             for (set) |entry| {
-                entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
@@ -3466,8 +3494,13 @@ pub fn Runtime(comptime App: type) type {
             // A hidden instance is never polled, so its picker closes and its
             // open is dropped before it leaves the screen, or that open would
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
-            // SwitchAway, OpenFromCard, ThemeNotWedged).
-            if (comptime @hasDecl(App, "closeComposerMenusOf")) app.closeComposerMenusOf(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // SwitchAway, OpenFromCard, ThemeNotWedged). Help, `/effort`, and
+            // `/usage` close too, with no key, so each gives its draft back to
+            // the agent leaving and never shows over the next one's (R3.8).
+            if (comptime @hasDecl(App, "closeComposerMenusForSwitch")) app.closeComposerMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
+            // The sign-in picker and its key field take every key on screen,
+            // so they close before another agent's draft shows.
+            if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();
             // A `/model <name>` waiting for the catalog was for the agent
             // leaving; its notice goes on that agent's screen, still shown.
             // Only here: shutdown's own `attach` drops nothing.
@@ -3545,6 +3578,9 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            // A choice started on the agent that leaves, such as a key save that
+            // would switch its provider, must not act on the one that comes.
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
             // Now, before another agent's check can choose another credential: a check that holds only on screen
             // goes with the switch, not with a later hidden tick (R4.8).
             input_submit_runtime.SubmitRuntime(App).noteLeftScreen(app, agents.screenAgentOf(app));
@@ -3858,7 +3894,6 @@ pub fn Runtime(comptime App: type) type {
             attach(app, null);
             closeHandoffs(app);
             for (app.child_agents.items) |child| {
-                child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -4392,11 +4427,9 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
-            // A close the user chose leaves no monitors to restart, as a quit
-            // does; after it no session is left to name the record by. It
-            // clears the record only once the close can no longer fail and
-            // leave this instance open with its monitors running.
-            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
+            // The close resets the first instance, so a launch prompt it still
+            // held goes now, before that reset loses it (R3.8, R3.9).
+            input_submit_runtime.SubmitRuntime(App).dropLaunchPromptOnFirstClose(app);
             first.worker.requestShutdown();
             dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
@@ -4506,12 +4539,15 @@ pub fn Runtime(comptime App: type) type {
             // The instance's own host stops first, so no work the close ends
             // owes a report into the tree.
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
-            stopSet(app, tree.items, root_host);
-            // A stop, not only a cancel: a cancelled worker goes on to its next
-            // queued prompt, which would start before the close counts it
-            // (`dropPrompts`, `tests/tla/submit_gate/SubmitGate.tla`
-            // NoSilentDrop, `mutant-close-cancels-only`).
+            if (root_host) |host| host.closeTree();
+            // A stop, not only a cancel, and before `stopSet` joins the
+            // subagents' threads, which can take seconds: a worker that is
+            // not stopped goes on to its next queued prompt, which would
+            // start before the close counts it (`dropPrompts`,
+            // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
+            // `mutant-close-cancels-only`, `mutant-join-before-stop`).
             root.worker.requestShutdown();
+            stopSet(app, tree.items, root_host);
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
             return dropSet(app, tree.items);
         }

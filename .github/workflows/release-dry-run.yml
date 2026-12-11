@@ -1,8 +1,11 @@
 name: Release dry run
 
-# Every night, builds and qualifies main's head the way Release does, so a PGSO,
+# Every night, builds and qualifies main's newest commit whose CI push run
+# passed every job (scripts/green_main.py) the way Release does, so a PGSO,
 # verify, size, or startup break shows up the next morning instead of on
-# release day. It runs the three PGSO workflows, the Linux packaging checks,
+# release day. When no recent commit passed, or the lookup fails, it builds
+# main's head, so no night goes untested. A dispatch on a branch builds the
+# branch. It runs the three PGSO workflows, the Linux packaging checks,
 # the arm64 release eligibility check, and the unsigned macOS Intel build. The
 # PGSO workflows have no schedule of their own; this is their nightly run.
 #
@@ -16,15 +19,18 @@ name: Release dry run
 # queue, and the PGSO workflows it calls take their groups from this
 # workflow's name, so it never cancels a release's PGSO run.
 #
-# A run on main opens or updates the issue "Nightly release dry run failed"
-# when a job fails or does not finish in time, and closes it when a later
-# run passes.
+# A run on main opens or updates the issue "Nightly release dry run failed",
+# naming the commit it built, when a job fails or does not finish in time,
+# and closes it when a later run passes.
 # scripts/release_dry_run.py does that work. A dispatch on a branch reports
 # nothing.
 
 on:
+  # 02:07 UTC: the hour with the fewest merges and the shortest macOS queue
+  # over 14 days in December 2026. A night takes about 4 hours when the macOS
+  # queue is short, so it ends hours before the US work day.
   schedule:
-    - cron: "7 8 * * *"
+    - cron: "7 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -37,28 +43,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  select:
+    name: Select the commit to build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The pick walks main's first-parent history.
+          fetch-depth: 0
+
+      - name: Pick main's newest green commit
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != refs/heads/main ]; then
+            echo "A run on ${REF} builds its own commit ${HEAD_SHA}."
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! GREEN_SHA=$(python3 -m scripts.green_main newest --repo "$GITHUB_REPOSITORY"); then
+            echo "::warning::could not look up main's newest green commit; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          elif [ -z "$GREEN_SHA" ]; then
+            echo "::warning::no recent commit on main passed CI on push; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          else
+            echo "Building ${GREEN_SHA}, main's newest commit that passed CI on push."
+          fi
+          echo "sha=${GREEN_SHA}" >> "$GITHUB_OUTPUT"
+
   build-linux-aarch64:
+    needs: select
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-linux-arm64.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
 
   build-linux-x86_64:
+    needs: select
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-linux-x86_64.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
 
   build-macos-arm64:
+    needs: select
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-macos-arm64.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
 
   # The same job as Release's package-linux, without the version check.
   # scripts/tests/test_release_dry_run.py keeps the two the same.
   package-linux:
-    needs: [build-linux-aarch64, build-linux-x86_64]
+    needs: [select, build-linux-aarch64, build-linux-x86_64]
     name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -82,6 +136,8 @@ jobs:
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
 
       - name: Require native host
         run: test "$(uname -m)" = "$ARCH"
@@ -139,7 +195,7 @@ jobs:
   # job runs those checks and stops before signing, which needs the
   # apple-signing approval.
   check-macos-arm64:
-    needs: build-macos-arm64
+    needs: [select, build-macos-arm64]
     name: Check macos-arm64 eligibility
     runs-on: macos-15
     timeout-minutes: 20
@@ -148,6 +204,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
 
       - name: Require native arm64 host
         run: test "$(uname -m)" = arm64
@@ -173,16 +231,22 @@ jobs:
   # Release's build-macos-x86_64 without its signing and notarization, which
   # need the apple-signing approval.
   build-macos-x86_64:
+    needs: select
     name: Build macos-x86_64 (unsigned)
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a release
+      # binary, as in Release.
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
+          use-cache: false
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
@@ -195,6 +259,7 @@ jobs:
 
   report:
     needs:
+      - select
       - build-linux-aarch64
       - build-linux-x86_64
       - build-macos-arm64
@@ -218,8 +283,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The commit the night built, or the run's own when the pick failed.
+          COMMIT: ${{ needs.select.outputs.sha || github.sha }}
         run: >-
           python3 -m scripts.release_dry_run report
           --repo "$GITHUB_REPOSITORY"
           --run-url "$RUN_URL"
-          --commit "$GITHUB_SHA"
+          --commit "$COMMIT"

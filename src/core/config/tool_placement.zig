@@ -162,15 +162,21 @@ pub fn behindToolbox(settings: Overrides, command_line: []const Override) Behind
     return behind;
 }
 
-test "the defaults put install_skill behind toolbox and leave the rest direct" {
+test "the defaults put monitor and install_skill behind toolbox and leave the rest direct" {
     const behind = behindToolbox(.{}, &.{});
-    try std.testing.expectEqual(@as(usize, 1), behind.len);
-    try std.testing.expectEqualStrings("install_skill", behind.slice()[0]);
+    try std.testing.expectEqual(@as(usize, 2), behind.len);
+    try std.testing.expectEqualStrings("monitor", behind.slice()[0]);
+    try std.testing.expectEqualStrings("install_skill", behind.slice()[1]);
+    try std.testing.expectEqual(Placement.toolbox, placementOf(.{}, .monitor));
+    var direct: Overrides = .{};
+    direct.set(.monitor, .direct);
+    try std.testing.expectEqual(Placement.direct, placementOf(direct, .monitor));
 }
 
 test "settings move tools either way, and the command line wins over them" {
     var settings: Overrides = .{};
     settings.set(.web_search, .toolbox);
+    settings.set(.monitor, .direct);
     settings.set(.install_skill, .direct);
     var behind = behindToolbox(settings, &.{});
     try std.testing.expectEqual(@as(usize, 1), behind.len);

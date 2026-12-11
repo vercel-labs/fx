@@ -1233,6 +1233,33 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 20000);
 
+  test("request: a key that a Responses error event quotes across the detail's cut shows none of its bytes", async () => {
+    // The detail keeps its first 253 bytes, then "...". The key starts at
+    // byte 236 of it, so the cut takes all of the key but its last byte.
+    const detailPrefix = "invalid_api_key: ";
+    const keyStart = 236;
+    const message = `${"x".repeat(keyStart - detailPrefix.length - 1)} own-provider-token ${"y".repeat(40)}`;
+    const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+    const wire = `event: error\ndata: ${JSON.stringify(event)}\n\n`;
+    const f = fixture(undefined, { [responsesFake.path]: () => new Response(wire, { headers: { "content-type": "text/event-stream" } }) });
+    try {
+      connection(f, "remote").protocol = "openai-responses";
+      f.save();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, FX_PROVIDER: "remote", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream" };
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 15000 });
+      const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+      const routeFailure = readFileSync(tracePath, "utf8").split("\n").find(line => line.includes("event=route_failure")) ?? "";
+      expect(result.code).toBe(1);
+      // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+      const cutKey = ` ${"*".repeat("own-provider-token".length - 1)}...`;
+      expect(notices).toContain(cutKey);
+      expect(result.stderr).toContain(cutKey);
+      expect(routeFailure).toContain("detail=invalid_api_key: x");
+      for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain("own-");
+    } finally { f.close(); }
+  }, 20000);
+
   test.each([
     ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
     ["an effort level's fields", (f: ReturnType<typeof fixture>) => { metadata(f).reasoning_efforts = { high: { model: "other" } }; }, "ReservedRequestField"],
@@ -3367,17 +3394,36 @@ describe("a custom connection as a run's choice", () => {
   // Two providers that name the same model, each counting input tokens its
   // own way: by default `local` many more than fx estimates. Each reply names
   // the question it answers, and a summary request gets a summary.
-  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean } = {}) {
+  // A model list the test can hold: a request that comes while it is held
+  // gets its answer only once the test releases it.
+  function heldModelList() {
+    let open: Promise<void> = Promise.resolve();
+    let release = () => {};
+    return {
+      hold() { open = new Promise<void>((resolve) => (release = resolve)); },
+      release() { release(); },
+      async answer() {
+        await open;
+        return Response.json({ object: "list", data: [{ id: "shared-model", object: "model" }] });
+      },
+    };
+  }
+
+  function twoCountingProviders(options: { inflates?: (provider: string, question?: string) => boolean; reasoning?: boolean; contextWindow?: number; modelList?: ReturnType<typeof heldModelList> } = {}) {
     const inflates = options.inflates ?? ((provider: string) => provider === "local");
+    // With a model list, `local` also lists its models from the server.
+    const modelList = options.modelList;
+    const routes: Record<string, () => Promise<Response>> = modelList ? { "/v1/models": () => modelList.answer() } : {};
     const f = fixture((body) => {
       const provider = f.requests.at(-1)!.authorization === null ? "local" : "remote";
       const last = String((body.messages as Array<{ content?: unknown }>).at(-1)?.content ?? "");
       const question = /question \d/.exec(last)?.[0];
       const reply = completion(body.model, question ? `ANSWERED ${question}` : "SUMMARY", inflates(provider, question) ? 15_000 : 100);
       return options.reasoning ? withReasoning(reply, { reasoning_content: `${provider.toUpperCase()}_REASONING ${question ?? "summary"}` }) : reply;
-    });
+    }, routes);
+    if (modelList) (f.settings.providers.local as any).fetch_models = true;
     for (const name of ["local", "remote"] as const) {
-      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: 16384, max_output_tokens: 1024, supports_tool_use: true } };
+      (f.settings.providers[name] as any).model_metadata = { "shared-model": { context_window: options.contextWindow ?? 16384, max_output_tokens: 1024, supports_tool_use: true } };
     }
     f.settings.models = { local: "shared-model", remote: "shared-model" };
     f.save();
@@ -3480,6 +3526,94 @@ describe("a custom connection as a run's choice", () => {
       f.close();
     }
   }, 90_000);
+
+  // `/compact` runs outside a turn, so it takes the calibration the history
+  // saved for its provider and model itself, as a turn's first request does:
+  // after a resume, and after a switch back from another provider.
+  // A catalog that lists the models from the server can still be loading
+  // when the compaction starts, so the compaction waits for it, as a turn
+  // does.
+  test.skipIf(!tmuxAvailable()).each([
+    ["from settings", false],
+    ["from a server that answers only while fx waits for it", true],
+  ] as const)("a /compact after a resume or a switch back scales its room by the provider's own token count, with models %s", async (_label, fromServer) => {
+    const modelList = fromServer ? heldModelList() : undefined;
+    // A window large enough that `local`'s count never makes a turn due.
+    const f = twoCountingProviders({ contextWindow: 262144, modelList });
+    const tracePath = join(f.home, "trace.log");
+    let tui: TmuxSession | null = null;
+    try {
+      const launch = async (args: string) => {
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} ${args}`,
+          cwd: f.workspace,
+          env: { ...f.env, TMPDIR: f.home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" },
+          width: 160,
+          height: 40,
+        });
+        await session.waitForComposer(30000);
+        return session;
+      };
+      const askAll = async (session: TmuxSession, questions: number[]) => {
+        for (const question of questions) {
+          await session.sendText(`question ${question}`);
+          await session.waitForReplyAndTurnEnd(`ANSWERED question ${question}`, 20000);
+        }
+      };
+      const commits = () => (readFileSync(tracePath, "utf8").match(/event=committed /g) ?? []).length;
+      // The room the compaction chose, and the token count it scaled it by.
+      const roomOf = async (session: TmuxSession, holdList = false) => {
+        const trace = await traceDuring(tracePath, async () => {
+          const before = commits();
+          if (holdList) modelList!.hold();
+          await session.sendText("/compact");
+          if (holdList) {
+            // The list answers once the compaction waits for it.
+            const waits = await waitForCondition(() => readFileSync(tracePath, "utf8").includes("manual compaction resolves capabilities"), 10000);
+            modelList!.release();
+            expect(waits).toBe(true);
+          }
+          expect(await waitForCondition(() => commits() > before, 15000)).toBe(true);
+          await session.waitForComposer(15000);
+        });
+        const line = /room after compaction .*/.exec(trace)?.[0] ?? "";
+        const field = (name: string) => new RegExp(`\\b${name}=(\\S+)`).exec(line)?.[1];
+        return { measured: field("measured_tokens"), after: Number(field("after_tokens")), compacted: Number(field("compacted_tokens")) };
+      };
+      // `local` counts about three times what fx estimates, so its calibration
+      // makes the compacted part's room smaller than the room after it.
+      const expectScaledRoom = (room: { measured?: string; after: number; compacted: number }) => {
+        expect(room.measured).toBe("15000");
+        expect(Number.isSafeInteger(room.after)).toBe(true);
+        expect(room.compacted).toBeLessThan(room.after);
+      };
+
+      tui = await launch("--provider local");
+      await askAll(tui, [1, 2, 3]);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd()).toBe(true);
+      await tui.kill();
+
+      tui = await launch("--resume last");
+      const resumed = await roomOf(tui);
+      expectScaledRoom(resumed);
+
+      await askAll(tui, [4, 5, 6]);
+      await tui.sendText("/provider remote");
+      await tui.waitForText("Switched to remote", 10000);
+      await askAll(tui, [7]);
+      await tui.sendText("/provider local");
+      await tui.waitForText("Switched to local", 10000);
+      // Right after the switch no request reached `local` yet, so the
+      // compaction finds its context window itself.
+      const switched = await roomOf(tui, fromServer);
+      expectScaledRoom(switched);
+      expect(switched.after).toBe(resumed.after);
+    } finally {
+      await (tui as TmuxSession | null)?.kill();
+      f.close();
+    }
+  }, 120_000);
 
   // Turns a provider's compaction block kept right after it keep their
   // reasoning only for the provider and model that wrote the block: another

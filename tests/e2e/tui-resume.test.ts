@@ -20,11 +20,10 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -56,7 +55,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
-import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 
@@ -411,6 +410,83 @@ test.skipIf(!tmuxAvailable())("suspended sessions retain exclusive writer owners
     rmSync(root, { recursive: true, force: true });
   }
 }, TIMEOUT * 3);
+
+// fx forecasts a Ctrl+Z stop that the kernel will discard, before the raise:
+// SIGTSTP ignored, or fx's process group leading its session. Under a shell's
+// job control the stop happens, and there is no forecast.
+for (const mode of ["job control", "own session", "ignored"] as const) {
+  test.skipIf(!tmuxAvailable() || (mode === "own session" && !Bun.which("python3")))(
+    `Ctrl+Z under ${mode}: ${mode === "job control" ? "fx stops, with no forecast line" : "the forecast line comes before the resume redraw, and fx goes on"}`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrlz-forecast-"));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log"), trace = join(root, "trace.log");
+      const gateway = startFakeGateway([]);
+      const env = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TRACE_LOG: trace };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i", cwd: workspace, isolated: true, remainOnExit: true, width: 100, height: 30,
+          env: { ...env, PS1: "STOP_SHELL> " },
+        });
+        await tui.waitForText("STOP_SHELL>", TIMEOUT);
+        // A shell's job leads its process group, which setsid(2) refuses, so
+        // a child of it leads the new session, as fx does under setsid(1).
+        const leader = [
+          "import os, sys",
+          "pid = os.fork()",
+          "if pid == 0:",
+          "    os.setsid()",
+          "    os.execv(sys.argv[1], sys.argv[1:])",
+          "sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))",
+        ].join("\n");
+        const fx = shellQuote(FX_BIN);
+        const pidFile = join(root, "fx.pid");
+        // `exec` keeps the pid, and the shell's job, that the wrapper writes.
+        const launch = mode === "job control" ? `/bin/sh -c ${shellQuote(`echo $$ > ${shellQuote(pidFile)}; exec ${fx}`)}`
+          : mode === "ignored" ? `/bin/sh -c ${shellQuote(`trap '' TSTP; exec ${fx}`)}`
+          : `python3 -c ${shellQuote(leader)} ${fx}`;
+        await tui.sendText(`${launch} 2>${shellQuote(stderr)}; echo "__FX_EXIT_$?__"`);
+        await tui.waitForStableComposer(TIMEOUT);
+        const traced = () => (existsSync(trace) ? readFileSync(trace, "utf8") : "");
+        const before = traced().length;
+        await tui.sendKeys("C-z");
+        if (mode === "job control") {
+          // The shell's prompt shows again only once its job stopped or
+          // ended; dash prints no "Stopped" line. fg then finds fx stopped,
+          // or no job, and no redraw is traced. A shell drops the rest of a
+          // list whose job stopped, so the exit marker follows fg.
+          await tui.waitForPane(pane => pane.trimEnd().endsWith("STOP_SHELL>"), TIMEOUT);
+          // The prompt also comes back when fx ends, so fx must be stopped.
+          const state = execFileSync("ps", ["-o", "stat=", "-p", readFileSync(pidFile, "utf8").trim()], { encoding: "utf8", timeout: 10_000 }).trim();
+          expect(state.startsWith("T")).toBe(true);
+          await tui.sendText(`fg; echo "__FX_EXIT_$?__"`);
+        }
+        await waitForCondition(() => traced().slice(before).includes("event=job_control_resume_redraw"), "fx's redraw after the Ctrl+Z", TIMEOUT);
+        await tui.waitForStableComposer(TIMEOUT);
+        const since = traced().slice(before);
+        const forecast = since.indexOf("[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop");
+        if (mode === "job control") {
+          expect(forecast).toBe(-1);
+        } else {
+          const reason = mode === "ignored" ? "ignored" : "process_group_leads_session";
+          expect(since).toContain(`[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=${reason}`);
+          expect(forecast).toBeLessThan(since.indexOf("event=job_control_resume_redraw"));
+        }
+        await tui.sendText("/quit");
+        await tui.waitForText("__FX_EXIT_0__", TIMEOUT);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+}
 
 test.skipIf(!tmuxAvailable())(
   "resume publication preserves history from a low native cursor",
@@ -6087,7 +6163,8 @@ test.skipIf(!tmuxAvailable())(
 
       const sessionId = sessionIdFromHome(home);
       const folder = sessionDir(home, sessionId);
-      const invocations = [["--resume", folder], ["session", "resume", folder]];
+      // `blobs/..` is the session's folder, as `cd -P` reads it.
+      const invocations = [["--resume", folder], ["session", "resume", folder], ["--resume", join(folder, "blobs", "..")]];
       for (const [index, args] of invocations.entries()) {
         const followUp = `folder follow-up ${index}`;
         const gateway = startFakeGateway([fakeGatewayFinalText(followUp)]);
@@ -6111,11 +6188,25 @@ test.skipIf(!tmuxAvailable())(
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       }
 
-      for (const args of [["--resume", outside], ["session", "resume", outside]]) {
-        const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
-        expect(refused.code).toBe(2);
-        expect(refused.stdout).toBe("");
-        expect(refused.stderr).toBe(`fx: ${outside} is not a session folder in this profile\n`);
+      // A link in the sessions folder to the session's folder names no
+      // session of its own, and `..` goes where the file system says.
+      const v2 = dirname(folder);
+      symlinkSync(folder, join(v2, "alias-folder"));
+      mkdirSync(join(root, "outside", sessionId));
+      symlinkSync(join(root, "outside", "session-789"), join(v2, "escape-folder"));
+      const refusedFolders = [
+        outside,
+        join(v2, "alias-folder"),
+        `${v2}/escape-folder/../${sessionId}`,
+        `${v2}/missing-folder/../${sessionId}`,
+      ];
+      for (const refusedFolder of refusedFolders) {
+        for (const args of [["--resume", refusedFolder], ["session", "resume", refusedFolder]]) {
+          const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
+          expect(refused.code).toBe(2);
+          expect(refused.stdout).toBe("");
+          expect(refused.stderr).toBe(`fx: ${refusedFolder} is not a session folder in this profile\n`);
+        }
       }
     } finally {
       if (active) await active.kill();
@@ -16101,26 +16192,10 @@ async function launchFxRecordingTty(
   return { session, stderrPath, ttyAfterPath, statusPath };
 }
 
-function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  if (existsSync(path)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const dir = join(path, "..");
-    const signal = AbortSignal.timeout(timeoutMs);
-    const watcher = watch(dir, () => {
-      if (existsSync(path)) {
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", () => {
-      watcher.close();
-      reject(new Error(`timed out waiting for ${path}`));
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve();
-    }
-  });
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
+async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
+  await waitForCondition(() => existsSync(path), `the marker file ${path}`, timeoutMs);
 }
 
 function singleWrapperChildPid(session: TmuxSession): number {
@@ -18142,6 +18217,80 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
     expectPacedFill(result.frames, 6000);
   }, TIMEOUT * 4);
 });
+
+/// The skill whose row the `$s1` list shows. Only that row holds its name,
+/// since the composer holds only `$s1`.
+const RESTORE_SKILL = "s1r-skill";
+
+/// Saves a one-turn session, adds `prompt` to its log as a prompt fx
+/// accepted and never delivered, and resumes it with `RESTORE_SKILL`
+/// installed, so the resume puts `prompt` back in the empty composer.
+async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "fx-resume-restore-skill-"));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(skillDir, "SKILL.md"), `---\nname: ${RESTORE_SKILL}\ndescription: A test skill named ${RESTORE_SKILL}.\n---\n\n# ${RESTORE_SKILL}\n`);
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SEED_DONE"));
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
+    FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
+    FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  const stderrPath = join(root, "resume.stderr");
+  let terminal: TmuxSession | undefined;
+  let passed = false;
+  try {
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "Seed one turn."], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
+    expect(code).toBe(0);
+    const sessionId = JSON.parse(out).session_id;
+    // The prompt was accepted and never delivered, as when fx stops right
+    // after Enter.
+    const lineCount = endedLogLines(home, sessionId).filter((line) => line.kind !== "snapshot").length;
+    let index = 0;
+    rebuildLog(home, sessionId, (line) => {
+      index++;
+      if (index !== lineCount) return line;
+      // `rebuildLog` numbers `seq` in place; the header keys keep their order.
+      const accepted = { v: 1, seq: 0, ts: line.ts, kind: "input_accepted", id: 1000, text: prompt };
+      return line.kind === "closed" ? [accepted, line] : [line, accepted];
+    });
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`;
+    terminal = await TmuxSession.create({
+      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      width: 100, height: 40, startupWaitMs: 0, stderrPath,
+    });
+    await drive(terminal);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    if (!passed) console.error(`restore skill list evidence kept: ${root}`);
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// A `$` draft typed before the restore is not tested here: the restore waits
+// only for the resume's first frame, not for the history written after it,
+// so no key can land in that window on purpose. The unit test "restored
+// prompts that join a $ draft leave the $ list on the text at the cursor"
+// covers it.
+test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens that word's list in the empty composer", async () => {
+  await resumeWithUndeliveredPrompt("run $s1", async (terminal) => {
+    const pane = await terminal.waitForPane((text) => composerText(text) === "run $s1" && text.includes(RESTORE_SKILL), TIMEOUT);
+    expect(pane).toContain("s1r-skill");
+    expect(await terminal.captureFullScrollback()).toContain(RESTORE_SINGULAR_NOTICE);
+  });
+}, TIMEOUT * 3);
 
 /// What `fx` and `fx -c` would call an unfinished turn in `home`'s root
 /// sessions: one still open, or one a crash or a closed window ended.
