@@ -1793,6 +1793,7 @@ test "a child is held until it is collected, and no other pid is" {
     try std.testing.expect(!childHeldUntilCollected(std.c.getpid()));
     try std.testing.expect(!childHeldUntilCollected(1));
     try std.testing.expect(!childHeldUntilCollected(0));
+    try std.testing.expect(!childHeldUntilCollected(-1));
 }
 
 test "the kernel collects exited children itself only while SIGCHLD is ignored or SA_NOCLDWAIT is set" {

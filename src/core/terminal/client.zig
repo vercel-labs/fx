@@ -3033,6 +3033,45 @@ test "a launcher is collected as soon as its terminal ends with nothing left in 
     try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
 }
 
+/// Runs the exit close on a thread of its own, so a test can bound its wait.
+const ExitCloseRun = struct {
+    var done: std.Io.Event = .unset;
+
+    fn run(runtime: *Runtime) void {
+        runtime.closeOwnedTerminals();
+        done.set(io_mod.getIo());
+    }
+};
+
+test "closing owned terminals for exit finishes and collects the launcher once when its command ends as the close begins" {
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    LauncherWatch.arm();
+    defer LauncherWatch.disarm();
+    var go: GoSignal = undefined;
+    try go.init(fixture.home);
+    defer go.deinit();
+    // The command ends by itself once the close has recorded its tree, so the
+    // launcher ends, and its control thread collects it, while the close runs.
+    const session_id = try fixture.start("read -r _ < ./" ++ GoSignal.name ++ "; exit 0");
+    defer alloc.free(session_id);
+    ExitGate.arm(&go, null, null, session_id);
+    defer ExitGate.disarm();
+
+    ExitCloseRun.done = .unset;
+    const thread = try std.Thread.spawn(.{}, ExitCloseRun.run, .{&fixture.runtime});
+    LauncherWatch.waitFor(&ExitCloseRun.done, 15_000) catch @panic("the exit close did not finish within 15 s");
+    thread.join();
+    if (ExitGate.failure) |err| return err;
+    fixture.runtime.joinExitDrainForTest(15_000);
+    try std.testing.expect(fixture.runtime.backend_drained);
+    try std.testing.expectEqual(@as(usize, 1), LauncherWatch.collected.load(.acquire));
+    try std.testing.expect(!process_tree.exitedChildIsUncollected(LauncherWatch.pid.load(.acquire)));
+}
+
 test "closing a terminal collects the launcher that was kept for its session" {
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();

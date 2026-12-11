@@ -7,8 +7,10 @@ stateDiagram-v2
     TreeNoted --> TreeNoted: A noted process in a session of its own starts a child
     TreeNoted --> ShellHungUp: fx hangs up the shell, which ends, and keeps the launcher's process entry
     ShellHungUp --> ShellHungUp: A noted process in a session of its own starts a child
-    ShellHungUp --> SessionEmpty: fx stops the noted processes and lists them again until nothing is new, kills them, ends every process of the launcher's session, then collects the entry
+    ShellHungUp --> SessionEmpty: fx stops the noted processes and lists them again until nothing is new, kills them, ends every process of the launcher's session with no collect in between, then collects the entry
     SessionEmpty --> FxGone: fx exits after a bounded wait
+
+    ShellHungUp --> StrangerSwept: Planted reap_in_sweep, fx collects the entry after it decided to end the session and before it does, another program takes the pid, and the end reaches that program's processes
 
     ShellHungUp --> ChildHoldsPty: Planted record_once, only the noted processes die
     ShellHungUp --> ChildHoldsPty: Planted no_relist, fx kills the noted processes without listing them again
@@ -23,16 +25,24 @@ stateDiagram-v2
 
     FxGone --> [*]
     FxGoneHeld --> [*]
+    StrangerSwept --> [*]
     TerminalGone --> [*]
     DaemonLives --> [*]
 
     note right of FxGoneHeld
         Breaks NoHolderAfterCleanExit: after a normal exit something still
         holds the PTY, which keeps its backend from draining.
-        Shortest paths: launcher_wait takes 7 steps, Start, OpenBegin,
-        BeginExit, ExitRecord, ExitHangup, ExitKill, FinishExit. record_once
+        Shortest paths: launcher_wait takes 8 steps, Start, OpenBegin,
+        BeginExit, ExitRecord, ExitHangup, ExitKill, ExitSweep, FinishExit. record_once
         adds ForkLate after ExitRecord, no_relist adds ForkAway after
         ExitRecord, and early_reap adds ReapLauncher after ExitHangup.
+    end note
+
+    note right of StrangerSwept
+        Breaks NoStrangerSwept: the exit close ended processes of a session
+        that another program leads. Shortest path, 9 steps: Start, OpenBegin,
+        BeginExit, ExitRecord, ExitHangup, ExitKill, ReapLauncher, TakePid,
+        ExitSweep.
     end note
 
     note right of SessionEmpty
