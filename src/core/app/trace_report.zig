@@ -3751,13 +3751,18 @@ fn commandOutputBody(
         masking.log(.no_line, "command output entry {d} written as [redacted]: no shown or folded block keeps its line", .{id});
         return "[redacted]";
     };
-    var own: text_utils.SecretValues = .{};
-    for (lines.items) |line| {
-        // Escape codes go first: a key right after one has a token byte before it, so findSecretSpan would not match it.
-        const stripped = try stripAnsiEscapes(arena, line);
-        try own.collect(arena, stripped);
-        try secrets.collect(arena, stripped);
+    // The lines are read as one text, since a password can run on past a
+    // line break, as after a shell line continuation. Escape codes go first:
+    // a key right after one has a token byte before it, so findSecretSpan
+    // would not match it.
+    var joined: std.ArrayList(u8) = .empty;
+    for (lines.items, 0..) |line, index| {
+        if (index > 0) try joined.append(arena, '\n');
+        try joined.appendSlice(arena, try stripAnsiEscapes(arena, line));
     }
+    var own: text_utils.SecretValues = .{};
+    try own.collect(arena, joined.items);
+    try secrets.collect(arena, joined.items);
     if (own.overflow) {
         masking.log(.own_values_overflow, "command output entry {d} written as [redacted]: its line holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
         return "[redacted]";
@@ -3834,20 +3839,23 @@ fn timelineText(
     pieces: ?RowPieces,
 ) ![]const u8 {
     const stripped = try stripAnsiEscapes(arena, text);
-    var out: std.ArrayList(u8) = .empty;
+    var kept: std.ArrayList(u8) = .empty;
     var it = std.mem.splitScalar(u8, stripped, '\n');
     while (it.next()) |line| {
         const trimmed = std.mem.trimEnd(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         if (isBannerNoiseLine(trimmed)) continue;
-        if (out.items.len > 0) try out.append(arena, '\n');
+        if (kept.items.len > 0) try kept.append(arena, '\n');
         const piece_masked = if (pieces) |p|
             try text_utils.maskSecretPieces(arena, trimmed, p.values, &p.masking.budget)
         else
             trimmed;
-        try out.appendSlice(arena, try text_utils.maskSecretsCutShortCollect(arena, piece_masked, secrets));
+        try kept.appendSlice(arena, piece_masked);
     }
-    return out.items;
+    // The kept lines are masked as one text, once: a password can run on past
+    // a line break, as after a shell line continuation or inside quotes, and
+    // a line masked alone would show its rest.
+    return text_utils.maskSecretsCutShortCollect(arena, kept.items, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -5390,6 +5398,41 @@ test "trace transcript masks whole secrets in answered questions of any length" 
     try std.testing.expect(std.mem.find(u8, text, "LEAKED") == null);
     try std.testing.expect(std.mem.find(u8, text, "Paste the staging API key?") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
+}
+
+test "trace masks a password that runs on after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A shell line continuation, and a line break inside a quoted password,
+    // keep the password going on the next line.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 3, "mysql -uroot -pabcS3c\\");
+    try putCommandLine(arena, &command_lines, 3, "retSuffixC prod");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran mysql -uroot -pabcS3c\\\nretSuffixA prod" } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Run:\nmysql -p\"ReplySecretLine1\nReplySecretLine2\" db\nML_DONE" } },
+        .{ .raw_bytes = .{
+            .id = 3,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ mysql -uroot -pabcS3c\\\n│ retSuffixC prod",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    for (0..3) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        for ([_][]const u8{ "S3c", "retSuffix", "ReplySecret" }) |piece| {
+            try std.testing.expect(std.mem.find(u8, text, piece) == null);
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 1), "text"), "ML_DONE") != null);
 }
 
 test "trace transcript masks a secret that a line break splits" {
