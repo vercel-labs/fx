@@ -1077,9 +1077,8 @@ describe("cli: closed terminal", () => {
     "            if needle:",
     "                if needle in buf:",
     "                    os.close(master)",
-    "                    if mode == 'ask_stream':",
-    "                        sys.stdout.write('PTY_CLOSED\\n')",
-    "                        sys.stdout.flush()",
+    "                    sys.stdout.write('PTY_CLOSED\\n')",
+    "                    sys.stdout.flush()",
     "                    break",
     "            elif len(buf) > 0:",
     "                os.close(master)",
@@ -1275,36 +1274,70 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
+  /**
+   * Runs `fx ask --auto "Say hi."` on a terminal against a local gateway that
+   * refuses its key with a 401, as the real gateway refuses a key it does not
+   * know, but only once the terminal has closed. So fx learns of the refusal,
+   * if it asked at all, after its terminal is gone. The terminal closes at
+   * fx's startup probe, or once fx sends its model request.
+   */
+  async function askRefusedAfterHangUp(closeAt: "startup_probe" | "model_request"): Promise<{ status: number; stderr: string }> {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-pty-refused-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const asked = settleable();
+    const closed = settleable();
+    const gateway = startDynamicFakeGateway(async () => {
+      asked.settle();
+      await closed.promise;
+      return Response.json({ error: { message: "Invalid API key", type: "authentication_error" } }, { status: 401 });
+    });
+    try {
+      return await runInPty({
+        mode: "wait_needle",
+        argv: ["ask", "--auto", "Say hi."],
+        cwd: workspace,
+        needle: closeAt === "startup_probe" ? "\x1b[6n" : "NEVER-PRINTED",
+        closeWhen: closeAt === "model_request" ? asked.promise : undefined,
+        onPtyClosed: () => closed.settle(),
+        env: {
+          HOME: home,
+          TERM: "xterm-256color",
+          AI_GATEWAY_API_KEY: "pty-startup-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+      });
+    } finally {
+      closed.settle();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
   test.skipIf(!Bun.which("python3"))(
     "fx ask in a terminal closing during the startup probe exits 129 with empty stderr",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-pty-startup-")));
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      mkdirSync(workspace, { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      try {
-        const result = await runInPty({
-          mode: "wait_needle",
-          argv: ["ask", "--auto", "Say hi."],
-          cwd: workspace,
-          needle: "\x1b[6n",
-          env: {
-            HOME: home,
-            TERM: "xterm-256color",
-            AI_GATEWAY_API_KEY: "pty-startup-key",
-            FX_MODEL: FAKE_GATEWAY_MODEL,
-            FX_DISABLE_KEYCHAIN: "1",
-            FX_AUTO_UPGRADE: "0",
-            FX_SOUND: "0",
-            FX_TEST_SKIP_ONBOARDING: "1",
-          },
-        });
-        expect(result).toEqual({ status: 129, stderr: "" });
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
+      // fx usually ends before it asks the model; a slow runner can let it ask first.
+      expect(await askRefusedAfterHangUp("startup_probe")).toEqual({ status: 129, stderr: "" });
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx ask whose terminal closes while its model request waits exits 129 with empty stderr when the key is then refused",
+    async () => {
+      expect(await askRefusedAfterHangUp("model_request")).toEqual({ status: 129, stderr: "" });
     },
     TIMEOUT,
   );
@@ -2501,6 +2534,23 @@ describe("cli: closed terminal", () => {
   }
 
   /**
+   * Checks the record at `path` after the 200 to a kept sign-out's revocation
+   * raced the terminal's close. fx forgets the sign-out only once it reads
+   * that 200. A revocation that the hang-up stopped first leaves the sign-out
+   * kept, for the next `fx login` or `fx logout` to send again
+   * (`src/core/auth/pending_revocation.zig`). Either way nobody was told of
+   * the dropped ones, so their count stays.
+   */
+  function expectRacedSignOutRecord(path: string, refreshToken: string, dropped: number): void {
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    const left = (record.entries ?? []).map((entry: { refresh_token: string }) => entry.refresh_token);
+    const outcome = left.length === 0 ? "was confirmed before fx saw the hang-up" : "was stopped by the hang-up and stays kept";
+    console.log(`cli: closed terminal: the kept sign-out's revocation ${outcome}`);
+    expect([[], [refreshToken]]).toContainEqual(left);
+    expect(record.dropped).toBe(dropped);
+  }
+
+  /**
    * Runs `fx <argv>` on a terminal against a local fake that holds the first
    * request to `heldPath`, closes the terminal once that request arrives, and
    * expects a quiet 129. Returns every path the fake was asked for, in order.
@@ -3005,10 +3055,7 @@ describe("cli: closed terminal", () => {
         });
         // The kept sign-out's revocation, and no sign-in after it.
         expect(paths).toEqual(["/revoke"]);
-        const record = JSON.parse(readFileSync(kept, "utf8"));
-        // The confirmed sign-out is gone; nobody was told of the dropped ones.
-        expect(record.entries ?? []).toEqual([]);
-        expect(record.dropped).toBe(2);
+        expectRacedSignOutRecord(kept, "kept-codex-refresh", 2);
         expect(existsSync(join(home, ".fx", "chatgpt-auth.json"))).toBe(false);
       } finally {
         rmSync(home, { recursive: true, force: true });
@@ -3050,9 +3097,7 @@ describe("cli: closed terminal", () => {
           env: (base) => localSubscriptionEnv(home, base),
         });
         expect(paths.filter((path) => path === "/revoke")).toEqual(["/revoke"]);
-        const record = JSON.parse(readFileSync(kept, "utf8"));
-        expect(record.entries ?? []).toEqual([]);
-        expect(record.dropped).toBe(2);
+        expectRacedSignOutRecord(kept, "kept-mcp-refresh", 2);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
@@ -3174,10 +3219,7 @@ describe("cli: closed terminal", () => {
           env: (base) => localSubscriptionEnv(home, base),
         });
         expect(paths).toEqual(["/revoke"]);
-        const record = JSON.parse(readFileSync(kept, "utf8"));
-        expect(record.entries ?? []).toEqual([]);
-        // Nobody was told of the dropped sign-outs, so the next retry still tells.
-        expect(record.dropped).toBe(2);
+        expectRacedSignOutRecord(kept, "kept-codex-refresh", 2);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
@@ -3205,9 +3247,7 @@ describe("cli: closed terminal", () => {
         });
         // The kept sign-out's revocation, and no sign-in discovery after it.
         expect(paths.slice(paths.indexOf("/revoke"))).toEqual(["/revoke"]);
-        const record = JSON.parse(readFileSync(kept, "utf8"));
-        expect(record.entries ?? []).toEqual([]);
-        expect(record.dropped).toBe(2);
+        expectRacedSignOutRecord(kept, "kept-mcp-refresh", 2);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
