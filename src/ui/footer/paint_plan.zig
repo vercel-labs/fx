@@ -649,6 +649,20 @@ fn pushSteeringRows(
     }
 }
 
+/// Whether the footer draws the sign-in picker or its key field, which the
+/// hint row names. The picker shows when it is the menu block's top surface
+/// (`composer_menu.Surface`), and the key field with the composer. A prompt
+/// over either hides it here as it takes its keys (`modalPromptShows`).
+fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
+    const view = input.ctx.auth_picker;
+    const key_in_composer = view.stage == .api_key and view.api_key_inline;
+    const shown = if (key_in_composer)
+        input.input_visible
+    else
+        input.show_picker and input.picker_kind == .auth;
+    return if (shown) .shown else .hidden;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -1049,6 +1063,7 @@ pub fn composeFooterFrame(
             alloc,
             approval_active,
             ctx,
+            signInOnScreen(input),
             shell.layout.cols,
         );
     };
