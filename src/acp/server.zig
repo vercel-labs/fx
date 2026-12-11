@@ -439,10 +439,10 @@ pub const ServerState = struct {
     flag_provider_model: ?[]u8 = null,
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
-    /// The profile's speeds, kept while nothing chose the model, so new
-    /// sessions follow the team's start model (`token_pass.startModel`), and
-    /// the answer that start model was last set for.
-    token_pass_start: ?struct { fast_mode: bool, ultrafast_mode: bool, has_pass: bool = false } = null,
+    /// Set while nothing chose the launch workspace's model, so new sessions
+    /// follow the team's start model (`token_pass.startModel`): the answer
+    /// that start model was last set for.
+    token_pass_start: ?struct { has_pass: bool = false } = null,
     process_provider_override: bool = false,
     permission_mode: types.PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
@@ -3674,7 +3674,7 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
         .{ .credential = api_key, .credential_source = source, .tenant = state.gateway_team },
     );
     if (model_source != .compiled_default or state.process_model_override) return;
-    state.token_pass_start = .{ .fast_mode = state.turn_settings.fast_mode, .ultrafast_mode = state.turn_settings.ultrafast_mode };
+    state.token_pass_start = .{};
     applyTokenPassStartModel(state);
 }
 
@@ -3728,8 +3728,8 @@ fn settleTokenPassAnswer(state: *ServerState, need: TokenPassNeed) void {
         .wait => check.awaitAnswer(state.alloc, null),
     }
     // A prompt's thread can take the answer too; new sessions follow it here.
-    const profile = state.token_pass_start orelse return;
-    if (check.hasPass() != profile.has_pass) applyTokenPassStartModel(state);
+    const start = state.token_pass_start orelse return;
+    if (check.hasPass() != start.has_pass) applyTokenPassStartModel(state);
 }
 
 /// A prompt's side calls, such as its title, run on Token Pass models only
@@ -3744,11 +3744,12 @@ fn awaitTokenPassForPrompt(state: *ServerState, cancel: *const std.atomic.Value(
 }
 
 /// Puts new sessions on the team's start model, unless a client chose
-/// another model since. Token Pass credit pays only for standard speed.
+/// another model since, at the speeds the rule gives it
+/// (`session_pair.runSpeeds`).
 fn applyTokenPassStartModel(state: *ServerState) void {
-    const profile = if (state.token_pass_start) |*value| value else return;
+    const start = if (state.token_pass_start) |*value| value else return;
     const has_pass = if (state.token_pass_run) |*check| check.hasPass() else false;
-    profile.has_pass = has_pass;
+    start.has_pass = has_pass;
     const target = token_pass.startModelFor(state.selected_model, state.configured_model, has_pass) orelse return;
     if (!std.mem.eql(u8, state.selected_model, target)) {
         const owned = state.alloc.dupe(u8, target) catch |err| {
@@ -3759,8 +3760,59 @@ fn applyTokenPassStartModel(state: *ServerState) void {
         state.selected_model = owned;
         debug_trace.logf("token_pass", "start model={s}", .{target});
     }
-    state.turn_settings.fast_mode = if (has_pass) false else profile.fast_mode;
-    state.turn_settings.ultrafast_mode = if (has_pass) false else profile.ultrafast_mode;
+    const speeds = session_pair.runSpeeds(speedInputs(state), has_pass);
+    state.turn_settings.fast_mode = speeds.fast_mode;
+    state.turn_settings.ultrafast_mode = speeds.ultrafast_mode;
+}
+
+/// What a new session's speeds come from (`session_pair.SpeedInputs`): the
+/// settings' speeds as `initialize` read them, with the environment's
+/// ultrafast mode, and `fx acp`'s speed flags. Only `initialize` sets them,
+/// so they hold for every new session.
+fn speedInputs(state: *const ServerState) session_pair.SpeedInputs {
+    return .{
+        .settings = .{
+            .fast_mode = state.configured_fast_mode,
+            .ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode,
+        },
+        .fast_flag = state.cfg.fast_override,
+        .ultrafast_flag = state.cfg.ultrafast_override,
+    };
+}
+
+test "speedInputs takes the settings' speeds, the environment's ultrafast mode, and fx acp's speed flags" {
+    const Case = struct {
+        name: []const u8,
+        configured_fast: bool = false,
+        configured_ultrafast: bool = false,
+        /// As `configureUltrafastStartup` sets it: the flag, else the environment.
+        process_ultrafast: ?bool = null,
+        fast_flag: ?bool = null,
+        ultrafast_flag: ?bool = null,
+        expect: session_pair.SpeedInputs,
+    };
+    const cases = [_]Case{
+        .{ .name = "the settings alone", .configured_fast = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = false } } },
+        .{ .name = "FX_ULTRAFAST counts as a setting, not a flag", .process_ultrafast = true, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = true } } },
+        .{ .name = "FX_ULTRAFAST=0 over the settings' ultrafast mode", .configured_ultrafast = true, .process_ultrafast = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false } } },
+        .{ .name = "--no-ultrafast over FX_ULTRAFAST", .process_ultrafast = false, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .ultrafast_flag = false } },
+        .{ .name = "--fast also sets --no-ultrafast", .configured_ultrafast = true, .process_ultrafast = false, .fast_flag = true, .ultrafast_flag = false, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .fast_flag = true, .ultrafast_flag = false } },
+        .{ .name = "--ultrafast also sets --no-fast", .configured_fast = true, .process_ultrafast = true, .fast_flag = false, .ultrafast_flag = true, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true }, .fast_flag = false, .ultrafast_flag = true } },
+    };
+    for (cases) |case| {
+        var state = ServerState{
+            .alloc = std.testing.allocator,
+            .cfg = undefined,
+            .writer = jsonrpc.Writer.init(),
+            .configured_fast_mode = case.configured_fast,
+            .configured_ultrafast_mode = case.configured_ultrafast,
+            .process_ultrafast_override = case.process_ultrafast,
+        };
+        state.cfg.fast_override = case.fast_flag;
+        state.cfg.ultrafast_override = case.ultrafast_flag;
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expect, speedInputs(&state));
+    }
 }
 
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
@@ -3939,6 +3991,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     try fixture.init(std.testing.allocator, .fake);
     defer fixture.deinit();
     const state = &fixture.state;
+    state.configured_fast_mode = true;
     state.turn_settings.fast_mode = true;
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
@@ -4819,18 +4872,6 @@ fn loadMergedSettings(state: *const ServerState, alloc: Allocator, workspace_roo
     return config_runtime.loadMergedSettingsFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), workspace_root, .chosen_by_caller);
 }
 
-/// The model a session in `workspace_root` on `provider` takes when no flag
-/// or environment value names one, as a new session does
-/// (`config_runtime.settingsModelFor`). It reads the settings now, not at
-/// `initialize`, so a load refused for want of a model works once the person
-/// saves one, as the refusal says. A libfx host reads no settings files and
-/// takes fx's own models. Caller owns it.
-pub fn settingsModelFor(state: *const ServerState, alloc: Allocator, workspace_root: []const u8, provider: model_provider.ProviderId) ![]u8 {
-    var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, workspace_root);
-    defer settings.deinit(alloc);
-    return alloc.dupe(u8, try config_runtime.settingsModelFor(state.cfg.default_model, &settings.models, provider, null));
-}
-
 /// Step one of a session's pair (`session_pair.choose`): what it runs, with
 /// the model still open when nothing chose it, and for a new session what
 /// it saves. Owns its slices; free with `deinit`.
@@ -4918,16 +4959,11 @@ pub fn planSessionPair(state: *const ServerState, alloc: Allocator, workspace_ro
 /// returns, and the speeds a new session runs at. Takes the plan's slices.
 pub fn finishSessionPair(state: *ServerState, alloc: Allocator, plan: *PairPlan) !SessionPair {
     const has_pass = if (state.token_pass_run) |*check| check.hasPass() else false;
-    // The profile's speeds, before Token Pass changed the launch workspace's.
-    const base: session_pair.Speeds = if (state.token_pass_start) |profile|
-        .{ .fast_mode = profile.fast_mode, .ultrafast_mode = profile.ultrafast_mode }
-    else
-        .{ .fast_mode = state.turn_settings.fast_mode, .ultrafast_mode = state.turn_settings.ultrafast_mode };
     const model: session_pair.Model = switch (plan.model) {
         .chosen => |chosen| .{ .chosen = chosen },
         .start_model => .start_model,
     };
-    const done = session_pair.finish(model, state.cfg.default_model, has_pass, base);
+    const done = session_pair.finish(model, state.cfg.default_model, has_pass, speedInputs(state));
     const owned_model = switch (plan.model) {
         .chosen => |chosen| chosen,
         .start_model => try alloc.dupe(u8, done.model),
