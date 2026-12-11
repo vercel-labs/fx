@@ -720,7 +720,9 @@ fn fetchGatewayJsonAtUrlCore(
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     if (failedGatewayJsonStatus(response.head.status)) |status| return .{ .http_status = status };
 
+    // The request carried the key, and its answer can quote it.
     var transfer_buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &transfer_buffer);
     const raw_reader = response.reader(&transfer_buffer);
     const body = decodeGatewayJsonBody(alloc, response.head.content_encoding, raw_reader, max_gateway_json_bytes) catch |err| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
