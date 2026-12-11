@@ -81,15 +81,18 @@ REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
 # that may start a regex literal, and in a template's `${ }` its braces.
 CODE_STOP = re.compile(r"//|/\*|[\"'`/]")
 NESTED_CODE_STOP = re.compile(r"//|/\*|[\"'`/{}]")
+# The characters that end a ' or " string's text, and the tokens that stop a
+# template's text. STRING_BODY and TEMPLATE_STOP read them, and so do the
+# indexes of _LiteralEnds.
+STRING_ENDS = {quote: quote + "\n" for quote in "'\""}
+TEMPLATE_TOKENS = ("`", "${")
 # The text of a ' or " string up to its quote or the end of its line; a
 # backslash takes the next character with it, a line break too.
-STRING_BODY = {
-    quote: re.compile(r"(?:[^" + quote + r"\\\n]|\\[\s\S]?)*") for quote in "'\""
-}
+STRING_BODY = {quote: re.compile(r"(?:[^" + re.escape(ends) + r"\\]|\\[\s\S]?)*") for quote, ends in STRING_ENDS.items()}
 # A regex literal's text up to its `/`: a `/` in a [class] does not end it,
 # and it ends at the end of its line.
 REGEX_BODY = re.compile(r"(?:[^\\\n/\[]|\\[\s\S]?|\[(?:[^\\\n\]]|\\[\s\S]?)*\]?)*")
-TEMPLATE_STOP = re.compile(r"\\[\s\S]?|`|\$\{")
+TEMPLATE_STOP = re.compile(r"\\[\s\S]?|" + "|".join(re.escape(token) for token in TEMPLATE_TOKENS))
 NOT_NEWLINE = re.compile(r"[^\n]")
 
 
@@ -370,7 +373,7 @@ class _LiteralEnds:
         """_Lexer.quoted_end: the quote or line break the string meets."""
         quote = self.text[at]
         if quote not in self._quoted:
-            self._quoted[quote] = _AlignedStops(self.text, re.compile("[" + quote + "\n]"))
+            self._quoted[quote] = _AlignedStops(self.text, re.compile("[" + re.escape(STRING_ENDS[quote]) + "]"))
         found = self._quoted[quote].first(at + 1)
         return len(self.text) if found is None else found
 
@@ -378,16 +381,24 @@ class _LiteralEnds:
         """_Lexer.template_stop, without the backslashes, which it steps over
         as the reader does."""
         if self._template is None:
-            self._template = _AlignedStops(self.text, re.compile(r"`|\$(?=\{)"))
+            # Each token's first character, where the rest follows it.
+            starts = "|".join(re.escape(token[0]) + (f"(?={re.escape(token[1:])})" if len(token) > 1 else "") for token in TEMPLATE_TOKENS)
+            self._template = _AlignedStops(self.text, re.compile(starts))
         found = self._template.first(index)
         if found is None:
             return None
-        token = "`" if self.text[found] == "`" else "${"
+        token = next(token for token in TEMPLATE_TOKENS if self.text.startswith(token, found))
         return found, token, found + len(token)
 
     def regex_end(self, start: int) -> int:
-        """_Lexer.regex_end, from a table of where REGEX_BODY ends from
-        each place, outside a [class] and in one, made from the end back."""
+        """_Lexer.regex_end, from a table made from the end back of where a
+        regex body ends from each place, outside a [class] and in one. A
+        regex cannot give the end from every start in linear time, so this
+        table writes REGEX_BODY's rule a second time: a backslash takes the
+        next character, a line break or a `/` outside a class ends the body,
+        and `[` and `]` open and close a class.
+        test_the_literal_index_ends_each_literal_where_the_reader_does keeps
+        the two in step."""
         if self._regex is None:
             text, size = self.text, len(self.text)
             outside = [size] * (size + 2)
