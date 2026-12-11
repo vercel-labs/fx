@@ -1130,17 +1130,29 @@ test "the activity band holds as many rows as a static status label paints, at e
 // took about 3 times as long to count as before #5520.
 test "the activity band count of a long label reads only the rows the band holds" {
     const alloc = std.testing.allocator;
-    var reads: [2]usize = undefined;
-    for ([_]usize{ 60, 600 }, 0..) |words, index| {
-        var label: std.ArrayList(u8) = .empty;
-        defer label.deinit(alloc);
-        try label.appendSlice(alloc, "\u{26a0} ");
-        for (0..words) |_| try label.appendSlice(alloc, "word ");
-        const before = display_width.unitReadsForTest();
-        for ([_]u16{ 20, 40 }) |cols| try std.testing.expectEqual(@as(u16, 3), staticActivityLabelRows(label.items, cols, 3));
-        reads[index] = display_width.unitReadsForTest() - before;
+    const Case = struct { lead: []const u8, cols: []const u16 };
+    for ([_]Case{
+        .{ .lead = "", .cols = &.{ 20, 40 } },
+        // From #5559's gate (FXC-3863): with one column left after the
+        // marker, the label's widest character decides whether the marker
+        // hangs, so the count reads the label up to its first character as
+        // wide as any can be, here the one right after the marker.
+        .{ .lead = "\u{65e5} ", .cols = &.{3} },
+    }) |case| {
+        var reads: [2]usize = undefined;
+        for ([_]usize{ 60, 600 }, 0..) |words, index| {
+            var label: std.ArrayList(u8) = .empty;
+            defer label.deinit(alloc);
+            try label.appendSlice(alloc, "\u{26a0} ");
+            try label.appendSlice(alloc, case.lead);
+            for (0..words) |_| try label.appendSlice(alloc, "word ");
+            const before = display_width.unitReadsForTest();
+            for (case.cols) |cols| try std.testing.expectEqual(@as(u16, 3), staticActivityLabelRows(label.items, cols, 3));
+            reads[index] = display_width.unitReadsForTest() - before;
+        }
+        errdefer std.debug.print("columns {any}: {d} reads for 60 words, {d} for 600\n", .{ case.cols, reads[0], reads[1] });
+        try std.testing.expectEqual(reads[0], reads[1]);
     }
-    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 const LeftOn = enum { link, link_and_styles };
