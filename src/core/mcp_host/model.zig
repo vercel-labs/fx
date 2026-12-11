@@ -288,6 +288,8 @@ pub const Catalog = struct {
         access: Access,
         cancel: Cancel,
     ) !tool_mcp_runtime.SearchResult {
+        // As `toolSchema`: a search cancelled before it starts starts no server.
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         // A subagent's view from before the servers changed finds none of them, and says why.
         if (c.accessChanged(access)) return .{ .model_output = try tool_search.writeServersChanged(alloc, tool_mcp_runtime.servers_changed_reason) };
         const servers = c.currentServers();
@@ -1206,6 +1208,39 @@ test "an instance's server filter allows the tools of its servers and refuses th
     const query = try lexical_relevance.prepare("echo");
     const found = try c.searchTools(a, .{ .query = &query, .kind = .mcp }, .{}, .{}, refused, null);
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
+}
+
+test "a search cancelled before it starts starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const query = try lexical_relevance.prepare("echo");
+    try testing.expectError(error.Cancelled, c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, &cancel));
+    // The runtime takes its requests in turn, so once a later one is
+    // answered, a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(runtime_mod.State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
 }
 
 test "a call that names no reader gets the model's envelope, not a command's data" {

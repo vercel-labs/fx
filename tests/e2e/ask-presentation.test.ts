@@ -2242,6 +2242,87 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY says Working until the provider starts to reason, then Thinking, and clears the row for the answer",
+    async () => {
+      const root = createRoot();
+      let sendReasoningStart = () => {};
+      const reasoningGate = new Promise<void>((resolve) => {
+        sendReasoningStart = resolve;
+      });
+      let sendAnswer = () => {};
+      const answerGate = new Promise<void>((resolve) => {
+        sendAnswer = resolve;
+      });
+      const gateway = startDynamicFakeGateway(() => {
+        const encoder = new TextEncoder();
+        const send = (controller: ReadableStreamDefaultController<Uint8Array>, event: object) =>
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              await reasoningGate;
+              // Encrypted reasoning: a start with no text.
+              send(controller, {
+                type: "reasoning-start",
+                id: "reasoning_1",
+                providerMetadata: { openai: { itemId: "rs_1", reasoningEncryptedContent: "opaque" } },
+              });
+              await answerGate;
+              send(controller, { type: "reasoning-end", id: "reasoning_1" });
+              send(controller, { type: "text-delta", id: "answer_1", delta: "ASK_REASONED_ANSWER\n" });
+              send(controller, {
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: { inputTokens: { total: 3 }, outputTokens: { total: 2 } },
+              });
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      });
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Think it through."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 80,
+        height: 12,
+        minimumHistoryLines: 200,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      try {
+        await waitForCondition(() => gateway.requestCount() === 1, "the ask request");
+        const working = await session.waitForText("• Working", TIMEOUT);
+        expect(working).not.toContain("Thinking");
+        sendReasoningStart();
+        const thinking = await session.waitForText("• Thinking", TIMEOUT);
+        expect(thinking).not.toContain("• Working");
+        sendAnswer();
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      } finally {
+        sendReasoningStart();
+        sendAnswer();
+      }
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("ASK_REASONED_ANSWER");
+      expect(scrollback).not.toContain("• Working");
+      expect(scrollback).not.toContain("• Thinking");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TTY prints the header before output and releases while the response is open",
     async () => {
       const root = createRoot();
@@ -2324,13 +2405,14 @@ describe("fx ask presentation", () => {
           if (
             initialScrollback.includes("𝒇x v") &&
             initialScrollback.includes(`${FAKE_GATEWAY_MODEL} · fx ask --help`) &&
-            initialScrollback.includes("• Thinking")
+            initialScrollback.includes("• Working")
           ) break;
           await Bun.sleep(25);
         }
         expect(initialScrollback).toContain("𝒇x v");
         expect(initialScrollback).toContain(`${FAKE_GATEWAY_MODEL} · fx ask --help`);
-        expect(initialScrollback).toContain("• Thinking");
+        expect(initialScrollback).toContain("• Working");
+        expect(initialScrollback).not.toContain("• Thinking");
         expect(initialScrollback).not.toContain("Run /help for commands");
         expect(initialScrollback).not.toContain("Stream every answer line.");
         expect(initialScrollback).not.toContain(answerLines[0]!);
@@ -2352,6 +2434,7 @@ describe("fx ask presentation", () => {
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       const finalScrollback = await session.captureFullScrollback();
       expect(finalScrollback.split(FAKE_GATEWAY_MODEL)).toHaveLength(2);
+      expect(finalScrollback).not.toContain("• Working");
       expect(finalScrollback).not.toContain("• Thinking");
       expect(finalScrollback).not.toContain("Run /help for commands");
       expect(finalScrollback).not.toContain("Stream every answer line.");
@@ -2606,6 +2689,7 @@ describe("fx ask presentation", () => {
       expect(scrollback.split(FAKE_GATEWAY_MODEL)).toHaveLength(2);
       expect(scrollback).toContain("● Reading resize-fixture.txt");
       expect(scrollback).toContain("FINAL_AFTER_RESIZE");
+      expect(scrollback).not.toContain("• Working");
       expect(scrollback).not.toContain("• Thinking");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -2721,7 +2805,7 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TTY clears Thinking indicator before printing HTTP error to stderr",
+    "TTY clears the Working row before printing HTTP error to stderr",
     async () => {
       const root = createRoot();
       let releaseError: () => void;
@@ -2763,7 +2847,7 @@ describe("fx ask presentation", () => {
       sessions.push(session);
 
       try {
-        await session.waitForText("• Thinking", TIMEOUT);
+        await session.waitForText("• Working", TIMEOUT);
         releaseError!();
         await session.waitForText("__FX_EXIT_1__", TIMEOUT);
       } finally {
@@ -2775,6 +2859,7 @@ describe("fx ask presentation", () => {
       expect(scrollback).toContain(
         "\nfx ask: API request failed · HTTP 400 · bad request test\n",
       );
+      expect(scrollback).not.toContain("• Working");
       expect(scrollback).not.toContain("• Thinking");
     },
     TIMEOUT,

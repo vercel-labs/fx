@@ -1573,6 +1573,68 @@ test "a row with one column for text drops the marks of a character it draws as 
     }
 }
 
+// FXC-3789: in a row with one column for text a tab moves no column, so the
+// rows wrote nothing for it, and a mark after it joined the `?`.
+test "a row with one column for text drops a mark after a tab with the character it draws as ?" {
+    const alloc = std.testing.allocator;
+    const text = "\u{65e5}\t\u{301}\t\t\u{302}e\u{301}\n\u{65e5}\tx";
+    for ([_]enum { prose, command, tool }{ .prose, .command, .tool }) |writer| {
+        errdefer std.debug.print("writer {t}\n", .{writer});
+        const out = switch (writer) {
+            .prose => try wrapTranscriptAssistantTextInterruptible(alloc, text, 1, null),
+            .command => try wrapLiteralCommandOutput(alloc, text, 1),
+            .tool => try wrapLiteralToolOutput(alloc, text, 1),
+        };
+        defer alloc.free(out);
+        errdefer std.debug.print("out {f}\n", .{std.zig.fmtString(out)});
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "?"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "\u{301}"));
+        try std.testing.expect(std.mem.find(u8, out, "\u{302}") == null);
+        try std.testing.expect(std.mem.find(u8, out, "e\u{301}") != null);
+        try std.testing.expect(std.mem.find(u8, out, "x") != null);
+    }
+
+    // With two columns for text the character fits, and the marks after its
+    // tab join it, as the terminal joins them.
+    const fits = try wrapLiteralCommandOutput(alloc, text, 2);
+    defer alloc.free(fits);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, fits, "\u{301}"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, fits, "\u{302}"));
+}
+
+// Vercel security finding vercel-labs/fx/89: at one column for text, each
+// tab-separated mark after a character drawn as `?` scanned the whole run
+// after it, so a command's output of a wide character and many tab and mark
+// pairs took quadratic time to wrap. Twice the pairs cost at most twice the
+// unit reads.
+test "a row with one column for text reads a long run of tab-separated marks in linear time" {
+    const alloc = std.testing.allocator;
+    const Writer = enum { command_prefix, command, tool, prose };
+    for (std.enums.values(Writer)) |writer| {
+        var reads: [2]usize = undefined;
+        for ([_]usize{ 2048, 4096 }, 0..) |pairs, index| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try text.appendSlice(alloc, "\u{65e5}");
+            for (0..pairs) |_| try text.appendSlice(alloc, "\t\u{301}");
+            try text.append(alloc, 'x');
+            const before = display_width.unitReadsForTest();
+            switch (writer) {
+                .command_prefix => {
+                    const prefix = try wrapLiteralCommandOutputPrefix(alloc, text.items, 1, 8);
+                    alloc.free(prefix.bytes);
+                },
+                .command => alloc.free(try wrapLiteralCommandOutput(alloc, text.items, 1)),
+                .tool => alloc.free(try wrapLiteralToolOutput(alloc, text.items, 1)),
+                .prose => alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 1, null)),
+            }
+            reads[index] = display_width.unitReadsForTest() - before;
+        }
+        errdefer std.debug.print("{t}: {d} reads for 2048 pairs, {d} for 4096\n", .{ writer, reads[0], reads[1] });
+        try std.testing.expect(reads[1] <= 2 * reads[0] + 64);
+    }
+}
+
 test "wrapAssistantText explicit indentation respects narrow widths and wide units" {
     const alloc = std.testing.allocator;
     const out = try wrapAssistantText(alloc, "   abcdef", 3);

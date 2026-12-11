@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isProcessAlive } from "./process-alive";
 import {
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -9,6 +11,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7217,17 +7220,22 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
           : fakeGatewayFinalText("BRIDGE_TTY_DONE");
       });
     }
-    gateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
+    // Each run's own gateway, stopped with the run, so none stays open when a test runs twice.
+    const runGateway = startFakeGateway(steps as Parameters<typeof startFakeGateway>[0], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
-    const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
-      cwd: root.workspace,
-      env: { ...fixtureEnv(root, gateway), ...env },
-      timeoutMs: 80_000,
-    });
-    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
-    expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
-    return seen;
+    try {
+      const result = await runFx(["ask", "--json", "--full-access", "Run the commands."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, runGateway), ...env },
+        timeoutMs: 80_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain("BRIDGE_TTY_DONE");
+      return seen;
+    } finally {
+      runGateway.stop();
+    }
   };
 
   test("a new fx removes the socket folder a killed fx left, and keeps a running fx's", async () => {
@@ -7248,15 +7256,20 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     });
     // One fx run whose command starts that fx's bridge, and with it a sweep.
     const runOnce = async (label: string) => {
-      gateway = startFakeGateway([
+      // Each run's own gateway, stopped with the run, so none stays open.
+      const runGateway = startFakeGateway([
         fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
         fakeGatewayFinalText(label),
       ], models);
-      const result = await runFx(["ask", "--json", "--full-access", "Run the command."], {
-        cwd: root.workspace, env: { ...fixtureEnv(root, gateway), TMPDIR: base }, timeoutMs: 60_000,
-      });
-      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
-      expect(JSON.parse(result.stdout).output).toContain(label);
+      try {
+        const result = await runFx(["ask", "--json", "--full-access", "Run the command."], {
+          cwd: root.workspace, env: { ...fixtureEnv(root, runGateway), TMPDIR: base }, timeoutMs: 60_000,
+        });
+        expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+        expect(JSON.parse(result.stdout).output).toContain(label);
+      } finally {
+        runGateway.stop();
+      }
     };
     const socketFile = join(root.workspace, "first-socket.txt");
     try {
@@ -7279,6 +7292,50 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       rmSync(base, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("a new fx starts at once and leaves a folder whose live file is a FIFO, a link, or a second name", async () => {
+    const root = bridgeRoot("bridge-sweep-hostile");
+    // A short folder of the test's own as the temp folder, so a socket path fits and the sweep sees only this test's.
+    const base = mkdtempSync("/tmp/fxsw-");
+    const outside = join(base, "outside");
+    writeFileSync(outside, "outside-original");
+    // Three folders of this user's with a socket, so each looks like a killed fx's: one whose live file is a FIFO
+    // that no process writes, which a plain open waits on forever, one whose live file is a link outside, and one
+    // whose live file is a second name of a file outside, which no bridge makes (`wire.openLiveFile`).
+    const fifoFolder = join(base, "fx-mcp-00000000000000f1");
+    const linkFolder = join(base, "fx-mcp-00000000000000f2");
+    const secondNameFolder = join(base, "fx-mcp-00000000000000f3");
+    const listeners = [fifoFolder, linkFolder, secondNameFolder].map((folder) => {
+      mkdirSync(folder, { mode: 0o700 });
+      return Bun.listen({ unix: join(folder, "s"), socket: { data() {} } });
+    });
+    expect(Bun.spawnSync(["mkfifo", join(fifoFolder, "live")]).exitCode).toBe(0);
+    symlinkSync(outside, join(linkFolder, "live"));
+    linkSync(outside, join(secondNameFolder, "live"));
+    const runGateway = startFakeGateway([
+      fakeGatewayToolCall("call_0", "shell", { action: "run", command: "true" }),
+      fakeGatewayFinalText("HOSTILE_LIVE_DONE"),
+    ], { models: [{ id: MODEL, type: "language" as const, tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(["ask", "--json", "--full-access", "Run the command."], {
+        cwd: root.workspace, env: { ...fixtureEnv(root, runGateway), TMPDIR: base }, timeoutMs: 30_000,
+      });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(JSON.parse(result.stdout).output).toContain("HOSTILE_LIVE_DONE");
+      for (const folder of [fifoFolder, linkFolder]) {
+        expect(existsSync(join(folder, "s"))).toBe(true);
+        expect(lstatSync(join(folder, "live")).isFile()).toBe(false);
+      }
+      // The second name stays, as its folder's socket does, and the file it names keeps both names.
+      expect(existsSync(join(secondNameFolder, "s"))).toBe(true);
+      expect(lstatSync(join(secondNameFolder, "live")).nlink).toBe(2);
+      expect(readFileSync(outside, "utf8")).toBe("outside-original");
+    } finally {
+      runGateway.stop();
+      for (const listener of listeners) listener.stop(true);
+      rmSync(base, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
     // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
