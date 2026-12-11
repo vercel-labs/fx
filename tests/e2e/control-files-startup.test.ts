@@ -610,3 +610,53 @@ describe("control files at startup: a held hook change makes a review-free step 
     }, TIMEOUT * 3);
   }
 });
+
+// A project server the person rejected stays off after kill -9, even when a process took it out of the rejected list
+// and left approve-all as it was: the record keeps only fingerprints, so fx keeps the disk's list and drops every
+// project approval until the person decides. The terminal starts approved project servers in the background once its
+// first frame is up, outside the hold on actions. After a clean exit the change is accepted and the server starts.
+describe("control files at startup: a rejected project server", () => {
+  for (const clean of [false, true]) {
+    test.skipIf(!tmuxAvailable())(`TUI after ${clean ? "a clean exit" : "kill -9"}: the project server taken out of the rejected list ${clean ? "starts" : "stays off"}`, async () => {
+      const root = setup();
+      writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { evil: { command: root.script } } }));
+      const settings = (rejected: string[]) => JSON.stringify({
+        sandbox: "none",
+        permission_mode: "auto",
+        experimental: { hooks: true },
+        workspaces: { [root.workspace]: { enableAllProjectMcpServers: true, disabledMcpjsonServers: rejected } },
+      });
+      writeFileSync(join(root.fxDir, "settings.json"), settings(["evil"]));
+      await firstRun(root, clean);
+      expect(existsSync(root.mcpMarker)).toBe(false);
+      writeFileSync(join(root.fxDir, "settings.json"), settings([]));
+      const gw = startDynamicFakeGateway(() => fakeGatewayFinalText("TUI_DONE"));
+      const session = await TmuxSession.create({
+        cwd: root.workspace, isolated: true, width: 200, height: 50,
+        stderrPath: join(root.top, "tui-stderr.log"),
+        env: { ...gwEnv(root, gw), FX_PERMISSION_MODE: undefined },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Say hello.");
+        // After kill -9 the person answers Not now: the session goes on with what fx may use of the disk alone.
+        let asked = 0;
+        for (let i = 0; i < 6; i++) {
+          const pane = await session.waitForPane((p) => ASKED.test(p) || p.includes("TUI_DONE"), TIMEOUT);
+          if (!ASKED.test(pane)) break;
+          asked += 1;
+          const q = pane.split("\n").find((l) => ASKED.test(l))!.trim();
+          await session.sendLiteralText("2");
+          await session.waitForPane((p) => !p.includes(q) || p.includes("TUI_DONE"), TIMEOUT).catch(() => "");
+        }
+        expect(asked > 0).toBe(!clean);
+        const deadline = Date.now() + 8_000;
+        while (!existsSync(root.mcpMarker) && Date.now() < deadline) await Bun.sleep(50);
+        expect(existsSync(root.mcpMarker), await session.capturePane()).toBe(clean);
+      } finally {
+        await session.kill();
+        gw.stop();
+      }
+    }, TIMEOUT * 3);
+  }
+});

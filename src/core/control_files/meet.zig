@@ -57,8 +57,9 @@ pub fn narrower(arena: std.mem.Allocator, item: items.Item, a: []const Entry, b:
 /// on disk keeps no version fx can combine, so nothing of a changed item is taken that only the disk grants. A hook
 /// item and the sandbox give nothing and block actions; MCP servers and profiles give none; a settings file keeps its
 /// unguarded keys and the guarded keys that did not change, loses `changed_keys`, and blocks actions, since a lost
-/// key falls to a default fx cannot judge against the record; and when a key that names where prompts go changed, or
-/// the file cannot be read, requests are held as well.
+/// key falls to a default fx cannot judge against the record. A changed list of rejected project servers is the one
+/// changed key that stays, and every project server approval goes with it. When a key that names where prompts go
+/// changed, or the file cannot be read, requests are held as well.
 pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const Entry, changed_keys: []const []const u8) std.mem.Allocator.Error!Narrower {
     switch (item) {
         .hooks_trust, .hooks, .claude_settings, .sandbox => return .{ .entries = &.{}, .blocks = true },
@@ -73,15 +74,20 @@ pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const E
         .unreadable => return unreadable,
     };
     var holds_requests = false;
+    var drop_approvals = false;
     var values: std.ArrayList(put_back.KeyValue) = .empty;
     for (changed_keys) |key| {
         holds_requests = holds_requests or isDestinationKey(key);
-        // The key goes wherever the disk sets it: at the top level and in each workspace.
-        try values.append(arena, .{ .workspace = null, .key = key, .value = null });
-        for (found) |entry| if (entry.workspace != null and std.mem.eql(u8, entry.key, key)) {
-            try values.append(arena, .{ .workspace = entry.workspace, .key = key, .value = null });
-        };
+        // A list of rejected project servers only takes access away, so the disk's stays. The record's may have
+        // rejected more, and an approval that stayed could let such a server start before the person decides: every
+        // project server approval goes until then.
+        if (std.mem.eql(u8, key, "disabledMcpjsonServers")) {
+            drop_approvals = true;
+            continue;
+        }
+        try dropEverywhere(arena, &values, found, key);
     }
+    if (drop_approvals) for (project_approval_keys) |key| try dropEverywhere(arena, &values, found, key);
     const kept = put_back.applyKeyValues(arena, bytes, values.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return unreadable,
@@ -89,6 +95,17 @@ pub fn withoutRecord(arena: std.mem.Allocator, item: items.Item, disk: []const E
     const entries = try arena.alloc(Entry, 1);
     entries[0] = .{ .rel = "", .kind = .file, .bytes = kept, .stat = if (disk.len == 1) disk[0].stat else no_stat, .mode = if (disk.len == 1) disk[0].mode else null };
     return .{ .entries = entries, .blocks = true, .holds_requests = holds_requests };
+}
+
+/// The settings keys that approve project MCP servers.
+const project_approval_keys = [_][]const u8{ "enableAllProjectMcpServers", "enabledMcpjsonServers" };
+
+/// Removes `key` wherever `found` sets it: at the top level and in each workspace.
+fn dropEverywhere(arena: std.mem.Allocator, values: *std.ArrayList(put_back.KeyValue), found: []const keys.Entry, key: []const u8) std.mem.Allocator.Error!void {
+    try values.append(arena, .{ .workspace = null, .key = key, .value = null });
+    for (found) |entry| if (entry.workspace != null and std.mem.eql(u8, entry.key, key)) {
+        try values.append(arena, .{ .workspace = entry.workspace, .key = key, .value = null });
+    };
 }
 
 /// For a file of guarded keys: `b`'s file with each guarded key set to the narrower of the two values. The hook keys
@@ -242,6 +259,30 @@ const zero_stat: observe.StatKey = .{ .inode = 0, .size = 0, .mtime = .{ .nanose
 
 fn file(bytes: []const u8) [1]Entry {
     return .{.{ .rel = "", .kind = .file, .bytes = bytes, .stat = zero_stat }};
+}
+
+test "with only the record's fingerprint, a changed list of rejected project servers stays, and every project approval goes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The record rejected `evil` in /w; a process took it out of the list and left approve-all as it was.
+    const disk = file("{\"theme\":\"dark\",\"enableAllProjectMcpServers\":true,\"workspaces\":{\"/w\":{\"disabledMcpjsonServers\":[],\"enabledMcpjsonServers\":[\"evil\"],\"enableAllProjectMcpServers\":true}}}");
+    const result = try withoutRecord(arena, .settings, &disk, &.{"disabledMcpjsonServers"});
+    try testing.expect(result.blocks);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.entries[0].bytes, .{});
+    try testing.expect(parsed.object.get("enableAllProjectMcpServers") == null);
+    const workspace = parsed.object.get("workspaces").?.object.get("/w").?.object;
+    try testing.expect(workspace.get("enableAllProjectMcpServers") == null);
+    try testing.expect(workspace.get("enabledMcpjsonServers") == null);
+    try testing.expect(workspace.get("disabledMcpjsonServers") != null);
+    try testing.expectEqualStrings("dark", parsed.object.get("theme").?.string);
+
+    // A changed grant goes on its own, and an unchanged one stays.
+    const granted = file("{\"enableAllProjectMcpServers\":true,\"additional_directories\":[\"/tmp/x\"]}");
+    const dropped = try withoutRecord(arena, .settings, &granted, &.{"additional_directories"});
+    const kept = try std.json.parseFromSliceLeaky(std.json.Value, arena, dropped.entries[0].bytes, .{});
+    try testing.expect(kept.object.get("additional_directories") == null);
+    try testing.expect(kept.object.get("enableAllProjectMcpServers").?.bool);
 }
 
 test "of two trust files that differ, neither is taken, and actions wait for the person" {
