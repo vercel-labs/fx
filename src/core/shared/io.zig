@@ -1606,6 +1606,8 @@ pub fn writeFileAtomicPrivate(alloc: std.mem.Allocator, path: []const u8, text: 
     defer alloc.free(temp_path);
 
     var cleanup_temp = false;
+    // Only on a failed write, whose error the caller gets: the temporary file left behind is private to the owner, so
+    // its failed removal changes nothing worth reporting over that error.
     defer if (cleanup_temp) std.Io.Dir.deleteFileAbsolute(getIo(), temp_path) catch {};
 
     {
