@@ -19,6 +19,7 @@ Usage:
   python3 -m scripts.pgso.nightly_bisect commits --good SHA --bad SHA --width N --output FILE
   python3 -m scripts.pgso.nightly_bisect plan --commits FILE --results DIR --width N [--plans DIR]
   python3 -m scripts.pgso.nightly_bisect download --repo OWNER/NAME --run-id ID --dir DIR
+  python3 -m scripts.pgso.nightly_bisect verdict --sha SHA --mode MODE --ready true|false [--STEP OUTCOME ...] --build-status FILE --build-log FILE --scenario-status FILE --scenario-log FILE --output FILE
   python3 -m scripts.pgso.nightly_bisect scenario --repo-root DIR --binary FILE --name NAME --output-dir DIR [--bun BUN]
   python3 -m scripts.pgso.nightly_bisect report --commits FILE --results DIR --width N --repo OWNER/NAME [--plans DIR]
 """
@@ -68,6 +69,8 @@ class Plan:
     - `good-is-bad`: the good commit probed bad, so this mode fails before
       the range starts.
     - `endpoint-unknown`: the good or the bad commit probed skip.
+    - `inconsistent`: a commit probed good after a commit that probed bad, so
+      one of them is flaky; `conflicts` lists every verdict that disagrees.
     """
 
     status: str
@@ -75,9 +78,10 @@ class Plan:
     first_bad: str | None = None
     last_good: str | None = None
     suspects: tuple[str, ...] = ()
+    conflicts: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, object]:
-        return dataclasses.asdict(self) | {"probes": list(self.probes), "suspects": list(self.suspects)}
+        return dataclasses.asdict(self) | {"probes": list(self.probes), "suspects": list(self.suspects), "conflicts": list(self.conflicts)}
 
 
 def _spread(candidates: Sequence[int], count: int) -> list[int]:
@@ -92,9 +96,9 @@ def plan(commits: Sequence[str], results: Mapping[str, str], width: int) -> Plan
     then each first-parent commit after it, ending with the bad commit.
 
     The first round probes the two ends too, so a mode that does not see the
-    failure says so instead of naming the bad commit. A verdict that
-    contradicts an earlier one, such as a good commit after the first bad
-    one, is ignored: the search follows the first bad commit it knows."""
+    failure says so instead of naming the bad commit. A good commit after a
+    bad one means a probe is flaky, so the search stops as `inconsistent`
+    rather than blame either."""
     if not 1 <= width <= MAX_WIDTH:
         raise PgsoError(f"the width must be from 1 to {MAX_WIDTH}, not {width}")
     if len(commits) < 2:
@@ -120,6 +124,16 @@ def plan(commits: Sequence[str], results: Mapping[str, str], width: int) -> Plan
     ends = [commit for commit in (bad, good) if commit not in results][:width]
     first_bad = min(index for index, commit in enumerate(commits) if commit == bad or results.get(commit) == BAD)
     last_good = max(index for index in range(first_bad) if index == 0 or results.get(commits[index]) == GOOD)
+    later_good = [index for index in range(first_bad + 1, len(commits)) if results.get(commits[index]) == GOOD]
+    if later_good:
+        # Every bad verdict before the last good one, and every good verdict
+        # after the first bad one.
+        conflicts = tuple(
+            commit
+            for index, commit in enumerate(commits)
+            if (results.get(commit) == BAD and index < later_good[-1]) or (results.get(commit) == GOOD and index > first_bad)
+        )
+        return Plan("inconsistent", first_bad=commits[first_bad], last_good=commits[last_good], conflicts=conflicts)
     open_indexes = [index for index in range(last_good + 1, first_bad) if commits[index] not in results]
     if ends:
         inner = _spread(open_indexes, width - len(ends)) if width > len(ends) else []
@@ -165,17 +179,33 @@ def _read_json(path: pathlib.Path, what: str) -> object:
         raise PgsoError(f"the {what} {path} is not JSON: {error.msg}") from None
 
 
-def read_results(directory: pathlib.Path) -> dict[str, str]:
-    """Every probe's verdict under `directory`, one `{"sha", "verdict"}` JSON
-    file each. Two files that disagree about one commit make it skip."""
-    results: dict[str, str] = {}
+@dataclasses.dataclass(frozen=True)
+class Verdict:
+    verdict: str
+    reason: str = ""
+
+
+def read_verdicts(directory: pathlib.Path) -> dict[str, Verdict]:
+    """Every probe's verdict and its reason under `directory`, one
+    `{"sha", "verdict", "reason"}` JSON file each. Two files that disagree
+    about one commit make it skip."""
+    verdicts: dict[str, Verdict] = {}
     for path in _json_files_under(directory, "verdict folder"):
         record = _read_json(path, "verdict")
         if not isinstance(record, dict) or not isinstance(record.get("sha"), str) or record.get("verdict") not in VERDICTS:
             raise PgsoError(f"the verdict {path} is not a sha and a verdict")
-        sha, verdict = record["sha"], record["verdict"]
-        results[sha] = verdict if results.get(sha, verdict) == verdict else SKIP
-    return results
+        reason = record.get("reason")
+        found = Verdict(record["verdict"], reason if isinstance(reason, str) else "")
+        earlier = verdicts.get(record["sha"])
+        if earlier is not None and earlier.verdict != found.verdict:
+            found = Verdict(SKIP, f"two probes disagreed: {earlier.verdict} ({earlier.reason}), {found.verdict} ({found.reason})")
+        verdicts[record["sha"]] = found
+    return verdicts
+
+
+def read_results(directory: pathlib.Path) -> dict[str, str]:
+    """Every probe's verdict under `directory`, without its reason."""
+    return {sha: found.verdict for sha, found in read_verdicts(directory).items()}
 
 
 def read_planned(directory: pathlib.Path) -> set[str]:
@@ -191,11 +221,75 @@ def read_planned(directory: pathlib.Path) -> set[str]:
     return planned
 
 
+LOST_PROBE = "the probe's job ended without a verdict"
+
+
 def with_lost_probes(results: Mapping[str, str], planned: set[str]) -> dict[str, str]:
     """`results`, with every planned commit that has no verdict, such as one
     whose job was lost or timed out before it wrote one, as skip, so no round
     probes it again."""
     return {sha: SKIP for sha in planned} | dict(results)
+
+
+# What a probe's job reports of each step: GitHub's step outcome (success,
+# failure, cancelled, or skipped, empty when the step never ran), and for the
+# build and the scenario, the exit status their own script wrote last, which
+# is missing when the step was stopped by its time limit or a cancel.
+DRIFT_MESSAGE = "profiled functions no longer match the night's profile"
+UNKNOWN_SCENARIO = "unknown behavior scenario"
+
+
+def _last_error(log: str) -> str:
+    lines = [line.strip() for line in log.splitlines() if line.strip()]
+    named = [line for line in lines if line.startswith("pgso ") or "error" in line.lower()]
+    found = (named or lines or ["no output"])[-1]
+    return found if len(found) <= 300 else found[:297] + "..."
+
+
+def probe_verdict(
+    *,
+    mode: str,
+    ready: bool,
+    setup: str,
+    deps: str,
+    night: str,
+    build: str,
+    build_status: str | None,
+    build_log: str,
+    smoke: str,
+    scenario: str,
+    scenario_status: str | None,
+    scenario_log: str,
+) -> Verdict:
+    """A probe's verdict from its steps. Skip when the probe cannot say:
+    the commit predates the stale-profile path, a tool or the profile did not
+    install, a step was stopped before it ended, the code drifted past the
+    stale-profile limit, or the commit's corpus lacks the scenario. Bad when
+    the build, a gate, the smoke test, or the scenario failed, with the line
+    that says why: a network error inside the build cannot be told apart
+    from a real one, so it stays bad with its reason shown."""
+    if not ready:
+        return Verdict(SKIP, "the commit predates the stale-profile path")
+    if setup != "success" or night != "success" or (mode == "single-scenario" and deps != "success"):
+        return Verdict(SKIP, "a tool, a dependency, or the night's profile did not install")
+    if build == "cancelled" or build_status is None:
+        return Verdict(SKIP, "the candidate build did not finish: it was cancelled or ran past its time limit")
+    if build_status != "0":
+        if DRIFT_MESSAGE in build_log:
+            return Verdict(SKIP, "the code drifted past the stale-profile limit")
+        return Verdict(BAD, f"the candidate build or its gates failed: {_last_error(build_log)}")
+    if smoke == "cancelled":
+        return Verdict(SKIP, "the smoke test did not finish")
+    if smoke != "success":
+        return Verdict(BAD, "the candidate failed its smoke test")
+    if mode == "single-scenario":
+        if scenario == "cancelled" or scenario_status is None:
+            return Verdict(SKIP, "the scenario did not finish: it was cancelled or ran past its time limit")
+        if scenario_status != "0":
+            if UNKNOWN_SCENARIO in scenario_log:
+                return Verdict(SKIP, "the commit's corpus has no such scenario")
+            return Verdict(BAD, f"the scenario failed: {_last_error(scenario_log)}")
+    return Verdict(GOOD, "passed")
 
 
 def read_commits(path: pathlib.Path) -> list[str]:
@@ -286,10 +380,24 @@ _ENDS = {
 }
 
 
+EVIDENCE_PREFIX = "pgso-bisect-evidence-"
+
+
+def _verdict_line(sha: str, results: Mapping[str, str], reasons: Mapping[str, str]) -> str:
+    reason = reasons.get(sha) or (LOST_PROBE if results.get(sha) == SKIP else "")
+    return f"`{sha}`: {results.get(sha, 'not probed')}" + (f", {reason}" if reason else "") + f" (evidence: `{EVIDENCE_PREFIX}{sha}`)"
+
+
 def report(
-    commits: Sequence[str], results: Mapping[str, str], width: int, repo: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh
+    commits: Sequence[str],
+    results: Mapping[str, str],
+    width: int,
+    repo: str,
+    gh: release_dry_run.GhRunner = release_dry_run.run_gh,
+    reasons: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """The outcome as Markdown, and whether the bisect found the commit."""
+    reasons = reasons or {}
     outcome = plan(commits, results, width)
     probed = ", ".join(f"{sum(1 for verdict in results.values() if verdict == kind)} {kind}" for kind in VERDICTS)
     lines = [
@@ -300,12 +408,20 @@ def report(
     ]
     if outcome.status == "found":
         lines += [
-            f"First bad commit: `{outcome.first_bad}`",
+            f"First bad commit: {_verdict_line(outcome.first_bad, results, reasons)}",
             f"Merged by: {_pull_request(repo, outcome.first_bad, gh)}",
-            f"Last good commit: `{outcome.last_good}`",
+            f"Last good commit: {_verdict_line(outcome.last_good, results, reasons)}",
+        ]
+    elif outcome.status == "inconsistent":
+        lines += [
+            "A commit probed good after a commit that probed bad, so a probe is flaky and no commit is blamed. The verdicts that disagree:",
+            *(f"- {_verdict_line(sha, results, reasons)}" for sha in outcome.conflicts),
         ]
     elif outcome.status == "ambiguous":
-        lines += ["Skipped probes hide which of these commits is the first bad one:", *(f"- `{sha}`" for sha in outcome.suspects)]
+        lines += [
+            "Skipped probes hide which of these commits is the first bad one:",
+            *(f"- {_verdict_line(sha, results, reasons)}" for sha in outcome.suspects),
+        ]
     elif outcome.status == "probe":
         lines += ["The rounds ran out before the bisect ended. Still to probe:", *(f"- `{sha}`" for sha in outcome.probes)]
     else:
@@ -336,6 +452,17 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument("--repo", required=True)
     fetch.add_argument("--run-id", required=True)
     fetch.add_argument("--dir", required=True, type=pathlib.Path)
+    judge = commands.add_parser("verdict", help="write a probe's verdict from its steps")
+    judge.add_argument("--sha", required=True)
+    judge.add_argument("--mode", required=True, choices=("stale-candidate", "single-scenario"))
+    judge.add_argument("--ready", required=True, choices=("true", "false"))
+    for step in ("setup", "deps", "night", "build", "smoke", "scenario"):
+        judge.add_argument(f"--{step}", default="", help=f"the {step} step's outcome")
+    judge.add_argument("--build-status", required=True, type=pathlib.Path, help="the file the build step writes its exit status to")
+    judge.add_argument("--build-log", required=True, type=pathlib.Path)
+    judge.add_argument("--scenario-status", required=True, type=pathlib.Path)
+    judge.add_argument("--scenario-log", required=True, type=pathlib.Path)
+    judge.add_argument("--output", required=True, type=pathlib.Path)
     reporter = commands.add_parser("report", help="print the outcome as Markdown; fail unless the commit was found")
     reporter.add_argument("--commits", required=True, type=pathlib.Path)
     reporter.add_argument("--results", required=True, type=pathlib.Path)
@@ -343,6 +470,32 @@ def _parser() -> argparse.ArgumentParser:
     reporter.add_argument("--plans", type=pathlib.Path, help="earlier rounds' plans; a planned commit with no verdict is skip")
     reporter.add_argument("--repo", required=True)
     return parser
+
+
+def _optional_text(path: pathlib.Path, what: str) -> str | None:
+    return read_text(path, what, errors="replace") if present(path) else None
+
+
+def write_verdict(arguments: argparse.Namespace) -> Verdict:
+    build_status = _optional_text(arguments.build_status, "build status")
+    scenario_status = _optional_text(arguments.scenario_status, "scenario status")
+    found = probe_verdict(
+        mode=arguments.mode,
+        ready=arguments.ready == "true",
+        setup=arguments.setup,
+        deps=arguments.deps,
+        night=arguments.night,
+        build=arguments.build,
+        build_status=None if build_status is None else build_status.strip(),
+        build_log=_optional_text(arguments.build_log, "build log") or "",
+        smoke=arguments.smoke,
+        scenario=arguments.scenario,
+        scenario_status=None if scenario_status is None else scenario_status.strip(),
+        scenario_log=_optional_text(arguments.scenario_log, "scenario log") or "",
+    )
+    make_folder(arguments.output.parent, "verdict folder")
+    write_text(arguments.output, json.dumps({"sha": arguments.sha, "verdict": found.verdict, "reason": found.reason}) + "\n", "verdict")
+    return found
 
 
 def _verdicts(arguments: argparse.Namespace) -> dict[str, str]:
@@ -361,6 +514,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif arguments.command == "plan":
             outcome = plan(read_commits(arguments.commits), _verdicts(arguments), arguments.width)
             print(json.dumps(outcome.to_json(), sort_keys=True))
+        elif arguments.command == "verdict":
+            found = write_verdict(arguments)
+            print(f"{arguments.sha} is {found.verdict}: {found.reason}")
         elif arguments.command == "download":
             download(arguments.repo, arguments.run_id, arguments.dir)
         elif arguments.command == "scenario":
@@ -372,7 +528,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.bun,
             )
         else:
-            found, text = report(read_commits(arguments.commits), _verdicts(arguments), arguments.width, arguments.repo)
+            reasons = {sha: verdict.reason for sha, verdict in read_verdicts(arguments.results).items()}
+            found, text = report(read_commits(arguments.commits), _verdicts(arguments), arguments.width, arguments.repo, reasons=reasons)
             print(text, end="")
             return 0 if found else 1
     except (PgsoError, release_dry_run.ReleaseDryRunError) as error:

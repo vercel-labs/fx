@@ -9,7 +9,9 @@ name: PGSO bisect
 # qualified night's profile, and in the single-scenario mode runs one behavior
 # scenario against it. The report names the first bad commit and the pull
 # request that merged it. It runs only on request and never qualifies a
-# release.
+# release. A round that fails, such as on a lost probe job, does not end the
+# bisect: every round runs while the range was found and the run is not
+# cancelled, and a round with nothing left to probe plans nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -102,6 +104,7 @@ jobs:
 
   round-1:
     needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -117,6 +120,7 @@ jobs:
 
   round-2:
     needs: [prepare, round-1]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -132,6 +136,7 @@ jobs:
 
   round-3:
     needs: [prepare, round-2]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -147,6 +152,7 @@ jobs:
 
   round-4:
     needs: [prepare, round-3]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -162,6 +168,7 @@ jobs:
 
   round-5:
     needs: [prepare, round-4]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -177,6 +184,7 @@ jobs:
 
   round-6:
     needs: [prepare, round-5]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -192,6 +200,7 @@ jobs:
 
   round-7:
     needs: [prepare, round-6]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -207,6 +216,7 @@ jobs:
 
   round-8:
     needs: [prepare, round-7]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -222,6 +232,7 @@ jobs:
 
   round-9:
     needs: [prepare, round-8]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -237,6 +248,7 @@ jobs:
 
   round-10:
     needs: [prepare, round-9]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     uses: ./.github/workflows/pgso-bisect-round.yml
     permissions:
       actions: read
@@ -253,7 +265,7 @@ jobs:
   report:
     name: Report the first bad commit
     needs: [prepare, round-10]
-    if: always() && needs.prepare.result == 'success'
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

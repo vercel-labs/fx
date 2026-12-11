@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -77,11 +79,29 @@ class PlanTests(unittest.TestCase):
         outcome, _, _ = run_bisect(commits, lambda index: SKIP if index == 7 else (BAD if index >= 5 else GOOD), 3)
         self.assertEqual(("found", commits[5]), (outcome.status, outcome.first_bad))
 
-    def test_a_contradicting_verdict_is_ignored(self) -> None:
+    def test_a_good_commit_after_a_bad_one_is_inconsistent_not_found(self) -> None:
+        # The gate's case: 41 commits, the true first bad one is 30, and
+        # commit 13 fails once by chance in round 1, while 26 passes.
+        commits = shas(41)
+        flaked = set()
+
+        def verdict(index: int) -> str:
+            if index == 13 and index not in flaked:
+                flaked.add(index)
+                return BAD
+            return BAD if index >= 30 else GOOD
+
+        outcome, rounds, _ = run_bisect(commits, verdict, 4)
+        self.assertEqual("inconsistent", outcome.status)
+        self.assertEqual(1, rounds)
+        self.assertEqual((commits[13], commits[26]), outcome.conflicts)
+        self.assertEqual(commits[13], outcome.first_bad)
+
+    def test_every_disagreeing_verdict_is_listed(self) -> None:
         commits = shas(10)
-        # 3 fails, 6 passes again: the search follows the first bad commit.
-        outcome, _, _ = run_bisect(commits, lambda index: BAD if index in (3, 4, 5, 9) else GOOD, 4)
-        self.assertEqual(("found", commits[3]), (outcome.status, outcome.first_bad))
+        results = {commits[0]: GOOD, commits[9]: BAD, commits[2]: BAD, commits[4]: BAD, commits[5]: GOOD, commits[7]: GOOD, commits[8]: BAD}
+        found = nightly_bisect.plan(commits, results, 4)
+        self.assertEqual(("inconsistent", (commits[2], commits[4], commits[5], commits[7])), (found.status, found.conflicts))
 
     def test_a_range_too_long_for_the_rounds_is_refused_before_any_probe(self) -> None:
         nightly_bisect.check_rounds(shas(2000), 4)
@@ -121,6 +141,14 @@ class FilesTests(unittest.TestCase):
         self.write("pgso-bisect-result-a/result.json", {"sha": commits[1], "verdict": GOOD})
         self.write("pgso-bisect-result-b/result.json", {"sha": commits[2], "verdict": BAD})
         self.assertEqual({commits[1]: GOOD, commits[2]: BAD}, nightly_bisect.read_results(self.root))
+
+    def test_each_verdicts_reason_is_kept(self) -> None:
+        self.write("a/result.json", {"sha": "1" * 40, "verdict": BAD, "reason": "the candidate failed its smoke test"})
+        self.write("b/result.json", {"sha": "2" * 40, "verdict": GOOD})
+        self.assertEqual(
+            {"1" * 40: nightly_bisect.Verdict(BAD, "the candidate failed its smoke test"), "2" * 40: nightly_bisect.Verdict(GOOD, "")},
+            nightly_bisect.read_verdicts(self.root),
+        )
 
     def test_two_verdicts_that_disagree_make_a_skip(self) -> None:
         self.write("a/result.json", {"sha": "1" * 40, "verdict": GOOD})
@@ -216,7 +244,16 @@ class WorkflowTests(unittest.TestCase):
         for number in range(2, nightly_bisect.ROUNDS + 1):
             self.assertIn(f"  round-{number}:\n    needs: [prepare, round-{number - 1}]\n", self.dispatch)
             self.assertIn(f"      round: {number}\n", self.dispatch)
-        self.assertIn(f"    needs: [prepare, round-{nightly_bisect.ROUNDS}]\n    if: always() && needs.prepare.result == 'success'\n", self.dispatch)
+        self.assertIn(f"    needs: [prepare, round-{nightly_bisect.ROUNDS}]\n    if: {RUN_WHILE_PREPARED}\n", self.dispatch)
+
+    def test_a_failed_round_does_not_end_the_bisect_but_a_cancel_does(self) -> None:
+        # Each round and the report run when the range was found and the run
+        # is not cancelled, whatever the round before them did.
+        self.assertIn(f"  round-1:\n    needs: prepare\n    if: {RUN_WHILE_PREPARED}\n", self.dispatch)
+        for number in range(2, nightly_bisect.ROUNDS + 1):
+            self.assertIn(f"  round-{number}:\n    needs: [prepare, round-{number - 1}]\n    if: {RUN_WHILE_PREPARED}\n", self.dispatch)
+        self.assertEqual(nightly_bisect.ROUNDS + 1, self.dispatch.count(f"    if: {RUN_WHILE_PREPARED}\n"))
+        self.assertNotIn("always()", self.dispatch)
         self.assertNotIn(f"round-{nightly_bisect.ROUNDS + 1}:", self.dispatch)
 
     def test_it_runs_only_on_request(self) -> None:
@@ -233,11 +270,80 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--plans "$RUNNER_TEMP/bisect/plans"', self.round)
         self.assertIn('--plans "$RUNNER_TEMP/bisect/plans"', self.dispatch)
 
-    def test_each_probe_writes_one_known_verdict(self) -> None:
-        verdicts = set(re.findall(r"verdict=(\w+) reason=", self.round))
-        self.assertEqual(set(nightly_bisect.VERDICTS), verdicts)
+    def test_each_probe_writes_its_verdict_with_the_planner(self) -> None:
+        self.assertIn("python3 -m scripts.pgso.nightly_bisect verdict --sha", self.round)
+        self.assertIn(f"name: {nightly_bisect.EVIDENCE_PREFIX}${{{{ matrix.sha }}}}\n", self.round)
+        # The build and the scenario write their exit status as their last
+        # act, so a step stopped by its time limit leaves none.
+        for step in ("build", "scenario"):
+            self.assertIn(f'printf \'%s\\n\' "$status" > "$RUNNER_TEMP/{step}.status"\n          exit "$status"', self.round)
+            self.assertIn(f'--{step}-status "$RUNNER_TEMP/{step}.status"', self.round)
         self.assertIn("    needs: plan\n    if: needs.plan.outputs.status == 'probe'\n", self.round)
         self.assertIn("      max-parallel: ${{ inputs.width }}\n", self.round)
+
+
+RUN_WHILE_PREPARED = "${{ !cancelled() && needs.prepare.result == 'success' }}"
+
+
+def verdict(**changes) -> nightly_bisect.Verdict:
+    steps = dict(
+        mode="stale-candidate", ready=True, setup="success", deps="skipped", night="success",
+        build="success", build_status="0", build_log="", smoke="success", scenario="skipped", scenario_status=None, scenario_log="",
+    )
+    return nightly_bisect.probe_verdict(**(steps | changes))
+
+
+class VerdictTests(unittest.TestCase):
+    def test_a_probe_that_passes_is_good(self) -> None:
+        self.assertEqual(GOOD, verdict().verdict)
+        self.assertEqual(GOOD, verdict(mode="single-scenario", deps="success", scenario="success", scenario_status="0").verdict)
+
+    def test_a_step_stopped_before_it_ended_is_skip(self) -> None:
+        # A cancelled build, or one its 90-minute limit stopped before it
+        # wrote its status, says nothing about the commit.
+        for changes in ({"build": "cancelled", "build_status": None}, {"build": "failure", "build_status": None}, {"smoke": "cancelled"}):
+            self.assertEqual(SKIP, verdict(**changes).verdict, changes)
+        for changes in ({"scenario": "cancelled"}, {"scenario": "failure", "scenario_status": None}):
+            self.assertEqual(SKIP, verdict(mode="single-scenario", deps="success", **changes).verdict, changes)
+        self.assertIn("did not finish", verdict(build="failure", build_status=None).reason)
+
+    def test_what_did_not_install_or_cannot_be_judged_is_skip(self) -> None:
+        self.assertEqual("the commit predates the stale-profile path", verdict(ready=False).reason)
+        for changes in ({"setup": "failure"}, {"night": "failure"}, {"mode": "single-scenario", "deps": "failure"}):
+            self.assertEqual(SKIP, verdict(**changes).verdict, changes)
+        self.assertEqual(SKIP, verdict(build="failure", build_status="1", build_log="pgso stale: 2,000 of 15,000 profiled functions no longer match the night's profile").verdict)
+        self.assertEqual(SKIP, verdict(mode="single-scenario", deps="success", scenario="failure", scenario_status="1", scenario_log="error: unknown behavior scenario: x").verdict)
+
+    def test_a_failed_build_is_bad_and_says_why_even_for_a_network_error(self) -> None:
+        # A network error inside the build cannot be told apart from a real
+        # failure, so it stays bad, with the line a person needs to see.
+        network = verdict(build="failure", build_status="1", build_log="[pgso] command started: zig build\nerror: unable to connect to ziglang.org: ConnectionTimedOut\n")
+        self.assertEqual(BAD, network.verdict)
+        self.assertIn("error: unable to connect to ziglang.org: ConnectionTimedOut", network.reason)
+        ceiling = verdict(build="failure", build_status="1", build_log="[pgso] command passed\npgso stale: artifact size 8.340004 MiB exceeds 8.000 MiB ceiling\n")
+        self.assertEqual("the candidate build or its gates failed: pgso stale: artifact size 8.340004 MiB exceeds 8.000 MiB ceiling", ceiling.reason)
+        self.assertEqual(BAD, verdict(smoke="failure").verdict)
+        failed = verdict(mode="single-scenario", deps="success", scenario="failure", scenario_status="1", scenario_log="tui-resume.test.ts: 1 fail\n")
+        self.assertEqual((BAD, "the scenario failed: tui-resume.test.ts: 1 fail"), (failed.verdict, failed.reason))
+
+    def test_the_command_reads_the_status_files_and_writes_the_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "build.log").write_text("pgso stale: artifact size 8.3 MiB exceeds 8.000 MiB ceiling\n")
+            (root / "build.status").write_text("1\n")
+            argv = ["verdict", "--sha", "a" * 40, "--mode", "stale-candidate", "--ready", "true", "--setup", "success", "--night", "success",
+                    "--build", "failure", "--smoke", "skipped", "--build-status", str(root / "build.status"), "--build-log", str(root / "build.log"),
+                    "--scenario-status", str(root / "scenario.status"), "--scenario-log", str(root / "scenario.log"), "--output", str(root / "verdict" / "result.json")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, nightly_bisect.main(argv))
+            record = json.loads((root / "verdict" / "result.json").read_text())
+            self.assertEqual(("a" * 40, BAD), (record["sha"], record["verdict"]))
+            self.assertIn("exceeds 8.000 MiB ceiling", record["reason"])
+            # With no status file, the build was stopped: skip.
+            (root / "build.status").unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                nightly_bisect.main(argv)
+            self.assertEqual(SKIP, json.loads((root / "verdict" / "result.json").read_text())["verdict"])
 
 
 class ReportTests(unittest.TestCase):
@@ -257,6 +363,40 @@ class ReportTests(unittest.TestCase):
         self.assertIn(f"First bad commit: `{commits[2]}`", text)
         self.assertIn("Merged by: #12 Break it (https://example.com/12)", text)
         self.assertIn("Probes: 2 good, 2 bad, 0 skip.", text)
+
+    def test_the_first_bad_line_names_the_reason_and_the_evidence(self) -> None:
+        commits = shas(4)
+        results = {commits[0]: GOOD, commits[1]: GOOD, commits[2]: BAD, commits[3]: BAD}
+        reasons = {commits[2]: "the candidate build or its gates failed: pgso stale: artifact size 8.3 MiB exceeds 8.000 MiB ceiling", commits[1]: "passed"}
+        _, text = nightly_bisect.report(commits, results, 4, "o/r", self.gh("[]"), reasons=reasons)
+        self.assertIn(
+            f"First bad commit: `{commits[2]}`: bad, the candidate build or its gates failed: pgso stale: artifact size 8.3 MiB exceeds"
+            f" 8.000 MiB ceiling (evidence: `pgso-bisect-evidence-{commits[2]}`)",
+            text,
+        )
+        self.assertIn(f"Last good commit: `{commits[1]}`: good, passed (evidence: `pgso-bisect-evidence-{commits[1]}`)", text)
+
+    def test_an_inconsistent_bisect_lists_the_disagreeing_verdicts_and_fails(self) -> None:
+        commits = shas(41)
+        results = {commits[0]: GOOD, commits[40]: BAD, commits[13]: BAD, commits[26]: GOOD}
+        reasons = {commits[13]: "the candidate failed its smoke test", commits[26]: "passed"}
+        found, text = nightly_bisect.report(commits, results, 4, "o/r", self.gh("[]"), reasons=reasons)
+        self.assertFalse(found)
+        self.assertIn("## PGSO bisect: inconsistent", text)
+        self.assertIn(f"- `{commits[13]}`: bad, the candidate failed its smoke test (evidence: `pgso-bisect-evidence-{commits[13]}`)", text)
+        self.assertIn(f"- `{commits[26]}`: good, passed", text)
+        self.assertNotIn("First bad commit", text)
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            (root / "commits.json").write_text(json.dumps(commits))
+            for sha in results:
+                (root / "results" / sha).mkdir(parents=True)
+                (root / "results" / sha / "result.json").write_text(json.dumps({"sha": sha, "verdict": results[sha], "reason": reasons.get(sha, "")}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = nightly_bisect.main(["report", "--commits", str(root / "commits.json"), "--results", str(root / "results"), "--width", "4", "--repo", "o/r"])
+            self.assertEqual(1, status)
+            self.assertIn("the candidate failed its smoke test", out.getvalue())
 
     def test_an_unfinished_or_unreproduced_bisect_is_not_found(self) -> None:
         commits = shas(4)

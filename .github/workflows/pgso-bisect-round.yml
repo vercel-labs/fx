@@ -145,13 +145,18 @@ jobs:
         env:
           LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
           TARGET: ${{ inputs.target }}
+        # The exit status goes to a file as the script's last act, so a step
+        # its time limit or a cancel stopped leaves none (a skip, not a bad).
         run: |
           set -o pipefail
+          status=0
           python3 -m scripts.pgso.stale candidate \
             --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
             --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
             --llvm-bin "$LLVM_BIN" \
-            --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/build.log"
+            --target "$TARGET" 2>&1 | tee "$RUNNER_TEMP/build.log" || status=$?
+          printf '%s\n' "$status" > "$RUNNER_TEMP/build.status"
+          exit "$status"
 
       - name: Smoke test the candidate
         id: smoke
@@ -170,19 +175,23 @@ jobs:
           BUN: ${{ steps.setup.outputs.bun-bin }}
         run: |
           set -o pipefail
+          status=0
           python3 -m scripts.pgso.nightly_bisect scenario \
             --repo-root "$GITHUB_WORKSPACE" \
             --binary "$RUNNER_TEMP/fx-pgso-stale/candidate/fx" \
             --name "$SCENARIO" \
             --output-dir "$RUNNER_TEMP/fx-pgso-scenario" \
-            --bun "$BUN" 2>&1 | tee "$RUNNER_TEMP/scenario.log"
+            --bun "$BUN" 2>&1 | tee "$RUNNER_TEMP/scenario.log" || status=$?
+          printf '%s\n' "$status" > "$RUNNER_TEMP/scenario.status"
+          exit "$status"
 
       - name: Write the verdict
         if: always()
+        working-directory: .pgso-bisect-tool
         env:
           SHA: ${{ matrix.sha }}
           MODE: ${{ inputs.mode }}
-          READY: ${{ steps.ready.outputs.ready }}
+          READY: ${{ steps.ready.outputs.ready == 'true' && 'true' || 'false' }}
           SETUP: ${{ steps.setup.outcome }}
           DEPS: ${{ steps.deps.outcome }}
           NIGHT: ${{ steps.night.outcome }}
@@ -190,31 +199,11 @@ jobs:
           SMOKE: ${{ steps.smoke.outcome }}
           SCENARIO: ${{ steps.scenario.outcome }}
         run: |
-          if [ "$READY" != true ]; then
-            verdict=skip reason="the commit predates the stale-profile path"
-          elif [ "$SETUP" != success ] || [ "$NIGHT" != success ] || { [ "$MODE" = single-scenario ] && [ "$DEPS" != success ]; }; then
-            verdict=skip reason="a tool, a dependency, or the night's profile did not install"
-          elif [ "$BUILD" != success ]; then
-            if grep -q "profiled functions no longer match the night's profile" "$RUNNER_TEMP/build.log"; then
-              verdict=skip reason="the code drifted past the stale-profile limit"
-            else
-              verdict=bad reason="the candidate build or its gates failed"
-            fi
-          elif [ "$SMOKE" != success ]; then
-            verdict=bad reason="the candidate failed its smoke test"
-          elif [ "$MODE" = single-scenario ] && [ "$SCENARIO" != success ]; then
-            if grep -q "unknown behavior scenario" "$RUNNER_TEMP/scenario.log"; then
-              verdict=skip reason="the commit's corpus has no such scenario"
-            else
-              verdict=bad reason="the scenario failed"
-            fi
-          else
-            verdict=good reason="passed"
-          fi
-          mkdir -p "$RUNNER_TEMP/verdict"
-          jq -n --arg sha "$SHA" --arg verdict "$verdict" --arg reason "$reason" '{sha: $sha, verdict: $verdict, reason: $reason}' > "$RUNNER_TEMP/verdict/result.json"
-          printf '%s is %s: %s\n' "$SHA" "$verdict" "$reason"
-          printf '%s is **%s**: %s\n' "$SHA" "$verdict" "$reason" >> "$GITHUB_STEP_SUMMARY"
+          python3 -m scripts.pgso.nightly_bisect verdict --sha "$SHA" --mode "$MODE" --ready "$READY" \
+            --setup "$SETUP" --deps "$DEPS" --night "$NIGHT" --build "$BUILD" --smoke "$SMOKE" --scenario "$SCENARIO" \
+            --build-status "$RUNNER_TEMP/build.status" --build-log "$RUNNER_TEMP/build.log" \
+            --scenario-status "$RUNNER_TEMP/scenario.status" --scenario-log "$RUNNER_TEMP/scenario.log" \
+            --output "$RUNNER_TEMP/verdict/result.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the verdict
         if: always()
