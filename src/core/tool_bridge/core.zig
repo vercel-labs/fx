@@ -56,6 +56,16 @@ pub const AgentId = enum(u32) {
     _,
 };
 
+/// The chat a command runs in, as the shell numbers its chats: two chats in
+/// one process, as in ACP, have two (`tests/tla/mcp_call/spec/McpCall.tla`
+/// `Sessions`).
+pub const SessionId = enum(u32) {
+    _,
+};
+
+/// The bridge's own owner is in the first chat, as the model's `s1`.
+pub const main_session: SessionId = @fromBackingInt(1);
+
 /// A request's id, unique within one process. Ids are never reused, so an
 /// answer that names one can never reach a later request.
 pub const RequestId = enum(u64) {
@@ -119,6 +129,7 @@ pub const Owner = struct {
     id: OwnerId,
     token: Token,
     agent: AgentId,
+    session: SessionId,
 };
 
 pub const Entry = struct {
@@ -157,8 +168,9 @@ pub const Event = union(enum) {
     started: struct { token: Token, agent: AgentId },
     /// The bridge stopped after its last command ended.
     stopped,
-    /// A command started and got its own token; it acts for `agent`.
-    owner_added: struct { owner: OwnerId, token: Token, agent: AgentId },
+    /// A command started and got its own token; it acts for `agent` in the
+    /// chat `session`.
+    owner_added: struct { owner: OwnerId, token: Token, agent: AgentId, session: SessionId },
     /// A command ended.
     owner_removed: OwnerId,
     /// A turn of this agent started, so a person can answer its prompts.
@@ -223,7 +235,7 @@ pub fn step(state: *State, event: Event) Output {
     return switch (event) {
         .started => |started| onStarted(state, started.token, started.agent),
         .stopped => onStopped(state),
-        .owner_added => |added| onOwnerAdded(state, added.owner, added.token, added.agent),
+        .owner_added => |added| onOwnerAdded(state, added.owner, added.token, added.agent, added.session),
         .owner_removed => |owner| onOwnerRemoved(state, owner),
         .turn_started => |agent| onTurnStarted(state, agent),
         .turn_ended => |agent| onTurnEnded(state, agent),
@@ -247,7 +259,7 @@ fn onStarted(state: *State, token: Token, agent: AgentId) Output {
     if (state.open) return .{};
     state.open = true;
     state.owners = @splat(null);
-    state.owners[0] = .{ .id = .main, .token = token, .agent = agent };
+    state.owners[0] = .{ .id = .main, .token = token, .agent = agent, .session = main_session };
     return .{};
 }
 
@@ -260,11 +272,11 @@ fn onStopped(state: *State) Output {
     return out;
 }
 
-fn onOwnerAdded(state: *State, owner: OwnerId, token: Token, agent: AgentId) Output {
+fn onOwnerAdded(state: *State, owner: OwnerId, token: Token, agent: AgentId, session: SessionId) Output {
     if (!state.open or ownerSlot(state, owner) != null or ownerOf(state, token) != null) return .{};
     for (&state.owners) |*slot| {
         if (slot.* == null) {
-            slot.* = .{ .id = owner, .token = token, .agent = agent };
+            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = session };
             return .{};
         }
     }
@@ -639,6 +651,7 @@ const forged_token: Token = @splat(0xff);
 const child: OwnerId = @fromBackingInt(1);
 const main_agent: AgentId = @fromBackingInt(1);
 const child_agent: AgentId = @fromBackingInt(2);
+const child_session: SessionId = @fromBackingInt(2);
 
 fn rid(n: u64) RequestId {
     return @fromBackingInt(n);
@@ -693,10 +706,10 @@ test "a full owner table leaves a new owner out, and its requests are refused" {
         var token: Token = @splat(0);
         std.mem.writeInt(u32, token[0..4], n, .little);
         token[31] = 0xee;
-        _ = step(&state, .{ .owner_added = .{ .owner = @fromBackingInt(n), .token = token, .agent = child_agent } });
+        _ = step(&state, .{ .owner_added = .{ .owner = @fromBackingInt(n), .token = token, .agent = child_agent, .session = child_session } });
     }
     const late_token: Token = @splat(0xab);
-    const full = stepCopy(state, .{ .owner_added = .{ .owner = @fromBackingInt(max_owners), .token = late_token, .agent = child_agent } });
+    const full = stepCopy(state, .{ .owner_added = .{ .owner = @fromBackingInt(max_owners), .token = late_token, .agent = child_agent, .session = child_session } });
     try testing.expectEqual(@as(usize, 0), full.out.effects().len);
     try testing.expectEqualDeep(state, full.state);
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(full.state, .{ .request = .{ .token = late_token, .version = 1 } }).out));
@@ -718,7 +731,7 @@ test "a call starts only after the permission check allows it, once per request"
 test "a command's requests act for it, and its end lets them go" {
     const two = run(State.init(2, 2), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .request = .{ .token = child_token, .version = 1 } },
     });
@@ -794,7 +807,7 @@ fn randomEvent(random: std.Random) Event {
     return switch (pick) {
         0 => .{ .started = .{ .token = tokens[random.uintLessThan(usize, 2)], .agent = main_agent } },
         1 => if (random.boolean()) .stopped else .{ .owner_removed = child },
-        2 => .{ .owner_added = .{ .owner = child, .token = tokens[random.uintLessThan(usize, 2)], .agent = child_agent } },
+        2 => .{ .owner_added = .{ .owner = child, .token = tokens[random.uintLessThan(usize, 2)], .agent = child_agent, .session = child_session } },
         3, 4 => .{ .request = .{ .token = tokens[random.uintLessThan(usize, 3)], .version = if (random.uintLessThan(u8, 5) == 0) 2 else 1 } },
         5 => .{ .authorized = .{ .id = any_id, .decision = random.enumValue(Decision) } },
         6 => .{ .call_finished = .{ .id = any_id, .outcome = random.enumValue(Outcome) } },
@@ -896,7 +909,7 @@ test "a prompt and a short answer hold no room, so requests waiting for their ch
 test "a request that waits for room runs nothing when its client leaves, its wait runs out, or its command ends" {
     const waiting = run(State.init(1, 4), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
@@ -937,7 +950,7 @@ test "a call that found no room on its server replies busy, ran nothing, and fre
 test "a command's request is admitted while no shell call or turn of its agent runs" {
     const open = run(State.init(2, 2), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
     });
     try testing.expectEqual(Effect{ .authorize = .{ .id = rid(0), .owner = child } }, single(stepCopy(open, .{ .request = .{ .token = child_token, .version = 1 } }).out));
 }
@@ -945,7 +958,7 @@ test "a command's request is admitted while no shell call or turn of its agent r
 test "a check that needs a person waits for its agent's next turn, holding no room, and runs again when it starts" {
     const waiting = run(State.init(1, 3), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } },
@@ -970,7 +983,7 @@ test "a check that needs a person waits for its agent's next turn, holding no ro
 test "a check that needs a person while its agent's turn runs is checked again at once, so the turn is not missed" {
     const checking = run(State.init(2, 2), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         // The turn starts while the check runs, before it answers.
         .{ .turn_started = child_agent },
@@ -986,7 +999,7 @@ test "a check that needs a person while its agent's turn runs is checked again a
 test "a request that waits for a turn hears no_turn at its deadline, ends with its command, and leaves with its client" {
     const waiting = run(State.init(2, 2), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .needs_turn } },
     });
@@ -1009,7 +1022,7 @@ test "a request that waits for a turn hears no_turn at its deadline, ends with i
 test "owner_removed ends a command and lets its call go" {
     const calling = run(State.init(2, 2), &.{
         .{ .started = .{ .token = main_token, .agent = main_agent } },
-        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
         .{ .request = .{ .token = child_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
     });
@@ -1017,6 +1030,28 @@ test "owner_removed ends a command and lets its call go" {
     try testing.expectEqual(Effect{ .cancel = rid(0) }, single(ended.out));
     try testing.expect(ownerSlot(&ended.state, child) == null);
     try testing.expectEqual(Effect{ .refuse = .unauthorized }, single(stepCopy(ended.state, .{ .request = .{ .token = child_token, .version = 1 } }).out));
+}
+
+test "each command's owner keeps the chat it was added in, and its end removes only its own" {
+    const other_token: Token = @splat(0x44);
+    const other: OwnerId = @fromBackingInt(2);
+    const main_chat_child: SessionId = main_session;
+    const both = run(State.init(2, 2), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
+        .{ .owner_added = .{ .owner = other, .token = other_token, .agent = child_agent, .session = main_chat_child } },
+    });
+    const view = abstract(&both);
+    try testing.expectEqual(@as(usize, 3), view.owners().len);
+    try testing.expectEqual(main_session, view.owners()[0].session);
+    try testing.expectEqual(child_session, view.owners()[1].session);
+    try testing.expectEqual(main_chat_child, view.owners()[2].session);
+
+    const ended = run(both, &.{.{ .owner_removed = child }});
+    const after = abstract(&ended);
+    try testing.expectEqual(@as(usize, 2), after.owners().len);
+    try testing.expectEqual(other, after.owners()[1].id);
+    try testing.expectEqual(main_chat_child, after.owners()[1].session);
 }
 
 test "turnWaitOver reports true at and past the limit and false below it" {

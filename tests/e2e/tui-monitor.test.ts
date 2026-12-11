@@ -103,8 +103,10 @@ function monitorRequests(profile: Profile): string[] {
   return profile.gateway.requests.map((request) => request.body).filter((body) => body.includes('\\"source\\":\\"monitor\\"'));
 }
 
+const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match.";
+
 for (const enabled of [false, true]) {
-  test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "offered with" : "absent without"} experimental.monitor`, async () => {
+  test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "listed behind toolbox by default with" : "absent without"} experimental.monitor`, async () => {
     const profile = new Profile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
     let passed = false;
     try {
@@ -115,8 +117,11 @@ for (const enabled of [false, true]) {
       await shell.session.sendText("Say hello.");
       await shell.session.waitForText("HELLO_FLAG", 30_000);
       const tools = offeredTools(profile);
+      const menu = toolboxMenu(profile);
       expect(tools).toContain("shell");
-      expect(tools.includes("monitor")).toBe(enabled);
+      // Default placement puts monitor behind toolbox, never in the direct tool list.
+      expect(tools).not.toContain("monitor");
+      expect(menu.includes(MONITOR_MENU_LINE)).toBe(enabled);
       // Off, nothing of a monitor ran or was kept.
       if (!enabled) {
         expect(monitorTrace(profile, "event=")).toHaveLength(0);
@@ -128,6 +133,52 @@ for (const enabled of [false, true]) {
     }
   }, TIMEOUT);
 }
+
+test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts mon-1, delivers events, and returns until guidance", async () => {
+  const profile = new Profile("default-toolbox-run", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings(ON);
+    profile.script("Watch the poller via toolbox.", [
+      () => fakeGatewayToolCall("bad_until", "toolbox", { run: "monitor", arguments: { action: "start", command: GATED_POLLER, label: "poll", until: "(?i)tick" } }),
+      () => fakeGatewayToolCall("run_start", "toolbox", { run: "monitor", arguments: { action: "start", command: GATED_POLLER, label: "poll" } }),
+      () => fakeGatewayFinalText("TOOLBOX_STARTED"),
+      () => fakeGatewayFinalText("TOOLBOX_SAW_TICK"),
+    ]);
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Watch the poller via toolbox.");
+    await shell.session.waitForReplyAndTurnEnd("TOOLBOX_STARTED", 30_000);
+    expect(offeredTools(profile)).not.toContain("monitor");
+    expect(toolboxMenu(profile)).toContain(MONITOR_MENU_LINE);
+    const badResult = (JSON.parse(toolResult(profile, "bad_until")) as { value: string }).value;
+    expect(badResult).toContain('"(?i)" at byte 0');
+    expect(badResult).toContain("[Ee]rror");
+    expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+    openGate(profile);
+    await shell.session.waitForText("TOOLBOX_SAW_TICK", 30_000);
+    expect(monitorRequests(profile).at(-1)).toContain("tick-1");
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+test.skipIf(!tmuxAvailable())("tool_placement.monitor direct restores the direct monitor tool", async () => {
+  const profile = new Profile("direct-override", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, tool_placement: { monitor: "direct" } });
+    profile.answer("Say hello.", "HELLO_DIRECT");
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("Say hello.");
+    await shell.session.waitForText("HELLO_DIRECT", 30_000);
+    expect(offeredTools(profile)).toContain("monitor");
+    expect(toolboxMenu(profile)).not.toContain("- monitor:");
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
 
 scenario("a monitor's output wakes an idle agent, at most once every ten seconds, and stop ends it", async (profile) => {
   profile.script("Watch the poller.", [
@@ -261,7 +312,7 @@ function pidOf(profile: Profile): number {
   return Number(readFileSync(join(profile.workspace, "pid.txt"), "utf8").trim());
 }
 
-scenario("a crash leaves the monitors for the agent to start again, and a normal quit leaves none", async (profile) => {
+scenario("a crash leaves the monitors for the agent to start again, and a normal quit keeps them too", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_STARTED"),
@@ -285,14 +336,14 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   }
 
   // The resumed session tells the agent, which starts the command again.
-  profile.script("these monitors ended with it", [
+  profile.script("were running in this session before it closed", [
     () => fakeGatewayToolCall("m2", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_RESTARTED"),
   ]);
   const second = await profile.launch({ args: ["--resume", id], env: TRACED });
   await second.session.waitForText("QUIET_RESTARTED", 30_000);
-  expect(await second.session.capturePane()).toContain("monitors ended when fx restarted");
-  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("these monitors ended with it"))!;
+  expect(await second.session.capturePane()).toContain("previous monitors were stopped when this session closed");
+  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
   expect(restarted).toContain("sleep 600");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
   // The restarted monitor gets a fresh mon-2 id rather than reusing mon-1.
@@ -301,10 +352,12 @@ scenario("a crash leaves the monitors for the agent to start again, and a normal
   expect(newPid).not.toBe(oldPid);
   expect(processAlive(newPid)).toBe(true);
 
-  // A quit the user chose ends the command and removes the record.
+  // A quit the user chose ends the command and keeps the record for the next resume.
   await second.quit();
-  expect(existsSync(recordPath(profile, id))).toBe(false);
   expect(processAlive(newPid)).toBe(false);
+  expect(existsSync(recordPath(profile, id))).toBe(true);
+  const kept = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(kept.monitors).toEqual([{ id: "mon-2", label: "quiet", command: QUIET }]);
 });
 
 scenario("a crashed session opened from the /resume picker tells the agent which monitors ended", async (profile) => {
@@ -326,23 +379,158 @@ scenario("a crashed session opened from the /resume picker tells the agent which
   }
 
   // A new fx opens the crashed session from the picker, not with --resume.
-  profile.answer("these monitors ended with it", "NOTE_FROM_PICKER");
+  profile.answer("were running in this session before it closed", "NOTE_FROM_PICKER");
   const second = await profile.launch({ env: TRACED });
   await second.session.sendText("/resume");
   await second.session.waitForPane((pane) => pane.includes("Sessions") && pane.includes("Watch the quiet job."), 30_000);
   await second.session.sendKeys("Enter");
   await second.session.waitForText("NOTE_FROM_PICKER", 30_000);
-  expect(await second.session.capturePane()).toContain("monitors ended when fx restarted");
+  expect(await second.session.capturePane()).toContain("previous monitors were stopped when this session closed");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
-  // The note was the record's last use.
+  // Once the note posted and no monitors run, the record is cleared so it never posts twice.
   expect(existsSync(recordPath(profile, id))).toBe(false);
 });
 
+scenario("quitting with /exit keeps the monitor record and fx -r sends the restart note with no command running", async (profile) => {
+  profile.script("Watch PR 42 until merged.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "pr-42", until: "merged" }),
+    () => fakeGatewayFinalText("PR42_STARTED"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Watch PR 42 until merged.");
+  await first.session.waitForReplyAndTurnEnd("PR42_STARTED", 30_000);
+  const id = first.current()!;
+  const pid = pidOf(profile);
+  expect(processAlive(pid)).toBe(true);
+
+  await first.session.sendKeys("C-u");
+  await first.session.sendText("/exit");
+  await waitFor(() => first.session.paneStatus().dead, "fx to exit on /exit");
+  expect(processAlive(pid)).toBe(false);
+  expect(existsSync(recordPath(profile, id))).toBe(true);
+
+  // Relaunch with `fx -r <id>`: first request holds the note with mon-1, label, command, and until; no command runs.
+  const requestsBefore = profile.gateway.requests.length;
+  profile.answer("were running in this session before it closed", "NOTED_AFTER_EXIT");
+  const second = await profile.launch({ args: ["-r", id], env: TRACED });
+  await second.session.waitForReplyAndTurnEnd("NOTED_AFTER_EXIT", 30_000);
+  const firstResumeReq = profile.gateway.requests[requestsBefore]!.body;
+  expect(firstResumeReq).toContain("were running in this session before it closed");
+  expect(firstResumeReq).toContain("mon-1");
+  expect(firstResumeReq).toContain("pr-42");
+  expect(firstResumeReq).toContain("sleep 600");
+  expect(firstResumeReq).toContain("merged");
+  expect(processAlive(pid)).toBe(false);
+  expect(existsSync(recordPath(profile, id))).toBe(false);
+  await second.quit();
+});
+
+scenario("a monitor started right before quit (under 1 second) is flushed into the record and noted on fx -r", async (profile) => {
+  profile.script("Watch fast start.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quick" }),
+    () => fakeGatewayFinalText("QUICK_STARTED"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Watch fast start.");
+  await first.session.waitForReplyAndTurnEnd("QUICK_STARTED", 30_000);
+  const id = first.current()!;
+  // Quit immediately without waiting for the 1-second periodic save.
+  await first.quit();
+  expect(existsSync(recordPath(profile, id))).toBe(true);
+  const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(record.monitors).toEqual([{ id: "mon-1", label: "quick", command: QUIET }]);
+
+  const requestsBefore = profile.gateway.requests.length;
+  profile.answer("were running in this session before it closed", "FLUSHED_NOTED");
+  const second = await profile.launch({ args: ["-r", id], env: TRACED });
+  await second.session.waitForReplyAndTurnEnd("FLUSHED_NOTED", 30_000);
+  const req = profile.gateway.requests[requestsBefore]!.body;
+  expect(req).toContain("mon-1");
+  expect(req).toContain("quick");
+  expect(req).toContain("sleep 600");
+  await second.quit();
+});
+
+scenario("a monitor stopped before quit does not appear in the restart note", async (profile) => {
+  profile.script("Start and stop.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "temp" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "stop", id: "mon-1" }),
+    () => fakeGatewayFinalText("STOPPED_CLEANLY"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Start and stop.");
+  await first.session.waitForReplyAndTurnEnd("STOPPED_CLEANLY", 30_000);
+  const id = first.current()!;
+  await first.quit();
+  expect(existsSync(recordPath(profile, id))).toBe(false);
+
+  const requestsBefore = profile.gateway.requests.length;
+  const second = await profile.launch({ args: ["-r", id], env: TRACED });
+  await second.prompt("Still clean?", "STILL_CLEAN");
+  expect(profile.gateway.requests.slice(requestsBefore).some((r) => r.body.includes("were running in this session before it closed"))).toBe(false);
+  await second.quit();
+});
+
+scenario("/resume to another session and back stops the monitors and sends the restart note on return", async (profile) => {
+  const shell = await profile.launch({ env: TRACED });
+  await shell.prompt("Session Alpha.", "ALPHA_OK");
+  const alphaId = shell.current()!;
+  profile.script("Watch in Alpha.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "alpha-job" }),
+    () => fakeGatewayFinalText("ALPHA_WATCHING"),
+  ]);
+  await shell.session.sendText("Watch in Alpha.");
+  await shell.session.waitForReplyAndTurnEnd("ALPHA_WATCHING", 30_000);
+  const pid = pidOf(profile);
+
+  // Switch to a second session Beta, then resume back to Alpha.
+  await shell.newSession("/new");
+  await shell.prompt("Session Beta.", "BETA_OK");
+  const betaId = shell.current()!;
+  expect(betaId).not.toBe(alphaId);
+  await waitFor(() => !processAlive(pid), "Alpha's monitor to stop on switch");
+  expect(existsSync(recordPath(profile, alphaId))).toBe(true);
+
+  // Resume back to Alpha through /resume picker: Alpha gets its restart note.
+  const requestsBefore = profile.gateway.requests.length;
+  profile.answer("were running in this session before it closed", "ALPHA_RETURN_NOTED");
+  expect(await shell.resume("Session Alpha")).toBe(alphaId);
+  await shell.session.waitForReplyAndTurnEnd("ALPHA_RETURN_NOTED", 30_000);
+  const noteReq = profile.gateway.requests.slice(requestsBefore).find((r) => r.body.includes("were running in this session before it closed"))!;
+  expect(noteReq.body).toContain("mon-1");
+  expect(noteReq.body).toContain("alpha-job");
+  expect(noteReq.body).toContain("sleep 600");
+  await shell.quit();
+});
+
+scenario("/fork starts with no monitors and no note while the source session keeps its record", async (profile) => {
+  const shell = await profile.launch({ env: TRACED });
+  await shell.prompt("Source turn.", "SOURCE_OK");
+  const sourceId = shell.current()!;
+  profile.script("Watch in source.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "src-job" }),
+    () => fakeGatewayFinalText("SRC_WATCHING"),
+  ]);
+  await shell.session.sendText("Watch in source.");
+  await shell.session.waitForReplyAndTurnEnd("SRC_WATCHING", 30_000);
+  const pid = pidOf(profile);
+
+  const requestsBeforeFork = profile.gateway.requests.length;
+  const forkId = await shell.fork(0);
+  expect(forkId).not.toBe(sourceId);
+  await waitFor(() => !processAlive(pid), "source monitor to stop on /fork");
+  expect(existsSync(recordPath(profile, sourceId))).toBe(true);
+  expect(existsSync(recordPath(profile, forkId))).toBe(false);
+  await shell.prompt("Fork turn.", "FORK_OK");
+  expect(profile.gateway.requests.slice(requestsBeforeFork).some((r) => r.body.includes("were running in this session before it closed"))).toBe(false);
+  await shell.quit();
+});
+
 for (const [name, settings, listed] of [
-  ["with the experiment off", { tool_placement: { monitor: "toolbox" } }, false],
-  ["with the shell tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { shell: "deny" } }, false],
-  ["with the monitor tool denied", { ...ON, tool_placement: { monitor: "toolbox" }, permission: { monitor: "deny" } }, false],
-  ["with the experiment on", { ...ON, tool_placement: { monitor: "toolbox" } }, true],
+  ["with the experiment off", {}, false],
+  ["with the shell tool denied", { ...ON, permission: { shell: "deny" } }, false],
+  ["with the monitor tool denied", { ...ON, permission: { monitor: "deny" } }, false],
+  ["with the experiment on", ON, true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`toolbox placement lists the monitor tool only where it is offered: ${name}`, async () => {
     const profile = new Profile(`toolbox-${listed ? "on" : name.length}`, FX_BIN);
@@ -366,11 +554,11 @@ for (const [name, settings, listed] of [
       // The menu is there, with the default tool behind it, so a missing
       // monitor line is a real absence.
       expect(menu).toContain("- install_skill:");
-      expect(menu.includes("- monitor:")).toBe(listed);
+      expect(menu.includes(MONITOR_MENU_LINE)).toBe(listed);
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
-      expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
+      expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys")).toBe(listed);
       expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
@@ -383,7 +571,7 @@ test.skipIf(!tmuxAvailable())("a monitor start through toolbox is refused by a b
   const profile = new Profile("toolbox-bash-deny", FX_BIN);
   let passed = false;
   try {
-    profile.settings({ ...ON, tool_placement: { monitor: "toolbox" }, permission: { bash: "deny" } });
+    profile.settings({ ...ON, permission: { bash: "deny" } });
     profile.script("Start it.", [
       () => fakeGatewayToolCall("run_start", "toolbox", { run: "monitor", arguments: { action: "start", command: POLLER, label: "poller" } }),
       () => fakeGatewayFinalText("START_TRIED"),
@@ -428,23 +616,33 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   expect(processAlive(pidOf(profile))).toBe(false);
 });
 
-scenario("a new conversation stops the monitors of the old one and removes their record", async (profile) => {
+scenario("a new conversation stops the monitors of the old one, keeps their record, and resuming back sends the note", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_STARTED"),
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the quiet job.");
-  await shell.session.waitForText("QUIET_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
   const id = shell.current()!;
-  await waitFor(() => existsSync(recordPath(profile, id)), "the monitor record");
   const pid = pidOf(profile);
   expect(processAlive(pid)).toBe(true);
   await shell.newSession("/new");
   await waitFor(() => monitorTrace(profile, "event=session_changed count=1").length === 1, "the monitor to be stopped");
   await waitFor(() => !processAlive(pid), "the command to end");
-  await waitFor(() => !existsSync(recordPath(profile, id)), "the record to go");
+  expect(existsSync(recordPath(profile, id))).toBe(true);
   expect(await shell.session.capturePane()).toContain("monitors of the earlier conversation were stopped");
+
+  // Resuming back delivers the restart note with mon-1, label, and command.
+  const requestsBefore = profile.gateway.requests.length;
+  profile.answer("were running in this session before it closed", "BACK_FROM_NEW");
+  expect(await shell.resume("Watch the quiet job.")).toBe(id);
+  await shell.session.waitForReplyAndTurnEnd("BACK_FROM_NEW", 30_000);
+  const noteReq = profile.gateway.requests.slice(requestsBefore).find((r) => r.body.includes("were running in this session before it closed"))!;
+  expect(noteReq.body).toContain("mon-1");
+  expect(noteReq.body).toContain("quiet");
+  expect(noteReq.body).toContain("sleep 600");
+  await shell.quit();
 });
 
 scenario("a new conversation that saves no session stops the monitors of the one before", async (profile) => {
@@ -641,13 +839,13 @@ scenario("an old saved record with shell-N ids still resumes into the restart no
   }));
   writeFileSync(join(profile.home, ".fx", "monitors", id, "shell-2.log"), "old output\n");
 
-  profile.script("these monitors ended with it", [
+  profile.script("were running in this session before it closed", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "legacy" }),
     () => fakeGatewayFinalText("LEGACY_RESTARTED"),
   ]);
   const second = await profile.launch({ args: ["--resume", id], env: TRACED });
   await second.session.waitForText("LEGACY_RESTARTED", 30_000);
-  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("these monitors ended with it"))!;
+  const restarted = profile.gateway.requests.map((request) => request.body).find((body) => body.includes("were running in this session before it closed"))!;
   expect(restarted).toContain("legacy");
   expect(restarted).toContain("shell-2");
   expect(monitorTrace(profile, "event=restart_noted count=1")).toHaveLength(1);
@@ -726,7 +924,7 @@ test.skipIf(!tmuxAvailable())("Ctrl+G ends the monitors, and the restarted fx te
       () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
       () => fakeGatewayFinalText("QUIET_STARTED"),
     ]);
-    profile.script("these monitors ended with it", [() => fakeGatewayFinalText("RESTART_NOTED")]);
+    profile.script("were running in this session before it closed", [() => fakeGatewayFinalText("RESTART_NOTED")]);
     const shell = await profile.launch({
       env: { ...TRACED, FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: release.baseUrl, FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200" },
     });

@@ -479,6 +479,7 @@ pub const Limits = struct {
 /// the next accept, finish, or deinit.
 const Deltas = struct {
     content: ?[]const u8 = null,
+    reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
     tool_started: ?struct { id: []const u8, name: []const u8 } = null,
     tool_input: ?[]const u8 = null,
@@ -701,11 +702,11 @@ const Reducer = struct {
         const part = &self.thinking.items[self.thinking.items.len - 1];
         if (redacted) {
             _ = try self.append_reasoning(&part.text, try string(block.get("data") orelse return error.InvalidEvent));
-            return .{};
+            return .{ .reasoning_started = true };
         }
         if (non_null(block, "signature")) |value| _ = try self.append_reasoning(&part.signature, try string(value));
         const text = if (non_null(block, "thinking")) |value| try string(value) else "";
-        return .{ .reasoning = try self.append_reasoning(&part.text, text) };
+        return .{ .reasoning_started = true, .reasoning = try self.append_reasoning(&part.text, text) };
     }
 
     fn start_tool(self: *Reducer, block: std.json.ObjectMap) Error!Deltas {
@@ -1061,6 +1062,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
     }
+    if (deltas.reasoning_started) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.reasoning_started);
+    }
     if (deltas.reasoning) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .reasoning_delta = text });
@@ -1291,6 +1296,8 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
     fn sink(self: *Recorder) stream_provider.EventSink {
@@ -1299,6 +1306,9 @@ const Recorder = struct {
 
     fn emit_event(context: *anyopaque, event: stream_provider.Event) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
+        self.kinds.print(self.alloc, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         self.record(event) catch {
             self.failed = true;
         };
@@ -1310,7 +1320,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress, .provider_tool_result => {},
+            .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
 
@@ -1319,6 +1329,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 };
 
@@ -1332,6 +1343,7 @@ test "anthropic messages reads the recorded text stream in any read size" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 854), capture_text.len);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(capture_text);
@@ -1587,6 +1599,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
     };
     try std.testing.expectError(error.UnsupportedReplay, build_request(alloc, request, .{}));
     for ([_][]const u8{ "{", "[]", "{}", "[{\"type\":\"thinking\",\"thinking\":\"x\"}]", "[{\"type\":\"text\",\"text\":\"x\"}]", "[{\"type\":\"redacted_thinking\",\"data\":\"x\",\"extra\":1}]" }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         request.messages = &.{
             .{ .role = .user, .content = "hi" },
             .{ .role = .assistant, .content = "ok", .provider_replay = .{ .source = .{ .provider = provider, .model = "claude-local" }, .parts_json = raw } },
@@ -1606,6 +1619,7 @@ test "anthropic messages refuses options, replay, and history it cannot send" {
 test "anthropic messages tool choice controls" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]configured_provider.ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -1672,6 +1686,75 @@ test "anthropic messages thinking blocks round-trip through provider state" {
     defer alloc.free(other);
     try std.testing.expect(std.mem.find(u8, other, "thinking") == null);
     try std.testing.expect(request.messages[1].provider_replay.?.parts_json.ptr == replay.parts_json.ptr);
+}
+
+test "anthropic messages reasoning start: each thinking or redacted thinking block says so before any of its text" {
+    const alloc = std.testing.allocator;
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    const wire = sse_wire(&.{
+        test_start,
+        \\{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+        ,
+        test_stop_0,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}
+        ,
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"Plan."}}
+        ,
+        \\{"type":"content_block_stop","index":1}
+        ,
+        \\{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+        ,
+        \\{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hello"}}
+        ,
+        \\{"type":"content_block_stop","index":2}
+        ,
+        test_end_turn,
+        test_message_stop,
+    });
+    var result = try test_consume(alloc, wire, test_request(), recorder.sink());
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings("reasoning_started;reasoning_started;reasoning_delta;content_delta;", recorder.kinds.items);
+    try std.testing.expectEqualStrings("Plan.", recorder.reasoning.items);
+}
+
+test "anthropic messages reasoning start: a cancel before a thinking or redacted thinking block's start ends the stream with no start" {
+    const alloc = std.testing.allocator;
+    // The start checks the cancel flag before it reaches the sink, as every event does.
+    {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectEqualStrings("", recorder.kinds.items);
+    }
+    const Canceller = struct {
+        recorder: *Recorder,
+        flag: *std.atomic.Value(bool),
+        fn emit_event(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Recorder.emit_event(self.recorder, event);
+            if (event == .content_delta) self.flag.store(true, .seq_cst);
+        }
+    };
+    const starts = [_][]const u8{
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+        ,
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}
+        ,
+    };
+    for (starts) |start| {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var flag = std.atomic.Value(bool).init(false);
+        var canceller: Canceller = .{ .recorder = &recorder, .flag = &flag };
+        const wire = try test_wire(alloc, &.{ test_start, test_text_start, test_text_delta, test_stop_0, start });
+        defer alloc.free(wire);
+        var source = std.Io.Reader.fixed(wire);
+        try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &canceller, .emit_fn = Canceller.emit_event }, &flag, null));
+        try std.testing.expectEqualStrings("content_delta;", recorder.kinds.items);
+    }
 }
 
 test "anthropic messages structured output is a forced tool whose input is the reply" {
@@ -1784,6 +1867,7 @@ const test_quoting_errors = [_][]const u8{
 
 test "anthropic messages consume_stream wipes the parse of an error event that quotes the key, read in small pieces" {
     for (test_quoting_errors) |event| for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
         const wire = try test_wire(std.testing.allocator, &.{ test_start, event });
         defer std.testing.allocator.free(wire);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1805,6 +1889,7 @@ test "anthropic messages reducer wipes the unmasked detail of an error that a la
     // A cancel between the error event and `finish` leaves the detail, the
     // event as sent, for `deinit` to give back.
     for (test_quoting_errors) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_start);

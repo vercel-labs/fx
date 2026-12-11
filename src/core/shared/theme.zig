@@ -846,10 +846,14 @@ fn sgrParameterValue(part: []const u8) ?u16 {
 
 /// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
 /// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there, and none otherwise, as `vt_emulator.Grid.extendedColorAt`
-/// reads them. A mode with a colon, such as the `5:1` of `38;5:1;0`, is no
-/// semicolon mode. It reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
+/// many are there and none of them holds a colon, and none otherwise. The
+/// mode is read by value, so the `05` of `38;05;0` is a 5, as
+/// `vt_emulator.Grid.extendedColorAt` reads it. A group with a colon is no
+/// semicolon mode or operand, so the 0 of `38;5:1;0` and of `38;2;1:2;0;0`
+/// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, and the
+/// pacer's SGR tracker read colors with this one rule. It reads at most 4
+/// parameters, however long `rest` is.
+pub fn semicolonColorOperands(rest: []const u8) usize {
     var parts = std.mem.splitScalar(u8, rest, ';');
     const mode = parts.next() orelse return 0;
     if (std.mem.findScalar(u8, mode, ':') != null) return 0;
@@ -859,8 +863,72 @@ fn semicolonColorOperands(rest: []const u8) usize {
         else => return 0,
     };
     var present: usize = 1;
-    while (present < operands and parts.next() != null) present += 1;
-    return if (present == operands) operands else 0;
+    while (present < operands) : (present += 1) {
+        const operand = parts.next() orelse return 0;
+        if (std.mem.findScalar(u8, operand, ':') != null) return 0;
+    }
+    return operands;
+}
+
+/// The most colon-separated parts tmux 3.6 reads in one SGR parameter; it
+/// ignores a parameter with more (`input_csi_dispatch_sgr_colon`).
+pub const max_sgr_subparameters: usize = 7;
+
+/// What one SGR parameter with colon subparameters does (`colonParameter`).
+pub const ColonParameter = enum { nothing, underline_off, underline_on, foreground, background, underline_color };
+
+/// Reads `parameter`, one SGR parameter with colon subparameters, as tmux
+/// 3.6 reads one (`input_csi_dispatch_sgr_colon`), and as T.416 and xterm
+/// define the underline form: `4:0` ends an underline, and `4:1` to `4:5`
+/// set a style of it. `38:5:N` sets the foreground, with any index or none,
+/// which tmux reads as the default color, and so does `38:2:R:G:B` with
+/// each value up to 255, alone or after a color space (`38:2:S:R:G:B`); the
+/// 48 forms set the background and the 58 forms the underline's color. Any
+/// other form, such as `38:5`, `38:2:1:2`, `38:7:1`, `1:0`, or `:1`, more
+/// than `max_sgr_subparameters` parts, or a part too large to read does
+/// nothing, and none resets. The pacer's SGR tracker and `theme_retint`
+/// read colon parameters with this one rule.
+pub fn colonParameter(parameter: []const u8) ColonParameter {
+    // An empty part is null, as tmux reads it.
+    var parts: [max_sgr_subparameters]?u31 = undefined;
+    var count: usize = 0;
+    var split = std.mem.splitScalar(u8, parameter, ':');
+    while (split.next()) |part| {
+        if (count == parts.len) return .nothing;
+        parts[count] = if (part.len == 0) null else std.fmt.parseUnsigned(u31, part, 10) catch return .nothing;
+        count += 1;
+    }
+    const introducer = parts[0] orelse return .nothing;
+    switch (introducer) {
+        4 => {
+            if (count != 2) return .nothing;
+            return switch (parts[1] orelse return .nothing) {
+                0 => .underline_off,
+                1...5 => .underline_on,
+                else => .nothing,
+            };
+        },
+        38, 48, 58 => {
+            if (count < 3) return .nothing;
+            switch (parts[1] orelse return .nothing) {
+                5 => {},
+                2 => {
+                    const first_value: usize = if (count == 5) 2 else 3;
+                    if (count < first_value + 3) return .nothing;
+                    for (parts[first_value .. first_value + 3]) |part| {
+                        if ((part orelse return .nothing) > 255) return .nothing;
+                    }
+                },
+                else => return .nothing,
+            }
+            return switch (introducer) {
+                38 => .foreground,
+                48 => .background,
+                else => .underline_color,
+            };
+        },
+        else => return .nothing,
+    }
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
@@ -2323,6 +2391,43 @@ test "sgrHasParam reads parameters by value, as the terminal engine does" {
     try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
     try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
     try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
+}
+
+test "a colon parameter sets a color only with its mode and all its parts, as tmux reads it" {
+    // From #5444's deep review (FXC-3798, B2): the retint took any 38, 48,
+    // or 58 colon form for a color, while the pacer's SGR tracker read
+    // them as tmux 3.6 does. Both read this one rule now.
+    const Case = struct { parameter: []const u8, want: ColonParameter };
+    for ([_]Case{
+        .{ .parameter = "38:5:1", .want = .foreground },
+        .{ .parameter = "38:5:", .want = .foreground },
+        .{ .parameter = "38:5:999", .want = .foreground },
+        .{ .parameter = "38:2:1:2:3", .want = .foreground },
+        .{ .parameter = "38:2::1:2:3", .want = .foreground },
+        .{ .parameter = "38:2:0:1:2:3:4", .want = .foreground },
+        .{ .parameter = "48:5:236", .want = .background },
+        .{ .parameter = "58:2::1:2:3", .want = .underline_color },
+        .{ .parameter = "4:0", .want = .underline_off },
+        .{ .parameter = "4:1", .want = .underline_on },
+        .{ .parameter = "4:5", .want = .underline_on },
+        .{ .parameter = "38:5", .want = .nothing },
+        .{ .parameter = "38:", .want = .nothing },
+        .{ .parameter = "38:2:1:2", .want = .nothing },
+        .{ .parameter = "38:2:1:256:3", .want = .nothing },
+        .{ .parameter = "38:2::1::3", .want = .nothing },
+        .{ .parameter = "38:7:1", .want = .nothing },
+        .{ .parameter = "38::1", .want = .nothing },
+        .{ .parameter = "38:2:1:2:3:4:5:6", .want = .nothing },
+        .{ .parameter = "38:5:2147483648", .want = .nothing },
+        .{ .parameter = "4:6", .want = .nothing },
+        .{ .parameter = "4:1:1", .want = .nothing },
+        .{ .parameter = "1:0", .want = .nothing },
+        .{ .parameter = ":1", .want = .nothing },
+        .{ .parameter = "0:1", .want = .nothing },
+    }) |case| {
+        errdefer std.debug.print("parameter {s}\n", .{case.parameter});
+        try std.testing.expectEqual(case.want, colonParameter(case.parameter));
+    }
 }
 
 test "native themes set the markdown, diff word, agent, accent, and new syntax slots" {

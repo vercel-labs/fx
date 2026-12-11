@@ -14,6 +14,7 @@ const close_latch = @import("../shared/close_latch.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
+const job_stop = @import("../shared/job_stop.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
@@ -1033,38 +1034,12 @@ pub fn suspendToJobControl(
     try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
 }
 
-/// Why the kernel will likely discard the SIGTSTP that Ctrl+Z raises.
-const StopDiscard = enum { ignored, process_group_leads_session };
-
-/// A forecast, from facts fx holds before the raise, that the kernel will
-/// discard the stop; the kernel decides. It discards a stop when SIGTSTP is
-/// ignored, which is certain, and when fx's process group is orphaned. A
-/// group that leads its session is orphaned in every common case, since a
-/// session leader's parent is always outside the session, as when fx leads a
-/// session of its own; a member of that group whose parent is in another
-/// group of the session keeps it from being orphaned, and then the kernel
-/// stops fx after the forecast. An orphan this cannot see, such as a group
-/// whose parent shell exited, gets null.
-fn stopLikelyDiscarded(stop_ignored: bool, group: std.c.pid_t, session: std.c.pid_t) ?StopDiscard {
-    if (stop_ignored) return .ignored;
-    if (group == session) return .process_group_leads_session;
-    return null;
-}
-
-extern "c" fn getpgrp() std.c.pid_t;
-extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
-
 /// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
 /// resume's redraw, so the person's key does nothing: before the raise, fx
 /// traces that this is likely and why (R3.8). The raise happens in every
 /// case, so the trace never changes what Ctrl+Z does.
 fn stopForJobControl() void {
-    var stop_action: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.TSTP, null, &stop_action);
-    const stop_ignored = stop_action.handler.handler == std.posix.SIG.IGN;
-    if (stopLikelyDiscarded(stop_ignored, getpgrp(), getsid(0))) |reason| {
-        debug_trace.logf("app", "event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason={s}", .{@tagName(reason)});
-    }
+    if (job_stop.forecast()) |reason| job_stop.trace("app", reason);
     _ = std.c.raise(std.posix.SIG.TSTP);
 }
 
@@ -1092,13 +1067,31 @@ fn resumeTerminalAfterJobControl(
     footer_rows: u16,
     paste_events_enabled: bool,
 ) !void {
-    shell.layout = terminal.queryLayout(footer_rows) catch shell.layout;
+    adoptResumedLayout(shell, terminal.queryLayout(footer_rows));
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
     debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
     try shell.requestTerminalReset(metrics);
     shell.render_requests.request(.first_frame);
+}
+
+/// The terminal can have any size when fx continues, and no resize signal
+/// tells fx of a change made while it was stopped. A size fx draws becomes the
+/// layout. One it cannot draw keeps the last layout and holds frames until a
+/// resize brings a size that fits, as a live resize to it does
+/// (`resize_runtime.handleInvalidResize`). A terminal that hung up keeps the
+/// last layout, and the next write to it finds the hang-up.
+/// (`tests/tla/resize_runtime/ResizeLifecycle.tla` `Resume`, `NoFrameAtBad`)
+fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) void {
+    const layout = read catch |err| {
+        if (!ui_terminal.isInvalidLayoutError(err)) return;
+        shell.terminal_dimensions_invalid = true;
+        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        return;
+    };
+    shell.layout = layout;
+    shell.terminal_dimensions_invalid = false;
 }
 
 fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, paste_events_enabled: bool) !void {
@@ -2270,98 +2263,6 @@ test "a Ctrl+Z stop that an ignored SIGTSTP discards is traced before the raise"
     try std.testing.expect(std.mem.find(u8, trace_text, "[app] event=suspend_stop_likely_discarded dropped=ctrl_z_stop reason=ignored") != null);
 }
 
-test "a stop is forecast discarded only when SIGTSTP is ignored or fx's group leads its session" {
-    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopLikelyDiscarded(true, 41, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, .ignored), stopLikelyDiscarded(true, 7, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, .process_group_leads_session), stopLikelyDiscarded(false, 7, 7));
-    try std.testing.expectEqual(@as(?StopDiscard, null), stopLikelyDiscarded(false, 41, 7));
-}
-
-test "a stop is forecast discarded for a process that leads its session, and the kernel does discard it" {
-    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        // A session of its own orphans the child's process group, as when
-        // fx leads its session.
-        _ = std.c.setsid();
-        const default_stop: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.DFL },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
-        const named = stopLikelyDiscarded(false, getpgrp(), getsid(0));
-        // Raised anyway: the kernel must discard it, or the parent sees a stop.
-        _ = std.c.raise(std.posix.SIG.TSTP);
-        std.c._exit(if (named == .process_group_leads_session) 0 else 1);
-    }
-    var status: c_int = undefined;
-    while (true) {
-        const waited = std.c.waitpid(pid, &status, std.c.W.UNTRACED);
-        if (waited != -1) break;
-        if (std.posix.errno(waited) != .INTR) return error.WaitFailed;
-    }
-    if (std.c.W.IFSTOPPED(@bitCast(status))) {
-        _ = std.c.kill(pid, std.posix.SIG.KILL);
-        _ = std.c.waitpid(pid, &status, 0);
-        return error.TestChildStopped;
-    }
-    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
-    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
-}
-
-var spin_until_exit = std.atomic.Value(bool).init(true);
-
-fn spinUntilExit() void {
-    while (spin_until_exit.load(.monotonic)) std.atomic.spinLoopHint();
-}
-
-test "a process group under a parent in its session gets no forecast, and each stop stops it" {
-    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const stops = 20;
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        // A process group of its own, under this test's process in the same
-        // session, is not orphaned, so each raise stops the child.
-        _ = std.c.setpgid(0, 0);
-        const default_stop: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.DFL },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
-        // A running thread, as fx has while it stops.
-        _ = std.Thread.spawn(.{}, spinUntilExit, .{}) catch std.c._exit(100);
-        var named_discarded: u8 = 0;
-        for (0..stops) |_| {
-            if (stopLikelyDiscarded(false, getpgrp(), getsid(0)) != null) named_discarded += 1;
-            _ = std.c.raise(std.posix.SIG.TSTP);
-        }
-        std.c._exit(named_discarded);
-    }
-    var continued: usize = 0;
-    while (true) {
-        var status: c_int = undefined;
-        const waited = std.c.waitpid(pid, &status, std.c.W.UNTRACED);
-        if (waited == -1) {
-            if (std.posix.errno(waited) == .INTR) continue;
-            return error.WaitFailed;
-        }
-        const raw: u32 = @bitCast(status);
-        if (std.c.W.IFSTOPPED(raw)) {
-            continued += 1;
-            _ = std.c.kill(pid, std.posix.SIG.CONT);
-            continue;
-        }
-        try std.testing.expect(std.c.W.IFEXITED(raw));
-        try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(raw));
-        try std.testing.expectEqual(@as(usize, stops), continued);
-        return;
-    }
-}
-
 test "a suspend gives the terminal its own colors back and the shadow forgets them, so resume sets them again" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2387,6 +2288,42 @@ test "a suspend gives the terminal its own colors back and the shadow forgets th
     try std.testing.expect(std.mem.find(u8, written, ui_terminal.background_reset_sequence) != null);
     try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_foreground);
     try std.testing.expectEqual(@as(?u24, null), shell.shadow_vt.?.default_background);
+}
+
+test "a resume holds frames in a terminal larger than fx draws, and draws at a size that fits again" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    // `native_session.resizeFd` knows the window size request on these two.
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    const footer_rows: u16 = 4;
+    const before = try ui_terminal.layoutFromSize(30, 120, footer_rows);
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = before, .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+
+    // The terminal grew past what fx draws while fx was stopped.
+    try native_session.resizeFd(pty.master, .{ .columns = 4, .rows = 65535 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(before, shell.layout);
+
+    // It fits again by the next resume, and no resize signal said so.
+    try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 40 });
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    terminal.disableRawMode();
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
 }
 
 test "exit and suspend restoration clear the program status record" {

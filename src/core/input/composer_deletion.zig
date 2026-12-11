@@ -255,8 +255,8 @@ test "selection deletion wins and forgets the model picker highlights only when 
     var fixture: Fixture = .{};
     defer fixture.deinit(alloc);
     try fixture.edit.setText(alloc, "alpha beta");
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(7);
     fixture.vertical.preferred_column = 4;
@@ -270,22 +270,22 @@ test "selection deletion wins and forgets the model picker highlights only when 
     try std.testing.expect(fixture.edit.selectionRange() == null);
     try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
     try std.testing.expect(fixture.rejection.owner == null);
-    try std.testing.expect(fixture.picker.effort_highlight == null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
 
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
     _ = fixture.edit.setCursor(0);
     try std.testing.expect(!fixture.deletion(null).delete(
         alloc,
         .character_left,
     ));
-    try std.testing.expect(fixture.picker.effort_highlight != null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
 
     try std.testing.expect(fixture.deletion(null).delete(
         alloc,
         .character_right,
     ));
-    try std.testing.expect(fixture.picker.effort_highlight == null);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
 }
 
 test "registered image deletion is atomic and releases its attachment" {

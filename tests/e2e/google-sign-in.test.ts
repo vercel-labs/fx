@@ -1077,9 +1077,17 @@ tmuxTest(
   60_000,
 );
 
-for (const close of ["Esc", "a saved key"] as const) {
+// The last case's draft reads as a `/provider` line itself, so no image
+// goes before it. Enter and Ctrl+U reach fx in one write, so the edit lands
+// before the tick that sees the save end: a Gemini key save only writes the
+// profile, and nothing else holds it.
+for (const { close, draft, image: withImage } of [
+  { close: "Esc", draft: "KEY_PROMPT_DRAFT keep me", image: true },
+  { close: "a saved key", draft: "KEY_PROMPT_DRAFT keep me", image: true },
+  { close: "an edit that removes the line while the key saves", draft: "/provider vercel", image: false },
+] as const) {
   tmuxTest(
-    `TUI: a subagent's Gemini API key prompt sets main's draft aside, text and image, and ${close} gives it back`,
+    `TUI: a subagent's Gemini API key prompt sets main's draft aside, ${withImage ? "text and image" : "a /provider line"}, and ${close} gives it back`,
     async () => {
       const home = createIsolatedTestHome("fx-google-tui-subagent-key-");
       cleanups.push(() => cleanupIsolatedTestHome(home));
@@ -1151,12 +1159,14 @@ for (const close of ["Esc", "a saved key"] as const) {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("KEY_PROMPT_TASK start payer");
       await session.waitForText("KEY_PROMPT_MAIN_DONE", TIMEOUT);
-      const image = join(home, "key-draft.png");
-      cpSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
-      await session.sendText(`/image ${image}`);
-      await session.waitForText("attached image: key-draft.png", TIMEOUT);
-      await session.sendLiteralText("KEY_PROMPT_DRAFT keep me");
-      await session.waitForPane((value) => composerRow(value).includes("KEY_PROMPT_DRAFT keep me") && value.includes("[Image 1]"), TIMEOUT);
+      if (withImage) {
+        const image = join(home, "key-draft.png");
+        cpSync(join(import.meta.dir, "fixtures", "favicon.png"), image);
+        await session.sendText(`/image ${image}`);
+        await session.waitForText("attached image: key-draft.png", TIMEOUT);
+      }
+      await session.sendLiteralText(draft);
+      await session.waitForPane((value) => composerRow(value).includes(draft) && (!withImage || value.includes("[Image 1]")), TIMEOUT);
       releaseChild();
 
       const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
@@ -1168,24 +1178,36 @@ for (const close of ["Esc", "a saved key"] as const) {
         (value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"),
         TIMEOUT,
       );
-      expect(keyPane).not.toContain("KEY_PROMPT_DRAFT");
+      if (withImage) {
+        expect(keyPane).not.toContain("KEY_PROMPT_DRAFT");
+      } else {
+        expect(keyPane).not.toContain(draft);
+      }
       expect(keyPane).not.toContain("[Image 1]");
 
       if (close === "Esc") {
         await session.sendKeys("Escape");
       } else {
         await session.sendLiteralText("AIza-e2e-subagent-key-0001");
-        await session.sendKeys("Enter");
+        if (close === "a saved key") await session.sendKeys("Enter");
+        else await session.sendHexBytes(["0d", "15"]);
         await session.waitForText("Gemini API key saved.", TIMEOUT);
         expect(readFileSync(join(home, ".fx", "gemini-api-key"), "utf8")).toBe("AIza-e2e-subagent-key-0001");
       }
       const after = await session.waitForPane(
-        (value) => !value.includes("enter save") && composerRow(value).includes("KEY_PROMPT_DRAFT keep me"),
+        (value) =>
+          !value.includes("enter save") && (withImage ? composerRow(value).includes(draft) : composerRow(value) === `┃ ${draft}`),
         TIMEOUT,
       );
-      expect(after).toContain("[Image 1]");
       expect(after).not.toContain("/provider google api-key");
-      expect(after.match(/KEY_PROMPT_DRAFT/g) ?? []).toHaveLength(1);
+      if (withImage) {
+        expect(after).toContain("[Image 1]");
+        expect(after.match(/KEY_PROMPT_DRAFT/g) ?? []).toHaveLength(1);
+      } else {
+        // The wait above starts once the save's notice shows, and the save's
+        // end retires the key column in that tick, so the draft outlived it.
+        expect(after.split(draft)).toHaveLength(2);
+      }
       expect(childRequests).toBe(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
@@ -1552,3 +1574,73 @@ for (const scenario of accountErrorCases) {
     90_000,
   );
 }
+
+tmuxTest(
+  "TUI launch with provider google and a file-backed Google plan login reaches the composer and sends the first prompt",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-startup-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({
+      email: "startup-google@example.com",
+      sub: "sub-startup-google-1",
+      accessToken: "ya29.fxsentinel-p1-e2e-access",
+      refreshToken: "1//fxsentinel-p1-e2e-refresh",
+    });
+    cleanups.push(() => google.stop());
+    const gemini = startScriptedGemini([], "Hello from Google startup");
+    gemini.succeed();
+    cleanups.push(() => gemini.stop());
+
+    const login = spawnFxLoginGoogle({
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      ...google.env,
+    });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        FX_PROVIDER: "google",
+        FX_DISABLE_KEYCHAIN: "1",
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        GEMINI_API_KEY: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GEMINI_BASE_URL: gemini.baseUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_AUTO_UPGRADE: "0",
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ping Google startup");
+    await session.waitForReplyAndTurnEnd("Hello from Google startup", TIMEOUT);
+
+    const promptBodies = gemini.bodies.filter((body) => body.includes("Ping Google startup"));
+    expect(promptBodies.length).toBeGreaterThan(0);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("fxsentinel-p1-e2e-access");
+    expect(scrollback).not.toContain("fxsentinel-p1-e2e-refresh");
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    expect(trace).not.toContain("fxsentinel-p1-e2e-access");
+    expect(trace).not.toContain("fxsentinel-p1-e2e-refresh");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
