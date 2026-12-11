@@ -1035,6 +1035,8 @@ test "an install that returns early under an ignored SIGTSTP keeps no forecast f
         giveback.installSuspend();
         const first = giveback.stopForecast();
         giveback.uninstallSuspend();
+        // The uninstall leaves no install state behind, not even part of it.
+        if (giveback.suspend_install != null) std.c._exit(4);
         const ignore = giveback.actionOf(std.posix.SIG.IGN);
         std.posix.sigaction(std.posix.SIG.TSTP, &ignore, null);
         giveback.installSuspend();
