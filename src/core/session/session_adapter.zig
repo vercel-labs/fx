@@ -2374,11 +2374,16 @@ pub const Session = struct {
     /// `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn).
     /// Guarded by `mutex`.
     open_owner: u64 = 0,
+    /// The host asked for the cancel mark of `open_owner`, as this session
+    /// saw it: a copy taken the first time it sees the request, so a request
+    /// that drops out of the host's bounded record (`TurnMarks`) before its
+    /// mark lands is still written. Guarded by `mutex`.
+    open_mark_asked: bool = false,
     /// This session holds the cancel marker (`watchTurns`) until it ends.
     watches_cancel: bool = false,
-    /// The open turn carries its `turn_cancelling` mark, or the mark's
-    /// write failed and was traced; either way nothing writes it again
-    /// (D108).
+    /// The open turn carries its `turn_cancelling` mark, so nothing writes
+    /// it again. A mark whose write failed leaves it false, and a later scan
+    /// writes it (D108).
     turn_cancel_marked: bool = false,
     /// The close reached this session (`markClosing`): from then on, until
     /// fx exits, `admit` refuses every end of a turn that did not
@@ -3195,6 +3200,7 @@ pub const Session = struct {
         self.turn_open = false;
         unregisterOpenTurn(self);
         self.open_owner = 0;
+        self.open_mark_asked = false;
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
@@ -3742,9 +3748,16 @@ pub const Session = struct {
     /// came after the close's mark loses to it, and the next launch
     /// continues the turn (`tests/tla/recovery/HeadlessClose.tla`
     /// LateCancelLoses, CloseResumes).
-    fn cancelNeedsMarkLocked(self: *const Session) bool {
+    fn cancelNeedsMarkLocked(self: *Session) bool {
         if (!self.turn_open or self.turn_stale or self.turn_cancel_marked or self.turn_closing_marked) return false;
-        return self.markAskedFor(self.open_owner);
+        return self.ownerMarkAskedLocked();
+    }
+
+    /// Whether the host asked for the open log turn's owner's mark, and
+    /// keeps that answer once it is yes (`open_mark_asked`).
+    fn ownerMarkAskedLocked(self: *Session) bool {
+        if (!self.open_mark_asked and self.turn_open and self.markAskedFor(self.open_owner)) self.open_mark_asked = true;
+        return self.open_mark_asked;
     }
 
     /// Whether the host asked for host turn `turn`'s cancel mark.
@@ -3762,7 +3775,7 @@ pub const Session = struct {
     }
 
     /// The open turn is one the person cancelled, marked or not.
-    fn cancelAskedLocked(self: *const Session) bool {
+    fn cancelAskedLocked(self: *Session) bool {
         return self.turn_cancel_marked or self.cancelNeedsMarkLocked();
     }
 
@@ -3783,14 +3796,18 @@ pub const Session = struct {
 
     /// Writes and syncs the open turn's cancel mark; the caller holds this
     /// session's lock and `host.write_lock`. A failed write is traced and
-    /// not tried again, so the turn's own end, or the next launch's repair
-    /// of an open turn, decides.
+    /// leaves the turn unmarked, so the marker's next scan writes it once
+    /// writes work again (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// MarkSync(FALSE)); a store a disk fault poisoned takes no later write
+    /// (D40), and then the turn's end, or the next launch's repair of an
+    /// open turn, decides.
     fn writeCancelMarkHeld(self: *Session) void {
-        self.turn_cancel_marked = true;
-        _ = self.writeLocked(&.{.turn_cancelling}) catch |err| {
+        const written = if (builtin.is_test and test_cancel_mark_write_fails) error.OutOfMemory else self.writeLocked(&.{.turn_cancelling});
+        _ = written catch |err| {
             debug_trace.logf("session", "event=sessions_v2_cancel_mark_failed session={s} err={s}", .{ self.id(), @errorName(err) });
             return;
         };
+        self.turn_cancel_marked = true;
         debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d}", .{ self.id(), self.last_turn, self.open_owner });
         self.noteFinal(self.open_owner);
         write_test_controls.noteCancelMarkSynced();
@@ -4598,11 +4615,13 @@ pub const Session = struct {
     /// A write of `writing_for` landed in a log turn that was open before
     /// it. One whose opening write named no host turn is the writer's from
     /// now on, so its cancel marks it (`tests/tla/turn_cancel/TurnCancel.tla`
-    /// StopReachesItsTurn).
+    /// StopReachesItsTurn). Writes work, so a mark that failed to write is
+    /// tried again now.
     fn wroteIntoOpenTurn(self: *Session) void {
-        if (self.open_owner != 0 or self.writing_for == 0) return;
-        debug_trace.logf("session", "event=sessions_v2_open_turn_owned session={s} host_turn={d}", .{ self.id(), self.writing_for });
-        self.open_owner = self.writing_for;
+        if (self.open_owner == 0 and self.writing_for != 0) {
+            debug_trace.logf("session", "event=sessions_v2_open_turn_owned session={s} host_turn={d}", .{ self.id(), self.writing_for });
+            self.open_owner = self.writing_for;
+        }
         if (self.cancelNeedsMarkLocked()) cancel_marker.wake();
     }
 
@@ -4616,6 +4635,7 @@ pub const Session = struct {
         self.turn_closing_marked = false;
         self.turn_cancel_marked = cancel_marked;
         self.open_owner = self.writing_for;
+        self.open_mark_asked = cancel_marked or self.markAskedFor(self.open_owner);
         registerOpenTurn(self);
         if (cancel_marked) {
             debug_trace.logf("session", "event=sessions_v2_cancel_marked session={s} turn={d} host_turn={d} with=turn_start", .{ self.id(), self.last_turn, self.open_owner });
@@ -4781,6 +4801,7 @@ pub const Session = struct {
         self.turn_open = false;
         unregisterOpenTurn(self);
         self.open_owner = 0;
+        self.open_mark_asked = false;
         self.open_extends = false;
         self.open_continued = false;
         self.open_cut_copy = false;
@@ -4829,6 +4850,7 @@ pub const Session = struct {
     /// one log turn never holds two turns' content
     /// (`leaveOthersTurnLocked`). Caller holds `mutex`.
     fn beginWriteLocked(self: *Session, host_turn: u64) !void {
+        _ = self.ownerMarkAskedLocked();
         self.writing_for = if (host_turn != 0) host_turn else self.writer_turn.load(.seq_cst);
         try self.leaveOthersTurnLocked();
     }
@@ -4909,6 +4931,7 @@ pub const Session = struct {
         self.turn_open = false;
         unregisterOpenTurn(self);
         self.open_owner = 0;
+        self.open_mark_asked = false;
         self.turn_stale = false;
         self.open_extends = false;
         self.open_continued = false;
@@ -13417,6 +13440,42 @@ test "a write that names no host turn keeps the content rule: a matching write c
     try s.appendProgress(retry, .{}, .{});
     try s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
+}
+
+test "a cancel whose mark fails to write is kept past more requests than the record holds, and its mark lands once writes work (D108)" {
+    // `tests/tla/turn_cancel/TurnCancel.tla` MarkSync(FALSE): a failed mark
+    // write leaves the turn unmarked, and the marker writes it later.
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    defer cancel_marker.resetForTest();
+    defer test_cancel_mark_write_fails = false;
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+    s.turnBegins(1);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // Turn 1 is cancelled while every mark write fails.
+    test_cancel_mark_write_fails = true;
+    marks.request(1);
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    // More turns are cancelled than the record holds, none of them final, so
+    // turn 1's request drops out of it.
+    for (0..turn_marks.capacity + 4) |index| {
+        marks.request(100 + index);
+        try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    }
+    try testing.expect(!marks.requested(1));
+    // Writes work again: turn 1's mark lands, and nothing marks it twice.
+    test_cancel_mark_write_fails = false;
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
+    try testing.expect(marks.isFinal(1));
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
 }
 
 test "one close marks the cancelled turns of every session, and only those, in its one wait (D108)" {
@@ -25829,6 +25888,10 @@ var test_registry_leave: if (builtin.is_test) ?*const fn () void else void = if 
 /// Tests only: runs on the writing thread as a turn end is about to take the
 /// session's lock, so a test can run the close right there.
 var test_before_turn_end_lock: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
+
+/// Makes the cancel marker's write fail as out of memory does, which leaves
+/// the session writable, unlike a disk fault (D40).
+var test_cancel_mark_write_fails: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 /// Tests only: a turn's end on a thread of its own, so a test can see it hold
 /// once the close refused it (`holdIfRefused`), and then end the hold.

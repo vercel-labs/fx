@@ -87,6 +87,15 @@ Each rule is an invariant of `../TurnCancel.tla`.
 | Close or shutdown | every turn of the agent ends; each kept cancel asks for its own turn's mark |
 | Resume of an open log turn from the last run | the first turn that continues it takes it over |
 
+## The model and the code's bounds
+
+`TurnCancel.tla` keeps the asked-for marks as a set with no bound (`markReq`), and its failed writes can succeed later (`MarkSync(FALSE)`, `FirstWrite(FALSE, _)`). The code matches it this way:
+
+- A failed mark write leaves the turn unmarked, and the marker's next scan writes it, as `MarkSync(FALSE)` lets the model try again. Test: `session_adapter.zig` "a cancel whose mark fails to write is kept past more requests than the record holds, and its mark lands once writes work (D108)".
+- The host's record holds 16 requests (`turn_marks.zig`, `capacity`). The session copies its open log turn's owner's request the first time it sees it (`Session.open_mark_asked`), so a request for a turn that has written is never lost to the bound. When the record is full, a final turn's request gives way first.
+- Gap the model does not have: more than 16 requests of one agent whose turns are not final and have written nothing can drop the oldest of them before its turn's first write. That turn has no log turn yet, so nothing resumes it, and the worker's stop of it (`stopped_turns`, which grows as needed) still stops it. If it then writes before its end, its log turn opens without the mark, and its screen keeps saying "Cancelling…" until its end saves. The same holds for a request of a final turn that a later request pushed out and whose turn then opens a new log turn (`clearFinal`).
+- Gap the model does not have: the model's failed write can succeed later. In the code, only a failure that leaves the session writable, such as out of memory, can: a disk fault poisons the session's store (D40), so no later write lands until the next launch. A turn whose mark never landed never showed "Cancelled", so its resume after a crash keeps `ShownCancelKept`.
+
 ## Not in scope
 
 - The session log's line format and the session manager's fold (D108 stays as it is).

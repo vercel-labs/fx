@@ -26,8 +26,8 @@ const cancel_marker = @import("cancel_marker.zig");
 pub const closed_by_another_turn_is_final = true;
 
 /// How many turns each list holds. A list holds the turns of one agent that
-/// a cancel or an end touched lately, which is a few at most.
-const capacity = 16;
+/// a cancel or an end touched lately, which is a few at most. Tests read it.
+pub const capacity = 16;
 
 pub const TurnMarks = struct {
     requests: Ring = .{},
@@ -36,7 +36,7 @@ pub const TurnMarks = struct {
     /// Asks for turn `turn`'s cancel mark, and wakes the cancel marker that
     /// writes it. Async-signal-safe: atomic stores and one write(2).
     pub fn request(self: *TurnMarks, turn: u64) void {
-        self.requests.add(turn);
+        self.requests.add(turn, &self.finals);
         cancel_marker.wake();
     }
 
@@ -48,7 +48,7 @@ pub const TurnMarks = struct {
     /// Turn `turn` can never resume: its end, its mark, or the close of its
     /// log turn is synced.
     pub fn noteFinal(self: *TurnMarks, turn: u64) void {
-        self.finals.add(turn);
+        self.finals.add(turn, null);
     }
 
     pub fn isFinal(self: *const TurnMarks, turn: u64) bool {
@@ -62,22 +62,37 @@ pub const TurnMarks = struct {
     }
 };
 
-/// The last `capacity` turns added, oldest first out. 0 is no turn.
+/// Up to `capacity` turns, 0 for an empty slot. A slot is claimed and freed
+/// with compare-and-swap, so an `add` and a `remove` that race never erase
+/// each other's turn, and no call takes a lock.
 const Ring = struct {
     slots: [capacity]atomic_value.Value(u64) = @splat(atomic_value.Value(u64).init(0)),
     next: std.atomic.Value(usize) = .init(0),
 
-    fn add(self: *Ring, turn: u64) void {
+    /// Puts `turn` in an empty slot, else in one whose turn `spent` holds,
+    /// else in the oldest slot, whose turn drops out. `requests` passes the
+    /// finals as `spent`: a final turn's request is done, so a turn that
+    /// may still need its mark gives way only when every slot holds one.
+    /// The session keeps its own copy of a request it has seen
+    /// (`Session.open_mark_asked`), so such a drop loses only a request for
+    /// a turn that has written nothing yet.
+    fn add(self: *Ring, turn: u64, spent: ?*const Ring) void {
         if (turn == 0 or self.has(turn)) return;
-        const index = self.next.fetchAdd(1, .monotonic) % capacity;
-        self.slots[index].store(turn, .release);
+        const start = self.next.fetchAdd(1, .monotonic);
+        for (0..2) |pass| {
+            for (0..capacity) |step| {
+                const slot = &self.slots[(start + step) % capacity];
+                const old = slot.load(.acquire);
+                const free = if (pass == 0) old == 0 else if (spent) |done| done.has(old) else false;
+                if (free and slot.cmpxchgStrong(old, turn, .acq_rel, .acquire) == null) return;
+            }
+        }
+        self.slots[start % capacity].store(turn, .release);
     }
 
     fn remove(self: *Ring, turn: u64) void {
         if (turn == 0) return;
-        for (&self.slots) |*slot| {
-            if (slot.load(.acquire) == turn) slot.store(0, .release);
-        }
+        for (&self.slots) |*slot| _ = slot.cmpxchgStrong(turn, 0, .acq_rel, .acquire);
     }
 
     fn has(self: *const Ring, turn: u64) bool {
@@ -114,4 +129,37 @@ test "a list keeps the last turns it was given, and a turn given twice takes one
     try std.testing.expect(!marks.isFinal(1));
     try std.testing.expect(marks.isFinal(2));
     try std.testing.expect(marks.isFinal(capacity + 1));
+}
+
+test "a full list of requests gives a final turn's slot first, and drops a live request only when every slot holds one" {
+    var marks: TurnMarks = .{};
+    defer cancel_marker.resetForTest();
+    for (1..capacity + 1) |turn| marks.request(turn);
+    // Turn 3 is final: its request is done, and the next request takes its slot.
+    marks.noteFinal(3);
+    marks.request(100);
+    try std.testing.expect(marks.requested(100));
+    try std.testing.expect(!marks.requested(3));
+    for (1..capacity + 1) |turn| if (turn != 3) try std.testing.expect(marks.requested(turn));
+    // With no final turn left in it, one live request drops out.
+    marks.request(101);
+    try std.testing.expect(marks.requested(101));
+    var kept: usize = 0;
+    for (1..capacity + 1) |turn| if (marks.requested(turn)) {
+        kept += 1;
+    };
+    try std.testing.expectEqual(@as(usize, capacity - 2), kept);
+}
+
+test "a remove frees only the slot that still holds its turn" {
+    var marks: TurnMarks = .{};
+    marks.noteFinal(5);
+    marks.noteFinal(6);
+    marks.clearFinal(5);
+    try std.testing.expect(!marks.isFinal(5));
+    try std.testing.expect(marks.isFinal(6));
+    // A turn added after the remove takes the freed slot and stays.
+    marks.noteFinal(7);
+    marks.clearFinal(5);
+    try std.testing.expect(marks.isFinal(7) and marks.isFinal(6));
 }
