@@ -948,7 +948,7 @@ fn writeMaskedSecrets(
     var modified = false;
     while (spans.next()) |span| {
         modified = true;
-        if (values) |collected| try collected.put(arena, text[span.prefix_end..][0..span.value_len]);
+        if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.writeAll(text[written..span.prefix_end]);
         try writer.writeAll(redaction_marker);
         debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
@@ -1249,6 +1249,19 @@ pub const SecretValues = struct {
     values: std.ArrayList([]const u8) = .empty,
     seen: std.array_hash_map.String(void) = .empty,
     overflow: bool = false,
+    /// Set when a value's end may not be its own end, as when the closing
+    /// quote of a long quoted password was past the search's bound, so the
+    /// value runs on into the text after it. A wrapped row can then hold a
+    /// piece of the password that matches no edge of the value, so a caller
+    /// that masks pieces cannot trust the set and hides the text instead.
+    inexact: bool = false,
+
+    /// `put` for the value of `span` in `text`, which also notes an
+    /// `inexact` span.
+    fn putSpan(self: *SecretValues, arena: std.mem.Allocator, text: []const u8, span: SecretSpan) !void {
+        if (span.inexact) self.inexact = true;
+        try self.put(arena, text[span.prefix_end..][0..span.value_len]);
+    }
 
     /// Keeps `value` once. A distinct value past `max_values` sets `overflow`
     /// and is not kept. A `Bearer` value also keeps its token, the part after
@@ -1282,7 +1295,7 @@ pub const SecretValues = struct {
     /// `text`.
     pub fn collect(self: *SecretValues, arena: std.mem.Allocator, text: []const u8) !void {
         var spans: SecretSpans = .{ .text = text };
-        while (spans.next()) |span| try self.put(arena, text[span.prefix_end..][0..span.value_len]);
+        while (spans.next()) |span| try self.putSpan(arena, text, span);
     }
 };
 
@@ -2900,6 +2913,10 @@ const SecretSpan = struct {
     /// that is still open where the value ends, as `abc` in
     /// `sh -c "mysql -pabc`, whose string can go on on the next line.
     in_string: bool = false,
+    /// Whether the search for a quoted value's closing quote stopped at its
+    /// bound (`quotedValueEnd`), so the span covers the value but its end may
+    /// not be the value's own end.
+    inexact: bool = false,
 };
 
 const TerminalSafeToken = struct {
@@ -3082,6 +3099,7 @@ fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
                 if (inner_end > covered.prefix_end + covered.value_len) {
                     covered.value_len = inner_end - covered.prefix_end;
                     covered.quote = found.quote;
+                    covered.inexact = covered.inexact or found.inexact;
                 }
                 // A key's or token's value, or a cookie's, which runs to its
                 // line's end, holds nothing that ends later, so it is stepped
@@ -3730,13 +3748,13 @@ fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, she
         var end = quotedValueEnd(seg, quote);
         // A command's argument goes on after its closing quote to the end of
         // its shell word, as `"pre"suf` is one word, `presuf`, to a shell.
-        if (shell_word and quote.escapes == 0 and end < seg.end and seg.unitAt(end).byte == quote.char) {
-            const after = end + seg.unitAt(end).len;
+        if (shell_word and !end.inexact and quote.escapes == 0 and end.end < seg.end and seg.unitAt(end.end).byte == quote.char) {
+            const after = end.end + seg.unitAt(end.end).len;
             const word_end = shellWordEnd(seg, after);
-            if (word_end > after) end = word_end;
+            if (word_end.end > after) end = word_end;
         }
-        if (end == quote.end) return null;
-        return .{ .prefix_end = quote.end, .value_len = end - quote.end, .kind = kind, .quote = quote.char, .structured = true };
+        if (end.end == quote.end) return null;
+        return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .kind = kind, .quote = quote.char, .structured = true, .inexact = end.inexact };
     }
     const escaped_string = if (open) |string| string.escapes > 0 else false;
     var i = start;
@@ -3810,7 +3828,7 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
 /// operator, or the segment's end. A backslash escapes the unit after it
 /// (`shellEscapeEnd`), and a part in quotes goes on to its closing quote, so
 /// `"pre"suf'x'` is one word.
-fn shellWordEnd(seg: Segment, start: usize) usize {
+fn shellWordEnd(seg: Segment, start: usize) ValueEnd {
     var i = start;
     while (i < seg.end) {
         const unit = seg.unitAt(i);
@@ -3821,14 +3839,14 @@ fn shellWordEnd(seg: Segment, start: usize) usize {
         if (unit.byte == '\'' or unit.byte == '"') {
             const part: QuoteAt = .{ .char = unit.byte, .escapes = 0, .end = i + unit.len };
             const part_end = quotedValueEnd(seg, part);
-            if (part_end >= seg.end or seg.unitAt(part_end).byte != unit.byte) return part_end;
-            i = part_end + seg.unitAt(part_end).len;
+            if (part_end.inexact or part_end.end >= seg.end or seg.unitAt(part_end.end).byte != unit.byte) return part_end;
+            i = part_end.end + seg.unitAt(part_end.end).len;
             continue;
         }
         if (std.ascii.isWhitespace(unit.byte) or isShellOperator(unit.byte)) break;
         i += unit.len;
     }
-    return i;
+    return .{ .end = i };
 }
 
 /// Where a value that `quote` opens ends: before the quote that closes it
@@ -3840,8 +3858,9 @@ fn shellWordEnd(seg: Segment, start: usize) usize {
 /// it ends at its first line break, or at the segment's end when that comes
 /// within the bound or the value has no line break, as when a cut ends the
 /// text inside the value. A backslash run and the quote after it that does
-/// not close it are part of the value.
-fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
+/// not close it are part of the value. The end is `inexact` when the search
+/// stopped at its bound before the segment's end.
+fn quotedValueEnd(seg: Segment, quote: QuoteAt) ValueEnd {
     const string: OpenQuote = .{ .begin = quote.end, .char = quote.char, .escapes = quote.escapes };
     // Every read stops at `view.end`.
     var view = seg;
@@ -3856,7 +3875,7 @@ fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
         }
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
             if (quoteAt(view, i)) |inner| {
-                if (endsString(string, inner)) return i;
+                if (endsString(string, inner)) return .{ .end = i };
                 i = inner.end;
             } else i = backslashRunEnd(view, i);
             continue;
@@ -3865,9 +3884,13 @@ fn quotedValueEnd(seg: Segment, quote: QuoteAt) usize {
     }
     // With no closing quote, the value runs to the segment's end when that
     // comes within the bound, as in text that a cut ends inside the value.
-    const line_end = first_break orelse return seg.end;
-    return if (view.end == seg.end) seg.end else line_end;
+    if (view.end == seg.end) return .{ .end = seg.end };
+    return .{ .end = first_break orelse seg.end, .inexact = true };
 }
+
+/// Where a value or word ends, and whether a closing-quote search in it
+/// stopped at its bound, so that the end is a guess (`quotedValueEnd`).
+const ValueEnd = struct { end: usize, inexact: bool = false };
 
 /// In a JSON document, the value of an object member whose key names a
 /// password, as `"db_password": "x"` does, or a cookie, as
@@ -5720,6 +5743,31 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
     try std.testing.expectEqualStrings(assignment, values.values.items[1]);
     try std.testing.expectEqualStrings(bearer, values.values.items[2]);
     try std.testing.expectEqualStrings(repeat("B", 20), values.values.items[3]);
+}
+
+test "SecretValues notes a quoted value whose closing quote is past the search's bound" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "psql --password \"" ++ repeat("q", max_field_line_bytes + 100) ++ "\" -h db";
+    var far: SecretValues = .{};
+    try far.collect(arena, long);
+    try std.testing.expect(far.inexact);
+    var masked: SecretValues = .{};
+    _ = try maskSecretsCutShortCollect(arena, long, &masked);
+    try std.testing.expect(masked.inexact);
+    // A closing quote within the bound, and a value that a cut ends within
+    // it, leave the set exact.
+    for ([_][]const u8{
+        "psql --password \"" ++ repeat("q", max_field_line_bytes - 100) ++ "\" -h db",
+        "psql --password \"" ++ repeat("q", 100),
+        "psql --password S3cretValue -h db",
+    }) |input| {
+        var near: SecretValues = .{};
+        try near.collect(arena, input);
+        try std.testing.expect(near.values.items.len > 0);
+        try std.testing.expect(!near.inexact);
+    }
 }
 
 test "SecretValues keeps a repeated value once" {
