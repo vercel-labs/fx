@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -6163,7 +6163,8 @@ test.skipIf(!tmuxAvailable())(
 
       const sessionId = sessionIdFromHome(home);
       const folder = sessionDir(home, sessionId);
-      const invocations = [["--resume", folder], ["session", "resume", folder]];
+      // `blobs/..` is the session's folder, as `cd -P` reads it.
+      const invocations = [["--resume", folder], ["session", "resume", folder], ["--resume", join(folder, "blobs", "..")]];
       for (const [index, args] of invocations.entries()) {
         const followUp = `folder follow-up ${index}`;
         const gateway = startFakeGateway([fakeGatewayFinalText(followUp)]);
@@ -6187,11 +6188,25 @@ test.skipIf(!tmuxAvailable())(
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       }
 
-      for (const args of [["--resume", outside], ["session", "resume", outside]]) {
-        const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
-        expect(refused.code).toBe(2);
-        expect(refused.stdout).toBe("");
-        expect(refused.stderr).toBe(`fx: ${outside} is not a session folder in this profile\n`);
+      // A link in the sessions folder to the session's folder names no
+      // session of its own, and `..` goes where the file system says.
+      const v2 = dirname(folder);
+      symlinkSync(folder, join(v2, "alias-folder"));
+      mkdirSync(join(root, "outside", sessionId));
+      symlinkSync(join(root, "outside", "session-789"), join(v2, "escape-folder"));
+      const refusedFolders = [
+        outside,
+        join(v2, "alias-folder"),
+        `${v2}/escape-folder/../${sessionId}`,
+        `${v2}/missing-folder/../${sessionId}`,
+      ];
+      for (const refusedFolder of refusedFolders) {
+        for (const args of [["--resume", refusedFolder], ["session", "resume", refusedFolder]]) {
+          const refused = await runFx(args, { cwd: workspaceRoot, env: { HOME: home } });
+          expect(refused.code).toBe(2);
+          expect(refused.stdout).toBe("");
+          expect(refused.stderr).toBe(`fx: ${refusedFolder} is not a session folder in this profile\n`);
+        }
       }
     } finally {
       if (active) await active.kill();
