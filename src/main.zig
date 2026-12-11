@@ -17326,6 +17326,8 @@ test "Ctrl+X over a footer panel closes it as before, and the agent list's switc
         var app = closingAppForTest(alloc, sink);
         defer deinitClosingApp(&app);
         defer app.instances.agents_menu.deinit(alloc);
+        // Main comes back before the children are freed, even after a failed
+        // check; a failed show here only follows a check that already failed.
         defer App.AgentsAppRuntime.show(&app, null) catch {};
         const child = try addTestChildAgent(&app, "child-1");
         const input = &app.input_runtime;
