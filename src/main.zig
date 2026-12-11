@@ -4686,6 +4686,12 @@ const App = struct {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
 
+    /// Closes the menus that hold the composer of `agent`, which leaves the
+    /// screen, but the agent list (`app_commands.closeComposerMenusForSwitch`).
+    pub fn closeComposerMenusForSwitch(self: *App, agent: *agents.Agent) void {
+        app_commands.Handlers(App).closeComposerMenusForSwitch(self, agent);
+    }
+
     /// An agent switch closes the sign-in picker and the `/provider` key
     /// field (`input_completion_runtime.closeAuthForScreenChange`).
     pub fn closeAuthForScreenChange(self: *App) void {
@@ -17100,6 +17106,93 @@ test "a typed /help query never becomes the draft when a card's model picker or 
             },
         }
         try std.testing.expect(!app.input_runtime.help_menu.active);
+    }
+}
+
+const NoKeySwitch = enum { show, subagent_closed, session_switch, instance_closed };
+const DraftMenu = enum { help, effort, usage };
+
+/// Opens `menu` over a draft on an agent on screen, as a shortcut bound to it
+/// does, with "lo" typed as its query and, when `under_sign_in`, the sign-in
+/// picker over it, then takes that agent off the screen by `path`, which no
+/// key starts: a plain `show`, as `/launch` and a wait card's open do; the
+/// parent's `close` of the subagent (`closeBranch`); a session switch
+/// (`stopSubagentsForSwitch`); or the instance's close (`closeTree`). Main
+/// must come back with its own draft and no menu, and the agent that left
+/// keeps its own.
+fn expectNoKeySwitchClosesDraftMenu(path: NoKeySwitch, menu: DraftMenu, under_sign_in: bool) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const leaving = if (path == .instance_closed) try addTestInstanceAgent(&app, "second") else try addTestChildAgent(&app, "child-1");
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const input = &app.input_runtime;
+
+    try input.textReplacementState().replace(alloc, "main draft");
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try input.textReplacementState().replace(alloc, "child draft");
+    switch (menu) {
+        .help => input.openHelpMenu(),
+        .effort => try input.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+        .usage => {
+            input.stashUsageDraft();
+            input.usage_menu.active = true;
+        },
+    }
+    try input.textReplacementState().replace(alloc, "lo");
+    if (under_sign_in) {
+        app.auth.picker_active = true;
+        app.auth.picker_stage = .sign_in;
+    }
+
+    switch (path) {
+        .show => try App.AgentsAppRuntime.show(&app, null),
+        .subagent_closed => {
+            try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, leaving.id));
+            parent_host.closed_waiting.store(true, .release);
+            app.main_agent.session_persistence.subagent_host = &parent_host;
+            try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+        },
+        .session_switch => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+        .instance_closed => try App.AgentsAppRuntime.closeInstance(&app, leaving),
+    }
+
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expect(!input.help_menu.active);
+    try std.testing.expect(!input.effort_menu.active);
+    try std.testing.expect(!input.usage_menu.active);
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(input.help_menu_draft == null);
+    try std.testing.expect(input.effort_menu_draft == null);
+    try std.testing.expect(input.usage_draft == null);
+    try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+    if (path != .show) return;
+    // The agent that left kept its own draft, not the menu's query.
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+    try std.testing.expect(!input.help_menu.active and !input.effort_menu.active and !input.usage_menu.active);
+}
+
+test "an agent switch no key starts closes help, /effort, and /usage, and each draft stays with its own agent" {
+    for (std.enums.values(NoKeySwitch)) |path| {
+        for (std.enums.values(DraftMenu)) |menu| {
+            for ([_]bool{ false, true }) |under_sign_in| try expectNoKeySwitchClosesDraftMenu(path, menu, under_sign_in);
+        }
     }
 }
 

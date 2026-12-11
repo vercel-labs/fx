@@ -5650,6 +5650,63 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "main closing the shown subagent closes the help a /help shortcut opened there, and main's draft comes back without it",
+    async () => {
+      const closeNow = held();
+      let mainCalls = 0;
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) return text("help_child_done", "HELP_CLOSE_CHILD_DONE");
+            mainCalls += 1;
+            if (mainCalls === 1) {
+              return toolCall("help_main_t", "subagent", { request: { action: "message", agent: "tester", message: "HELP_CLOSE_TASK", report: "never" } });
+            }
+            if (mainCalls === 2) {
+              // Main's turn waits here, with help open on tester's screen.
+              await closeNow.promise;
+              return toolCall("help_main_close", "subagent", { request: { action: "close", agent: "tester" } });
+            }
+            return text("help_main_done", "HELP_CLOSE_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER start tester, then close it");
+            await until("main's turn that closes tester", () => mainCalls >= 2);
+            await waitForSent(session, "tester");
+            await session.sendLiteral("HELP_CLOSE_MAIN_DRAFT");
+            await session.waitForPane((pane) => composerContains(pane, "HELP_CLOSE_MAIN_DRAFT"), 10_000);
+            await showAgent(session, "tester");
+            await session.waitForPane((pane) => pane.includes("\u2503 HELP_CLOSE_TASK"), 10_000);
+            // The key bound to /help opens help over tester's draft, and the
+            // person types a query.
+            await session.sendLiteral("HELP_CLOSE_CHILD_DRAFT");
+            await session.waitForPane((pane) => composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
+            await session.sendKeys("F8");
+            await session.waitForPane((pane) => /Commands \d+/.test(pane) && !composerContains(pane, "HELP_CLOSE_CHILD_DRAFT"), 10_000);
+            await session.sendLiteral("mo");
+            await session.waitForPane((pane) => /^┃ mo *$/m.test(pane), 10_000);
+            // No key: main's close puts main back on screen, with its own
+            // draft and no help searching it.
+            closeNow.release();
+            const back = await session.waitForPane(
+              (pane) => pane.includes("HELP_CLOSE_MAIN_DONE") && composerContains(pane, "HELP_CLOSE_MAIN_DRAFT"),
+              30_000,
+            );
+            expect(back).not.toMatch(/Commands \d+/);
+            expect(back).not.toContain("HELP_CLOSE_CHILD_DRAFT");
+          },
+          (home) => {
+            writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+          },
+        );
+      } finally {
+        closeNow.release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a subagent call's row names its subagent while main writes it, and main's status and wait name the subagents they concern",
     async () => {
       const nameSent = held();
