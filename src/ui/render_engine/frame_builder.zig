@@ -58,6 +58,8 @@ pub const BuildFrameOptions = struct {
     footer_painter: ?SurfacePainter = null,
     activity_painter: ?SurfacePainter = null,
     presentation: FramePresentation = .styled,
+    /// `terminal_diff.FrameCommitInput.keep_terminal_background`.
+    keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
     observation: ?FrameObservation = null,
 };
@@ -134,6 +136,7 @@ pub fn buildAndFlushFrame(
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
         .prepared_movement = &movement,
+        .keep_terminal_background = options.keep_terminal_background,
         .sink = shell.frameSink(),
         .metrics = metrics,
     });
