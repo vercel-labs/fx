@@ -702,6 +702,7 @@ pub const StreamCallbacks = struct {
     on_content: stream_provider.StreamCallback,
     on_tool_start: ?stream_provider.ToolStartCallback = null,
     on_reasoning: ?stream_provider.StreamCallback = null,
+    on_reasoning_start: ?stream_provider.ReasoningStartCallback = null,
     on_tool_input: ?stream_provider.StreamCallback = null,
 };
 
@@ -990,6 +991,7 @@ pub const Reducer = struct {
                 }
             } else if (std.mem.eql(u8, item_type, "reasoning")) {
                 try self.reconcile_reasoning(alloc, output_index, item.object, .identity, limits);
+                if (callbacks.on_reasoning_start) |callback| callback(callbacks.context);
             } else if (std.mem.eql(u8, item_type, "message")) {
                 _ = try self.reconcile_message(alloc, output_index, try text_identity(item.object, "id"), try assistantMessagePhase(item.object), limits);
             } else {
