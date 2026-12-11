@@ -1563,8 +1563,11 @@ pub fn Runtime(comptime App: type) type {
                         // A subagent's message draws as its card.
                         const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
-                        if (agent.stream.active and agent.stream.phase != .thinking) {
-                            agent.stream.phase = .thinking;
+                        // The model has not read the message yet, so the
+                        // row says Working until it thinks or writes
+                        // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
+                        if (agent.stream.active and agent.stream.phase != .working) {
+                            agent.stream.phase = .working;
                             app.shell.render_requests.request(.footer);
                         }
                     },
@@ -2111,7 +2114,7 @@ pub fn Runtime(comptime App: type) type {
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update follows the
             // provider's admission of a request, which ends the turn's wait to
-            // start, so the row says Thinking at once.
+            // start, so the row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
@@ -5149,7 +5152,7 @@ test "core.app_worker_runtime feedback boundary drains paced text before writing
     try std.testing.expect(!bridge.pacer_pending_when_user_prompt_written);
     try std.testing.expect(bridge.assistant_present_when_user_prompt_written);
     try std.testing.expect(!bridge.pacer.hasPending());
-    try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
+    try std.testing.expectEqual(types.TurnPhase.working, app.agent().stream.phase);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expectEqualStrings(

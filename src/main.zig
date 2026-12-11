@@ -4687,10 +4687,10 @@ const App = struct {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
     }
 
-    /// Closes the menus that hold the composer of `agent`, which leaves the
-    /// screen, but the agent list (`app_commands.closeComposerMenusForSwitch`).
-    pub fn closeComposerMenusForSwitch(self: *App, agent: *agents.Agent) void {
-        app_commands.Handlers(App).closeComposerMenusForSwitch(self, agent);
+    /// Closes the footer menus and panels of `agent`, which leaves the
+    /// screen, but the agent list (`app_commands.closeFooterMenusForSwitch`).
+    pub fn closeFooterMenusForSwitch(self: *App, agent: *agents.Agent) void {
+        app_commands.Handlers(App).closeFooterMenusForSwitch(self, agent);
     }
 
     /// An agent switch closes the sign-in picker and the `/provider` key
@@ -12317,8 +12317,8 @@ test "an idle agent's waiting row counts a subagent until its finished turn is a
 }
 
 /// The screen's rows as the shell last drew them, one line each. The activity
-/// row's bullet blinks with the clock, so it reads as `*`, and the thinking
-/// row's clock is left out.
+/// row's bullet blinks with the clock, so it reads as `*`, and the turn row's
+/// clock is left out.
 fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
     const grid = app.shell.shadow_vt.?;
     var out: std.ArrayList(u8) = .empty;
@@ -12330,9 +12330,11 @@ fn screenRowsForTest(alloc: std.mem.Allocator, app: *App) ![]u8 {
         try grid.rowTextTrimmed(@intCast(row), &row_text);
         if (std.mem.startsWith(u8, row_text.items, "  waiting on ")) row_text.items[0] = '*';
         if (std.mem.startsWith(u8, row_text.items, "• waiting on ")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "  Thinking")) row_text.items[0] = '*';
-        if (std.mem.startsWith(u8, row_text.items, "• Thinking")) try row_text.replaceRange(alloc, 0, "•".len, "*");
-        if (std.mem.startsWith(u8, row_text.items, "* Thinking")) row_text.shrinkRetainingCapacity("* Thinking".len);
+        for ([_][]const u8{ "Working", "Thinking" }) |word| {
+            if (std.mem.startsWith(u8, row_text.items, "  ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.items[0] = '*';
+            if (std.mem.startsWith(u8, row_text.items, "• ") and std.mem.startsWith(u8, row_text.items["• ".len..], word)) try row_text.replaceRange(alloc, 0, "•".len, "*");
+            if (std.mem.startsWith(u8, row_text.items, "* ") and std.mem.startsWith(u8, row_text.items[2..], word)) row_text.shrinkRetainingCapacity("* ".len + word.len);
+        }
         try out.appendSlice(alloc, row_text.items);
         try out.append(alloc, '\n');
     }
@@ -12429,7 +12431,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     const started = try screenRowsForTest(alloc, &app);
     defer alloc.free(started);
     try std.testing.expectEqualStrings(
-        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Thinking\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
+        text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Working\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         started,
     );
 }
@@ -17548,6 +17550,122 @@ test "an agent switch no key starts closes help, /effort, and /usage, and each d
     }
 }
 
+/// The footer panels a typed command opens (`render_input.activeCompactCommandMenu`).
+const FooterPanel = enum { status, permissions, statusline, workspace };
+
+fn footerPanelCommand(panel: FooterPanel) []const u8 {
+    return switch (panel) {
+        .status => "/status",
+        .permissions => "/permissions",
+        .statusline => "/statusline",
+        .workspace => "/workspace",
+    };
+}
+
+fn anyFooterPanelOpen(app: *const App) bool {
+    const input = &app.input_runtime;
+    return input.info_panel.active or input.statusline_menu.active or input.workspace_menu.active;
+}
+
+/// Opens `panel` over the draft of an agent on screen, as a shortcut bound to
+/// its command does, then takes that agent off the screen by `path`, which no
+/// key starts. The panel showed that agent's screen, so it closes with it, and
+/// each agent keeps its own draft.
+fn expectNoKeySwitchClosesFooterPanel(path: NoKeySwitch, panel: FooterPanel) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const leaving = if (path == .instance_closed) try addTestInstanceAgent(&app, "second") else try addTestChildAgent(&app, "child-1");
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const input = &app.input_runtime;
+
+    try input.textReplacementState().replace(alloc, "main draft");
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try input.textReplacementState().replace(alloc, "child draft");
+    try app.handleCommand(footerPanelCommand(panel));
+    try std.testing.expect(anyFooterPanelOpen(&app));
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+
+    switch (path) {
+        .show => try App.AgentsAppRuntime.show(&app, null),
+        .subagent_closed => {
+            try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, leaving.id));
+            parent_host.closed_waiting.store(true, .release);
+            app.main_agent.session_persistence.subagent_host = &parent_host;
+            try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+        },
+        .session_switch => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+        .instance_closed => try App.AgentsAppRuntime.closeInstance(&app, leaving),
+    }
+
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expect(!anyFooterPanelOpen(&app));
+    try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+    if (path != .show) return;
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+    try std.testing.expect(!anyFooterPanelOpen(&app));
+}
+
+test "an agent switch no key starts closes /status, /permissions, /statusline, and /workspace, and each draft stays with its own agent" {
+    for (std.enums.values(NoKeySwitch)) |path| {
+        for (std.enums.values(FooterPanel)) |panel| try expectNoKeySwitchClosesFooterPanel(path, panel);
+    }
+}
+
+test "Ctrl+X over a footer panel closes it as before, and the agent list's switch keeps each draft" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(FooterPanel)) |panel| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        // Main comes back before the children are freed, even after a failed
+        // check; a failed show here only follows a check that already failed.
+        defer App.AgentsAppRuntime.show(&app, null) catch {};
+        const child = try addTestChildAgent(&app, "child-1");
+        const input = &app.input_runtime;
+        try App.AgentsAppRuntime.show(&app, child);
+        try input.textReplacementState().replace(alloc, "child draft");
+        try App.AgentsAppRuntime.show(&app, null);
+        try input.textReplacementState().replace(alloc, "main draft");
+        try app.handleCommand(footerPanelCommand(panel));
+        try std.testing.expect(anyFooterPanelOpen(&app));
+
+        // Ctrl+X opens the list in place of the panel (`closeFooterMenus`).
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(!anyFooterPanelOpen(&app));
+        // Down highlights the subagent, which the list shows while it stays open.
+        try sendTerminalBytes(&app, "\x1b[B");
+        try std.testing.expect(app.agent_on_screen == child);
+        try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+        // Enter keeps it on screen and closes the list.
+        try sendTerminalBytes(&app, "\r");
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(app.agent_on_screen == child);
+        try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+        try App.AgentsAppRuntime.show(&app, null);
+        try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+        try std.testing.expect(!anyFooterPanelOpen(&app));
+    }
+}
+
 test "a typed query menu's query never becomes the draft when another surface replaces it" {
     const alloc = std.testing.allocator;
     // `dollar_skills` and `pasted_skills` are mention lists: their query is
@@ -18728,6 +18846,33 @@ test "Ctrl+C or Ctrl+D on a key field closes it with its line at once, so keys r
             try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
             try std.testing.expectEqualStrings(want, app.input_runtime.edit_state.input.items);
         }
+    }
+}
+
+test "Esc on a key field under a running turn closes the field, as its hint says, and stops no turn" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+        // Main's turn runs, as one a subagent's report opened does.
+        app.main_agent.stream.active = true;
+        app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expect(!app.auth.apiKeyEntryActive());
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.main_agent.stream.active);
+        try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
     }
 }
 

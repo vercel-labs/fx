@@ -4377,6 +4377,14 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.render_requests.request(.footer);
                     return;
                 }
+                // The key field shows under a running turn too, and its hint
+                // says Esc cancels it, as it does with no turn.
+                if (!prompt_shows and composer_menus.signInPlace(app, agent) == .composer and popOrCloseAuthPicker(app, agent)) {
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "key_field");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
                 // A completion under the sign-in picker is not on screen: Esc
                 // goes on to the wait for the sign-in, below.
                 if (!composer_menus.signInOnTop(app, agent) and completion_rt.dismissVisibleInlinePicker(app, agent)) {

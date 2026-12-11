@@ -457,6 +457,15 @@ pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     }
 }
 
+/// The provider began a reasoning block, which may never stream text: the
+/// model thinks, and this is the request's first output. It adds no
+/// reasoning text, so nothing reaches the thought chunks or the token count.
+pub fn onStreamReasoningStart(ctx: *anyopaque) void {
+    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    stream_ctx.markModelOutput();
+    publishTurnPhase(stream_ctx, .thinking);
+}
+
 pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase) void {
     if (stream_ctx.published_phase == phase) return;
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_phase_update = .{
@@ -1475,6 +1484,61 @@ test "provider callbacks publish each activity phase transition once" {
         &.{ .thinking, .generating, .running },
         capture.phase_updates.items,
     );
+}
+
+test "a reasoning start says Thinking once and is the first output, with no thought chunk, byte, or token count" {
+    const alloc = std.testing.allocator;
+    const Thoughts = struct {
+        var count: usize = 0;
+        fn push(_: *anyopaque, _: []const u8) anyerror!void {
+            count += 1;
+        }
+    };
+    Thoughts.count = 0;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    hook_set.push_reasoning_delta = Thoughts.push;
+    var accumulator = runtime_telemetry.TurnSummaryAccumulator.init(0, "request payload");
+    accumulator.prepareTokenRequest();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .token_progress = &accumulator,
+        .turn_id = 7,
+        .step_id = 11,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    // The provider's admission says Working; a start with no text says Thinking.
+    publishTurnPhase(&stream_ctx, .working);
+    onStreamReasoningStart(&stream_ctx);
+    try std.testing.expect(stream_ctx.first_model_output_at_ms != null);
+    onStreamReasoningStart(&stream_ctx);
+    onStreamReasoningChunk(&stream_ctx, "reasoning");
+    onStreamContentChunk(&stream_ctx, "answer\n");
+
+    try std.testing.expectEqualSlices(types.TurnPhase, &.{ .working, .thinking, .generating }, capture.phase_updates.items);
+    try std.testing.expectEqual(@as(usize, 1), Thoughts.count);
+    try std.testing.expectEqual(@as(usize, "reasoning".len + "answer\n".len), stream_ctx.streamed_output_bytes);
+
+    // The same stream with no start counts the same tokens, in the same updates.
+    var plain_capture = StreamCapture{};
+    defer plain_capture.deinit(alloc);
+    var plain_hooks = plain_capture.hooks();
+    var plain_accumulator = runtime_telemetry.TurnSummaryAccumulator.init(0, "request payload");
+    plain_accumulator.prepareTokenRequest();
+    var plain_ctx = StreamChunkContext{
+        .hooks = &plain_hooks,
+        .token_progress = &plain_accumulator,
+        .turn_id = 7,
+        .step_id = 11,
+        .alloc = alloc,
+    };
+    defer plain_ctx.deinit();
+    onStreamReasoningChunk(&plain_ctx, "reasoning");
+    onStreamContentChunk(&plain_ctx, "answer\n");
+    try std.testing.expectEqualSlices(types.TurnTokenProgress, plain_capture.token_progress_updates.items, capture.token_progress_updates.items);
 }
 
 const PresentationEntry = enum { text, table, code_block, thematic_rule };
