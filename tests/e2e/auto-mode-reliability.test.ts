@@ -191,7 +191,6 @@ function startGateway(
   return gateway;
 }
 
-
 // A failing clipboard for /trace, first on PATH.
 function failingClipboardPath(root: IsolatedRoot): string {
   const bin = join(root.root, "clipboard-bin");
@@ -3270,7 +3269,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(heldMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(2);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 2,
         reused: 1,
@@ -3365,7 +3364,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       expect(report.one("auto_reviews")).toMatchObject({
         reviews: 1,
         reused: 0,
@@ -3531,7 +3530,7 @@ describe("lean auto mode reliability", () => {
       expect(existsSync(marker)).toBe(true);
       expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
 
-      const report = await runTrace(activeSession, root.root);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
