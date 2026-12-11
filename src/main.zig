@@ -190,6 +190,7 @@ const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
 const url_opener = @import("core/hosts/url_opener.zig");
 const event_loop = @import("ui/event_loop.zig");
 const loop_timeout = @import("ui/loop_timeout.zig");
+const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
@@ -1891,6 +1892,9 @@ const App = struct {
         agents.setMcpCallWake(shell_runtime.wakeLoop);
         // An MCP config reload that ends off the loop wakes it the same way.
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
+        // An event a worker queues wakes the loop while it sleeps armed
+        // (`loopPollTimeoutMs`); none is armed once the loop is gone.
+        defer loop_wake.disarm();
         while (true) {
             const exit_cause = try event_loop.run(
                 self.terminal,
@@ -1913,7 +1917,7 @@ const App = struct {
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (comptime !host_target.is_wasm) {
-            return loop_timeout.timeoutMs(self.loopTimeoutFacts());
+            return self.armedPollTimeout(loop_timeout.timeoutMs(self.loopTimeoutFacts()));
         }
         return if (self.pacer.hasPending()) default_timeout_ms else loop_timeout.idle_wasm_ms;
     }
@@ -1953,6 +1957,31 @@ const App = struct {
         return false;
     }
 
+    /// The poll's timeout. For a sleep longer than the active rate, arms the
+    /// workers' wake, then reads their queues once more, so an event queued
+    /// before the arm is drawn at once and one queued after it wakes the poll
+    /// (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn). A shorter poll
+    /// arms nothing: its next pass reads the queues anyway. An arm left from
+    /// a sleep that a key or the timeout ended gives the next event one byte,
+    /// and no more (OneWakePerArm).
+    fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
+        if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
+        loop_wake.arm(shell_runtime.wakeLoop);
+        if (self.anyAgentHasPendingEvents()) {
+            loop_wake.disarm();
+            return 0;
+        }
+        return timeout_ms;
+    }
+
+    fn anyAgentHasPendingEvents(self: *App) bool {
+        if (self.main_agent.worker.hasPendingEvents()) return true;
+        for (self.child_agents.items) |child| {
+            if (child.agent.worker.hasPendingEvents()) return true;
+        }
+        return false;
+    }
+
     fn anyAgentLoopActive(self: *App) bool {
         if (AgentsAppRuntime.firstOpen(self) and agentLoopActive(&self.main_agent)) return true;
         for (self.child_agents.items) |child| {
@@ -1961,8 +1990,15 @@ const App = struct {
         return false;
     }
 
+    /// Whether `agent` may have events for the loop soon. A turn that waits
+    /// for the person's answer has none until the person acts, which wakes
+    /// the loop itself, and an event its worker queues wakes the loop while
+    /// it sleeps armed (`loop_wake.zig`), so the loop sleeps then as it does
+    /// at an idle prompt.
     fn agentLoopActive(agent: *agents.Agent) bool {
-        return agent.stream.active or agent.worker.isProcessing() or agent.worker.hasPendingEvents();
+        if (agent.worker.hasPendingEvents()) return true;
+        if (agent.worker.userWait() != null) return false;
+        return agent.stream.active or agent.worker.isProcessing();
     }
 
     fn anyInputGestureArmed(self: *const App) bool {
@@ -5910,6 +5946,89 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "poll timeout stays idle 250 ms while the turn waits for the person's answer to a question" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    // The worker runs the turn, blocked on the question, and the open
+    // question keeps the stream active.
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
+    defer loop_wake.disarm();
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+    // The sleep is armed: an event the worker queues wakes the loop.
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+    // Once the answer is in, the turn goes on at the active rate.
+    _ = app.main_agent.worker.question_waits.fetchSub(1, .release);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "poll timeout stays idle 250 ms while the turn waits for the person's approval" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    _ = app.main_agent.worker.permission_waits.fetchAdd(1, .release);
+    defer loop_wake.disarm();
+    try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+    _ = app.main_agent.worker.permission_waits.fetchSub(1, .release);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+}
+
+test "a running turn polls at the active rate and arms no wake, so its events write no wake byte" {
+    var app = App{ .alloc = std.testing.allocator };
+    defer app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.stream.active = true;
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+}
+
+test "a child agent's event queued before the loop arms its sleep is drawn at once" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    const child = try addTestChildAgent(&app, "child");
+    defer child.agent.worker.deinit(alloc);
+    try child.agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+}
+
+test "an event queued before the loop arms its sleep is drawn at once, not slept on" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    try app.main_agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+    // With no event waiting, the same sleep stays long and armed.
+    var empty = App{ .alloc = alloc };
+    defer empty.lifecycle_runtime.deinit();
+    try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+}
+
+test "poll timeout stays active 8 ms while a waiting turn has events to draw" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    app.main_agent.worker.worker_processing = true;
+    _ = app.main_agent.worker.question_waits.fetchAdd(1, .release);
+    try app.main_agent.worker.pushEvent(alloc, .question_requested);
+    try std.testing.expectEqual(@as(i32, 8), App.loopPollTimeoutMs(&app, 8));
 }
 
 test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {

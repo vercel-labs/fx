@@ -10,7 +10,7 @@
 const std = @import("std");
 const event_queue = @import("event_queue");
 
-const Queue = event_queue.EventQueue(u32);
+const Queue = event_queue.EventQueue(u32, null);
 
 const Op = struct {
     op: []const u8,

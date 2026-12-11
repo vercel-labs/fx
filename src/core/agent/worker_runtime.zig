@@ -6,6 +6,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
+const loop_wake = @import("loop_wake.zig");
 const wait = @import("../wait/wait.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -875,7 +876,9 @@ pub const WorkerEvent = union(enum) {
     restore_failed_prompt: []u8,
 };
 
-pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent);
+/// Each event a push adds wakes the app's loop when it sleeps armed
+/// (`loop_wake.zig`), from this one place, so no push can skip the wake.
+pub const WorkerEventQueue = event_queue.EventQueue(WorkerEvent, loop_wake.notify);
 
 pub const WorkerEventBatch = struct {
     /// The taken list; the events from `start` on are the batch, and the
@@ -12174,6 +12177,30 @@ test "question batch snapshot answer and cancellation" {
     try std.testing.expect(cancel_state.err == null);
     try std.testing.expect(cancel_state.answers == null);
     try std.testing.expect(try cancel_runtime.snapshotPendingQuestionBatch(alloc) == null);
+}
+
+var loop_wakes_for_test: std.atomic.Value(u32) = .init(0);
+
+fn countLoopWakeForTest() void {
+    _ = loop_wakes_for_test.fetchAdd(1, .acq_rel);
+}
+
+test "an event a worker queues wakes an armed app loop, once per arm, and a running loop never" {
+    const alloc = std.testing.allocator;
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(alloc);
+    defer loop_wake.disarm();
+    loop_wakes_for_test.store(0, .release);
+    loop_wake.disarm();
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try std.testing.expectEqual(@as(u32, 0), loop_wakes_for_test.load(.acquire));
+    loop_wake.arm(countLoopWakeForTest);
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try runtime.pushEvent(alloc, .clear_route_recovery_status);
+    try std.testing.expectEqual(@as(u32, 1), loop_wakes_for_test.load(.acquire));
+    loop_wake.arm(countLoopWakeForTest);
+    try runtime.pushTurnFinished(alloc, .{ .turn_id = 1, .outcome = .completed });
+    try std.testing.expectEqual(@as(u32, 2), loop_wakes_for_test.load(.acquire));
 }
 
 /// Joins the thread that asked the user once its call has returned, within
