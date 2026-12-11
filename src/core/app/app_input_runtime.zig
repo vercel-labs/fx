@@ -765,6 +765,13 @@ pub fn Runtime(comptime App: type) type {
                 .skill_tokens = app.input_runtime.entities.skill_tokens.items,
             }, position.row_index, position.content_column) orelse return false;
 
+            // A prompt takes no press, so the press closes no sign-in picker
+            // or `/fork` list under it and moves no cursor behind it, as a
+            // key the prompt drops does.
+            if (modalPromptShows(app, agent) or folderQuestionShows(agent)) {
+                debug_trace.logf("input", "composer press ignored reason=prompt_shows", .{});
+                return false;
+            }
             dismissActiveMenusThenRedraw(app, agent);
             app.input_runtime.vertical_navigation.reset();
             if (app.input_runtime.edit_state.setCursor(point.raw_offset)) {
@@ -18900,12 +18907,8 @@ test "app_input_runtime keeps in-progress SGR mouse reports past bare escape tim
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
 }
 
-test "primary composer pointer press places the caret without starting a drag selection" {
-    const alloc = std.testing.allocator;
-    var app = try RoutingFakeApp.init(alloc);
-    defer app.deinit();
-    try app.input_runtime.edit_state.setText(alloc, "alpha beta");
-    _ = app.input_runtime.edit_state.selectAll();
+/// Gives the fake footer a committed frame whose composer row is row 22.
+fn setRoutingComposerRow(app: *RoutingFakeApp) void {
     app.shell.footer_viewport.has_frame = true;
     app.shell.footer_viewport.geometry = .{
         .top = 21,
@@ -18916,19 +18919,121 @@ test "primary composer pointer press places the caret without starting a drag se
         .bottom_divider = 23,
         .hint = 24,
     };
+}
 
+/// Sends an SGR primary press and release on the composer row, `cells`
+/// cells into the text: on the `cells`th character.
+fn clickRoutingComposerRow(app: *RoutingFakeApp, cells: u16) !void {
     const prefix_cells: u16 = @intCast(visual_layout.inputPrefix(0).cell_width);
     var report: [48]u8 = undefined;
     const click = try std.mem.print(
         &report,
         "\x1b[<0;{d};22M\x1b[<0;{d};22m",
-        .{ prefix_cells + 4, prefix_cells + 4 },
+        .{ prefix_cells + cells, prefix_cells + cells },
     );
-    try feedRoutingBytes(&app, click);
+    try feedRoutingBytes(app, click);
+}
+
+test "primary composer pointer press places the caret without starting a drag selection" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.edit_state.setText(alloc, "alpha beta");
+    _ = app.input_runtime.edit_state.selectAll();
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 4);
 
     try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
     try std.testing.expect(app.input_runtime.edit_state.selection_anchor == null);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "a press on the composer row under /fork's question changes none of the sign-in picker under it, and ends no prompt that waits for it" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(RoutingSignInStage)) |stage| {
+        errdefer std.log.err("stage={t}", .{stage});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingSignInStage(&app, stage);
+        try askRoutingForkQuestion(&app);
+        try app.input_runtime.textReplacementState().replace(alloc, "draft words");
+        app.prompt_retry_after_auth = true;
+        const cursor = app.input_runtime.edit_state.cursor;
+        setRoutingComposerRow(&app);
+
+        try clickRoutingComposerRow(&app, 3);
+
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+        try expectRoutingSignInStageKept(&app, stage);
+        try std.testing.expect(app.prompt_retry_after_auth);
+        try std.testing.expectEqualStrings("draft words", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+    }
+}
+
+test "a press on the composer row under the session picker's folder question closes no /fork list under it" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const persistence = &app.agent().session_persistence;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    persistence.fork_menu = .{ .points = points };
+    persistence.session_picker.active = true;
+    persistence.session_picker.load_state = .ready;
+    const open = &persistence.session_picker_open;
+    defer open.cancel("test_done");
+    // The open owns its request and folder, which it frees with the C allocator.
+    open.question = .{
+        .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+        .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "search");
+    const cursor = app.input_runtime.edit_state.cursor;
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 2);
+
+    try std.testing.expect(open.question != null);
+    try std.testing.expect(persistence.session_picker.active);
+    try std.testing.expect(persistence.fork_menu.active());
+    try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(cursor, app.input_runtime.edit_state.cursor);
+}
+
+test "a press on the composer row with no prompt over it closes the /fork list and places the caret" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points };
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha beta");
+    setRoutingComposerRow(&app);
+
+    try clickRoutingComposerRow(&app, 4);
+
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
+}
+
+test "the sign-in picker alone takes a press on the composer row, and stays" {
+    const alloc = std.testing.allocator;
+    for ([_]RoutingSignInStage{ .key_field, .sign_in }) |stage| {
+        errdefer std.log.err("stage={t}", .{stage});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try openRoutingSignInStage(&app, stage);
+        app.prompt_retry_after_auth = true;
+        setRoutingComposerRow(&app);
+
+        try clickRoutingComposerRow(&app, 1);
+
+        try expectRoutingSignInStageKept(&app, stage);
+        try std.testing.expect(app.prompt_retry_after_auth);
+    }
 }
 
 test "file approval enter waits for the matching committed modal frame" {
