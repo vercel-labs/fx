@@ -1139,6 +1139,8 @@ pub const AssistantPacer = struct {
     }
 
     pub fn dropTail(self: *AssistantPacer) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1147,7 +1149,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     /// The screen cleared the live tail, so none of its words show.
@@ -1313,6 +1314,7 @@ pub const AssistantPacer = struct {
         defer self.last_tick_ns = now_ns;
 
         self.stampUnstampedTailSlots(now_ns);
+        try self.showShownWordsAtOnce(cb);
         const tail_count = self.tail_slots.items.len;
         const emittable_len_at_entry = if (tail_count == 0 and self.pending.items.len > 0)
             self.emittablePrefixLen()
@@ -1474,6 +1476,19 @@ pub const AssistantPacer = struct {
         self.resetRevealRate();
     }
 
+    /// Committed text with no step after it, whose first words the shown tail
+    /// already showed, shows those words at once, as a chunk's text does
+    /// (`appendChunk`), so a line never types itself twice.
+    fn showShownWordsAtOnce(self: *AssistantPacer, cb: TickCallbacks) !void {
+        if (self.tail_slots.items.len > 0 or self.tail_words_shown == 0) return;
+        const emittable = self.pending.items[0..self.emittablePrefixLen()];
+        const shown_words = @min(self.tail_words_shown, countPendingWords(emittable));
+        const len = prefixBytesForWords(emittable, shown_words);
+        if (len == 0) return;
+        try self.emitLen(cb, len);
+        self.prev_word_backlog -|= shown_words;
+    }
+
     /// Shows the due step's tail: cut while its chunk still reveals, whole at
     /// the chunk's last step.
     fn showDueSlot(self: *AssistantPacer, slot: TailSlot, cb: TickCallbacks) !void {
@@ -1625,6 +1640,9 @@ pub const AssistantPacer = struct {
         }
 
         try cb.emit_fn(cb.emit_ctx, self.pending.items[0..len]);
+        // Committed text replaces the screen's tail (`store.zig`
+        // `streamAssistantChunk`), so no tail word shows until a step does.
+        self.tail_words_shown = 0;
         self.updateSgrFromEmitted(self.pending.items[0..len]);
         self.consume(len);
     }
@@ -1736,6 +1754,8 @@ pub const AssistantPacer = struct {
 
     /// A tail shows the text before it, so it goes with that text.
     fn dropTailWithText(self: *AssistantPacer, reason: []const u8) void {
+        // The screen lets the tail go, so none of its words show.
+        self.tail_words_shown = 0;
         if (self.tail_slots.items.len == 0) return;
         const last = self.tail_slots.items[self.tail_slots.items.len - 1];
         debug_trace.logf(
@@ -1744,7 +1764,6 @@ pub const AssistantPacer = struct {
             .{ self.tail_slots.items.len, reason, last.id },
         );
         self.tail_slots.clearRetainingCapacity();
-        self.tail_words_shown = 0;
     }
 
     fn consume(self: *AssistantPacer, byte_count: usize) void {
@@ -1936,6 +1955,52 @@ test "a chunk of many words after a shown tail queues at most 32 steps" {
     try std.testing.expect(pacer.tail_slots.items.len <= max_steps_per_chunk);
     _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
     try std.testing.expectEqualStrings(text.items, cap.emitted.items);
+}
+
+test "a tail that the screen let go of leaves no words shown for the next chunk" {
+    // From #5423's deep review: after a tail showed whole, a block, a cancel,
+    // or committed text cleared it from the screen, but the pacer still
+    // counted its words as shown, so the next tail showed in one frame.
+    const alloc = std.testing.allocator;
+    const tail_words = 12;
+    for ([_]enum { drop_tail, clear, discard, committed_text }{ .drop_tail, .clear, .discard, .committed_text }) |release| {
+        errdefer std.debug.print("release {t}\n", .{release});
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.setTailAt(alloc, 1, 0, .{ .words = tail_words });
+        const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+        switch (release) {
+            .drop_tail => pacer.dropTail(),
+            .clear => pacer.clear(alloc),
+            .discard => pacer.discardPendingText(),
+            .committed_text => {
+                try pacer.enqueue(alloc, "done\n");
+                _ = try drainPacerWithFrameTicks(&pacer, alloc, end_ns, cap.callbacks());
+            },
+        }
+        try pacer.setTailAt(alloc, 2, 0, .{ .words = tail_words });
+        try std.testing.expectEqual(@as(usize, tail_words), pacer.tail_slots.items.len);
+    }
+}
+
+test "committed text whose words the tail showed shows at once when no step follows it" {
+    // From #5423's deep review: a block, such as a rule, holds the next
+    // tail until this text shows, and typing the shown words again cost a
+    // frame for each, so the held tail aged past its window and showed whole.
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 12 });
+    const end_ns = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    const line = "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12";
+    try pacer.enqueue(alloc, line ++ "\n");
+    try pacer.tick(alloc, end_ns, cap.callbacks());
+    try std.testing.expect(std.mem.startsWith(u8, cap.emitted.items, line));
 }
 
 test "a tail of 8 KB or more shows whole in one step" {
