@@ -1148,6 +1148,10 @@ const ColumnTestApp = struct {
         /// How often the Google plan got each `PlanAnswer`, and how often a Google sign-in began.
         plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0),
         google_sign_ins: usize = 0,
+        /// How often a Vercel OAuth sign-in began.
+        vercel_sign_ins: usize = 0,
+        /// How often the source inventory was refreshed: Enter on a method.
+        inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
 
@@ -1203,7 +1207,9 @@ const ColumnTestApp = struct {
             return arrived;
         }
 
-        fn refreshSourceInventory(_: *TestAuth, _: std.mem.Allocator) !void {}
+        fn refreshSourceInventory(self: *TestAuth, _: std.mem.Allocator) !void {
+            self.inventory_refreshes += 1;
+        }
 
         fn openApiKeyPickerInline(self: *TestAuth, _: std.mem.Allocator) void {
             self.key_entry_active = true;
@@ -1290,6 +1296,7 @@ const FakeAuthRuntime = struct {
 
     pub fn beginSignInForProviderPicker(app: *ColumnTestApp, _: *Agent) !void {
         app.auth.handoffs += 1;
+        app.auth.vercel_sign_ins += 1;
     }
 
     pub fn beginTeamsForProviderPicker(app: *ColumnTestApp) !?TeamColumn {
@@ -2245,6 +2252,16 @@ test "a /provider column follows its text whatever edits and picker keys made it
     var plan_answers_seen: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
     var google_sign_ins: usize = 0;
     var sign_ins_by_answer: [@typeInfo(PlanAnswer).@"enum".field_names.len]usize = @splat(0);
+    // Enter on the Google plan with no saved plan, and the Google sign-ins
+    // that began in a step with no plan answer.
+    var plan_picks_with_no_saved_plan: usize = 0;
+    var google_sign_ins_with_no_answer: usize = 0;
+    // The Vercel sign-ins that began in the step of each answer to Enter on
+    // oauth, the `needs_sign_in` answers with no ambient OIDC token to switch
+    // to, and the Vercel sign-ins that began in a step with no such answer.
+    var vercel_sign_ins_by_outcome: [@typeInfo(TeamOutcome).@"enum".field_names.len]usize = @splat(0);
+    var sign_in_answers_with_no_oidc: usize = 0;
+    var vercel_sign_ins_with_no_outcome: usize = 0;
     for (0..sequence_count) |_| {
         var edited = ColumnTestApp.init(alloc);
         defer edited.deinit();
@@ -2273,15 +2290,40 @@ test "a /provider column follows its text whatever edits and picker keys made it
             const loads_before = edited.auth.team_outcomes_seen[@backingInt(TeamOutcome.loading)];
             const answers_before = edited.auth.plan_answers_seen;
             const sign_ins_before = edited.auth.google_sign_ins;
+            const outcomes_before = edited.auth.team_outcomes_seen;
+            const vercel_sign_ins_before = edited.auth.vercel_sign_ins;
+            const refreshes_before = edited.auth.inventory_refreshes;
+            const plan_selected = planSelectedForTest(&edited, before);
+            const saved_plan = edited.auth.available.contains(.google_subscription);
+            const oidc_usable = rt.ambientOauthSource(&edited) != null;
             const step = try applyRandomStepForTest(&edited, random, &pieces);
             walk_steps[@backingInt(step)] += 1;
             // A step picks the Google plan at most once, so the sign-ins it
             // began belong to that pick's answer.
+            const google_began = edited.auth.google_sign_ins - sign_ins_before;
+            var plan_answered = false;
             for (edited.auth.plan_answers_seen, answers_before, 0..) |after, answers, answer| {
                 if (after == answers) continue;
                 try std.testing.expectEqual(answers + 1, after);
-                sign_ins_by_answer[answer] += edited.auth.google_sign_ins - sign_ins_before;
+                sign_ins_by_answer[answer] += google_began;
+                plan_answered = true;
             }
+            if (!plan_answered) google_sign_ins_with_no_answer += google_began;
+            // Enter on the plan refreshes the inventory before it asks for the
+            // saved plan (`Runtime.submit`).
+            if (plan_selected and !saved_plan and edited.auth.inventory_refreshes > refreshes_before) plan_picks_with_no_saved_plan += 1;
+            // A step gets at most one answer to Enter on oauth, so the Vercel
+            // sign-ins it began belong to that answer.
+            const vercel_began = edited.auth.vercel_sign_ins - vercel_sign_ins_before;
+            var oauth_answered = false;
+            for (edited.auth.team_outcomes_seen, outcomes_before, 0..) |after, outcomes, outcome| {
+                if (after == outcomes) continue;
+                try std.testing.expectEqual(outcomes + 1, after);
+                vercel_sign_ins_by_outcome[outcome] += vercel_began;
+                if (outcome == @backingInt(TeamOutcome.needs_sign_in) and !oidc_usable) sign_in_answers_with_no_oidc += 1;
+                oauth_answered = true;
+            }
+            if (!oauth_answered) vercel_sign_ins_with_no_outcome += vercel_began;
             switch (step) {
                 .picker_key => {
                     after_picker_key = true;
@@ -2361,4 +2403,39 @@ test "a /provider column follows its text whatever edits and picker keys made it
         if (began != expected) std.debug.print("{d} Google sign-ins began on {d} {t} answers\n", .{ began, seen, answer });
         try std.testing.expectEqual(expected, began);
     }
+    // With no saved plan, Enter on the plan opens the Google sign-in at once,
+    // without asking for the plan: one sign-in for each such pick.
+    try std.testing.expect(plan_picks_with_no_saved_plan > 0);
+    if (google_sign_ins_with_no_answer != plan_picks_with_no_saved_plan) {
+        std.debug.print("{d} Google sign-ins began on {d} picks of the plan with no saved plan\n", .{ google_sign_ins_with_no_answer, plan_picks_with_no_saved_plan });
+    }
+    try std.testing.expectEqual(plan_picks_with_no_saved_plan, google_sign_ins_with_no_answer);
+    // Enter on oauth opens a Vercel sign-in only when there is no session to
+    // list teams for and no ambient OIDC token to switch to. A list that
+    // loads, a refusal while work runs (`blocked`), or a list that cannot
+    // load opens none, and a list that arrives later in this walk loads or
+    // fails, so it opens none either.
+    for (vercel_sign_ins_by_outcome, team_outcomes_seen, 0..) |began, seen, index| {
+        const outcome: TeamOutcome = @fromBackingInt(@intCast(index));
+        const expected: usize = switch (outcome) {
+            .ready, .loading, .blocked, .unavailable => 0,
+            .needs_sign_in => sign_in_answers_with_no_oidc,
+        };
+        if (began != expected) std.debug.print("{d} Vercel sign-ins began on {d} {t} answers\n", .{ began, seen, outcome });
+        try std.testing.expectEqual(expected, began);
+    }
+    try std.testing.expect(sign_in_answers_with_no_oidc > 0);
+    try std.testing.expectEqual(@as(usize, 0), vercel_sign_ins_with_no_outcome);
+}
+
+/// Whether Enter on `query` would pick the Google plan: the method column,
+/// with `plan` as the row Enter acts on (`Runtime.selectedIndex`).
+fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
+    const rt = Runtime(ColumnTestApp);
+    const shown = query orelse return false;
+    if (shown.stage != .method) return false;
+    var column: ColumnBuffer = .{};
+    _ = rt.columnOptions(app, shown, &column);
+    const picked = rt.selectedIndex(app, shown, &column) orelse return false;
+    return provider_picker_catalog.parseMethod(column.labels[picked]) == .plan;
 }
