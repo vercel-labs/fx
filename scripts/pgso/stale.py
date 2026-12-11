@@ -84,6 +84,10 @@ from scripts.zig_imports import show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
+# The words of the error when too many functions drifted. The PGSO bisect
+# reads them in a probe's build log to call the probe skip, not bad.
+DRIFT_MESSAGE = "profiled functions drifted from the night's profile"
+
 # The most functions of this commit whose code drifted from the night's
 # profile, as a share of the profile's functions: a record whose hash no longer
 # matches, and a function with no record that is not a renumbered Zig generic.
@@ -209,7 +213,7 @@ class StaleRecords:
         )
         if share > MAX_STALE_MISMATCH_SHARE:
             raise PgsoError(
-                f"{len(self.drifted)} of {profiled_functions} profiled functions drifted from the night's profile"
+                f"{len(self.drifted)} of {profiled_functions} {DRIFT_MESSAGE}"
                 f" ({share:.1%}, limit {MAX_STALE_MISMATCH_SHARE:.0%}; {len(self.renumbered)} renumbered generics not counted)"
             )
         return share
