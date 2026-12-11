@@ -5181,6 +5181,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         // Ultrafast mode in the settings on a team with Token Pass: no flag set
         // it, so the Token Pass start model turns it off.
         { name: "ultrafast_mode setting, Token Pass", args: "", settings: { ultrafast_mode: true }, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // FX_ULTRAFAST counts as a setting, not a flag.
+        { name: "FX_ULTRAFAST=1, Token Pass", args: "", env: { FX_ULTRAFAST: "1" }, settings: {}, saved: null, hasPass: true, sent: `${tokenPassDefault} standard` },
+        // `--no-ultrafast` holds on the built-in default too.
+        { name: "--no-ultrafast, ultrafast_mode setting, has_pass to no_pass", args: "--no-ultrafast", settings: { ultrafast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} standard` },
+        // With no flag, the built-in default goes back to the settings' speed.
+        { name: "fast_mode setting, has_pass to no_pass", args: "", settings: { fast_mode: true }, saved: "has_pass", hasPass: false, sent: `${builtinDefault} fast` },
       ] as const;
       const results: Record<string, string> = {};
       const expected: Record<string, string> = {};
@@ -5189,6 +5195,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         const apiKey = `fake-start-speed-key-${cases.indexOf(testCase)}`;
         const tracePath = join(fixture.home, "trace.log");
         writeFileSync(fixture.settingsPath, JSON.stringify(testCase.settings));
+        const settingsBefore = readFileSync(fixture.settingsPath, "utf8");
         if (testCase.saved) {
           writeFileSync(join(fixture.home, ".fx", "token-pass.json"), JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: testCase.saved } }));
         }
@@ -5201,7 +5208,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           cmd: `${shellQuote(FX_BIN)}${testCase.args ? ` ${testCase.args}` : ""}`,
           cwd: fixture.workspace,
           stderrPath: fixture.stderrPath,
-          env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+          env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), ...("env" in testCase ? testCase.env : {}) },
           width: 160,
           height: 40,
           startupWaitMs: 0,
@@ -5215,7 +5222,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         const pane = await session.waitForPane((text) => text.includes("START_SPEED_REPLY") || text.includes("Request failed"), 10_000);
         const failed = pane.split("\n").find((line) => line.includes("Request failed"));
         if (!failed) await session.waitForReplyAndTurnEnd("START_SPEED_REPLY", 10_000);
-        results[testCase.name] = failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",");
+        // The start model's speeds show no notice and save nothing.
+        const quiet = !(await session.capturePane()).includes("ltrafast") && readFileSync(fixture.settingsPath, "utf8") === settingsBefore;
+        results[testCase.name] = `${failed?.trim() ?? gateway.requests.map((request) => `${chatModelOf(request)} ${speedOf(request)}`).join(",")}${quiet ? "" : " (notice or save)"}`;
         expected[testCase.name] = testCase.sent;
         expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
         await session.sendText("/quit");

@@ -290,8 +290,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// What the start model's speeds come from: the settings' speeds as
-        /// the launch read them, with FX_ULTRAFAST, and the launch's
+        /// the launch read them, before its flags; the launch's
         /// `--fast` or `--no-fast` and `--ultrafast` or `--no-ultrafast`.
+        /// The settings' ultrafast mode is FX_ULTRAFAST's, else the
+        /// settings', and holds the `--ultrafast` flag too when one was
+        /// given, which the flag overrides anyway.
         fn startSpeedInputs(seed: anytype) token_pass.SpeedInputs {
             return .{
                 .settings = .{
@@ -338,6 +341,22 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
         }
     };
+}
+
+test "token pass check: the start model's speed inputs take the settings, FX_ULTRAFAST, and the launch's flags" {
+    const Seed = @FieldType(@FieldType(ClosedFirstStartFakeApp, "instances"), "seed");
+    const Case = struct { name: []const u8, seed: Seed, expect: token_pass.SpeedInputs };
+    const cases = [_]Case{
+        .{ .name = "the settings alone", .seed = .{ .fast_mode = true, .configured_ultrafast_mode = true }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true } } },
+        .{ .name = "FX_ULTRAFAST over the settings", .seed = .{ .configured_ultrafast_mode = false, .ultrafast_process_override = true }, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = true } } },
+        .{ .name = "--no-fast", .seed = .{ .fast_mode = true, .fast_process_override = false }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = false }, .fast_flag = false } },
+        .{ .name = "--fast also sets --no-ultrafast", .seed = .{ .fast_process_override = true, .ultrafast_process_override = false, .launch_choices = .{ .ultrafast_mode = false } }, .expect = .{ .settings = .{ .fast_mode = false, .ultrafast_mode = false }, .fast_flag = true, .ultrafast_flag = false } },
+        .{ .name = "--ultrafast also sets --no-fast", .seed = .{ .fast_mode = true, .fast_process_override = false, .ultrafast_process_override = true, .launch_choices = .{ .ultrafast_mode = true } }, .expect = .{ .settings = .{ .fast_mode = true, .ultrafast_mode = true }, .fast_flag = false, .ultrafast_flag = true } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqualDeep(case.expect, Runtime(ClosedFirstStartFakeApp).startSpeedInputs(&case.seed));
+    }
 }
 
 test "token pass check: a Token Pass notice that could not be written counts as not shown" {
