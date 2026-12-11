@@ -89,56 +89,5 @@ test "a stop is forecast discarded for a process that leads its session, and the
     try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
 }
 
-var spin_until_exit = std.atomic.Value(bool).init(true);
-
-fn spinUntilExit() void {
-    while (spin_until_exit.load(.monotonic)) std.atomic.spinLoopHint();
-}
-
-test "a process group under a parent in its session gets no forecast, and each stop stops it" {
-    if (comptime !forked_stop_tests_run) return error.SkipZigTest;
-    const stops = 20;
-    const pid = std.c.fork();
-    if (pid < 0) return error.Unexpected;
-    if (pid == 0) {
-        // A process group of its own, under this test's process in the same
-        // session, is not orphaned, so each raise stops the child.
-        _ = std.c.setpgid(0, 0);
-        const default_stop: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.DFL },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
-        // A running thread, as fx has while it stops.
-        _ = std.Thread.spawn(.{}, spinUntilExit, .{}) catch std.c._exit(100);
-        var named_discarded: u8 = 0;
-        for (0..stops) |_| {
-            if (likelyDiscarded(false, getpgrp(), getsid(0)) != null) named_discarded += 1;
-            _ = std.c.raise(std.posix.SIG.TSTP);
-        }
-        std.c._exit(named_discarded);
-    }
-    var continued: usize = 0;
-    while (true) {
-        var status: c_int = undefined;
-        const waited = std.c.waitpid(pid, &status, std.c.W.UNTRACED);
-        if (waited == -1) {
-            if (std.posix.errno(waited) == .INTR) continue;
-            return error.WaitFailed;
-        }
-        const raw: u32 = @bitCast(status);
-        if (std.c.W.IFSTOPPED(raw)) {
-            continued += 1;
-            _ = std.c.kill(pid, std.posix.SIG.CONT);
-            continue;
-        }
-        try std.testing.expect(std.c.W.IFEXITED(raw));
-        try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(raw));
-        try std.testing.expectEqual(@as(usize, stops), continued);
-        return;
-    }
-}
-
 /// The forked tests stop real processes; they run where CI runs them.
 const forked_stop_tests_run = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;

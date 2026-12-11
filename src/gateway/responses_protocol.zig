@@ -10,6 +10,7 @@ const json_comparison = @import("../core/shared/json_comparison.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const served_model = @import("../core/config/served_model.zig");
 const secret = @import("../core/auth/secret.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 
 pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay, _: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
     const source = replay orelse return null;
@@ -882,6 +883,10 @@ pub const Reducer = struct {
     /// model is compared with (`served_model.fromReply`). Empty when the
     /// caller does not compare, so any model the reply names is kept.
     requested_model: []const u8 = "",
+    /// The secrets the request sent, borrowed until deinit. The failure
+    /// detail masks each before its cut, so a cut that splits one shows none
+    /// of its bytes (RULES.md R4.8).
+    secrets: []const []const u8 = &.{},
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -1207,9 +1212,13 @@ pub const Reducer = struct {
         const code = stringField(fields, "code") orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
         // Decoded text, which can quote the key, so each copy here is wiped.
-        var bounded_code = types.ModelFailureDiagnostic.init(code);
+        const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        defer secret.zeroAndFree(alloc, masked_code);
+        const masked_message = try chat_completions_protocol.maskedForCut(alloc, message, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        defer secret.zeroAndFree(alloc, masked_message);
+        var bounded_code = types.ModelFailureDiagnostic.init(masked_code);
         defer std.crypto.secureZero(u8, &bounded_code.bytes);
-        var bounded_message = types.ModelFailureDiagnostic.init(message);
+        var bounded_message = types.ModelFailureDiagnostic.init(masked_message);
         defer std.crypto.secureZero(u8, &bounded_message.bytes);
         var buffer: [2 * types.ModelFailureDiagnostic.max_bytes + 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &buffer);

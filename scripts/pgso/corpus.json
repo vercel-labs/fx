@@ -3,6 +3,7 @@
   "intentional_exclusions": {
     "ci-shards.test.ts": "The suite validates the E2E shard planner rather than fx runtime behavior.",
     "context-limits-live.test.ts": "The suite requires a real model credential and live provider responses.",
+    "file-wait-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "notifications.test.ts": "Sound-related tests are prohibited on the production training host.",
     "preloaded-libraries.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
     "tmux-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",

@@ -4011,9 +4011,12 @@ describe("cli: closed terminal", () => {
       }
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
       // A server's PID file appears only by its rename, once its whole PID is written.
+      // The test's end stops the wait, so it does not poll a removed folder.
+      const stopWaiting = new AbortController();
       const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
         timeoutMs: 10_000,
         describe: "a server's .pid file",
+        signal: stopWaiting.signal,
       }).then(() => {});
       const vercel = Bun.serve({
         hostname: "127.0.0.1",
@@ -4050,6 +4053,7 @@ describe("cli: closed terminal", () => {
           expect(() => process.kill(pid, 0)).toThrow();
         }
       } finally {
+        stopWaiting.abort();
         vercel.stop(true);
         rmSync(home, { recursive: true, force: true });
       }
