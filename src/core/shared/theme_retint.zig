@@ -109,7 +109,8 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var retint: Retint = .{};
-    if (!try retint.feed(&out.writer, bytes, map)) {
+    // An allocating writer fails only when it runs out of memory.
+    if (!(retint.feed(&out.writer, bytes, map) catch return error.OutOfMemory)) {
         out.deinit();
         return null;
     }
@@ -311,7 +312,7 @@ const SgrParameters = struct {
 /// extended color only when all of them follow
 /// (`shared_theme.semicolonColorOperands`), so the 0 of `38;05;0` is an
 /// operand and the 0 of `38;0` resets; and a parameter with a colon as its
-/// own subparameters (`colonForm`), which never reset. An empty parameter,
+/// own subparameters (`shared_theme.colonParameter`), which never reset. An empty parameter,
 /// or one of only zeros, resets every style (ECMA-48 8.3.117). Anything but
 /// a whole SGR reads as nothing.
 fn sgrParameters(escape: []const u8) SgrParameters {
@@ -323,10 +324,10 @@ fn sgrParameters(escape: []const u8) SgrParameters {
     var parameters = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
     while (parameters.next()) |parameter| {
         if (std.mem.findScalar(u8, parameter, ':') != null) {
-            switch (colonForm(parameter)) {
-                .nothing => {},
-                .underline, .underline_color => sets_after_reset = true,
-                .color => {
+            switch (shared_theme.colonParameter(parameter)) {
+                .nothing, .underline_off => {},
+                .underline_on, .underline_color => sets_after_reset = true,
+                .foreground, .background => {
                     sets_after_reset = true;
                     result.sets_closed_by_closing_for = true;
                 },
@@ -368,27 +369,6 @@ pub fn resetOf(escape: []const u8) Reset {
     return sgrParameters(escape).reset;
 }
 
-/// What a parameter with colon subparameters sets, as tmux 3.6 reads one
-/// (`SgrState.applySubparameters` in src/ui/assistant/pacer.zig): `4:1` to
-/// `4:5` an underline, as T.416 defines them; a 38 or 48 form a color, and a
-/// 58 form the underline's color. Anything else, such as `4:0`, which ends
-/// an underline, `1:0`, or `:1`, sets nothing, and none resets.
-const ColonForm = enum { nothing, underline, color, underline_color };
-
-fn colonForm(parameter: []const u8) ColonForm {
-    const colon = std.mem.findScalar(u8, parameter, ':') orelse return .nothing;
-    const introducer = std.fmt.parseUnsigned(u16, parameter[0..colon], 10) catch return .nothing;
-    return switch (introducer) {
-        4 => switch (std.fmt.parseUnsigned(u8, parameter[colon + 1 ..], 10) catch return .nothing) {
-            1...5 => .underline,
-            else => .nothing,
-        },
-        38, 48 => .color,
-        58 => .underline_color,
-        else => .nothing,
-    };
-}
-
 /// The off code of an SGR that sets exactly one attribute and no color, as
 /// fx closes an attribute it opens on its own, or null. `escape` is a whole
 /// SGR (`sgrLen`).
@@ -396,7 +376,7 @@ fn attributeClose(escape: []const u8) ?[]const u8 {
     const parameters = escape[2 .. escape.len - 1];
     if (std.mem.findScalar(u8, parameters, ';') != null) return null;
     if (std.mem.findScalar(u8, parameters, ':') != null) {
-        return if (colonForm(parameters) == .underline) "\x1b[24m" else null;
+        return if (shared_theme.colonParameter(parameters) == .underline_on) "\x1b[24m" else null;
     }
     const value = std.fmt.parseUnsigned(u16, parameters, 10) catch return null;
     return switch (value) {
@@ -788,6 +768,42 @@ test "an SGR the terminal reads as a reset ends the spans, and one it reads as n
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case.want, out);
     }
+}
+
+test "a colon color form without its mode or all its parts opens no span and is no style after a reset" {
+    // From #5444's deep review (FXC-3798, B2): any 38, 48, or 58 colon form
+    // read as a color, so it opened a span that the close of the span
+    // around it ended, and that close stayed the old one, leaving the new
+    // open's bold on. tmux 3.6 and the pacer's SGR tracker read these as
+    // nothing (`shared_theme.colonParameter`).
+    const alloc = std.testing.allocator;
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    for ([_][]const u8{ "38:5", "38:", "38:2:1:2", "38:7:1", "48:5", "58:2:1:2", "38:2:1:2:3:4:5:6", "38:2:1:256:3" }) |form| {
+        errdefer std.debug.print("form {s}\n", .{form});
+        const text = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;1ma\x1b[", form, "mb\x1b[39m" });
+        defer alloc.free(text);
+        const want = try std.mem.concat(alloc, u8, &.{ "\x1b[1;38;5;2ma\x1b[", form, "mb\x1b[39m\x1b[22m" });
+        defer alloc.free(want);
+        const out = (try rewrite(alloc, text, &map)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(want, out);
+        const after_reset = try std.mem.concat(alloc, u8, &.{ "\x1b[0;", form, "m" });
+        defer alloc.free(after_reset);
+        try std.testing.expectEqual(Reset.reset_only, resetOf(after_reset));
+    }
+    // A whole colon color is a style after a reset.
+    for ([_][]const u8{ "\x1b[0;38:5:1m", "\x1b[0;48:2::1:2:3m", "\x1b[0;38:2:1:2:3m", "\x1b[0;58:5:1m", "\x1b[0;4:3m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.reset_then_sets, resetOf(escape));
+    }
+}
+
+test "rewrite says it ran out of memory, not that its writer failed" {
+    // From #5444's deep review (FXC-3798, follow-up 2): an allocating
+    // writer that cannot grow fails with `error.WriteFailed`, which reached
+    // the caller in place of `error.OutOfMemory`.
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    try std.testing.expectError(error.OutOfMemory, rewrite(std.testing.failing_allocator, "\x1b[38;5;1mword\x1b[39m", &map));
 }
 
 test "every span a live switch between shipped themes rewrites closes as a render in the new theme does" {

@@ -1440,6 +1440,43 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
+    "fx ask names a PNG over 20 MiB that it cannot read to shrink, in text and JSON modes",
+    async () => {
+      const root = createIsolatedRoot();
+      const brokenPath = join(root.workspace, "broken.png");
+      // A PNG signature with no readable chunks after it.
+      writeFileSync(brokenPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      truncateSync(brokenPath, 25 * 1024 * 1024);
+      const notice = "broken.png is 25.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy.";
+      const gateway = startImageGateway([]);
+      try {
+        const textResult = await runFx(["ask", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        expect(textResult.code).toBe(1);
+        expect(textResult.stdout).toBe("");
+        expect(textResult.stderr).toBe(`fx ask: failed to attach image "${brokenPath}": ${notice}\n`);
+
+        const jsonResult = await runFx(["ask", "--json", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        const json = parseFxErrorJson(jsonResult);
+        expect(json.error).toBe(`ImageTooLarge: ${brokenPath}`);
+        expect(jsonResult.stderr).toBe("");
+        expect(gateway.chatRequests).toHaveLength(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask sends a JPEG copy of a byte-oversized PNG, and withholds a byte-oversized JPEG with a note",
     async () => {
       const root = createIsolatedRoot();

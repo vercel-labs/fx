@@ -39,6 +39,8 @@
 //   goneExtends         the next N extend-timeout calls each answer 410 and stop the session
 //   sandboxGone         the next sandbox GET answers 404 and deletes it
 //   slowKillMs          every kill waits this long before it acts (not once)
+//   stallWait           the next `?wait=true` command GET never answers, even
+//                       after the command ends; the client must cut it
 //   hostileBringBack    the next bring-back exec streams, base64, a tar of
 //                       HOSTILE_BRING_BACK_ENTRIES instead of running
 //
@@ -172,6 +174,8 @@ export type FakeVercelFaults = {
   goneExtends?: number;
   sandboxGone?: boolean;
   slowKillMs?: number;
+  // The next `?wait=true` command GET never answers, once.
+  stallWait?: boolean;
   hostileBringBack?: boolean;
   // The next sandbox list answers 500, once (AC-31).
   listFails?: boolean;
@@ -957,6 +961,12 @@ export function startFakeVercelApi(options: FakeVercelOptions): FakeVercelApi {
         const state = commandFor(params);
         if (!state) return errorAnswer(404, "not_found", "command not found");
         entry.commandId = state.view.id;
+        if (url.searchParams.get("wait") === "true" && faults.stallWait) {
+          faults.stallWait = false;
+          entry.notes.push("fault: wait answer held");
+          // Answered only when the fake closes; the client's own close leaves it pending.
+          return await new Promise<Response>((done) => pendingDrops.push(done));
+        }
         if (url.searchParams.get("wait") === "true") await state.finishedPromise;
         return Response.json(commandAnswer(state));
       }

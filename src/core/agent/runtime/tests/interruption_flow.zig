@@ -1049,7 +1049,7 @@ const PhaseAtPulse = struct {
 
     fn run(raw: *anyopaque) anyerror!void {
         const self: *PhaseAtPulse = @ptrCast(@alignCast(raw));
-        if (self.runs < self.phases.len) self.phases[self.runs] = self.hooks.last_turn_phase;
+        if (self.runs < self.phases.len) self.phases[self.runs] = if (self.hooks.turn_phases.items.len == 0) null else self.hooks.turn_phases.items[self.hooks.turn_phases.items.len - 1];
         self.runs += 1;
     }
 };

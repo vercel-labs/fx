@@ -15,7 +15,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
 } from "../tests/e2e/tmux-helpers";
-import { readTapeFrames, readWholeTape, type TapeFrame } from "../tests/e2e/render-lab/tape";
+import { readWholeTape, type TapeFrame } from "../tests/e2e/render-lab/tape";
 
 const SEED = "0xf17ed1ff20260805";
 // Transcript scaling is covered by approval_review.zig. Keep the assembled
@@ -261,12 +261,16 @@ async function waitForTapeLatency(
   outputNeedle: string | undefined,
   timeoutMs: number,
 ): Promise<ReturnType<typeof tapeLatency>> {
-  const started = performance.now();
-  while (performance.now() - started < timeoutMs) {
-    try {
-      const frames = readTapeFrames(path);
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    // fx is still writing the tape: a frame cut short waits within the limit,
+    // and any other tape error throws at once.
+    const frames = await readWholeTape(path, Math.max(0, deadline - performance.now()));
+    const trigger = findFrame(frames, start, triggerKind);
+    if (trigger >= 0 && findFrame(frames, trigger + 1, 1, outputNeedle) >= 0) {
       return tapeLatency(frames, start, triggerKind, outputNeedle);
-    } catch {}
+    }
+    if (performance.now() >= deadline) break;
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);

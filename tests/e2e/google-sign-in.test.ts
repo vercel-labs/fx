@@ -1574,3 +1574,73 @@ for (const scenario of accountErrorCases) {
     90_000,
   );
 }
+
+tmuxTest(
+  "TUI launch with provider google and a file-backed Google plan login reaches the composer and sends the first prompt",
+  async () => {
+    const home = createIsolatedTestHome("fx-google-tui-startup-");
+    cleanups.push(() => cleanupIsolatedTestHome(home));
+    const gateway = startFakeGateway([]);
+    cleanups.push(() => gateway.stop());
+    const google = startFakeGoogleOAuth({
+      email: "startup-google@example.com",
+      sub: "sub-startup-google-1",
+      accessToken: "ya29.fxsentinel-p1-e2e-access",
+      refreshToken: "1//fxsentinel-p1-e2e-refresh",
+    });
+    cleanups.push(() => google.stop());
+    const gemini = startScriptedGemini([], "Hello from Google startup");
+    gemini.succeed();
+    cleanups.push(() => gemini.stop());
+
+    const login = spawnFxLoginGoogle({
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      ...google.env,
+    });
+    expect((await fetch(await login.urlPromise, { redirect: "follow" })).status).toBe(200);
+    expect((await login.closePromise).code).toBe(0);
+
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        FX_PROVIDER: "google",
+        FX_DISABLE_KEYCHAIN: "1",
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        GEMINI_API_KEY: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GEMINI_BASE_URL: gemini.baseUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_AUTO_UPGRADE: "0",
+        ...google.env,
+      },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+    cleanups.push(() => session.kill());
+
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ping Google startup");
+    await session.waitForReplyAndTurnEnd("Hello from Google startup", TIMEOUT);
+
+    const promptBodies = gemini.bodies.filter((body) => body.includes("Ping Google startup"));
+    expect(promptBodies.length).toBeGreaterThan(0);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).not.toContain("fxsentinel-p1-e2e-access");
+    expect(scrollback).not.toContain("fxsentinel-p1-e2e-refresh");
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    expect(trace).not.toContain("fxsentinel-p1-e2e-access");
+    expect(trace).not.toContain("fxsentinel-p1-e2e-refresh");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);

@@ -143,20 +143,17 @@ fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAd
 fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = wire.livePath(&buffer, socket_path) orelse return true;
-    const cwd = std.Io.Dir.cwd();
-    // Only a regular file is opened, and never through a link: the open of a
-    // FIFO or a device that another user put beside the socket can wait
-    // forever, and Linux opens before it locks, with no O_NONBLOCK. A file
-    // swapped in after this check needs write access to the socket's folder,
-    // which a real bridge keeps to its user (0700).
-    const stat = cwd.statFile(io, live_path, .{ .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
-    if (stat.kind != .file) return true;
-    // A shared lock is free only when no fx holds the exclusive one; the open
-    // never waits for it, and macOS takes it in the open itself. Closing the
-    // file lets it go.
-    const live = cwd.openFile(io, live_path, .{ .lock = .shared, .lock_nonblocking = true, .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
-    live.close(io);
-    return false;
+    // Only a bridge's own live file can tell: a regular file with one name,
+    // opened through no link and without waiting (`wire.openLiveFile`, which
+    // the socket sweep uses too). The open of a FIFO or a device that another
+    // user put beside the socket could wait forever, and the kind and the
+    // links are read from the open file, so no swap of the name after a check
+    // gets past them. Anything else there cannot tell, so fx counts as
+    // running. Only a missing file means the fx that made the socket stopped.
+    const live = wire.openLiveFile(io, std.Io.Dir.cwd(), live_path) catch |err| return err != error.FileNotFound;
+    defer live.close(io);
+    // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
+    return !(live.tryLock(io, .shared) catch return true);
 }
 
 /// Reads all of `file` as the arguments text. A read that fails or ends on a
@@ -922,6 +919,12 @@ test "the live file counts only as a regular file read through no link, so a lin
     defer std.testing.allocator.free(target);
     (try cwd.createFile(io, target, .{})).close(io);
     try cwd.symLink(io, target, paths.live, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // A bridge's own live file has one name, so a second name of a file that
+    // no fx locks cannot tell either, as the socket sweep counts it.
+    try cwd.hardLink(target, cwd, paths.live, io, .{});
     try std.testing.expect(bridgeRuns(io, paths.socket));
     try cwd.deleteFile(io, paths.live);
 

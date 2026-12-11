@@ -649,6 +649,20 @@ fn pushSteeringRows(
     }
 }
 
+/// Whether the footer draws the sign-in picker or its key field, which the
+/// hint row names. The picker shows when it is the menu block's top surface
+/// (`composer_menu.Surface`), and the key field with the composer. A prompt
+/// over either hides it here as it takes its keys (`modalPromptShows`).
+fn signInOnScreen(input: FooterPlannerInput) input_presentation.SignInOnScreen {
+    const view = input.ctx.auth_picker;
+    const key_in_composer = view.stage == .api_key and view.api_key_inline;
+    const shown = if (key_in_composer)
+        input.input_visible
+    else
+        input.show_picker and input.picker_kind == .auth;
+    return if (shown) .shown else .hidden;
+}
+
 pub fn composeFooterFrame(
     alloc: Allocator,
     shell: *TranscriptRuntime,
@@ -1049,6 +1063,7 @@ pub fn composeFooterFrame(
             alloc,
             approval_active,
             ctx,
+            signInOnScreen(input),
             shell.layout.cols,
         );
     };
@@ -1330,6 +1345,24 @@ fn expectFrameCellForeground(frame: *const footer_viewport.ComposedFooterFrame, 
 
             const cell = grid.cellAt(1, col) orelse return error.TestUnexpectedResult;
             try std.testing.expect(cell.style.fg.eql(expected));
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// The cell at `col` holds `codepoint` with no style at all, so a color,
+/// attribute, or link that leaks onto plain text fails, not only a wrong
+/// foreground.
+fn expectFrameCellPlain(frame: *const footer_viewport.ComposedFooterFrame, row_number: u16, width: u16, col: u16, codepoint: u21) !void {
+    for (frame.rows.items) |row| {
+        if (row.row == row_number) {
+            var grid = try vt_emulator.Grid.init(std.testing.allocator, width, 1);
+            defer grid.deinit();
+            try grid.feed(row.text.items);
+
+            const cell = grid.cellAt(1, col) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(cell.codepoint == codepoint and cell.style.eql(.{}));
             return;
         }
     }
@@ -1755,7 +1788,7 @@ test "current composer renders a white connected rail across its rows" {
     try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, first_input_row + 1, shell.layout.cols, 1, .{ .indexed = 255 });
     try expectFrameCellForeground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols, 1, .{ .indexed = 255 });
-    try expectFrameCellForeground(&frame, first_input_row, shell.layout.cols, 3, .default);
+    try expectFrameCellPlain(&frame, first_input_row, shell.layout.cols, 3, 'o');
     try expectFrameRowDefaultBackground(&frame, frame_plan.paint.footer.input_base, shell.layout.cols);
     try expectFrameRowTextTrimmed(&frame, frame_plan.paint.footer.bottom_divider, shell.layout.cols, "");
     try std.testing.expectEqual(@as(u16, 8), frame.cursor.col);

@@ -204,6 +204,8 @@ pub const FakeCompletion = struct {
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
+    /// How many reasoning blocks start, with no text, before the reasoning chunks.
+    reasoning_starts: usize = 0,
     reasoning_chunks: []const []const u8 = &.{},
     content: ?[]const u8 = null,
     provider_state_json: ?[]const u8 = null,
@@ -396,6 +398,7 @@ pub const FakeGateway = struct {
             return .{ .completed = .{} };
         }
 
+        for (0..completion.reasoning_starts) |_| request.events.emit(.reasoning_started);
         for (completion.reasoning_chunks) |chunk| request.events.emit(.{ .reasoning_delta = chunk });
         for (completion.chunks) |chunk| {
             request.events.emit(.{ .content_delta = chunk });
@@ -695,6 +698,8 @@ pub const FakeAgentRuntimeDeps = struct {
     diff_count: usize = 0,
     diff_preview: ?[]u8 = null,
     token_updates: std.ArrayList(types.TurnTokenProgress) = .empty,
+    /// Every turn phase the runtime published, in order.
+    turn_phases: std.ArrayList(types.TurnPhase) = .empty,
     lifecycle_events: std.ArrayList(types.ToolLifecycleEvent) = .empty,
     cancel_on_text: ?*std.atomic.Value(bool) = null,
     cancel_on_text_match: ?[]const u8 = null,
@@ -731,9 +736,6 @@ pub const FakeAgentRuntimeDeps = struct {
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
     /// A one-thread host's pulse, such as the browser terminal's.
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
-    /// The turn phase the runtime published last, which a host's steering
-    /// reads to decide whether a steer cuts the step short.
-    last_turn_phase: ?types.TurnPhase = null,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -985,6 +987,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.http_detail) |value| self.alloc.free(value);
         if (self.diff_preview) |value| self.alloc.free(value);
         self.token_updates.deinit(self.alloc);
+        self.turn_phases.deinit(self.alloc);
         for (self.lifecycle_events.items) |event| {
             worker_runtime.freeToolLifecycleEvent(self.alloc, event);
         }
@@ -2141,7 +2144,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
             },
-            .turn_phase_update => |update| self.last_turn_phase = update.phase,
+            .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
             .clear_route_recovery_status => {

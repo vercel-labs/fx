@@ -523,7 +523,11 @@ fn extractRedactedRefusalDetail(
     defer if (extracted) |text| secret.zeroAndFree(alloc, text);
     const candidate = extracted orelse std.mem.trim(u8, bounded, " \t\r\n");
     if (candidate.len == 0) return null;
-    const prefix = text_utils.utf8PrefixByBytes(candidate, max_refusal_detail_bytes);
+    // Masked before the cut, so a cut that splits the key shows none of it.
+    var key_slot: [1][]const u8 = undefined;
+    const masked = try chat_completions_protocol.maskedForCut(alloc, candidate, chat_completions_protocol.secretList(&key_slot, credential_secret), max_refusal_detail_bytes);
+    defer secret.zeroAndFree(alloc, masked);
+    const prefix = text_utils.utf8PrefixByBytes(masked, max_refusal_detail_bytes);
     if (prefix.len == 0) return null;
     const owned = try alloc.dupe(u8, prefix);
     const redacted = try chat_completions_protocol.redactOwnedErrorBody(alloc, owned, credential_secret);
@@ -1231,7 +1235,7 @@ test "each Google model sends the exact thinking level for every fx effort or re
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
     for (rows) |row| {
         for (efforts, row.levels) |effort, level| {
-            errdefer std.debug.print("model={s} effort={s}\n", .{ row.model, effort.label() });
+            errdefer std.debug.print("failed case: model={s} effort={s}\n", .{ row.model, effort.label() });
             const request: stream_provider.RequestData = .{
                 .model = row.model,
                 .messages = &messages,
@@ -1701,9 +1705,43 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
     );
 }
 
+test "Google Gemini's refusal detail shows none of the bytes of a key that its cut splits" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    const stars: [key.len]u8 = @splat('*');
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, key.len - 1 }) |before_cut| {
+        const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, escaped, 40);
+        defer alloc.free(message);
+        const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+        defer alloc.free(body);
+        const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+        defer secret.zeroAndFree(alloc, detail);
+        try std.testing.expectEqual(max_refusal_detail_bytes, detail.len);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+    };
+}
+
+test "Google Gemini's refusal detail with no key near its cut keeps every byte" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, 40, false, 400);
+    defer alloc.free(message);
+    const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+    defer alloc.free(body);
+    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+    defer secret.zeroAndFree(alloc, detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [key.len]u8 = @splat('*');
+    const head = &filler ++ " " ++ &stars ++ " ";
+    const tail: [max_refusal_detail_bytes - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail, detail);
+}
+
 test "Google Gemini error body reader bounds oversized payloads" {
     const alloc = std.testing.allocator;
     inline for (.{ max_error_body_bytes, max_error_body_bytes + 1 }) |body_len| {
+        errdefer std.debug.print("failed case: {d}\n", .{body_len});
         const run = try TestServerRun.start(alloc, .{ .error_body_splat = body_len });
         defer run.deinit();
 
@@ -2007,9 +2045,8 @@ test "after the plan's monthly allowance 429, every request fx sends on its own 
 
     const Purpose = @FieldType(stream_provider.ModelRequest, "purpose");
     for ([_]Purpose{ .agent, .title, .compaction, .permission_review, .vision, .auxiliary }) |purpose| {
-        errdefer std.debug.print("failed case: {t}\n", .{purpose});
         for ([_]?stream_provider.AgentTrace{ null, .{ .kind = .main }, .{ .kind = .subagent } }) |agent_trace| {
-            errdefer std.debug.print("failed purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
+            errdefer std.debug.print("failed case: purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
             var state: TestRequestState = .{};
             var request = state.request("ya29.plan-access-token", .google_subscription);
             request.purpose = purpose;
@@ -2071,7 +2108,7 @@ test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other f
         .{ .route = .api_key, .status = .gateway_timeout, .waits = null },
     };
     for (cases) |case| {
-        errdefer std.debug.print("failed route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
+        errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
         const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
         defer alloc.free(plan.message);
         try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);

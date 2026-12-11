@@ -2028,7 +2028,7 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Starting until its turn sends a request, and Thinking only once the model runs", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Working with its seconds until its turn sends a request, and still Working, never Thinking, while a model that does not reason runs", async () => {
     // The activity row names the wait after its grace (`src/core/wait/wait.zig`
     // wait_grace_ms); no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
@@ -2053,17 +2053,17 @@ describe("mods change a running fx", () => {
       expect(f.requests.length).toBe(first);
 
       // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
-      // locks hold, so no request goes out yet: the row says Starting, never Thinking.
-      const starting = await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
-      expect(starting).toMatch(/Starting \(\d+s\)/);
-      expect(starting).not.toContain("Thinking");
+      // locks hold, so no request goes out yet: the row says Working with its seconds, never Thinking.
+      const starting = await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
+      expect(starting).toMatch(/Working \(\d+s\)/);
+      expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
 
-      // Once the request goes out, the model runs and the row says Thinking.
+      // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
-      const running = await waitForPane(held.session, p => p.includes("Thinking"));
-      expect(running).toContain("Thinking");
-      expect(running).not.toMatch(/Loading skills|Starting/);
+      const running = await waitForPane(held.session, p => p.includes("Working") && !p.includes("Loading skills"));
+      expect(running).toContain("Working");
+      expect(running).not.toMatch(/Loading skills|Starting|Thinking/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {
@@ -2156,7 +2156,7 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("Esc while a turn says Starting clears the row at once, and nothing says Starting or Thinking until the turn ends", async () => {
+  test.skipIf(!tmuxAvailable())("Esc while a turn says Working clears the row at once, and nothing says Working or Thinking until the turn ends", async () => {
     // A cancel ends the turn's wait (`src/core/wait/wait.zig` TurnWait.cancel), so the row clears while the
     // worker's profile listing, which the same locks hold, still runs.
     const f = fixture(body => completion(body.model, "never sent"));
@@ -2166,11 +2166,11 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const first = f.requests.length;
       await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
-      await waitForPane(held.session, p => /Starting \(\d+s\)/.test(p));
+      await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
       await held.session.sendInterruptEscapePair();
       expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
       // The bullet blinks, so a row without it counts too.
-      const busyRow = /^[• ] ?(Starting|Thinking|Loading skills|Loading models)\b/m;
+      const busyRow = /^[• ] ?(Working|Starting|Thinking|Loading skills|Loading models)\b/m;
       expect(await waitForPane(held.session, p => !busyRow.test(p), 1_000)).not.toMatch(busyRow);
       // Until the turn ends, no frame says the turn starts or thinks.
       const ended = () => readFileSync(tracePath, "utf8").includes("event=processing_finished");
