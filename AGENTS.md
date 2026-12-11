@@ -172,7 +172,8 @@ same order as the corpus.
 
 Every root E2E file also needs a weight in `tests/e2e/ci-shard-weights.json`
 and a macOS weight in `tests/e2e/macos-shard-weights.json`. CI fails on a
-missing or stale entry.
+missing or stale entry. Each training and verification scenario in the corpus
+also needs a weight in `scripts/pgso/shard-weights.json`.
 
 ### Adding a Command
 
@@ -409,6 +410,8 @@ The macOS arm64 PGSO workflow does not run on pull requests. The release dry run
 The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, builds and qualifies a Linux candidate on GitHub-hosted arm64 runners with the same sharded jobs as the macOS workflow. Like the macOS workflow, the release dry run runs it every night on `main`, and it does not run on pull requests; and `gh workflow run pgso-linux-arm64.yml --ref <branch>` runs it on a branch. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` does the same on a GitHub-hosted x86_64 runner, in the same nightly run, and the stable release ships its candidate as the Linux x86_64 binary.
 
 The release dry run, `.github/workflows/release-dry-run.yml`, runs every night at 02:07 UTC on `main`'s newest commit whose CI push run passed, or on `main`'s head when no recent commit did, and on request with `gh workflow run release-dry-run.yml --ref <branch>`, which builds the branch. It runs the three PGSO workflows, Release's Linux packaging checks, the macOS arm64 release eligibility check, and an unsigned macOS Intel build. It never publishes, names no environment, so no approval holds it, and has its own concurrency group, so it never waits in or holds Release's queue. It does share GitHub's macOS runners with a release that runs in the same hours. It does not sign or notarize, since signing needs the `apple-signing` approval; the validate-only release covers that. On `main`, a run with a job that failed or did not finish in time opens or updates the issue "Nightly release dry run failed", naming the commit it built, and the next passing run closes it.
+
+The stale-profile PGSO check, `.github/workflows/pgso-stale-linux-arm64.yml`, builds a Linux arm64 PGSO candidate from main's newest commit every two hours, and from a pull request that changes `scripts/pgso/` or `build.zig`, with the profile of the last release dry run whose Linux arm64 qualification passed. It finds a broken PGSO pipeline before the night does, and never qualifies a release. A scheduled failure opens or updates the issue "Stale-profile PGSO check failed". `scripts/pgso/README.md` says what it checks.
 
 Live model evals and the live ACP suite need credentials and are not deterministic, so they run only on request. Run the live ACP suite with `gh workflow run ci.yml --ref <branch> -f acp_live=true`.
 
