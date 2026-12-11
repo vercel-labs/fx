@@ -662,6 +662,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn keepsTerminalBackground(app: *App) bool {
             if (comptime !@hasField(App, "terminal_input_runtime")) return false;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            // A frame since the loop last looked can have given the terminal
+            // its own background back, which owes a read, as when one loop
+            // pass draws a give-back and then a replayed switch.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
             if (!monitor.keepsTerminalBackground()) return false;
             monitor.noteBackgroundKept();
             return true;
