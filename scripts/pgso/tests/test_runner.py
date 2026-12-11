@@ -243,7 +243,7 @@ class PgsoRunnerTests(unittest.TestCase):
         manifest = str(pathlib.Path(__file__).resolve().parents[1] / "corpus.json")
         commands = {
             "corpus --list": lambda: corpus.main(["--manifest", manifest, "--list"]),
-            "distributed plan": lambda: distributed.main(["plan", "--phase", "startup"]),
+            "distributed plan": lambda: distributed.main(["plan", "--phase", "measure", "--target", "aarch64-macos"]),
         }
         for name, command in commands.items():
             with self.subTest(command=name):
@@ -1059,7 +1059,7 @@ class ErrorTextTests(unittest.TestCase):
         cases = (
             ("PGSO failed: ", lambda: mock.patch.object(pgso_main, "parse_args", side_effect=PgsoError(forged)), lambda: pgso_main.main([])),
             ("PGSO corpus failed: ", lambda: mock.patch.object(corpus, "load_corpus", side_effect=PgsoError(forged)), lambda: corpus.main(["--manifest", "corpus.json", "--list"])),
-            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training"])),
+            ("Distributed PGSO failed: ", lambda: mock.patch.object(distributed, "run_plan", side_effect=PgsoError(forged)), lambda: distributed.main(["plan", "--phase", "training", "--target", "aarch64-macos"])),
         )
         for label, patch, run in cases:
             with self.subTest(label=label):

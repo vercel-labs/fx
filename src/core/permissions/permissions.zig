@@ -1304,6 +1304,159 @@ pub fn mcpRules(mode: types.PermissionMode, rules: types.PermissionRuleSet) type
     return if (mode == .yolo) .{} else rules;
 }
 
+/// One MCP tool as the rules see it: the alias the model calls it by, and
+/// its permission name `mcp_<server>_<tool>`. Only one tool ever has an
+/// alias (`src/core/mcp/tool_names.zig`), so an allow is keyed on it; the
+/// permission name can be several tools', so it can only deny or ask.
+pub const McpNames = struct {
+    alias: []const u8,
+    permission: []const u8,
+
+    pub fn of(permission: types.McpPermission, alias: []const u8) McpNames {
+        return .{
+            .alias = if (permission.alias.len > 0) permission.alias else alias,
+            .permission = permission.name,
+        };
+    }
+};
+
+/// What `rules` decide for one MCP tool, the one matcher every rule check of
+/// an MCP tool uses. `select` is the permission an open is decided as,
+/// `mcp_select_tool`, whose target is the tool; null for a call, which the
+/// rules name by the tool itself. A deny or ask applies when it matches
+/// either name. An allow applies only as `mcpAllowStands` says; otherwise
+/// it asks. The last rule that applies decides, as for every other tool.
+pub fn mcpRuleDecision(rules: types.PermissionRuleSet, select: ?[]const u8, names: McpNames) RuleDecision {
+    var decided: RuleDecision = .none;
+    for (rules.rules) |rule| {
+        const on_alias = mcpRuleMatches(rule, select, names.alias);
+        const on_permission = mcpRuleMatches(rule, select, names.permission);
+        if (!on_alias and !on_permission) continue;
+        // A call names the tool in the rule's name; an open, in its pattern.
+        const exact = !hasWildcard(if (select != null) rule.pattern else rule.permission);
+        decided = switch (rule.action) {
+            .deny => .deny,
+            .ask => .ask,
+            .allow => if (mcpAllowStands(on_alias, on_permission, exact)) .allow else .ask,
+        };
+    }
+    return decided;
+}
+
+/// Whether an allow stands for an MCP tool, the one rule every MCP allow
+/// keeps: rules, saved session rules, and hook matchers. It must match the
+/// tool's alias, which names one tool. An allow written to match many names
+/// (`exact` false: a wildcard, or a hook matcher that is not a list of names)
+/// must match the permission name too, since a hashed alias keeps only the
+/// start of its plain name and can read like another server's tool.
+pub fn mcpAllowStands(on_alias: bool, on_permission: bool, exact: bool) bool {
+    return on_alias and (exact or on_permission);
+}
+
+fn hasWildcard(pattern: []const u8) bool {
+    return std.mem.findAny(u8, pattern, "*?") != null;
+}
+
+fn mcpRuleMatches(rule: types.PermissionRule, select: ?[]const u8, name: []const u8) bool {
+    const keyed = select orelse name;
+    return wildcard.match(rule.permission, keyed) and permissionPatternMatchesTarget(rule.pattern, name);
+}
+
+/// Whether the rules take an MCP tool away: the last rule that names it by
+/// either name for every target denies, and no later rule that names it
+/// allows or asks, in the order `mcpRuleDecision` reads them.
+pub fn mcpRulesHide(rules: types.PermissionRuleSet, names: McpNames) bool {
+    var last_global_deny: ?usize = null;
+    for (rules.rules, 0..) |rule, index| {
+        if (!mcpRuleNamesTool(rule, names) or !isGlobalTargetPattern(rule.pattern)) continue;
+        last_global_deny = if (rule.action == .deny) index else null;
+    }
+    const deny_index = last_global_deny orelse return false;
+    for (rules.rules[deny_index + 1 ..]) |rule| {
+        if (mcpRuleNamesTool(rule, names) and rule.action != .deny) return false;
+    }
+    return true;
+}
+
+fn mcpRuleNamesTool(rule: types.PermissionRule, names: McpNames) bool {
+    return wildcard.match(rule.permission, names.alias) or wildcard.match(rule.permission, names.permission);
+}
+
+/// The target an MCP tool's session grant keeps: its exact identity, so the
+/// grant covers that tool and no other with the same name. A host with no
+/// catalog has only the alias, which names one tool too.
+pub fn mcpGrantTarget(permission: types.McpPermission, alias: []const u8) []const u8 {
+    return if (permission.identity.len > 0) permission.identity else alias;
+}
+
+/// The grant in `grants` for exactly this tool name and identity target; no
+/// pattern in either is read as a wildcard, since a server or tool name can
+/// hold any byte.
+pub fn mcpGrantMatch(grants: []const types.PermissionGrant, tool_name: []const u8, target: []const u8) ?types.PermissionGrant {
+    for (grants) |grant| {
+        if (std.mem.eql(u8, grant.tool_name, tool_name) and std.mem.eql(u8, grant.target_path, target)) return grant;
+    }
+    return null;
+}
+
+test "an MCP rule denies or asks by either name and allows only by the alias" {
+    // `read.page` on `files`: a hashed alias, and the permission name `read_page` has too.
+    const hashed: McpNames = .{ .alias = "mcp_files_read_page_1ab767d02ee36b6a", .permission = "mcp_files_read_page" };
+    // `read_page` beside it: its plain alias is its permission name.
+    const plain: McpNames = .{ .alias = "mcp_files_read_page", .permission = "mcp_files_read_page" };
+    const rule = struct {
+        fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
+        }
+    }.of;
+    const decide = struct {
+        fn run(list: []const types.PermissionRule, select: ?[]const u8, names: McpNames) RuleDecision {
+            return mcpRuleDecision(.{ .rules = @constCast(list) }, select, names);
+        }
+    }.run;
+    // A deny by the alias or by the permission name beside a broad allow.
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule(hashed.alias, "*", .deny) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{ rule("mcp_files_*", "*", .allow), rule("mcp_files_read_page", "*", .ask) }, null, hashed));
+    // An allow by an alias runs the tool that has it, plain or hashed.
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(hashed.alias, "*", .allow)}, null, hashed));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, plain));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_files_*", "*", .allow)}, null, hashed));
+    // An allow that matches only the permission name asks.
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_files_read_page", "*", .allow)}, null, hashed));
+    const long: McpNames = .{ .alias = "mcp_prefix-repro-server-whose-name-is-long-enou_c4f370ec0522d66d", .permission = "mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule(long.permission, "*", .allow)}, null, long));
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool_*", "*", .allow)}, null, long));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_prefix-*", "*", .allow)}, null, long));
+    // A wildcard that matches the alias but not the permission name asks (W1): T's hashed alias reads like S's tool.
+    const server_s = "tttttttttttttttttttt-long-server-name-for-t";
+    const w1: McpNames = .{ .alias = "mcp_" ++ server_s ++ "_039eb2aa06e6c0cf", .permission = "mcp_" ++ server_s ++ "he-gate-check-xyz_send_message" };
+    try std.testing.expectEqual(RuleDecision.ask, decide(&.{rule("mcp_" ++ server_s ++ "_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule(w1.alias, "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{rule("mcp_*", "*", .allow)}, null, w1));
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{ rule("mcp_*", "*", .allow), rule("mcp_" ++ server_s ++ "_*", "*", .deny) }, null, w1));
+    try std.testing.expect(mcpAllowStands(true, false, true) and !mcpAllowStands(true, false, false) and !mcpAllowStands(false, true, true) and mcpAllowStands(true, true, false));
+    // Opens are decided as mcp_select_tool with either name as the target.
+    try std.testing.expectEqual(RuleDecision.deny, decide(&.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, "mcp_select_tool", hashed));
+    try std.testing.expectEqual(RuleDecision.none, decide(&.{rule("mcp_files_read_page", "*", .deny)}, "mcp_select_tool", hashed));
+    // The last rule that applies decides.
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_files_*", "*", .deny), rule(hashed.alias, "*", .allow) }, null, hashed));
+    try std.testing.expectEqual(RuleDecision.allow, decide(&.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .allow) }, null, plain));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule(hashed.alias, "*", .deny)}) }, hashed));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{rule("mcp_files_read_page", "*", .deny)}) }, hashed));
+    // A later allow by the alias keeps the tool, as it decides the call.
+    try std.testing.expect(!mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule("mcp_*", "*", .deny), rule(hashed.alias, "*", .allow) }) }, hashed));
+    try std.testing.expect(mcpRulesHide(.{ .rules = @constCast(&[_]types.PermissionRule{ rule(hashed.alias, "*", .allow), rule("mcp_*", "*", .deny) }) }, hashed));
+}
+
+test "an MCP grant matches only its exact name and identity, with no wildcard" {
+    const grants = [_]types.PermissionGrant{.{ .tool_name = @constCast("mcp_a_b_c"), .target_path = @constCast("3:a_bc"), .shell_epoch = 0 }};
+    try std.testing.expect(mcpGrantMatch(&grants, "mcp_a_b_c", "3:a_bc") != null);
+    try std.testing.expect(mcpGrantMatch(&grants, "mcp_a_b_c", "1:ab_c") == null);
+    const star = [_]types.PermissionGrant{.{ .tool_name = @constCast("mcp_s_x"), .target_path = @constCast("1:s*"), .shell_epoch = 0 }};
+    try std.testing.expect(mcpGrantMatch(&star, "mcp_s_x", "1:sx") == null);
+}
+
 pub fn rulesDenyAllTargetsForPermission(rules: types.PermissionRuleSet, permission: []const u8) bool {
     return rulesDenyAllTargetsForPermissionAndTool(rules, permission, null);
 }

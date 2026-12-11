@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -1430,6 +1431,108 @@ describe("fx ask with a deep updatedInput", () => {
     const sent = promptText(bodies[1]!);
     expect(sent).toContain(OTHER_MARK);
     expect(sent).not.toContain("hello world");
+  }, TIMEOUT);
+});
+
+// MCP tools in hooks: `tool_name` is the alias the model called, and an MCP
+// tool's input also has `mcp_permission_name`. A matcher on either name
+// fires. An allow from a hook that matched only the permission name counts as
+// no decision (src/core/agent/runtime/user_hooks.zig).
+describe("fx ask with hooks on MCP tools", () => {
+  const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+
+  function serveFiles(root: Root, tools: string[]) {
+    const toolsFile = join(root.workspace, "..", "files-tools.json");
+    writeFileSync(toolsFile, JSON.stringify(tools));
+    const calls = join(root.workspace, "..", "files-calls.jsonl");
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { files: { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: calls } } },
+    }));
+    return () => existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+  }
+
+  function hashedAlias(server: string, tool: string): string {
+    const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+    const hash = createHash("sha256").update(`${Buffer.byteLength(server)}:${server}${tool}`).digest("hex").slice(0, 16);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${hash}`;
+  }
+
+  // Runs `calls` in ask mode with one PreToolUse hook that allows whatever `matcher` matches.
+  async function askWithAllowHook(root: Root, matcher: string, calls: Array<[string, string]>) {
+    const allow = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } });
+    writeProjectHooks(root, { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command: `printf '%s' '${allow}'` }] }] } });
+    return runAsk(root, "Read the pages.", startFakeGateway([
+      ...calls.map(([id, alias]) => fakeGatewayToolCall(id, "toolbox", { run: alias, arguments: { text: id } })),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--no-save"], true, true, { FX_PERMISSION_MODE: "ask" });
+  }
+
+  test("an exact PreToolUse allow for mcp_files_read_page approves read_page, whose alias it is, and not read.page, whose permission name it is (#40)", async () => {
+    for (const [first, runs] of [["mcp_files_read_page", true], [hashedAlias("files", "read.page"), false]] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      const called = serveFiles(root, ["read_page", "read.page"]);
+      const { result } = await askWithAllowHook(root, "mcp_files_read_page", [["first", first]]);
+      expect(result.code, first).toBe(runs ? 0 : 1);
+      // read.page needs a person's answer, which fx ask cannot get.
+      if (!runs) expect(askJson(result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(called()).toEqual(runs ? ["read_page"] : []);
+    }
+  }, TIMEOUT);
+
+  test("a PreToolUse allow by a plain alias or a hashed alias runs that tool (alias)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveFiles(root, ["write", "read_page", "read.page"]);
+    const { result } = await askWithAllowHook(root, "mcp_files_write", [["write", "mcp_files_write"]]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(called()).toEqual(["write"]);
+    const dotted = hashedAlias("files", "read.page");
+    const second = await askWithAllowHook(root, dotted, [["dotted", dotted]]);
+    expect(second.result.code, second.result.stderr).toBe(0);
+    expect(called()).toEqual(["write", "read.page"]);
+  }, TIMEOUT);
+
+  test("a PreToolUse allow hook whose matcher is a regular expression for one server doesn't approve another server's tool whose hashed alias starts the same (W1-hook)", async () => {
+    const shortS = "t".repeat(20) + "-long-server-name-for-t";
+    const longT = shortS + "he-gate-check-xyz";
+    const tAlias = hashedAlias(longT, "send_message");
+    const logs: Record<string, string> = {};
+    const setUp = () => {
+      const root = createRoot({ experimental: { hooks: true } });
+      const mcp: Record<string, unknown> = {};
+      for (const [index, [server, tools]] of ([[shortS, ["x"]], [longT, ["send_message"]]] as Array<[string, string[]]>).entries()) {
+        const toolsFile = join(root.workspace, "..", `w1-tools-${index}.json`);
+        writeFileSync(toolsFile, JSON.stringify(tools));
+        logs[server] = join(root.workspace, "..", `w1-calls-${index}.jsonl`);
+        mcp[server] = { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: toolsFile, FX_MCP_CALL_LOG: logs[server] } };
+      }
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+      return root;
+    };
+    const called = (server: string) => existsSync(logs[server]!) ? readFileSync(logs[server]!, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool)) : [];
+    const other = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["t_hook", tAlias]]);
+    expect(other.result.code).toBe(1);
+    expect(askJson(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(called(longT)).toEqual([]);
+    const own = await askWithAllowHook(setUp(), `mcp_${shortS}_.*`, [["s_hook", `mcp_${shortS}_x`]]);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(called(shortS)).toEqual(["x"]);
+  }, TIMEOUT);
+
+  test("a PostToolUse hook whose matcher is a hashed tool's permission name runs for it, and gets both names (post)", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const called = serveFiles(root, ["del.ete"]);
+    const seen = join(root.workspace, "..", "post-seen.json");
+    writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "mcp_files_del_ete", hooks: [{ type: "command", command: `cat > '${seen}'` }] }] } });
+    const alias = hashedAlias("files", "del.ete");
+    const { result } = await runAsk(root, "Delete it.", startFakeGateway([
+      fakeGatewayToolCall("run", "toolbox", { run: alias, arguments: { text: "x" } }),
+      fakeGatewayFinalText("DONE"),
+    ]), ["--yolo", "--no-save"]);
+    expect(result.code).toBe(0);
+    expect(called()).toEqual(["del.ete"]);
+    expect(existsSync(seen)).toBe(true);
+    const input = JSON.parse(readFileSync(seen, "utf8"));
+    expect({ tool_name: input.tool_name, mcp_permission_name: input.mcp_permission_name }).toEqual({ tool_name: alias, mcp_permission_name: "mcp_files_del_ete" });
   }, TIMEOUT);
 });
 
