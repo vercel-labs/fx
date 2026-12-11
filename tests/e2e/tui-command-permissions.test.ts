@@ -26,7 +26,7 @@ import { waitForCondition } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
-import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   canonicalSubagentIdForStore,
   confirmationReplay,
@@ -3520,32 +3520,23 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      await activeSession.sendText("/trace");
-      await activeSession.waitForText("Could not create trace.", TIMEOUT);
+      await runFailingTrace(activeSession, TIMEOUT);
+      expect(await activeSession.captureFullScrollback()).toContain("Could not create trace.");
       expect(existsSync(tmpDir)).toBe(false);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
       mkdirSync(tmpDir);
-      await activeSession.sendText("/trace");
-      const report = await waitForNewTraceReport(tmpDir);
-      // The job copies the whole file to the clipboard after it names it (osascript on macOS), and fx refuses a
-      // /trace while the last one runs, so the next /trace waits for this job's notice.
-      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard/, TIMEOUT);
+      const report = await runTrace(activeSession, tmpDir, TIMEOUT);
       expect(report.one("last_shutdown").status).toBe("unreadable");
       expect(report.all("transcript_entry").some((entry) => String(entry.text).includes("TRACE_FAULT_READY"))).toBe(true);
-      // The file is in place before the job ends: on macOS the job copies it to the
-      // clipboard after it, and fx refuses a /trace until the job's notice shows.
-      await activeSession.waitForText("Trace saved at", TIMEOUT);
 
       // A report time past year 9999 is left out instead of stopping fx.
       writeFileSync(
         join(root.home, ".fx", "diagnostics", "last-shutdown.json"),
         '{"total_ms":42,"recorded_at_ms":9000000000000000000}',
       );
-      const before = new Set(traceReportNames(tmpDir));
-      await activeSession.sendText("/trace");
-      const farReport = await waitForNewTraceReport(tmpDir, before);
+      const farReport = await runTrace(activeSession, tmpDir, TIMEOUT);
       const farShutdown = farReport.one("last_shutdown");
       expect(farShutdown).toMatchObject({ status: "recorded", total_ms: 42 });
       expect(farShutdown.recorded_at).toBeUndefined();
