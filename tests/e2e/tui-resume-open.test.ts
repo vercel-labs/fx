@@ -1962,3 +1962,77 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "a folder restart that a failed save stops says so, and how to resume the session from its folder, and harms no saved session (R3.8, D112)",
+  async () => {
+    // Longer than the file-size limit below, so the turn's save cannot fit.
+    const bigReply = `BIG_REPLY_DONE ${"x".repeat(4000)}`;
+    const fixture = await setupTwoFolders((body) =>
+      body.includes("BIG_REPLY_PLEASE") && !body.includes("AFTER_THE_SKIP") ? fakeGatewayFinalText(bigReply) : undefined,
+    );
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      // A 4-block file-size limit, with SIGXFSZ ignored, makes the save fail
+      // with `error.FileTooBig` instead of ending fx.
+      active = await TmuxSession.create({
+        cmd: `sh -c ${shellQuote(`trap "" XFSZ; ulimit -f 4; exec ${shellQuote(FX_BIN)}`)}`,
+        cwd: fixture.other,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)), TIMEOUT);
+      await active.sendText("BIG_REPLY_PLEASE");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("Couldn't save this turn: a file-size limit was reached"), TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_START"), TIMEOUT);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes(folderQuestion(fixture.first)), TIMEOUT);
+      await active.sendKeys("Enter");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe(
+        "fx: couldn't save the session: a file-size limit was reached\n" +
+          `fx: couldn't start again in ${fixture.first}: session not saved\nResume the session from that folder with:\nfx --resume ${fixture.id}\n`,
+      );
+      await active.kill();
+      active = null;
+
+      // No saved session is harmed: the one the restart was for stays in its
+      // folder, the one whose save failed stays in this one, and each resumes.
+      const folders = await sessionFolders(fixture);
+      expect(folders).toHaveLength(2);
+      expect(folders).toContainEqual([fixture.id, fixture.first]);
+      const unsaved = folders.find(([, folder]) => folder === fixture.other);
+      expect(unsaved).toBeDefined();
+      for (const [id, folder] of [
+        [fixture.id, fixture.first],
+        [unsaved![0], fixture.other],
+      ]) {
+        const resumed = bunSpawnFx(["ask", "--json", "--resume", id, `AFTER_THE_SKIP ${id}`], {
+          cwd: folder,
+          env: fxChildEnv(fixture.env),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [resumedOut, resumedErr] = await Promise.all([new Response(resumed.stdout).text(), new Response(resumed.stderr).text()]);
+        expect(await resumed.exited, resumedErr).toBe(0);
+        expect(JSON.parse(resumedOut).session_id).toBe(id);
+      }
+      const afterSkip = fixture.gateway.requests.find((request) => request.body.includes(`AFTER_THE_SKIP ${fixture.id}`));
+      expect(afterSkip?.body).toContain("FOLDER_START");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
