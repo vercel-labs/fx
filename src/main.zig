@@ -18418,6 +18418,81 @@ test "Ctrl+X over a wait card that covers a key field closes the field with its 
     }
 }
 
+test "Ctrl+X while a key saves takes the key line out before the agent list sets the draft aside, so Esc on the list or a switch from it keeps no key line" {
+    const alloc = std.testing.allocator;
+    const Exit = enum { escape, switch_to_reviewer };
+    for (std.enums.values(OpenKeyField)) |field| {
+        for (std.enums.values(Exit)) |exit| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer app.auth.closePicker(alloc);
+            // Main comes back before the children are freed, even after a
+            // failed check; the passing path shows main itself with `try`.
+            defer App.AgentsAppRuntime.show(&app, null) catch {};
+            const reviewer = try addTestChildAgent(&app, "reviewer-id");
+            reviewer.name = try alloc.dupe(u8, "reviewer");
+            try openTestKeyField(&app, field, reviewer);
+            try startTestKeySave(&app, field.line());
+
+            try sendTerminalBytes(&app, "\x18");
+            try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+            try std.testing.expect(!app.input_runtime.picker.key_field_open);
+            try std.testing.expectEqualStrings(field.draftAfter(), app.instances.agents_menu.draft.?.edit.input.items);
+
+            switch (exit) {
+                .escape => {
+                    try sendTerminalBytes(&app, "\x1b[27u");
+                    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+                    try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+                },
+                .switch_to_reviewer => {
+                    try sendTerminalBytes(&app, "\x1b[B\r");
+                    try std.testing.expect(app.agent_on_screen == reviewer);
+                    try std.testing.expectEqualStrings(field.draftAfter(), app.main_screen.draft.edit.input.items);
+                },
+            }
+
+            app.auth.api_key_save.running = false;
+            try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+            try App.AgentsAppRuntime.show(&app, null);
+            try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+        }
+    }
+}
+
+test "Esc on the /provider list while a key saves closes the key column with its line, and the save's end changes nothing" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(OpenKeyField)) |field| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.auth.closePicker(alloc);
+        const worker = try addTestChildAgent(&app, "worker-id");
+        try openTestKeyField(&app, field, worker);
+        try startTestKeySave(&app, field.line());
+
+        try sendTerminalBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.input_runtime.picker.key_field_open);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.input_runtime.model_picker_draft == null);
+
+        app.auth.api_key_save.running = false;
+        try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+        try std.testing.expectEqualStrings(field.draftAfter(), app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "an agent switch while a key saves takes the key line out of the leaving draft, and the save's end leaves the arriving composer alone" {
     const alloc = std.testing.allocator;
     for (std.enums.values(OpenKeyField)) |field| {

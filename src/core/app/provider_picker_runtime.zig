@@ -140,7 +140,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !supported(App)) return null;
             const editor = &app.input_runtime.edit_state;
             const command = app.input_runtime.picker.activeProviderCommand(editor) orelse return null;
-            const text = editor.input.items;
+            return queryOf(app, command);
+        }
+
+        /// The column `command`, the composer's `/provider` command, is in,
+        /// whether its list shows or Esc hid it.
+        fn queryOf(app: *App, command: picker_state.ProviderCommand) Query {
+            const text = app.input_runtime.edit_state.input.items;
             var words: [picker_columns.provider_word_count]picker_columns.Word = undefined;
             const word_count = picker_columns.leadingWords(text, command.args_start, &words);
             var facts: picker_columns.ProviderWordFacts = .{};
@@ -602,11 +608,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether the composer holds the key column's line as the column
-        /// wrote it, `/provider <provider> api-key `. An edit to the line
-        /// makes the text the person's.
+        /// wrote it, `/provider <provider> api-key `, its list shown or hidden
+        /// by Esc. An edit to the line makes the text the person's.
         fn keyLineHoldsComposer(app: *App) bool {
             if (!app.input_runtime.picker.key_field_open) return false;
-            const query = columnQuery(app) orelse return false;
+            const command = picker_state.rawProviderCommand(&app.input_runtime.edit_state) orelse return false;
+            const query = queryOf(app, command);
             return query.stage == .api_key and query.query.len == 0;
         }
 
@@ -615,18 +622,23 @@ pub fn Runtime(comptime App: type) type {
         /// back in the line's place. Every way the column ends comes here, so
         /// the line goes when the field goes: an ended entry, a saved or
         /// failed key, or an edit to the line while the key saves
-        /// (`settleKeyColumn`), another surface that takes the composer
-        /// (`input_completion_runtime.closeAuthPicker`,
-        /// `app_commands.giveBackModelPickerDraft`), Ctrl+X over a prompt
-        /// that covers the field, an agent switch, and an error as a prompt
-        /// opens. A save in flight goes on, and its end finds the column
-        /// closed and touches no composer, which may be another agent's by
-        /// then. Text that replaced the line stays. True when a draft came back.
+        /// (`settleKeyColumn`), another surface that takes the composer or
+        /// sets it aside, such as the agent list, a model picker, or a query
+        /// menu (`app_commands.closeComposerMenus`), the sign-in picker's
+        /// close (`input_completion_runtime.closeAuthPicker`), Ctrl+X over a
+        /// prompt that covers the field, Esc on the `/provider` list, every
+        /// agent switch, and an error as a prompt opens. The line never
+        /// rides in a draft set aside, so nothing has to find it there later.
+        /// A save in flight goes on, and its end finds the column closed and
+        /// touches no composer, which may be another agent's by then. Text
+        /// that replaced the line stays. True when the column was open or a
+        /// draft came back.
         pub fn closeKeyColumn(app: *App) bool {
             if (comptime !supported(App)) return false;
             const line_held = keyLineHoldsComposer(app);
             const picker = &app.input_runtime.picker;
-            if (picker.key_field_open) {
+            const was_open = picker.key_field_open;
+            if (was_open) {
                 app.auth.cancelInlineApiKeyEntry(app.alloc);
                 picker.key_field_open = false;
                 app.shell.render_requests.request(.footer);
@@ -636,12 +648,12 @@ pub fn Runtime(comptime App: type) type {
                 if (!line_held and borrowed_bytes > 0) {
                     debug_trace.logf("input", "key column closed; discarding borrowed composer bytes={d} picker=google_api_key to restore the draft", .{borrowed_bytes});
                 }
-                if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return false;
+                if (!app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .google_api_key)) return was_open;
                 app.shell.render_requests.request(.footer);
                 return true;
             }
             if (line_held) app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            return false;
+            return was_open;
         }
 
         /// Closes the key column once nothing holds it open: the field took
@@ -676,14 +688,18 @@ pub fn Runtime(comptime App: type) type {
             const stable_prefix = try app.alloc.dupe(u8, prefix);
             defer app.alloc.free(stable_prefix);
 
-            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
-            app.input_runtime.picker.key_field_open = stage == .api_key;
             if (stage == .api_key) {
+                // First: opening the field closes the surfaces that hold the
+                // composer, with any key column open before (`auth.picker_opening`),
+                // which would take this column's line too.
                 switch (target) {
                     .gateway => app.auth.openApiKeyPickerInline(app.alloc),
                     .google => app.auth.openGoogleApiKeyPickerInline(app.alloc),
                 }
             }
+            errdefer if (stage == .api_key) app.auth.cancelInlineApiKeyEntry(app.alloc);
+            try setComposerText(app, "{s}{s} {s} ", .{ stable_prefix, provider_slug, method_slug });
+            app.input_runtime.picker.key_field_open = stage == .api_key;
             app.shell.render_requests.request(.footer);
         }
 
@@ -2096,7 +2112,7 @@ test "closing the key column while its key saves takes the line, and the save's 
     app.auth.key_entry_active = false;
     app.auth.save_in_flight = true;
 
-    try std.testing.expect(!rt.closeKeyColumn(&app));
+    try std.testing.expect(rt.closeKeyColumn(&app));
     try std.testing.expect(!app.input_runtime.picker.key_field_open);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.auth.save_in_flight);
@@ -2106,6 +2122,27 @@ test "closing the key column while its key saves takes the line, and the save's 
     app.auth.save_in_flight = false;
     rt.settleKeyColumn(&app);
     try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+}
+
+test "the key line counts as the column's while Esc hides its list, so the close still takes it" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    const rt = Runtime(ColumnTestApp);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    app.input_runtime.picker.key_field_open = true;
+    app.auth.key_entry_active = false;
+    app.auth.save_in_flight = true;
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
+    try std.testing.expect(rt.columnQuery(&app) == null);
+
+    // The hidden list keeps the column open while the key saves.
+    rt.settleKeyColumn(&app);
+    try std.testing.expect(app.input_runtime.picker.key_field_open);
+
+    try std.testing.expect(rt.closeKeyColumn(&app));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
 fn expectSameProviderColumnForTest(expected: ?Query, actual: ?Query) !void {
@@ -2156,9 +2193,10 @@ fn applyRandomPickerKeyForTest(app: *ColumnTestApp, random: std.Random) !void {
         },
         .up => rt.navigate(app, -1, list_window.default_max_picker_rows),
         .down => rt.navigate(app, 1, list_window.default_max_picker_rows),
+        // As `input_completion_runtime.dismissVisibleInlinePicker` does.
         .escape => if (rt.hasQuery(app)) {
-            rt.abandon(app);
             app.input_runtime.picker.dismissInlinePicker(editor, .provider);
+            rt.abandon(app);
         },
     }
 }

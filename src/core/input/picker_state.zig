@@ -531,7 +531,7 @@ fn rawModelCommand(editor: *const editor_state.State) ?ModelCommand {
 
 /// The `/provider ` or `/login ` command the composer holds. The router runs
 /// only the lowercase commands, so only they open the picker.
-fn rawProviderCommand(editor: *const editor_state.State) ?ProviderCommand {
+pub fn rawProviderCommand(editor: *const editor_state.State) ?ProviderCommand {
     const items = editor.input.items;
     const trim_start = leadingWhitespaceLen(items);
     const trimmed = items[trim_start..];

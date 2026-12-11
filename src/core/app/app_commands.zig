@@ -1668,9 +1668,12 @@ pub fn Handlers(comptime App: type) type {
         /// picker opened for an agent's model, gives it back too, so no menu
         /// closed here leaves state behind: left set aside, the next key or
         /// paste would be dropped to bring it back (`settleModelPickerDraft`),
-        /// and Ctrl+C would back out of a picker that is no longer open. Every
-        /// path that replaces such a menu closes it here. True when one closed
-        /// or a picker gave its draft back. `agent` is the agent whose
+        /// and Ctrl+C would back out of a picker that is no longer open. The
+        /// `/provider ... api-key` key column closes too, with its line
+        /// (`provider_picker_runtime.closeKeyColumn`). Every path that
+        /// replaces such a menu, sets the composer aside, or switches agents
+        /// closes it here. True when one closed, the key column closed, or a
+        /// picker gave its draft back. `agent` is the agent whose
         /// session picker counts, of any runtime's agent type; an app without
         /// session pickers passes `{}`.
         pub fn closeComposerMenus(app: *App, agent: anytype, reason: []const u8, keep: composer_menu.ComposerMenuSet) bool {
@@ -1680,6 +1683,10 @@ pub fn Handlers(comptime App: type) type {
                 if (menu == .agents or keep.contains(menu)) continue;
                 if (Menus.isOpen(app, agent, menu) and closeComposerMenu(app, agent, menu, reason)) closed = true;
             }
+            // The key column's line is the column's, never the person's draft:
+            // it goes now, before the surface that takes the composer sets
+            // the composer aside, and a key that saves goes on.
+            if (provider_picker_runtime.Runtime(App).closeKeyColumn(app)) closed = true;
             if (giveBackModelPickerDraft(app, reason)) closed = true;
             if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
             return closed;
