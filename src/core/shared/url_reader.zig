@@ -162,7 +162,7 @@ fn writeDisplayHiding(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Er
             return true;
         },
     };
-    if (text_utils.hasSecretToken(url.host_and_port) or holdsAtSign(text[url.authority_end..])) {
+    if (holdsTokenShape(url.host_and_port) or holdsAtSign(text[url.authority_end..])) {
         try writer.writeAll(unreadable_text);
         return true;
     }
@@ -197,6 +197,42 @@ fn holdsAtSign(text: []const u8) bool {
     return false;
 }
 
+/// The longest part that `holdsTokenShape` decodes. It decodes into a
+/// buffer on the stack, since the crash handler's mask calls door 1.
+const max_decoded_part_bytes = 1024;
+
+/// Whether `part` holds a known token shape (`text_utils.hasSecretToken`) as
+/// written or after one `%XX` decode, as `isPlainPart` reads it: a reader
+/// that decodes once reads the shape in `%3Ask-...` too. A part longer than
+/// `max_decoded_part_bytes` that holds a `%` counts as holding one, so it
+/// hides.
+fn holdsTokenShape(part: []const u8) bool {
+    if (text_utils.hasSecretToken(part)) return true;
+    if (std.mem.findScalar(u8, part, '%') == null) return false;
+    if (part.len > max_decoded_part_bytes) return true;
+    var buffer: [max_decoded_part_bytes]u8 = undefined;
+    return text_utils.hasSecretToken(decodeOnce(part, &buffer));
+}
+
+/// `part` with each `%XX` decoded once into `buffer`; a `%` without two hex
+/// digits after it stays as written.
+fn decodeOnce(part: []const u8, buffer: *[max_decoded_part_bytes]u8) []const u8 {
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < part.len) : (len += 1) {
+        if (part[index] == '%') {
+            if (hexByte(part[index + 1 ..])) |byte| {
+                buffer[len] = byte;
+                index += 3;
+                continue;
+            }
+        }
+        buffer[len] = part[index];
+        index += 1;
+    }
+    return buffer[0..len];
+}
+
 const PartKind = enum { segment, pair };
 
 /// The left-to-right walk over the parts after a URL's authority.
@@ -225,7 +261,7 @@ const PartWalk = struct {
 
     fn segment(self: *PartWalk, part: []const u8) std.Io.Writer.Error!bool {
         if (!isPlainPart(part, .segment)) return self.hide();
-        if (text_utils.hasSecretToken(part)) {
+        if (holdsTokenShape(part)) {
             _ = try self.hide();
             return true;
         }
@@ -257,8 +293,8 @@ const PartWalk = struct {
     }
 
     fn holdsSecretToken(part: []const u8, key: []const u8, value: ?[]const u8) bool {
-        if (text_utils.hasSecretToken(part) or text_utils.hasSecretToken(key)) return true;
-        return if (value) |v| text_utils.hasSecretToken(v) else false;
+        if (holdsTokenShape(part) or holdsTokenShape(key)) return true;
+        return if (value) |v| holdsTokenShape(v) else false;
     }
 
     /// Writes `[redacted]` in a part's place, and gives false, which ends
@@ -963,6 +999,17 @@ test "url_reader hides the whole pair that holds a known token shape, its key to
     try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
     try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#next=https://%3A;sk-" ++ fake_api_key_body ++ "&b=2");
     try expectStableDisplay("https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
+}
+
+// A reader that decodes once reads a token shape that a `%XX` byte joins to
+// the bytes before it, such as the port of a URL nested in a path.
+test "url_reader reads a part's token shape after one percent decode too" {
+    try expectDisplay("https://example.com/r/https://[redacted]/x", "https://example.com/r/https://u%3Ask-" ++ fake_api_key_body ++ "/x");
+    try expectDisplay("https://example.com/p?[redacted]&b=2", "https://example.com/p?note=a%20sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectStableDisplay("https://example.com/r/https://u%3Ask-" ++ fake_api_key_body ++ "/x");
+    // A part too long to decode here hides when it holds a `%`.
+    try expectDisplay("https://example.com/[redacted]/x", "https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "%41/x");
+    try expectDisplay("https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "/x", "https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "/x");
 }
 
 test "maskSecrets keeps a shown URL whole and masks the text around it" {

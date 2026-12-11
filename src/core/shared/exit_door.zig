@@ -19,7 +19,7 @@ pub const Mask = *const fn (Allocator, []const u8) Allocator.Error![]const u8;
 /// line is masked as free text. The result lives in `arena`, or is `text`
 /// itself.
 pub fn maskText(arena: Allocator, text: []const u8, mask: Mask) Allocator.Error![]const u8 {
-    if (try isJsonDocument(arena, text)) return maskJsonStrings(arena, text, mask);
+    if (try isJsonDocument(arena, text)) return maskJsonDocument(arena, text, mask);
     var out: std.Io.Writer.Allocating = .init(arena);
     var changed = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -27,7 +27,7 @@ pub fn maskText(arena: Allocator, text: []const u8, mask: Mask) Allocator.Error!
     while (lines.next()) |line| {
         if (!first) out.writer.writeByte('\n') catch return error.OutOfMemory;
         first = false;
-        const shown = if (try isJsonDocument(arena, line)) try maskJsonStrings(arena, line, mask) else try mask(arena, line);
+        const shown = if (try isJsonDocument(arena, line)) try maskJsonDocument(arena, line, mask) else try mask(arena, line);
         if (!std.mem.eql(u8, shown, line)) changed = true;
         out.writer.writeAll(shown) catch return error.OutOfMemory;
     }
@@ -40,6 +40,15 @@ fn isJsonDocument(arena: Allocator, text: []const u8) Allocator.Error!bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return false;
     return std.json.validate(arena, trimmed);
+}
+
+/// `json`, a valid JSON document, with the value of each `"password"` or
+/// `"Cookie"` member masked, which no string holds alone
+/// (`text_utils.maskJsonMemberSecrets`), and then each string masked with
+/// its escapes decoded, so a `\n` in it ends a line, as it does for a reader
+/// of the document.
+fn maskJsonDocument(arena: Allocator, json: []const u8, mask: Mask) Allocator.Error![]const u8 {
+    return maskJsonStrings(arena, try text_utils.maskJsonMemberSecrets(arena, json), mask);
 }
 
 /// `json`, a valid JSON document, with each string masked by `mask` and
@@ -120,6 +129,20 @@ test "a JSON Lines text has each line's strings masked, and free text is masked 
     var parsed_third = try std.json.parseFromSlice(std.json.Value, arena, split.next().?, .{});
     defer parsed_third.deinit();
     try std.testing.expectEqualStrings("", split.next().?);
+}
+
+test "a JSON document's password and cookie members are masked, though no string holds a secret alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const json = "{\"type\":\"tool_start\",\"input\":{\"db_password\":\"hunterEXIT4\",\"Cookie\":\"sid=tok_test_EXIT5\",\"note\":\"" ++ url_secret ++ "\"}}";
+    for ([_]Mask{ text_utils.maskSecrets, text_utils.maskSecretsCutShort }) |mask| {
+        const shown = try maskText(arena, json, mask);
+        errdefer std.debug.print("{s}\n", .{shown});
+        try std.testing.expect(std.mem.find(u8, shown, "EXIT4") == null);
+        try std.testing.expect(std.mem.find(u8, shown, "tok_test_") == null);
+        try std.testing.expect(try std.json.validate(arena, shown));
+    }
 }
 
 test "text with nothing to mask is written as it is" {

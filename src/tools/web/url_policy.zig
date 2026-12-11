@@ -1335,6 +1335,18 @@ fn expectFreeTextLaws(alloc: Allocator, line: []const u8, url_text: []const u8) 
             return error.TestUnexpectedResult;
         }
     }
+    // `/trace` masks a tool's text with `maskToolSecrets`, which shows no
+    // marker either. A line that is a JSON document stays one through both,
+    // also where a URL in a string shows through door 1 or as `[redacted URL]`.
+    const tool_text = try text_utils.maskToolSecrets(arena, line);
+    try url_reader_oracle.expectMarkersHidden(alloc, url_text, tool_text);
+    if (!try std.json.validate(arena, line)) return;
+    for ([_][]const u8{ masked, tool_text }) |out| {
+        if (!try std.json.validate(arena, out)) {
+            std.debug.print("the masked JSON document is not JSON:\n  {s}\n  from: \"{f}\"\n", .{ out, std.zig.fmtString(line) });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 /// F1 to F5 of the FXC-3024 URL reader for one input, and the reader-set
@@ -1361,6 +1373,12 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
     // whole: door 1 hides one with an `@` after its authority, or with a
     // known token shape in its host and port.
     for (output) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    // No `"` or `\` either, so a URL that door 2 shows inside a JSON string
+    // keeps the string whole.
+    if (std.mem.findAny(u8, output, "\"\\") != null) {
+        std.debug.print("the display holds a quote or a backslash: {s}\n  from: {s}\n", .{ output, text });
+        return error.TestUnexpectedResult;
+    }
     switch (url_reader.read(text)) {
         .unreadable => try std.testing.expectEqualStrings("[redacted URL]", output),
         .url => try std.testing.expect(std.mem.eql(u8, output, url_reader.unreadable_text) or

@@ -347,7 +347,7 @@ pub fn loadHost(
             // mod servers that no pin protects, so a new host takes `loaded`'s
             // pins instead (`tests/tla/mods/ModServe.tla` ServersPinned).
             if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory, error.Canceled => |e| return e,
                 else => {
                     debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s} reason=mod pins not copied", .{@errorName(err)});
                     break :reuse;
@@ -363,8 +363,11 @@ pub fn loadHost(
         )) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
-        if (extras.before_change) |hook| try hook.wait(hook.context);
     }
+    // Once more right before a new host is built, on every way out of the
+    // in-place reload above, so a reload that fx cancelled meanwhile builds
+    // no host.
+    if (extras.reuse != null) if (extras.before_change) |hook| try hook.wait(hook.context);
     const notes = try renderNotes(alloc, loaded.diagnostics.items);
     errdefer {
         for (notes) |note| alloc.free(note);
@@ -1917,6 +1920,69 @@ test "a reload waits at its hook after it read the config, and one cancelled the
     const next = try loadHost(alloc, workspace, @import("tools.zig").registry, extras);
     try std.testing.expect(next == h);
     try std.testing.expectEqual(@as(usize, 2), h.runtime.servers().len);
+}
+
+test "a reload whose mod pins can't be copied asks its hook again before it builds a new host, and builds none once fx closes" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":[\"node\",\"srv.js\"]}}}",
+    });
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+    defer {
+        h.retire();
+        h.destroy();
+    }
+
+    // The hook a reload off the UI thread waits at. The first time, after the load pinned the mods, it leaves the
+    // pins folder unusable, so the host can't copy the pins and must start a new host; by the second time fx closes.
+    const Hook = struct {
+        pins: []const u8,
+        away: []const u8,
+        calls: usize = 0,
+
+        fn wait(context: *anyopaque) error{Canceled}!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.calls > 1) return error.Canceled;
+            const local = io_mod.getIo();
+            std.Io.Dir.renameAbsolute(self.pins, self.away, local) catch return error.Canceled;
+            std.Io.Dir.cwd().writeFile(local, .{ .sub_path = self.pins, .data = "" }) catch return error.Canceled;
+        }
+    };
+    const pins_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".locks", "pins" });
+    defer alloc.free(pins_path);
+    const away_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, "pins-away" });
+    defer alloc.free(away_path);
+    var hook: Hook = .{ .pins = pins_path, .away = away_path };
+    const extras: mcp_host.Extras = .{ .reuse = h, .before_change = .{ .context = &hook, .wait = Hook.wait } };
+    const next = loadHost(alloc, workspace, @import("tools.zig").registry, extras);
+    if (next) |built| {
+        if (built) |other| if (other != h) {
+            other.retire();
+            other.destroy();
+        };
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, 2), hook.calls);
+    try std.testing.expectError(error.Canceled, next);
 }
 
 test "a load stamps the bytes it read: the files' stamp while they stay so, not once a server goes after the read, and also when it fails" {

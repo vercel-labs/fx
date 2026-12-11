@@ -2911,7 +2911,7 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
 /// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
 /// break splits`).
 fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+    return text_utils.maskToolSecrets(arena, text);
 }
 
 test "trace tool arguments mask netrc and password fields in double and single shell quotes" {

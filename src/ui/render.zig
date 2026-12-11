@@ -375,7 +375,7 @@ pub const StatuslineItems = struct {
     context_used: u64 = 0,
     context_total: ?u32 = null,
     session_title: ?[]const u8 = null,
-    /// The main agent's running monitors, shown as "1 monitor" or "2 monitors".
+    /// The shown instance's running monitors, shown as "1 monitor" or "2 monitors".
     monitor_count: usize = 0,
 };
 

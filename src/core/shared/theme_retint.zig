@@ -109,7 +109,8 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     var retint: Retint = .{};
-    if (!try retint.feed(&out.writer, bytes, map)) {
+    // An allocating writer fails only when it runs out of memory.
+    if (!(retint.feed(&out.writer, bytes, map) catch return error.OutOfMemory)) {
         out.deinit();
         return null;
     }
@@ -305,18 +306,35 @@ const SgrParameters = struct {
     sets_closed_by_closing_for: bool = false,
 };
 
-/// Reads the parameters of the SGR `escape`, skipping the operands of an
-/// extended color (`38;5;n`, `38;2;r;g;b`, and the same after 48 and 58).
-/// An empty parameter, or one of only zeros, resets every style
-/// (ECMA-48 8.3.117).
+/// Reads the parameters of the SGR `escape` as the pacer's SGR tracker does
+/// (`SgrState` in src/ui/assistant/pacer.zig), so the restore log that reads
+/// resets here and the state agree: each by value; the operands of an
+/// extended color only when all of them follow
+/// (`shared_theme.semicolonColorOperands`), so the 0 of `38;05;0` is an
+/// operand and the 0 of `38;0` resets; and a parameter with a colon as its
+/// own subparameters (`shared_theme.colonParameter`), which never reset. An empty parameter,
+/// or one of only zeros, resets every style (ECMA-48 8.3.117). Anything but
+/// a whole SGR reads as nothing.
 fn sgrParameters(escape: []const u8) SgrParameters {
     var result: SgrParameters = .{};
+    const len = sgrLen(escape) orelse return result;
+    if (len != escape.len) return result;
     var sets_after_reset = false;
     var reset_seen = false;
     var parameters = std.mem.splitScalar(u8, escape[2 .. escape.len - 1], ';');
     while (parameters.next()) |parameter| {
-        const main = parameter[0 .. std.mem.findScalar(u8, parameter, ':') orelse parameter.len];
-        const value = std.fmt.parseUnsigned(u16, main, 10) catch if (main.len == 0) 0 else continue;
+        if (std.mem.findScalar(u8, parameter, ':') != null) {
+            switch (shared_theme.colonParameter(parameter)) {
+                .nothing, .underline_off => {},
+                .underline_on, .underline_color => sets_after_reset = true,
+                .foreground, .background => {
+                    sets_after_reset = true;
+                    result.sets_closed_by_closing_for = true;
+                },
+            }
+            continue;
+        }
+        const value = if (parameter.len == 0) 0 else std.fmt.parseUnsigned(u16, parameter, 10) catch std.math.maxInt(u16);
         switch (value) {
             0 => {
                 reset_seen = true;
@@ -324,13 +342,13 @@ fn sgrParameters(escape: []const u8) SgrParameters {
                 result.sets_closed_by_closing_for = false;
             },
             38, 48, 58 => {
+                // The introducer alone sets no color, and the parameters
+                // after it count on their own.
+                const operands = shared_theme.semicolonColorOperands(parameters.rest());
+                if (operands == 0) continue;
+                for (0..operands) |_| _ = parameters.next();
                 sets_after_reset = true;
                 if (value != 58) result.sets_closed_by_closing_for = true;
-                // A colon form carries its operands in the same parameter.
-                if (main.len != parameter.len) continue;
-                const kind = parameters.next() orelse break;
-                const operands: usize = if (std.mem.eql(u8, kind, "5")) 1 else if (std.mem.eql(u8, kind, "2")) 3 else 0;
-                for (0..operands) |_| _ = parameters.next() orelse break;
             },
             1, 3, 30...37, 90...97 => {
                 sets_after_reset = true;
@@ -345,18 +363,22 @@ fn sgrParameters(escape: []const u8) SgrParameters {
 }
 
 /// Whether the SGR `escape` resets every style, and whether it sets one
-/// after that, for a reader that keeps the SGRs since the last reset.
+/// after that, for a reader that keeps the SGRs since the last reset. Bytes
+/// that are not one whole SGR reset nothing.
 pub fn resetOf(escape: []const u8) Reset {
     return sgrParameters(escape).reset;
 }
 
 /// The off code of an SGR that sets exactly one attribute and no color, as
-/// fx closes an attribute it opens on its own, or null.
+/// fx closes an attribute it opens on its own, or null. `escape` is a whole
+/// SGR (`sgrLen`).
 fn attributeClose(escape: []const u8) ?[]const u8 {
     const parameters = escape[2 .. escape.len - 1];
     if (std.mem.findScalar(u8, parameters, ';') != null) return null;
-    const main = parameters[0 .. std.mem.findScalar(u8, parameters, ':') orelse parameters.len];
-    const value = std.fmt.parseUnsigned(u16, main, 10) catch return null;
+    if (std.mem.findScalar(u8, parameters, ':') != null) {
+        return if (shared_theme.colonParameter(parameters) == .underline_on) "\x1b[24m" else null;
+    }
+    const value = std.fmt.parseUnsigned(u16, parameters, 10) catch return null;
     return switch (value) {
         1, 2 => "\x1b[22m",
         3 => "\x1b[23m",
@@ -690,6 +712,100 @@ test "a reset in any parameter of an SGR is a reset, and an extended color's zer
     }
 }
 
+test "an SGR resets as the pacer's SGR tracker reads it: by value, with a color's operands only when they all follow, and never in a colon form" {
+    // From #5375's deep review: the mode `05` of `ESC[38;05;0m` missed the
+    // `5` of an indexed color, so its 0 operand read as a reset; a color cut
+    // short swallowed the 0 after it; and an empty part before a colon read
+    // as a reset. `SgrState` in src/ui/assistant/pacer.zig and the terminal
+    // engine read these as the cases below say; the pacer's tests hold them
+    // to the engine.
+    for ([_][]const u8{ "\x1b[38;0m", "\x1b[48;0m", "\x1b[38;2;0m", "\x1b[38;5:1;0m", "\x1b[38;2;1:2;0;0m", "\x1b[1;38;0m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.reset_only, resetOf(escape));
+    }
+    for ([_][]const u8{ "\x1b[38;0;1m", "\x1b[38;2;0;3m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.reset_then_sets, resetOf(escape));
+    }
+    for ([_][]const u8{ "\x1b[38;05;0m", "\x1b[48;02;0;0;0m", "\x1b[:1m", "\x1b[0:1m", "\x1b[4:0m", "\x1b[38m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.none, resetOf(escape));
+    }
+}
+
+test "resetOf reads only a whole SGR, and anything else as no reset" {
+    for ([_][]const u8{ "", "\x1b", "\x1b[", "\x1b[0", "m", "[0m", "\x1b[0mx", "\x1b]0m", "\x1b[>0m" }) |bytes| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(bytes, .lower)});
+        try std.testing.expectEqual(Reset.none, resetOf(bytes));
+    }
+}
+
+test "an SGR the terminal reads as a reset ends the spans, and one it reads as none leaves them open" {
+    // From #5375's deep review: the retint read these as the terminal does
+    // not, so the close after them ended the wrong span or none.
+    const alloc = std.testing.allocator;
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    const Case = struct { name: []const u8, text: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .name = "a color cut short resets", .text = "\x1b[38;5;1ma\x1b[38;0m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[38;0m b\x1b[39m" },
+        .{ .name = "an RGB color cut short resets", .text = "\x1b[38;5;1ma\x1b[38;2;0m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[38;2;0m b\x1b[39m" },
+        .{
+            .name = "an indexed color with a padded mode is a span of its own",
+            .text = "\x1b[38;5;1ma \x1b[38;05;0mb\x1b[39m c\x1b[39m",
+            .want = "\x1b[1;38;5;2ma \x1b[38;05;0mb\x1b[39m c\x1b[39m\x1b[22m",
+        },
+        .{ .name = "an underline's colon off code opens no span", .text = "\x1b[38;5;1ma\x1b[4:0m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[4:0m b\x1b[39m\x1b[22m" },
+        .{ .name = "an empty part before a colon is no reset", .text = "\x1b[38;5;1ma\x1b[:1m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[:1m b\x1b[39m\x1b[22m" },
+        .{ .name = "a bare introducer sets no color", .text = "\x1b[38;5;1ma\x1b[38m b\x1b[39m", .want = "\x1b[1;38;5;2ma\x1b[38m b\x1b[39m\x1b[22m" },
+        .{
+            .name = "an underline style in a colon form ends with ESC[24m",
+            .text = "\x1b[38;5;1m\x1b[4:3mx\x1b[24m\x1b[39m b",
+            .want = "\x1b[1;38;5;2m\x1b[4:3mx\x1b[24m\x1b[39m\x1b[22m b",
+        },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const out = (try rewrite(alloc, case.text, &map)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
+test "a colon color form without its mode or all its parts opens no span and is no style after a reset" {
+    // From #5444's deep review (FXC-3798, B2): any 38, 48, or 58 colon form
+    // read as a color, so it opened a span that the close of the span
+    // around it ended, and that close stayed the old one, leaving the new
+    // open's bold on. tmux 3.6 and the pacer's SGR tracker read these as
+    // nothing (`shared_theme.colonParameter`).
+    const alloc = std.testing.allocator;
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    for ([_][]const u8{ "38:5", "38:", "38:2:1:2", "38:7:1", "48:5", "58:2:1:2", "38:2:1:2:3:4:5:6", "38:2:1:256:3" }) |form| {
+        errdefer std.debug.print("form {s}\n", .{form});
+        const text = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;1ma\x1b[", form, "mb\x1b[39m" });
+        defer alloc.free(text);
+        const want = try std.mem.concat(alloc, u8, &.{ "\x1b[1;38;5;2ma\x1b[", form, "mb\x1b[39m\x1b[22m" });
+        defer alloc.free(want);
+        const out = (try rewrite(alloc, text, &map)).?;
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(want, out);
+        const after_reset = try std.mem.concat(alloc, u8, &.{ "\x1b[0;", form, "m" });
+        defer alloc.free(after_reset);
+        try std.testing.expectEqual(Reset.reset_only, resetOf(after_reset));
+    }
+    // A whole colon color is a style after a reset.
+    for ([_][]const u8{ "\x1b[0;38:5:1m", "\x1b[0;48:2::1:2:3m", "\x1b[0;38:2:1:2:3m", "\x1b[0;58:5:1m", "\x1b[0;4:3m" }) |escape| {
+        errdefer std.debug.print("{f}\n", .{std.ascii.hexEscape(escape, .lower)});
+        try std.testing.expectEqual(Reset.reset_then_sets, resetOf(escape));
+    }
+}
+
+test "rewrite says it ran out of memory, not that its writer failed" {
+    // From #5444's deep review (FXC-3798, follow-up 2): an allocating
+    // writer that cannot grow fails with `error.WriteFailed`, which reached
+    // the caller in place of `error.OutOfMemory`.
+    const map = [_]Token{.{ .from = "\x1b[38;5;1m", .to = "\x1b[1;38;5;2m" }};
+    try std.testing.expectError(error.OutOfMemory, rewrite(std.testing.failing_allocator, "\x1b[38;5;1mword\x1b[39m", &map));
+}
+
 test "every span a live switch between shipped themes rewrites closes as a render in the new theme does" {
     // From #5311's gate: the close after a span stayed the old theme's.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -753,6 +869,7 @@ test "a retint rewrites only SGRs of fuzzed text, and its closes after spans" {
             "\x1b[0;1m\x1b[m\x1b[",
             "\x1b[38;5;1",
             "\x1b[38:5:1m\x1b[39m",
+            "\x1b[38;5;1ma\x1b[38;0m\x1b[38;5;1m\x1b[4:0m\x1b[:1m\x1b[38;05;0mb\x1b[39m\x1b[39m",
             "\x1b]8;;\x1b\\",
         }) ++ @import("fuzz_corpus").theme_retint_rewrite.*),
     });

@@ -1799,6 +1799,92 @@ describe("effect-aware command permissions", () => {
     TIMEOUT,
   );
 
+  // A TUI-hosted subagent reads another repository's rule file only as its
+  // own read_file would: under its own mode, tools, and rules, never under the
+  // full-access root that started it (vercel-labs/fx/73, vercel-labs/fx/74).
+  async function hostedChildOutsideRules(child: { tools: string[]; denyRead: boolean }) {
+    const root = createIsolatedRoot();
+    const front = join(root.home, "code", "front");
+    mkdirSync(join(front, ".git"), { recursive: true });
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const rule = "HOSTED_CHILD_FRONT_RULE";
+    writeFileSync(join(front, "AGENTS.md"), `${rule}\n`);
+    writeFileSync(join(front, "app.ts"), "export const app = 1;\n");
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    if (child.denyRead) settings.permission = { read: { [join(front, "AGENTS.md")]: "deny" } };
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    const profileDir = join(root.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: child.tools,
+      permission_mode: "ask",
+    }));
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const rootPrompt = "Start the narrow child for the front checkout.";
+    const childBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes(rootPrompt)) {
+        childBodies.push(body);
+        if (body.includes('"toolCallId":"child_glob"')) return finalText("narrow child done");
+        return gatewayToolCall("glob_files", { pattern: "*.ts", path: front }, "child_glob");
+      }
+      if (currentUserText(body).startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        return finalText("hosted child fixture complete");
+      }
+      return gatewayToolCall("subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "Look at the front checkout." },
+      }, "start_child");
+    });
+
+    activeSession = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: root.workspace,
+      env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    await activeSession.waitForComposer(TIMEOUT);
+    await activeSession.sendText(rootPrompt);
+    await activeSession.waitForReplyAndTurnEnd("hosted child fixture complete", TIMEOUT);
+    await activeSession.kill();
+    activeSession = null;
+    gateway.stop();
+    const globResult = childBodies.find((body) => body.includes('"toolCallId":"child_glob"'));
+    expect(globResult).toBeDefined();
+    return { ruleReachedChild: childBodies.some((body) => body.includes(rule)) };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted ask-mode subagent under a full-access root never gets another repository's rule file its read rules deny",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: true });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent without read_file never gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent that may read gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "TUI trace distinguishes failed edits from failed commands",
     async () => {

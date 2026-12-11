@@ -2653,6 +2653,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     bringBack: string[] = [],
     extra: string[] = [],
     mode: "remote" | "isolated" = "remote",
+    graceMs = 30_000,
   ): { child: ChildProcess; result: Promise<RunnerResult> } {
     const home = homeOf(repo);
     const state = stateOf(repo);
@@ -2684,7 +2685,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       "--user-id",
       "usr_fake",
       "--grace-ms",
-      "30000",
+      String(graceMs),
       ...include.flatMap((path) => ["--include", path]),
       ...bringBack.flatMap((path) => ["--bring-back", path]),
       ...extra,
@@ -2868,6 +2869,28 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expect(execsSince(before)).toBe(1);
     expect(routes.filter((route) => route === "cmdLogs")).toHaveLength(1);
     expect(routes.filter((route) => route === "cmdGet")).toHaveLength(1);
+  }, TIMEOUT * 2);
+
+  test("a SIGTERM while the reattach waits on a stalled exit code stops the run within the grace: exit 143, kills 15 then 9 (V8, V10)", async () => {
+    runner.api.faults.idleCloseAfterBytes = 1;
+    runner.api.faults.stallWait = true;
+    const graceMs = 2_000;
+    const before = runner.api.log.length;
+    const run = spawnRemote(makeRepo("stop-stalled-wait"), "printf a; exit 0", [], [], [], "remote", graceMs);
+    await waitFor(() => runner.api.log.slice(before).some((entry) => entry.notes.includes("fault: wait answer held")));
+    const stoppedAt = Date.now();
+    run.child.kill("SIGTERM");
+    const result = await Promise.race([run.result, Bun.sleep(graceMs).then(() => null)]);
+    const elapsed = Date.now() - stoppedAt;
+    // A runner that missed the grace still hangs on the held wait, so the test ends it.
+    if (result === null) run.child.kill("SIGKILL");
+    expect(result).not.toBeNull();
+    expect(elapsed).toBeLessThan(graceMs);
+    expect(result!.code).toBe(143);
+    expect(result!.stdout).toBe("a");
+    expect(result!.stderr).toBe("fx: stopped; fx could not confirm that the remote command stopped\n");
+    const kills = runner.api.log.slice(before).filter((entry) => entry.route === "kill");
+    expect(kills.map((entry) => (entry.body as { signal?: number } | undefined)?.signal)).toEqual([15, 9]);
   }, TIMEOUT * 2);
 
   test("a session with 25 minutes left is extended before the exec (V12, AC-28)", async () => {

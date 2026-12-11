@@ -149,8 +149,9 @@ test "a prompt waits for an MCP reload only until the limit, as long as for a sk
 /// What the launch prompt does on a loop turn after the first frame. Pure.
 pub const LaunchPromptStep = enum {
     submit,
-    /// The picker asks where the launch's session works (D112): the prompt
-    /// waits for the person to open that session.
+    /// A menu holds the composer as its search box, such as the picker that
+    /// asks where the launch's session works (D112), or a menu the person
+    /// opened over it: the prompt waits until no menu does.
     wait,
     /// The picker closed and opened none, or opened another session: the
     /// prompt goes to the composer, unsent, so nothing runs that the person
@@ -158,14 +159,15 @@ pub const LaunchPromptStep = enum {
     to_composer,
 };
 
-pub fn launchPromptStep(waits_for_pick: bool, picker_open: bool) LaunchPromptStep {
-    if (!waits_for_pick) return .submit;
-    return if (picker_open) .wait else .to_composer;
+pub fn launchPromptStep(waits_for_pick: bool, menu_holds_composer: bool) LaunchPromptStep {
+    if (menu_holds_composer) return .wait;
+    return if (waits_for_pick) .to_composer else .submit;
 }
 
-test "a launch prompt waits for the picker's open, and goes to the composer when it opens none (D112)" {
+test "a launch prompt waits while a menu holds the composer, and goes to the composer when the picker opened none (D112)" {
     try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, false));
-    try std.testing.expectEqual(LaunchPromptStep.submit, launchPromptStep(false, true));
+    // A menu's search is the composer, so no prompt is typed into it or sent from it.
+    try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(false, true));
     try std.testing.expectEqual(LaunchPromptStep.wait, launchPromptStep(true, true));
     try std.testing.expectEqual(LaunchPromptStep.to_composer, launchPromptStep(true, false));
 }
@@ -269,12 +271,16 @@ pub const State = struct {
     /// The prompt from `fx "<prompt>"`, sent once the first frame is on
     /// screen. Owned by the app allocator.
     launch_prompt: ?[]u8 = null,
-    /// The launch's session works in another folder, so its prompt waits
-    /// for the picker (D112).
+    /// The prompt waits (D112): for the picker while it shows, then in the
+    /// composer, unsent, of a session the launch did not name.
     launch_prompt_waits: bool = false,
     /// The session the waiting launch prompt is for. Only that session
     /// gets it; another the person opens gets it in its composer, unsent.
     launch_prompt_session: LaunchSession = .{},
+    /// Whether the launch prompt has a session of its own: the new one a
+    /// plain launch opens, or the one the launch names. A bare `fx --resume`
+    /// names none (D112). Set once at launch; a picker never changes it.
+    launch_prompt_has_session: bool = true,
     retry_after_auth: bool = false,
     compaction_pending: bool = false,
     /// Identity only; auth retains its existing pending execution flag.
