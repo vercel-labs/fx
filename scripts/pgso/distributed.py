@@ -41,6 +41,11 @@ from scripts.pgso.model import (
     verify_identity,
     write_text_replacing,
 )
+from scripts.pgso.ir_cold_pre_minsize import (
+    append_github_step_summary,
+    format_cold_pre_minsize_summary_markdown,
+    summarize_cold_pre_minsize_evidence,
+)
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
@@ -66,7 +71,7 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso.runner import cancellation_guard, emit_progress, entry_text, error_with_notes, json_result, run_checked, show, show_result
 from scripts.pgso import platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -1110,6 +1115,9 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         },
         "warnings": 0,
         "linker": _read_json(paths.logs / "candidate-layout.json", "candidate layout"),
+        "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+            paths.logs, heavy_root=paths.root / "heavy"
+        ),
     }
     smoke_profile = _mapping(
         instrumented.get("smoke_profile"),
@@ -1397,6 +1405,29 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
+    cand_artifacts = candidate_evidence.get("artifacts")
+    cold_pre = cand_artifacts.get("cold_pre_minsize") if isinstance(cand_artifacts, Mapping) else None
+    if isinstance(cold_pre, Mapping):
+        fallbacks = cold_pre.get("fallbacks") or []
+        if fallbacks:
+            emit_progress(
+                "warning: cold pre-minsize fell back to base pipeline for: "
+                + ", ".join(str(name) for name in fallbacks)
+            )
+        else:
+            fx_entry = cold_pre.get("fx") if isinstance(cold_pre.get("fx"), Mapping) else None
+            if fx_entry is None:
+                emit_progress("cold pre-minsize: not recorded (fallbacks=0)")
+            elif fx_entry.get("skipped"):
+                emit_progress(f"cold pre-minsize: skipped ({fx_entry['skipped']}, fallbacks=0)")
+            elif fx_entry.get("applied"):
+                emit_progress(
+                    f"cold pre-minsize: applied (fx marked={fx_entry.get('marked_cold', 0)}, "
+                    f"attempts={fx_entry.get('attempts', 0)}, fallbacks=0)"
+                )
+            else:
+                emit_progress("cold pre-minsize: inactive (fallbacks=0)")
+        append_github_step_summary(format_cold_pre_minsize_summary_markdown(cold_pre))
     return manifest_path
 
 

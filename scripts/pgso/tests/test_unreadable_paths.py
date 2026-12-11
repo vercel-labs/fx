@@ -2197,7 +2197,11 @@ class UnreadablePathTests(unittest.TestCase):
         def discover():
             return toolchain.Toolchain.discover("zig", str(llvm_bin), "aarch64-macos")
 
-        scripts = (("IR_SIZE_SCRIPT", "IR size passes"), ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"))
+        scripts = (
+            ("IR_SIZE_SCRIPT", "IR size passes"),
+            ("IR_MERGE_SIMILAR_SCRIPT", "IR merge-similar pass"),
+            ("IR_COLD_PRE_MINSIZE_SCRIPT", "IR cold pre-minsize pass"),
+        )
         with patches:
             for attribute, what in scripts:
                 script = getattr(toolchain, attribute)

@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from scripts import child_process
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
+from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
 from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     ArtifactSpec,
@@ -524,6 +525,9 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "warnings": 0,
             "linker": json.loads(
                 read_text(paths.logs / "candidate-layout.json", "candidate layout")
+            ),
+            "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
+                paths.logs, heavy_root=paths.root / "heavy"
             ),
         }
         supplement_evidence = profile_linked_benchmark_evidence(

@@ -17,7 +17,13 @@ from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, make_folder, write_text, require_empty_stderr as ensure_empty_stderr
+from scripts.pgso.model import (
+    PgsoCancelledError,
+    PgsoError,
+    make_folder,
+    write_text,
+    require_empty_stderr as ensure_empty_stderr,
+)
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -247,7 +253,7 @@ def cancellation_guard() -> Iterator[None]:
     def cancel(signum: int, _frame: object) -> None:
         child_process.pass_on(signum)
         handlers.restore()
-        raise PgsoError(f"pipeline cancelled by {signal.Signals(signum).name}")
+        raise PgsoCancelledError(f"pipeline cancelled by {signal.Signals(signum).name}")
 
     handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
     with handlers:
@@ -452,7 +458,7 @@ def run_checked(
 
     if cancelled_by is not None:
         # The script's handler of the signal did not raise.
-        raise PgsoError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
+        raise PgsoCancelledError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
 
     if timed_out:
         write_status("timed_out")
