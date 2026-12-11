@@ -675,10 +675,10 @@ const App = struct {
 
     /// Flushes pending monitor record changes while the session still holds its
     /// writer lock, keeping the record and logs when monitors were active.
-    pub fn flushMonitorRecordForSession(self: *Self, agent: *const agents.Agent, session_id: []const u8) void {
+    pub fn flushMonitorRecordForSession(self: *Self, agent: *agents.Agent, session_id: []const u8) void {
         if (comptime !host_target.is_wasm) {
-            if (self.monitor_enabled and agent == &self.main_agent) {
-                MonitorAppRuntime.flushForClose(self, session_id);
+            if (self.runsMonitors(agent)) {
+                MonitorAppRuntime.flushForClose(self, agent, session_id);
             }
         }
     }
@@ -2099,11 +2099,11 @@ const App = struct {
         return true;
     }
 
-    /// A prompt the user submitted is activity, so a stale or failed model
-    /// catalog refetches in the background. Only these submission paths call
-    /// it: a recovery continuation can queue during startup, before the App
-    /// reaches the address a fetch thread may hold. Cooperative hosts fetch
-    /// inline and skip it.
+    /// A prompt the user submitted, or a `/compact`, is activity, so a stale,
+    /// failed, or reset model catalog refetches in the background. Only these
+    /// submission paths call it: a recovery continuation can queue during
+    /// startup, before the App reaches the address a fetch thread may hold.
+    /// Cooperative hosts fetch inline and skip it.
     fn noteModelCatalogActivity(self: *App) void {
         if (comptime !host_profile.cooperative_agent) self.startModelCacheWarmup();
     }
@@ -2644,6 +2644,10 @@ const App = struct {
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
+        // The compaction sizes its room by the model's context window, which
+        // a provider switch left unloaded until a load starts
+        // (`agent_runtime.manualCompactionCapabilities` waits for it).
+        self.noteModelCatalogActivity();
         const model = try std.heap.c_allocator.dupe(u8, provider_runtime.modelOf(self, agent));
         errdefer std.heap.c_allocator.free(model);
         const credential = self.auth.gatewayCredential() orelse return error.MissingApiKey;
@@ -2924,11 +2928,15 @@ const App = struct {
         );
     }
 
-    /// Whether `agent` runs monitors: only the main conversation does. The
-    /// main loop polls, saves, and stops only its monitors, so another
-    /// instance or a subagent never gets the tool.
+    /// Whether `agent` runs monitors: every open top-level TUI instance does,
+    /// while subagents and a closed first instance never get the tool.
     pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
-        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+        return !host_target.is_wasm and app_monitor_runtime.agentRunsMonitors(
+            self.monitor_enabled,
+            agent.role,
+            agent == &self.main_agent,
+            AgentsAppRuntime.firstOpen(self),
+        );
     }
 
     fn snapshotModelToolProjectionForRules(
@@ -5889,6 +5897,101 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
     try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {
+    // From #5367's gate (F1): the held switch's frame gave the terminal
+    // holly's background, so the read after the hold found fx's own color,
+    // asked nothing, and the switch settled on a guess. A light terminal that
+    // sends no report then showed holly-dark. The frames and the loop's
+    // passes here are the app's own.
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+        defer for (idle_stdin) |fd| {
+            _ = std.c.close(fd);
+        };
+        var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+        defer written_file.close(io);
+        var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+            .cols = 80,
+            .rows = 12,
+            .content_bottom = 8,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        } } };
+        defer app.deinit();
+        // Every control write goes where the frames go, in order.
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        ui_render.resetTerminalModeForTest();
+        ui_render.applyTheme(shared_theme.off(false), null);
+        shared_theme.setSource(null, .off);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        app.shell.render_requests.request(.first_frame);
+        try flushFrameForTest(&app);
+
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.begin(.composer, 1024),
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+        // The settings change reaches the loop during the hold, as when the
+        // person picks a theme in another window.
+        try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+        try app.collectThemeFacts();
+        try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+        try flushFrameForTest(&app);
+        // The switch's frame keeps the background the terminal has.
+        try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+        switch (hold) {
+            .paste => app.input_runtime.paste.resetWithTrace(.session_reset),
+            .probe => _ = probe.settle(),
+        }
+        try app.collectThemeFacts();
+        for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        // The query is out, and only then may a frame give the terminal
+        // holly's color: the terminal answers in order.
+        var buffer: [64 * 1024]u8 = undefined;
+        var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        const query_at = std.mem.find(u8, written, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
+        try std.testing.expect((std.mem.find(u8, written, "\x1b]11;#") orelse written.len) > query_at);
+
+        // A light terminal answers, and the theme's light background follows.
+        for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+        try app.collectThemeFacts();
+        try flushFrameForTest(&app);
+        try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
+        written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.theme_background_query_with_fence));
+        try std.testing.expect(std.mem.find(u8, written, "\x1b]11;#").? > query_at);
+    }
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {

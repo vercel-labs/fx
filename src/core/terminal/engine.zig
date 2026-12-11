@@ -2563,7 +2563,9 @@ pub const Grid = struct {
         }
         try out.print("\x1b[{d};{d}H", .{ row, col });
         try emitSgrTransition(out, cell.style);
-        try emitHyperlinkTransition(out, self, 0, cell.style.hyperlink_id);
+        // From the link the terminal holds, which an SGR reset keeps, so a
+        // close goes out only when a link is open (FXC-3787).
+        try emitHyperlinkTransition(out, self, self.current_style.hyperlink_id, cell.style.hyperlink_id);
         try emitCodepoint(out, cell.codepoint);
         if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| try out.writeAll(suffix);
         if (cell.style.hyperlink_id != 0) try emitHyperlinkTransition(out, self, cell.style.hyperlink_id, 0);
@@ -2607,6 +2609,39 @@ pub const Grid = struct {
             try physical.feed("X");
             try std.testing.expectEqual(@as(u21, 'X'), physical.cellAt(2, 1).?.codepoint);
             try std.testing.expect(physical.cellAt(2, 1).?.style.eql(.{}));
+        }
+    }
+
+    test "append pending wrap restore closes a link only when one is open" {
+        // FXC-3787: the restore wrote a link close before an unlinked margin
+        // cell with no link open, once for each append after a full row.
+        const alloc = std.testing.allocator;
+        const open = "\x1b]8;;https://example.com\x1b\\";
+        const close = "\x1b]8;;\x1b\\";
+        const cases = [_]struct { seed: []const u8, closes: bool }{
+            .{ .seed = "12345678", .closes = false },
+            // The terminal still holds a link that the margin cell is not in,
+            // so it closes before the cell.
+            .{ .seed = "12345678" ++ open, .closes = true },
+            // The margin cell is in the link, which opens and closes around it.
+            .{ .seed = "1234567" ++ open ++ "8", .closes = true },
+        };
+        for (cases) |case| {
+            errdefer std.debug.print("seed {any}\n", .{case.seed});
+            var source = try Grid.init(alloc, 8, 2);
+            defer source.deinit();
+            try source.feed(case.seed);
+            // The terminal holds what the seed left, its link too.
+            var physical = try Grid.init(alloc, 8, 2);
+            defer physical.deinit();
+            try physical.feed(case.seed);
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try source.writePendingWrapRestore(1, &out.writer);
+            try std.testing.expectEqual(case.closes, std.mem.find(u8, out.written(), close) != null);
+            try physical.feed(out.written());
+            try std.testing.expect(cellsEqual(source, source.cellAt(1, 8).?, physical, physical.cellAt(1, 8).?));
+            try std.testing.expectEqual(@as(u32, 0), physical.current_style.hyperlink_id);
         }
     }
 
@@ -3694,11 +3729,13 @@ fn applyHyperlinkRemap(style: *Style, remap: []const u32) void {
     if (style.hyperlink_id != 0) style.hyperlink_id = remap[style.hyperlink_id];
 }
 
-/// Transitions between OSC 8 hyperlinks without closing a valid active link first.
+/// Transitions between OSC 8 hyperlinks without closing a valid active link
+/// first. `prev_id` is the link the terminal holds, 0 for none: a close goes
+/// out only when it holds one (FXC-3787).
 fn emitHyperlinkTransition(out: *std.Io.Writer, grid: Grid, prev_id: u32, next_id: u32) !void {
     // OSC 8 permits opening a new link without explicitly closing the active one.
     if (next_id == 0) {
-        try out.writeAll("\x1b]8;;\x1b\\");
+        if (prev_id != 0) try out.writeAll("\x1b]8;;\x1b\\");
         return;
     }
     const url = grid.hyperlinkUrl(next_id) orelse {
