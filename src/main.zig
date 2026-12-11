@@ -4566,6 +4566,9 @@ const App = struct {
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
         SessionAppRuntime.noticeRexRule(self);
+        // Last: a picker that ended with no key, such as one whose agent
+        // closed (`settleModelChoiceTarget`), gave its draft back above.
+        self.syncSkillListToGivenBackDraft();
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -4699,6 +4702,11 @@ const App = struct {
     /// The `$` skill list follows the draft that came into the composer.
     pub fn syncSkillListToDraft(self: *App) void {
         InputAppRuntime.syncSkillListToDraft(self);
+    }
+
+    /// The `$` skill list follows a draft a menu gave back.
+    pub fn syncSkillListToGivenBackDraft(self: *App) void {
+        InputAppRuntime.syncSkillListToGivenBackDraft(self);
     }
 
     /// The auth picker takes the footer and Enter on the instance on screen,
@@ -18728,11 +18736,12 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             },
             .google_api_key_prompt => {
                 try std.testing.expect(app.auth.picker_active);
-                // Ctrl+C closes the prompt and its key line, and no `$` list
-                // shows over the composer it leaves.
+                // Ctrl+C closes the prompt and its key line and gives the
+                // draft back, with the `$` list of its own `$` word, as typed.
                 try sendTerminalBytes(&app, "\x03");
                 try std.testing.expect(!app.auth.picker_active);
-                try std.testing.expect(!app.skills.menuVisible(app.input_runtime.edit_state.input.items));
+                try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
+                try expectSkillListAt(&app, "use ".len);
             },
         }
     }
@@ -18928,6 +18937,125 @@ test "a failed prompt that closes a model picker over a $ draft gives the draft 
         try std.testing.expect(app.input_runtime.model_picker_draft == null);
         try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
         try expectSkillListAt(&app, if (esc_hid_list) null else "use ".len);
+    }
+}
+
+/// A menu that sets the person's draft aside while it searches with the
+/// composer, and gives the draft back when it closes.
+const DraftAsideMenu = enum { ctrl_p, worker_model_picker, card_model_picker, google_api_key_prompt, skills_command, usage, help, effort, agent_list };
+
+/// How such a menu closes: a key, or an edit that clears a card's picker
+/// query, which the next pass of the event loop settles.
+const DraftAsideExit = enum { escape, ctrl_c, enter, query_cleared };
+
+/// Fails, naming `label`, unless the `$` list shows on screen for the `$`
+/// word that starts at `start`, or shows nowhere when `start` is null.
+fn expectSkillListNamed(app: *App, label: []const u8, start: ?usize) !void {
+    const alloc = std.testing.allocator;
+    const menu = &app.skills.menu;
+    const shown: ?usize = if (menu.active and app.skills.menuVisible(app.input_runtime.edit_state.input.items)) (if (menu.target) |target| target.start else null) else null;
+    const want = try alloc.print("{s}: $ list at {?d}, active={}", .{ label, start, start != null });
+    defer alloc.free(want);
+    const got = try alloc.print("{s}: $ list at {?d}, active={}", .{ label, shown, menu.active });
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+/// Fails, naming `label` and `fact`, unless `holds`.
+fn expectFactNamed(label: []const u8, fact: []const u8, holds: bool) !void {
+    if (holds) return;
+    const alloc = std.testing.allocator;
+    const want = try alloc.print("{s}: {s}", .{ label, fact });
+    defer alloc.free(want);
+    const got = try alloc.print("{s}: not so", .{label});
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
+}
+
+test "every menu that sets a $ draft aside gives it back with the $ list the typed draft shows" {
+    const alloc = std.testing.allocator;
+    const Case = struct { menu: DraftAsideMenu, exit: DraftAsideExit };
+    const cases = [_]Case{
+        .{ .menu = .ctrl_p, .exit = .escape },
+        .{ .menu = .ctrl_p, .exit = .ctrl_c },
+        .{ .menu = .worker_model_picker, .exit = .escape },
+        .{ .menu = .worker_model_picker, .exit = .ctrl_c },
+        .{ .menu = .card_model_picker, .exit = .escape },
+        .{ .menu = .card_model_picker, .exit = .query_cleared },
+        .{ .menu = .google_api_key_prompt, .exit = .escape },
+        .{ .menu = .google_api_key_prompt, .exit = .ctrl_c },
+        .{ .menu = .skills_command, .exit = .escape },
+        .{ .menu = .usage, .exit = .escape },
+        .{ .menu = .help, .exit = .escape },
+        .{ .menu = .help, .exit = .ctrl_c },
+        .{ .menu = .help, .exit = .enter },
+        .{ .menu = .effort, .exit = .escape },
+        .{ .menu = .agent_list, .exit = .escape },
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |esc_hid_list| {
+            // Ctrl+P does not open over a `$` list on screen
+            // (`modelPickerShortcutBlockReason`).
+            if (case.menu == .ctrl_p and !esc_hid_list) continue;
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.deinit();
+            const child = try addTestChildAgent(&app, "child-id");
+            child.name = try alloc.dupe(u8, "child");
+            app.skills.items = @constCast(&demo_skills);
+            defer app.skills.items = &.{};
+            const label = try alloc.print("{t} closed by {t}, Esc hid the list first: {}", .{ case.menu, case.exit, esc_hid_list });
+            defer alloc.free(label);
+
+            try sendTerminalBytes(&app, "use $de");
+            try expectSkillListNamed(&app, label, "use ".len);
+            if (esc_hid_list) {
+                try sendTerminalBytes(&app, "\x1b[27u");
+                try expectSkillListNamed(&app, label, null);
+            }
+
+            // A command that opens a menu over the draft runs as a shortcut
+            // bound to it does (`runBoundCommand`), which no key reaches
+            // while the `$` list shows.
+            const handlers = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
+            switch (case.menu) {
+                .ctrl_p => try sendTerminalBytes(&app, "\x10"),
+                .worker_model_picker => try handlers.open_model_picker(handlers.ctx),
+                .card_model_picker => try app.openModelPickerFor(&child.agent),
+                .google_api_key_prompt => try handlers.open_google_api_key_picker(handlers.ctx),
+                .skills_command => try app.handleCommand("/skills"),
+                .usage => try app.handleCommand("/usage"),
+                .help => try app.handleCommand("/help"),
+                // `/effort`'s menu branch, for a model with effort levels.
+                .effort => {
+                    app_commands.Handlers(App).closeFooterMenus(&app);
+                    try app.input_runtime.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto);
+                },
+                .agent_list => try sendTerminalBytes(&app, "\x18"),
+            }
+            try expectFactNamed(label, "the menu holds the draft", app.input_runtime.hasStashedDraft() or App.AgentsAppRuntime.menuActive(&app));
+            try expectFactNamed(label, "no $ list over the menu", !(app.skills.menu.active and app.skills.menu.origin.isMention()));
+
+            switch (case.exit) {
+                .escape => try sendTerminalBytes(&app, "\x1b[27u"),
+                .ctrl_c => try sendTerminalBytes(&app, "\x03"),
+                .enter => try sendTerminalBytes(&app, "\r"),
+                .query_cleared => {
+                    try sendTerminalBytes(&app, "\x15");
+                    // What each pass of the event loop does after the keys.
+                    App.AgentsAppRuntime.settleModelChoiceTarget(&app);
+                    app.syncSkillListToGivenBackDraft();
+                },
+            }
+
+            const want_composer = try alloc.print("{s}: composer \"use $de\", draft set aside false", .{label});
+            defer alloc.free(want_composer);
+            const got_composer = try alloc.print("{s}: composer \"{s}\", draft set aside {}", .{ label, app.input_runtime.edit_state.input.items, app.input_runtime.hasStashedDraft() });
+            defer alloc.free(got_composer);
+            try std.testing.expectEqualStrings(want_composer, got_composer);
+            try expectSkillListNamed(&app, label, if (esc_hid_list) null else "use ".len);
+        }
     }
 }
 

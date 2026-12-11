@@ -1899,10 +1899,7 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) {
-                syncSkillList(app);
-                app.shell.render_requests.request(.footer);
-            }
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
