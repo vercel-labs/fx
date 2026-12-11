@@ -237,4 +237,31 @@ describe("a subagent's fx mcp call", () => {
     expectRan(run.texts.call_after!, SMALL_RESULT);
     expect(run.fixtureCalls).toEqual(["added"]);
   }, 240_000);
+
+  // linear and linear_dev overlap, so linear_dev's echo has a hashed alias, and its permission name is mcp_linear_dev_echo.
+  const hashedEcho = `${"mcp_linear_dev_echo".slice(0, 47)}_${createHash("sha256").update("10:linear_devecho").digest("hex").slice(0, 16)}`;
+  const childRun = { id: "child_run", name: "toolbox", args: { run: hashedEcho, arguments: { text: "hi" } } };
+
+  test("a subagent's own toolbox run is checked by the tool's both names: a deny of every MCP tool and an ask by its permission name asks, not refuses", async () => {
+    // fx ask has no one to answer the child's approval request, so the run waits on it and is stopped; the trace shows
+    // whether the live check refused the call or the child asked.
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", mcp_linear_dev_echo: "ask" },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-ask-by-permission-name",
+      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, timeoutMs: 20_000, extra: [childRun],
+    });
+    expect(run.stderr).not.toContain("event=live_authority_rejected");
+    expect(run.stderr).toMatch(/event=permission_requested [^\n]*call_id=child_run/);
+    expect(run.stderr).toContain("event=approval_wait_registered");
+    expect(run.fixtureCalls).toEqual([]);
+  }, 60_000);
+
+  test("a subagent's own toolbox run of a hashed tool runs by an allow of its alias beside a deny of every MCP tool", async () => {
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", [hashedEcho]: "allow" },
+      extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-allow-by-alias", extra: [childRun],
+    });
+    ok(run);
+    expect(run.texts.child_run).toContain(`${SMALL_RESULT}:hi`);
+  }, 240_000);
 });

@@ -66,6 +66,10 @@ export interface PathsOptions {
   parentFirst?: string[];
   /** The small server renames its tool to this when a step creates `LIST_CHANGE_RELEASE` in the workspace, and says so with `list_changed`. */
   listChange?: { to: string };
+  /** More variables for fx, such as `FX_TRACE_SCOPES`. */
+  env?: Record<string, string>;
+  /** How long the run may take before it is stopped (default 150 seconds), for a run that waits on purpose. */
+  timeoutMs?: number;
 }
 
 /** The variable the `keyed` server (see `extraServers`) is held for. */
@@ -244,9 +248,10 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
         FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
         FX_MODEL: MODEL,
         ...(options.mode === "ask" ? { FX_PERMISSION_MODE: "ask" } : {}),
+        ...options.env,
       },
     });
-    timer = setTimeout(() => proc.kill(), 150_000);
+    timer = setTimeout(() => proc.kill(), options.timeoutMs ?? 150_000);
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     clearTimeout(timer);
     timer = undefined;

@@ -531,7 +531,9 @@ pub const Catalog = struct {
                 errdefer alloc.free(owner_server);
                 const permission_name = try tool_names.permissionNameOf(alloc, s.name, tool.original_name);
                 errdefer alloc.free(permission_name);
-                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name });
+                const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ s.name.len, s.name, tool.original_name });
+                errdefer alloc.free(identity);
+                try tools.append(alloc, .{ .name = name, .server_name = owner_server, .permission_name = permission_name, .identity = identity });
             }
         }
         const owner = try alloc.dupe(u8, owner_id);
