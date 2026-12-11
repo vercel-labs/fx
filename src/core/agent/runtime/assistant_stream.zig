@@ -526,10 +526,6 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         publishTurnPhase(stream_ctx, .running);
         return;
     };
-    // The row ends the text before it on screen, so a break that waits from
-    // an earlier tool with no row would add a second blank line.
-    stream_ctx.answer_after_tool_pending = false;
-    stream_ctx.paragraph_break_pending = false;
     stream_ctx.markModelOutput();
     flushAssistantStream(stream_ctx) catch {};
     if (stream_ctx.saw_visible_text and !stream_ctx.last_byte_was_newline) {

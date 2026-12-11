@@ -10337,7 +10337,7 @@ test "processQueuedPrompt puts a paragraph break in the reply's text after a too
     }
 }
 
-test "processQueuedPrompt adds no second blank line when a tool with a row follows a tool with no row" {
+test "processQueuedPrompt keeps the paragraph break when a tool with a row follows a tool with no row" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         .{ .id = "provider_code_1", .name = "code_execution", .arguments_json = "{}", .provider_result = "{\"result\":\"2\"}", .provenance = .provider_executed },
@@ -10360,15 +10360,13 @@ test "processQueuedPrompt adds no second blank line when a tool with a row follo
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
-    // The row ends the text before it, as after a tool with a row alone, so
-    // the break that waited from the tool with no row adds no second blank
-    // line on screen.
-    const rendered = try std.mem.join(alloc, "", hooks.texts.items);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "Let me compute.\n") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "The answer is 2.") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n") == null);
-    try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
+    // The break that waits from the tool with no row still goes into the
+    // reply's text, so ACP, `fx ask --json` and the saved reply keep it. A
+    // row shows no tool update in ACP, so only the text separates there.
+    const source = try std.mem.join(alloc, "", hooks.assistant_sources.items);
+    defer alloc.free(source);
+    try std.testing.expectEqualStrings("Let me compute.\n\nThe answer is 2.", source);
+    try std.testing.expectEqualStrings("Let me compute.\n\nThe answer is 2.", hooks.finish_assistant_text.?);
 }
 
 test "processQueuedPrompt ends a failed turn with an answer break after its text" {
