@@ -1,0 +1,142 @@
+name: Stale-profile PGSO check
+
+# Builds a Linux arm64 PGSO candidate from this commit with the profile of the
+# newest release dry run whose Linux arm64 qualification passed, so a change
+# that breaks the PGSO pipeline shows up within hours instead of the next
+# night. It never qualifies a release and changes nothing in the nightly or
+# release qualification; scripts/pgso/stale.py says what it checks. Every two
+# hours it checks main's newest commit, unless it already checked that commit.
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  pull_request:
+    paths:
+      - "scripts/pgso/**"
+      - build.zig
+      - .github/workflows/pgso-stale-linux-arm64.yml
+  workflow_dispatch:
+
+# A scheduled check runs to its end; a newer push to a pull request replaces
+# the check of the older one.
+concurrency:
+  group: pgso-stale-linux-arm64-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  AI_GATEWAY_API_KEY: ""
+  VERCEL_OIDC_TOKEN: ""
+  FX_SOUND: "0"
+
+jobs:
+  decide:
+    name: Decide whether this commit needs a check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Skip a scheduled check of a commit already checked
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            checked=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pgso-stale-linux-arm64.yml/runs?event=schedule&head_sha=$GITHUB_SHA&status=completed&per_page=20" \
+              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | length")
+            if [ "$checked" -gt 0 ]; then
+              run=false
+              printf 'main has not changed since the last check of %s\n' "$GITHUB_SHA"
+            fi
+          fi
+          printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
+  stale-candidate:
+    name: Stale-profile PGSO candidate (Linux arm64)
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Find the last qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the night's candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.night.outputs.run-id }}
+          ARTIFACT: ${{ steps.night.outputs.artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        run: |
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --target aarch64-linux
+
+      - name: Smoke test the candidate
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-linux-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Only a scheduled check of main reports, so a pull request or a dispatch
+  # cannot open or close the issue.
+  report:
+    name: Report the result
+    needs: [decide, stale-candidate]
+    if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.decide.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the stale-profile issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.stale-candidate.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.pgso.stale report
+          --repo "$GITHUB_REPOSITORY"
+          --result "$RESULT"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"

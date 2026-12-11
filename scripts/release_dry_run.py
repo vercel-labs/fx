@@ -99,13 +99,13 @@ def issue_number(issue: Mapping[str, object]) -> int:
     return number
 
 
-def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
-    """The open issues titled exactly ISSUE_TITLE, oldest first. The search
+def open_issue_numbers(repo: str, gh: GhRunner, title: str = ISSUE_TITLE) -> list[int]:
+    """The open issues titled exactly `title`, oldest first. The search
     also matches longer titles, so each title is compared whole."""
     listed = gh(
         [
             "issue", "list", "--repo", repo, "--state", "open",
-            "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title",
+            "--search", f'"{title}" in:title', "--json", "number,title",
             "--limit", str(ISSUE_LIST_LIMIT),
         ],
         None,
@@ -115,7 +115,7 @@ def open_issue_numbers(repo: str, gh: GhRunner) -> list[int]:
         issues = json.loads(listed)
         if not isinstance(issues, list):
             raise TypeError
-        numbers = sorted(issue_number(issue) for issue in issues if issue["title"] == ISSUE_TITLE)
+        numbers = sorted(issue_number(issue) for issue in issues if issue["title"] == title)
     except (json.JSONDecodeError, TypeError, KeyError, ValueError):
         raise ReleaseDryRunError("gh issue list did not return a list of issues") from None
     return numbers

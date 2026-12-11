@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from scripts.pgso.model import (
@@ -1907,6 +1907,7 @@ def apply_profile(
     no_merge_functions: pathlib.Path | None = None,
     cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
+    stderr_check: Callable[[str], None] | None = None,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
@@ -1916,7 +1917,10 @@ def apply_profile(
     The functions listed in `no_outline_functions`, one per line, are marked
     `nooutline` before outlining, so neither outliner moves their code into
     shared helpers placed elsewhere. `production_flags` gives a benchmark the
-    production profile-use flags.
+    production profile-use flags. `stderr_check` judges what profile use
+    wrote to stderr, `check_profile_use_stderr` when it is None; only
+    scripts/pgso/stale.py, which applies an older commit's profile, passes
+    another rule.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
@@ -1981,7 +1985,7 @@ def apply_profile(
             timeout_s=900,
             log_path=paths.logs / "profile-use.json",
         )
-        check_profile_use_stderr(profile_use.stderr)
+        (stderr_check or check_profile_use_stderr)(profile_use.stderr)
     except BaseException as error:
         # The first error stays the one raised; a staged module left behind
         # is noted on it, when ir_size made it or it is still to be seen. A
