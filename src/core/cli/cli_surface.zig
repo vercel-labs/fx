@@ -36,6 +36,7 @@ const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
+const error_words = @import("../shared/error_words.zig");
 const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
@@ -6964,7 +6965,7 @@ fn appendMcpAreaChecks(
         try checks.append(alloc, .{
             .name = .mcp_config,
             .status = .fail,
-            .detail = try details.print("the MCP config could not be read: {s}", .{reason}),
+            .detail = try details.print("the MCP config could not be read: {f}", .{error_words.named(reason)}),
             .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
         });
     };
@@ -10466,6 +10467,13 @@ test "status and doctor inspect MCP configuration once per command" {
         doctor_capture.stdout.written(),
         "\"detail\":\"failed to load ~/.fx/mcp.json: it is not valid JSON\"",
     ) != null);
+
+    // Doctor's text says why in words in its header and its check alike.
+    var text_capture = CaptureOutput.init(alloc);
+    defer text_capture.deinit();
+    _ = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp") }, cfg, text_capture.deps());
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "could not be read: it is not valid JSON") != null);
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "McpConfigInvalidJson") == null);
 }
 
 test "writeRenderedJsonLine falls back to heap and appends exactly one newline" {
@@ -10719,7 +10727,7 @@ test "doctor mcp still names the servers it did not check when a config issue sh
     try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
 }
 
-const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: access was denied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
 
 test "doctor mcp says the MCP config could not be read, not that no server is configured" {
     const alloc = std.testing.allocator;
