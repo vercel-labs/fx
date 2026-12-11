@@ -3792,6 +3792,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(writtenCountAfterExit(tapePath, "\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049l")).toBe(leavesBeforeSkills);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       session = null;
     },
@@ -4053,6 +4054,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       session = null;
       expect(existsSync(fixture.tapePath)).toBe(true);
       const replay = JSON.parse(
