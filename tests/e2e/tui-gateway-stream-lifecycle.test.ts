@@ -10491,14 +10491,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(resized).toContain(`Ran ${supportedCommand}`);
 
       await session.sendKeys("C-o");
-      // Ctrl+O gives each call its own line with its mark, without the tree marks.
+      // Ctrl+O gives each call its own line with its mark, without the tree
+      // marks, and a failed call says what it tried, as its compact row does.
       const full = await session.waitForText(
-        `● Failed ${unsupportedToolName}`,
+        `● Couldn't run ${unsupportedToolName}`,
         TIMEOUT,
       );
-      expect(full).toContain(`● Failed ${unsupportedToolName}`);
+      expect(full).toContain(`● Couldn't run ${unsupportedToolName}`);
       expect(full).toContain(`● Ran ${supportedCommand}`);
-      expect(countOccurrences(full, `Failed ${unsupportedToolName}`)).toBe(1);
+      expect(countOccurrences(full, `Couldn't run ${unsupportedToolName}`)).toBe(1);
+      expect(full).not.toContain(`Failed ${unsupportedToolName}`);
       expect(countOccurrences(full, `Ran ${supportedCommand}`)).toBe(1);
       await session.sendKeys("C-o");
       await session.waitForText(header, TIMEOUT);

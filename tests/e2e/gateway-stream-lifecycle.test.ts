@@ -2495,7 +2495,7 @@ describe("gateway stream lifecycle", () => {
       expect(unlimitedJson.output).toContain("CONTEXT_LIMIT_ASK_COMPLETE");
       expect(unlimited.stderr).toContain("skill description");
       expect(unlimited.stderr).not.toContain("Project instructions in \"");
-      expect(unlimited.stderr).not.toContain("skill resource");
+      expect(unlimited.stderr).not.toContain("Skill file \"");
       expect(gateway.requestCount()).toBe(2);
       const unlimitedPrompt = promptText(gateway.requests[1]!.body);
       expect(unlimitedPrompt).toContain("PROJECT_TAIL_SENTINEL");
@@ -3110,21 +3110,21 @@ describe("gateway stream lifecycle", () => {
         await tui.sendText("Load the bounded skill and select the MCP tool.");
         const compact = await tui.waitForReplyAndTurnEnd("TOOL_TIME_CONTEXT_COMPLETE", 30_000);
         const compactScrollback = await tui.captureFullScrollback();
-        expect(compact).not.toContain("skill resource");
-        expect(compact).not.toContain("MCP schema");
-        expect(compactScrollback).not.toContain("skill resource");
-        expect(compactScrollback).not.toContain("MCP schema");
+        expect(compact).not.toContain("Skill file \"");
+        expect(compact).not.toContain("The server instructions for");
+        expect(compactScrollback).not.toContain("Skill file \"");
+        expect(compactScrollback).not.toContain("The server instructions for");
         expect(gateway.requests).toHaveLength(3);
 
         await tui.sendKeys("C-o");
         const full = await tui.waitForPane(
           (text) =>
-            text.includes("skill resource") &&
-            text.includes("MCP schema"),
+            text.includes("Skill file \"") &&
+            text.includes("The server instructions for"),
           15_000,
         );
-        expect(full.indexOf("skill resource")).toBeLessThan(
-          full.indexOf("MCP schema"),
+        expect(full.indexOf("Skill file \"")).toBeLessThan(
+          full.indexOf("The server instructions for"),
         );
         // A notice line leads with its time, then its topic.
         expect(full).toMatch(/\d{2}:\d{2}:\d{2} · context:/);
@@ -3133,8 +3133,8 @@ describe("gateway stream lifecycle", () => {
         await tui.waitForPane(
           (text) =>
             text.includes("TOOL_TIME_CONTEXT_COMPLETE") &&
-            !text.includes("skill resource") &&
-            !text.includes("MCP schema"),
+            !text.includes("Skill file \"") &&
+            !text.includes("The server instructions for"),
           15_000,
         );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
