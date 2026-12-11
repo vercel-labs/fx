@@ -1974,6 +1974,7 @@ jobs:
             tests/tla/terminal_hangup/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
+            tests/tla/turn_cancel/check.sh
             tests/tla/web_fetch_dns/check.sh
           )
           # bash -n parses only its first argument, so check each script.
