@@ -185,6 +185,10 @@ pub const PermissionOutcome = struct {
     /// person a prompt asks. Owned by the allocator passed to the permission
     /// request.
     review_explanation: ?[]const u8 = null,
+    /// The permission name admission judged an MCP tool's call by
+    /// (`tool_admission.withMcpPermission`), so a grant the answer keeps
+    /// names the same tool. Borrowed from the permission request's allocator.
+    mcp_permission: ?types.McpPermission = null,
 };
 
 pub const PermissionRequirement = enum {

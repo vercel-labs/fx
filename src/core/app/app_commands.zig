@@ -1601,17 +1601,15 @@ pub fn Handlers(comptime App: type) type {
         /// the draft back. What the composer still holds is the picker's
         /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
         /// with a trace when there is any. A picker opened for an agent's
-        /// model lets go of that agent, so its card comes back, and a worker's
-        /// Gemini API key prompt leaves its key field, as Esc on it does.
-        /// False when no picker holds a draft.
+        /// model lets go of that agent, so its card comes back. A worker's
+        /// Gemini API key prompt closes only once its field takes no more
+        /// keys; a field that still takes them is the sign-in picker's, and
+        /// closes with it (`provider_picker_runtime.closeKeyColumnPastEntry`).
+        /// False when no picker gave a draft back.
         pub fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
-            const query_bytes = app.input_runtime.edit_state.input.items.len;
-            if (query_bytes > 0) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
-            }
             switch (picker) {
                 // Cleared before the draft comes back: a draft that itself
                 // reads `/model ...` would keep the picker's target, so the
@@ -1619,8 +1617,12 @@ pub fn Handlers(comptime App: type) type {
                 .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
                     app.model_choice_target = null;
                 },
-                .google_api_key => return provider_picker_runtime.Runtime(App).closeKeyColumn(app),
+                .google_api_key => return provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app),
                 .ctrl_p => {},
+            }
+            const query_bytes = app.input_runtime.edit_state.input.items.len;
+            if (query_bytes > 0) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
