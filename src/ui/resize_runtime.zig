@@ -281,15 +281,22 @@ pub fn collectResizeFacts(
         return;
     }
 
-    // Without resize signals, a new or unreadable size reaches fx here.
+    try applyPolledLayout(terminal, shell, metrics, footer_rows);
+}
+
+/// Without resize signals (Windows, wasm), the loop reads the terminal's
+/// size each pass, and a new or unreadable size reaches fx here. A new size
+/// goes on the tape, as every live size change does
+/// (`applyResizeWithLayoutResolved`).
+fn applyPolledLayout(terminal: anytype, shell: *TranscriptRuntime, metrics: *Metrics, footer_rows: u16) !void {
     const next_layout = readTerminalLayout(terminal, shell, footer_rows) catch |err| {
         try handleInvalidResize(shell, err);
         return;
     };
-    if (next_layout.rows == shell.layout.rows and next_layout.cols == shell.layout.cols and !shell.terminal_dimensions_invalid) {
-        return;
-    }
+    const size_changed = next_layout.rows != shell.layout.rows or next_layout.cols != shell.layout.cols;
+    if (!size_changed and !shell.terminal_dimensions_invalid) return;
 
+    if (size_changed) record_tape.recordResize(next_layout.cols, next_layout.rows);
     shell.layout = next_layout;
     shell.terminal_dimensions_invalid = false;
     try recordOwnedBandInvalidation(shell, .resize);
@@ -1480,6 +1487,53 @@ const WindowSizeTerminal = struct {
         return error.TestResizeCursorPositionUnavailable;
     }
 };
+
+test "a size read on a host with no resize signal records each new size on the tape" {
+    // From #5509's review (FXC-3983): Windows and wasm read the terminal's
+    // size each loop pass, and a new size there reached fx's layout but not
+    // an FX_RECORD tape, so `fx replay` drew the frames after it at the old
+    // size. As with a resume, a size fx already has, or one it refuses,
+    // records nothing.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const tape_path = try std.Io.Dir.path.join(alloc, &.{ dir, "polled.fxtape" });
+    defer alloc.free(tape_path);
+    record_tape.shutdown();
+    defer record_tape.shutdown();
+    try record_tape.configure(alloc, tape_path, 120, 24, "vtest");
+
+    var shell = TranscriptRuntime{ .layout = launchTestLayout(), .owned_top_row = 1, .has_committed_frame = true };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    const footer_rows: u16 = 4;
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 120, .rows = 24 }, &shell, &metrics, footer_rows);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 100, .rows = 40 }, &shell, &metrics, footer_rows);
+    try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 4, .rows = std.math.maxInt(u16) }, &shell, &metrics, footer_rows);
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 100, .rows = 40 }, &shell, &metrics, footer_rows);
+    try std.testing.expect(!shell.terminal_dimensions_invalid);
+    try applyPolledLayout(WindowSizeTerminal{ .cols = 90, .rows = 30 }, &shell, &metrics, footer_rows);
+    record_tape.shutdown();
+
+    var tape = try tmp.dir.openFile(io_mod.getIo(), "polled.fxtape", .{});
+    defer tape.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &tape, 4096);
+    defer alloc.free(bytes);
+    var parser = try record_tape.Parser.init(bytes);
+    for ([_][2]u16{ .{ 100, 40 }, .{ 90, 30 } }) |size| {
+        errdefer std.debug.print("expected a resize to {d}x{d}\n", .{ size[0], size[1] });
+        const frame = (try parser.next()) orelse return error.TestExpectedResizeFrame;
+        try std.testing.expectEqual(record_tape.Kind.resize, frame.kind);
+        try std.testing.expectEqual(@as(usize, 4), frame.payload.len);
+        try std.testing.expectEqual(size[0], std.mem.readInt(u16, frame.payload[0..2], .little));
+        try std.testing.expectEqual(size[1], std.mem.readInt(u16, frame.payload[2..4], .little));
+    }
+    try std.testing.expect((try parser.next()) == null);
+}
 
 // FXC-3568: a terminal can grow past the cells fx's grids hold
 // (`contracts.max_render_cells`). The next frame builds a grid at fx's layout
