@@ -656,6 +656,18 @@ pub fn Runtime(comptime App: type) type {
             return was_open;
         }
 
+        /// Closes the key column once its field takes no more keys, as while
+        /// its key saves, for a surface that takes the composer
+        /// (`app_commands.closeComposerMenus`). A field that still takes keys
+        /// is the sign-in picker's, and closes with it
+        /// (`input_completion_runtime.closeAuthPicker`), which also drops a
+        /// prompt that waited for the sign-in. True when the column closed.
+        pub fn closeKeyColumnPastEntry(app: *App) bool {
+            if (comptime !supported(App)) return false;
+            if (app.auth.apiKeyInlineActive()) return false;
+            return closeKeyColumn(app);
+        }
+
         /// Closes the key column once nothing holds it open: the field took
         /// its last key (Enter, Esc, Ctrl+C, or Ctrl+D) and no save runs, or
         /// its line left the composer. While a key saves, the line stays to

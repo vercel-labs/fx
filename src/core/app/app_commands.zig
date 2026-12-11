@@ -1669,8 +1669,9 @@ pub fn Handlers(comptime App: type) type {
         /// closed here leaves state behind: left set aside, the next key or
         /// paste would be dropped to bring it back (`settleModelPickerDraft`),
         /// and Ctrl+C would back out of a picker that is no longer open. The
-        /// `/provider ... api-key` key column closes too, with its line
-        /// (`provider_picker_runtime.closeKeyColumn`). Every path that
+        /// `/provider ... api-key` key column closes too, with its line, once
+        /// its field takes no more keys, as while its key saves
+        /// (`provider_picker_runtime.closeKeyColumnPastEntry`). Every path that
         /// replaces such a menu, sets the composer aside, or switches agents
         /// closes it here. True when one closed, the key column closed, or a
         /// picker gave its draft back. `agent` is the agent whose
@@ -1686,7 +1687,7 @@ pub fn Handlers(comptime App: type) type {
             // The key column's line is the column's, never the person's draft:
             // it goes now, before the surface that takes the composer sets
             // the composer aside, and a key that saves goes on.
-            if (provider_picker_runtime.Runtime(App).closeKeyColumn(app)) closed = true;
+            if (provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app)) closed = true;
             if (giveBackModelPickerDraft(app, reason)) closed = true;
             if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
             return closed;
