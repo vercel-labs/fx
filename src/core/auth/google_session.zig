@@ -313,6 +313,17 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
+/// Whether Google logins are kept in the macOS Keychain rather than the profile file.
+pub fn storesInKeychain() bool {
+    if (comptime host_target.is_wasm) return false;
+    if (comptime builtin.is_test) return false;
+    return storageBackend() == .macos_keychain;
+}
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
