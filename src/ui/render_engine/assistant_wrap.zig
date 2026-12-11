@@ -4,7 +4,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
-const link_rows = @import("link_rows.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 
 const Allocator = std.mem.Allocator;
 
