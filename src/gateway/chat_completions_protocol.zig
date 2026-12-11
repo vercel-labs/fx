@@ -1284,7 +1284,6 @@ test "chat completions reasoning fields survive a completed response" {
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
-            errdefer std.debug.print("failed case: {s}\n", .{fragment});
             const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":\"{s}\"}}}}]}}", .{ field, fragment });
             defer alloc.free(chunk);
             try test_accept(&reducer, chunk);
@@ -3046,7 +3045,8 @@ test "chat completions reducer caps events content identities arguments tools an
         .{ .limits = .{ .arguments_bytes = 2 }, .chunk = test_call, .failure = error.ArgumentsTooLarge },
         .{ .limits = .{ .tool_calls = 0 }, .chunk = test_call, .failure = error.TooManyTools },
         .{ .limits = .{}, .chunk = text_utils.repeat("[", 65) ++ text_utils.repeat("]", 65), .failure = error.JsonTooDeep },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_tool_request(), case.limits);
         defer reducer.deinit();
         try std.testing.expectError(case.failure, reducer.accept(case.chunk, false));
@@ -3416,7 +3416,8 @@ test "chat completions exact wire and aggregate delta bounds include the termina
         .{ .limits = .{ .total_wire_bytes = test_text.len }, .failure = error.StreamTooLarge },
         .{ .limits = .{ .events = 1 }, .failure = error.TooManyEvents },
         .{ .limits = .{ .content_bytes = 9 }, .failure = error.ContentTooLarge },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_request(), case.limits);
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
