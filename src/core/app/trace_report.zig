@@ -434,6 +434,7 @@ const shell_resolver = @import("../terminal/shell_resolver.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const exit_door = @import("../shared/exit_door.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -3960,6 +3961,12 @@ pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace 
 pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const u8) !WrittenTrace {
     const now_ms = io_mod.milliTimestamp();
     try removeStalePartialTraces(dir, now_ms);
+    // A trace leaves the machine, pasted into chats and issues: the file
+    // writer masks every string of every record here, once, so no row can
+    // skip it, also one that `Records.text` wrote as it was.
+    var mask_arena = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena.deinit();
+    const shown = try exit_door.maskText(mask_arena.allocator(), contents, text_utils.maskSecretsCutShort);
     const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
@@ -4005,7 +4012,7 @@ pub fn writeTraceIn(alloc: std.mem.Allocator, dir: []const u8, contents: []const
         defer file.close(io_mod.getIo());
         // A write that fails, or that a cancelled job's task stops, leaves no part of a trace behind.
         errdefer deleteTraceFile(temp_path, "partial trace file left");
-        try file.writeStreamingAll(io_mod.getIo(), contents);
+        try file.writeStreamingAll(io_mod.getIo(), shown);
         try file.sync(io_mod.getIo());
         return .{ .temp_path = temp_path, .final_path = final_path };
     }

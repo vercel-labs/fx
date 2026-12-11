@@ -38,7 +38,6 @@ const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
-const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const file_mutation = @import("../core/tooling/file_mutation.zig");
 const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
@@ -873,16 +872,12 @@ const AcpContext = struct {
         const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
         const name = acpToolName(shown.name);
         const kind = mapToolKind(name);
-        const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(
-            arena,
-            shown.name,
-            shown.arguments_json,
-        );
-        defer arena.free(masked_arguments);
+        // The editor is the person's own screen: it gets the arguments as
+        // the model wrote them.
         var parsed_arguments: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
             std.json.Value,
             arena,
-            masked_arguments,
+            shown.arguments_json,
             .{},
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -8281,7 +8276,9 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
             const raw_input = update.get("rawInput").?.object;
             try std.testing.expectEqualStrings("run", raw_input.get("action").?.string);
             try std.testing.expectEqualStrings("ls", raw_input.get("command").?.string);
-            try std.testing.expectEqualStrings("[REDACTED]", raw_input.get("api_key").?.string);
+            // The editor is the person's own screen: it gets the call's
+            // own arguments.
+            try std.testing.expectEqualStrings("secret-value", raw_input.get("api_key").?.string);
             pending_count += 1;
         } else if (std.mem.eql(u8, call_id, "malformed_call")) {
             try std.testing.expect(update.get("rawInput") == null);

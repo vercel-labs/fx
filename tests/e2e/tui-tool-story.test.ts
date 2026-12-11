@@ -3387,7 +3387,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3024: a fetch's row and Ctrl+O lines show its URL as the one URL reader shows it, live and after a resume",
+  "a fetch's row and Ctrl+O lines show its URL as the model wrote it, live and after a resume: only the exit doors mask",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
@@ -3440,55 +3440,53 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
+    // A row names a page and its host; a URL it cannot read shows as written.
     const rows = [
       "Denied p · example.com",
       "Denied cb · example.com",
-      "Denied [redacted] · example.com",
+      `Denied ghp_tok_test_${"A".repeat(27)} · example.com`,
       "Couldn't fetch p · docs.example.org",
-      "Couldn't fetch [redacted URL]",
+      `Couldn't fetch ${unreadableUrl}`,
       "Denied n · example.com",
       "Denied s · example.com",
       "Denied q · example.com",
     ];
-    // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
+    // The person's own screen: each Ctrl+O line shows the whole URL as the model wrote it.
     const fullLines = [
-      "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
-      "Denied https://example.com/cb#access_token=[redacted]&state=x",
-      "Denied https://example.com/v1/[redacted]",
-      "Failed https://[redacted]@docs.example.org/p",
-      "Failed [redacted URL]",
-      "Denied https://example.com/n?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/s?a=[redacted]",
-      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/r/[redacted]",
+      `Denied ${deniedUrl}`,
+      `Denied ${fragmentUrl}`,
+      `Denied ${pathTokenUrl}`,
+      `Failed ${failedUrl}`,
+      `Failed ${unreadableUrl}`,
+      `Denied ${nestedUrl}`,
+      `Denied ${semicolonUrl}`,
+      `Denied ${ampersandUrl}`,
+      `Denied ${pathCommaUrl}`,
+      'url: ["https://user:pw@host:tok_test_NONSTR1/x"]',
+      'url: {"u":"https://user:pw@host:tok_test_NONSTR2/x"}',
     ];
-    const expectNoToken = (screen: string, lines: string[]) => {
-      if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
+    const expectShown = (screen: string, lines: string[]) => {
+      if (screen.includes("[redacted")) throw new Error(`the screen masks a URL:\n${screen}`);
       for (const line of lines) expect(screen).toContain(line);
     };
-    // Both calls whose url is not a string show that url as unreadable in Ctrl+O.
-    const expectFull = (screen: string) => {
-      expectNoToken(screen, fullLines);
-      expect(screen.split("url: [redacted URL]").length - 1).toBe(2);
-    };
-    expectNoToken(await session.captureFullScrollback(), rows);
+    expectShown(await session.captureFullScrollback(), rows);
     await session.sendKeys("C-o");
-    expectFull(await session.waitForText("esc close", TIMEOUT));
+    expectShown(await session.waitForText("esc close", TIMEOUT), fullLines);
     // The model gets its own calls back as it sent them.
     expect(gateway.requests[1]!.body).toContain(deniedUrl);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
     const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
-    expectNoToken(lines.join("\n"), rows);
+    expectShown(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
-    expectFull(await resumed.waitForText("esc close", TIMEOUT));
+    expectShown(await resumed.waitForText("esc close", TIMEOUT), fullLines);
   },
   TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3556: Ctrl+O hides a url nested in a fetch's other arguments, its own or a toolbox run's, as ACP does, live and after a resume",
+  "Ctrl+O shows a url nested in a fetch's other arguments, its own or a toolbox run's, as the model wrote it, live and after a resume",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
@@ -3520,24 +3518,21 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
-    const expectHidden = (screen: string) => {
-      if (screen.includes("tok_test_") || screen.includes("user:pw")) throw new Error(`the screen shows a nested URL's secret:\n${screen}`);
-    };
-    // Every call's top-level URL stays readable, and each nested url shows as ACP shows it.
+    // The person's own screen: every nested url shows as the model wrote it, as ACP sends it.
     // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
     const expectFull = (screen: string) => {
-      expectHidden(screen);
+      if (screen.includes("[redacted")) throw new Error(`the screen masks a nested URL:\n${screen}`);
       expect(screen).toContain(`Failed ${url}`);
-      expect(screen.split(`extra: {"url":"[redacted URL]"}`).length - 1).toBe(5);
+      for (const marker of ["tok_test_E1", "tok_test_E2", "tok_test_E4"]) expect(screen).toContain(marker);
+      // The escaped one, its own and a toolbox run's.
+      expect(screen.split("https://user:pw@host:tok_test_E3/x").length - 1).toBe(2);
     };
-    expectHidden(await session.captureFullScrollback());
     await session.sendKeys("C-o");
     expectFull(await session.waitForText("esc close", TIMEOUT));
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
-    expectHidden(lines.join("\n"));
+    const { resumed } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));
   },

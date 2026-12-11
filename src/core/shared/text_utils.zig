@@ -1388,12 +1388,18 @@ const UrlSpans = struct {
             const http = urlStartAt(text, self.at) orelse continue;
             const start = self.at;
             var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
+            var runs_on = false;
             if (end < text.len and !isUrlSpace(text[end])) {
                 const run_end = self.runEnd(end + 1);
-                if (nextOf(text, end, "@", &self.next_at_sign) < run_end) end = run_end;
+                if (nextOf(text, end, "@", &self.next_at_sign) < run_end) {
+                    end = run_end;
+                    runs_on = true;
+                }
             }
+            if (!runs_on) end = proseUrlEnd(text, start, end);
             self.at = end;
             const span = text[start..end];
+            if (isBareScheme(span)) continue;
             const shows: UrlShows = if (http)
                 (if (url_reader.showsAsWritten(span)) .as_written else .display)
             else if (std.mem.findAny(u8, span, "@?#;%") != null)
@@ -1415,6 +1421,71 @@ const UrlSpans = struct {
         return found;
     }
 };
+
+/// Where a URL that prose ends at `end` ends: before the punctuation that
+/// closes a sentence or a bracket around it, such as the `.` of
+/// `http://127.0.0.1:8080.` or the `)` of a Markdown link
+/// `[docs](https://example.com)`. A `)`, `]` or `}` stays when the URL opens
+/// one, as in `https://en.wikipedia.org/wiki/Zig_(language)`, and a run of
+/// dots stays, since it marks a cut (`maskSecretsCutShort`). The bytes it
+/// leaves out are text again, and the text rules read them.
+fn proseUrlEnd(text: []const u8, start: usize, end: usize) usize {
+    var cut = end;
+    while (cut > start) {
+        const byte = text[cut - 1];
+        if (byte == '.' and cut - start >= 2 and text[cut - 2] == '.') break;
+        const open: ?u8 = switch (byte) {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            '.', ',', ';', ':', '!', '?' => null,
+            else => break,
+        };
+        if (open) |opener| {
+            const span = text[start..cut];
+            if (std.mem.count(u8, span, &.{opener}) >= std.mem.count(u8, span, &.{byte})) break;
+        }
+        cut -= 1;
+    }
+    return cut;
+}
+
+/// Whether a URL in prose is only its scheme and `://`, such as the
+/// `http://` of "an http:// address": a word, with nothing to mask.
+fn isBareScheme(url: []const u8) bool {
+    const at = std.mem.find(u8, url, "://") orelse return false;
+    return at + "://".len == url.len;
+}
+
+test "maskSecrets leaves prose punctuation around a URL out of it, and a bare scheme as a word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "it is not an http:// address",
+        "such as http://127.0.0.1:8080.",
+        "**bold** and [docs](https://example.com)",
+        "see https://en.wikipedia.org/wiki/Zig_(language), then go on!",
+        "Use an http:// proxy URL.",
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+    const Case = struct { text: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .text = "(see https://user:tok_test_P1@h.com/x).", .shown = "(see https://[redacted]@h.com/x)." },
+        .{ .text = "at https://h.com/p?token=tok_test_P2.", .shown = "at https://h.com/p?token=[redacted]." },
+        // An `@` after the end byte still takes the run in, so nothing is cut.
+        .{ .text = "x https://user:12'ss@h.com/y.", .shown = "x https://[redacted]@h.com/y." },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expectEqualStrings(case.shown, try maskSecrets(arena, case.text));
+    }
+    // A URL that ends in a nested scheme is no bare scheme (the fuzz
+    // oracle's find).
+    const nested = "(HTTPS://user:tok_test_P3@a.com//\\%3Bs3://pHTTPS:// now";
+    try std.testing.expect(std.mem.find(u8, try maskSecrets(arena, nested), "tok_test_P3") == null);
+}
 
 /// Whether a URL starts at `at` in free text, and if so, whether it is an
 /// `http` or `https` one. A scheme of another name starts at a letter that
@@ -3185,11 +3256,17 @@ fn findSecretSpanWith(text: []const u8, start: usize, with_urls: bool) ?SecretSp
 fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
     const http = urlStartAt(text, start) orelse return null;
     var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
+    var runs_on = false;
     if (end < text.len and !isUrlSpace(text[end])) {
         const run_end = urlRunEnd(text, end + 1);
-        if (std.mem.findScalar(u8, text[end..run_end], '@') != null) end = run_end;
+        if (std.mem.findScalar(u8, text[end..run_end], '@') != null) {
+            end = run_end;
+            runs_on = true;
+        }
     }
+    if (!runs_on) end = proseUrlEnd(text, start, end);
     const url = text[start..end];
+    if (isBareScheme(url)) return null;
     const hides = if (http) !url_reader.showsAsWritten(url) else std.mem.findAny(u8, url, "@?#;%") != null;
     if (!hides) return null;
     return .{ .prefix_end = start, .value_len = end - start, .kind = "url_credentials" };

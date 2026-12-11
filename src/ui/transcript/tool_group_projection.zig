@@ -5176,26 +5176,19 @@ fn fetchedUrl(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const
     return after_verb[0 .. findByte(after_verb, ' ') orelse after_verb.len];
 }
 
-/// A fetched page's name: the last part of its URL's path as
-/// `url_reader.shownSegment` shows it, or the host when the path has none.
-/// `parts` is the URL as `url_reader.writeDisplay` shows it, so a name is
-/// never a part the reader hid, such as the user info of a URL in the path.
+/// A fetched page's name: the last part of its URL's path, or the host when
+/// the path has none. The person's own screen: nothing is masked.
 fn fetchPageName(parts: url_reader.Url) []const u8 {
-    const name = pathFileName(parts.path) orelse return parts.host_and_port;
-    return url_reader.shownSegment(name);
+    return pathFileName(parts.path) orelse parts.host_and_port;
 }
 
-/// The last two parts of a fetched page's shown path (`fetchPageName`), each
-/// as `url_reader.shownSegment` shows it. Null for a path of one part or none.
-fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
+/// The last two parts of a fetched page's path (`fetchPageName`). Null for a
+/// path of one part or none.
+fn pathLastTwoParts(path: []const u8) ?[]const u8 {
     const trimmed = std.mem.trimEnd(u8, path, "/");
     const last_slash = std.mem.findScalarLast(u8, trimmed, '/') orelse return null;
     const parent_slash = std.mem.findScalarLast(u8, trimmed[0..last_slash], '/') orelse return null;
-    return try std.mem.concat(scratch, u8, &.{
-        url_reader.shownSegment(trimmed[parent_slash + 1 .. last_slash]),
-        "/",
-        url_reader.shownSegment(trimmed[last_slash + 1 ..]),
-    });
+    return trimmed[parent_slash + 1 ..];
 }
 
 /// The names a row gives its pages, in order. Pages whose names are the same
@@ -5204,8 +5197,7 @@ fn pathLastTwoParts(scratch: std.mem.Allocator, path: []const u8) !?[]const u8 {
 fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const []const u8 {
     const names = try scratch.alloc([]const u8, urls.len);
     for (urls, names) |url, *name| {
-        const shown = try url_reader.displayAlloc(scratch, url);
-        name.* = if (readUrl(shown)) |parts| fetchPageName(parts) else shown;
+        name.* = if (readUrl(url)) |parts| fetchPageName(parts) else url;
     }
     const shown = try scratch.dupe([]const u8, names);
     for (urls, names, shown, 0..) |url, name, *show, index| {
@@ -5213,18 +5205,17 @@ fn fetchPageNames(scratch: std.mem.Allocator, urls: []const []const u8) ![]const
             if (other_index != index and std.mem.eql(u8, other, name)) break true;
         } else false;
         if (!clashes) continue;
-        const parts = readUrl(try url_reader.displayAlloc(scratch, url)) orelse continue;
-        show.* = try pathLastTwoParts(scratch, parts.path) orelse name;
+        const parts = readUrl(url) orelse continue;
+        show.* = pathLastTwoParts(parts.path) orelse name;
     }
     return shown;
 }
 
 /// What a fetch row names after its verb, terminal-safe: the page and its
-/// host, the host alone for a URL with no path, or the redacted URL when the
-/// row cannot name its host.
+/// host, the host alone for a URL with no path, or the URL as written when
+/// the row cannot name its host.
 fn fetchTargetText(scratch: std.mem.Allocator, url: []const u8) ![]const u8 {
-    const shown = try url_reader.displayAlloc(scratch, url);
-    const parts = readUrl(shown) orelse return terminalSafeText(scratch, shown);
+    const parts = readUrl(url) orelse return terminalSafeText(scratch, url);
     const host = try terminalSafeText(scratch, parts.host_and_port);
     const page = fetchPageName(parts);
     if (std.mem.eql(u8, page, parts.host_and_port)) return host;
@@ -5315,26 +5306,27 @@ test "a fetch row names the page and its host, the same live and after a resume,
     try std.testing.expect(std.mem.find(u8, cancelled, "https://") == null);
 }
 
-test "a fetch row names the last part of the URL's path, or the host for a URL with no path, and none of a URL it cannot read" {
+test "a fetch row names the last part of the URL's path, or the host for a URL with no path, and a URL it cannot read as written" {
     const alloc = std.testing.allocator;
     const Case = struct { url: []const u8, row: []const u8 };
+    const ghp_token = "ghp_tok_test_" ++ text_utils.repeat("A", 27);
+    const sk_token = "sk-tok_test_" ++ text_utils.repeat("b", 24);
     const cases = [_]Case{
         .{ .url = "https://agentclientprotocol.com", .row = "● Fetched agentclientprotocol.com" },
         .{ .url = "https://agentclientprotocol.com/?tab=1#top", .row = "● Fetched agentclientprotocol.com" },
         .{ .url = "https://agentclientprotocol.com/protocol/v1/prompt-turn/?tab=1#top", .row = "● Fetched prompt-turn · agentclientprotocol.com" },
         .{ .url = "https://agentclientprotocol.com:8443/docs#intro", .row = "● Fetched docs · agentclientprotocol.com:8443" },
-        // A user name and password never show.
+        // The row names a page and its host, and user info is neither.
         .{ .url = "https://user:secret@agentclientprotocol.com/docs", .row = "● Fetched docs · agentclientprotocol.com" },
         .{ .url = " https://agentclientprotocol.com/docs\n", .row = "● Fetched docs · agentclientprotocol.com" },
-        // `url_reader` reads none of a URL with a control byte, a host that
-        // IDNA could change, or no scheme, so the row shows none of it.
-        .{ .url = "https://agentclientprotocol.com/a\x1b[31mred", .row = "● Fetched [redacted URL]" },
-        .{ .url = "https://bücher.example/katalog", .row = "● Fetched [redacted URL]" },
-        .{ .url = "agentclientprotocol.com/docs", .row = "● Fetched [redacted URL]" },
-        // A last path part that holds a known token shows as [redacted]
-        // (`url_reader.shownSegment`), as Ctrl+O and ACP show it.
-        .{ .url = "https://api.example.com/v1/ghp_tok_test_" ++ text_utils.repeat("A", 27), .row = "● Fetched [redacted] · api.example.com" },
-        .{ .url = "https://hooks.example.com/services/sk-tok_test_" ++ text_utils.repeat("b", 24) ++ "?q=1", .row = "● Fetched [redacted] · hooks.example.com" },
+        // `url_reader` reads none of a URL with a host that IDNA could
+        // change, or with no scheme, so the row shows the URL as written.
+        .{ .url = "https://bücher.example/katalog", .row = "● Fetched https://bücher.example/katalog" },
+        .{ .url = "agentclientprotocol.com/docs", .row = "● Fetched agentclientprotocol.com/docs" },
+        // The person's own screen: a last path part that holds a token
+        // shows as written. Only the exit doors mask.
+        .{ .url = "https://api.example.com/v1/" ++ ghp_token, .row = "● Fetched " ++ ghp_token ++ " · api.example.com" },
+        .{ .url = "https://hooks.example.com/services/" ++ sk_token ++ "?q=1", .row = "● Fetched " ++ sk_token ++ " · hooks.example.com" },
     };
     for (cases) |case| {
         const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
@@ -5347,33 +5339,29 @@ test "a fetch row names the last part of the URL's path, or the host for a URL w
         errdefer std.debug.print("{s} =>\n{s}\n", .{ case.url, text });
         try std.testing.expectEqualStrings(case.row, firstLineForTest(text));
     }
+
+    // A control byte shows escaped, never raw.
+    const escaped_url = "https://agentclientprotocol.com/a\x1b[31mred";
+    const escaped = try groupTextForTest(alloc, &.{fetchEntryForTest(1, "● Fetched https://agentclientprotocol.com/a\n")}, &.{fetchDetailForTest(1, escaped_url, .completed)});
+    defer alloc.free(escaped);
+    errdefer std.debug.print("escaped:\n{s}\n", .{escaped});
+    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(escaped), "● Fetched https://agentclientprotocol.com/a"));
+    try std.testing.expect(std.mem.findScalar(u8, escaped, 0x1b) == null);
 }
 
-test "a fetch row never shows a user name or password, with or without the call's arguments" {
+test "a fetch row shows a URL it cannot read as written, with or without the call's arguments" {
     const alloc = std.testing.allocator;
     const Case = struct { url: []const u8, row: []const u8 };
-    const unreadable = "● Couldn't fetch [redacted URL]";
     const cases = [_]Case{
-        // A URL that `url_reader` cannot read shows none of its parts: no
-        // host, no scheme, a port that is not a number, a backslash or a control
-        // byte in the authority, or another scheme.
-        .{ .url = "https://user:secret@/docs", .row = unreadable },
-        .{ .url = "user:secret@agentclientprotocol.com/docs", .row = unreadable },
-        .{ .url = "https://user:pa/ss@127.0.0.1/x", .row = unreadable },
-        .{ .url = "https://user:pass?x@host/", .row = unreadable },
-        .{ .url = "https://user:pa#ss@host/", .row = unreadable },
+        // A URL that `url_reader` cannot read shows as the model wrote it:
+        // no host, another scheme, or a port that is not a number.
+        .{ .url = "https://user:secret@/docs", .row = "● Couldn't fetch https://user:secret@/docs" },
+        .{ .url = "ftp://user:secret@agentclientprotocol.com/x", .row = "● Couldn't fetch ftp://user:secret@agentclientprotocol.com/x" },
+        .{ .url = "https://agentclientprotocol.com:abc/x", .row = "● Couldn't fetch https://agentclientprotocol.com:abc/x" },
+        // One it reads names its page and host.
         .{ .url = "https://user:p@ss@127.0.0.1/x", .row = "● Couldn't fetch x · 127.0.0.1" },
         .{ .url = "https://user:secret@agentclientprotocol.com/docs?token=abc", .row = "● Couldn't fetch docs · agentclientprotocol.com" },
-        .{ .url = "ftp://user:secret@agentclientprotocol.com/x", .row = unreadable },
-        .{ .url = "https://evil.test\\@example.com/spoof", .row = unreadable },
-        .{ .url = "https://agentclientprotocol.com:abc/x", .row = unreadable },
-        .{ .url = "https://agent\x00client.com/x", .row = unreadable },
-        .{ .url = "file://srv/share/x", .row = unreadable },
-        .{ .url = "javascript://agentclientprotocol.com/%0aalert(1)", .row = unreadable },
-        .{ .url = "https://alice@corp.invalid:tok_test_123?token=x@host/", .row = unreadable },
-        .{ .url = "https://[user:tok_test_123]foo?x=@host/", .row = unreadable },
     };
-    const credentials = [_][]const u8{ "secret", "user:", "pa/ss", "p@ss", "pass", "pa#ss", "tok_test_123" };
     for (cases) |case| {
         const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
         defer alloc.free(arguments);
@@ -5387,17 +5375,15 @@ test "a fetch row never shows a user name or password, with or without the call'
             defer alloc.free(text);
             errdefer std.debug.print("{s} =>\n{s}\n", .{ case.url, text });
             try std.testing.expectEqualStrings(case.row, firstLineForTest(text));
-            for (credentials) |credential| try std.testing.expect(std.mem.find(u8, text, credential) == null);
         }
     }
 
-    // A cancelled fetch's notice hides them too.
+    // A cancelled fetch's notice names it the same way.
     const cancelled = try groupTextForTest(alloc, &.{fetchEntryForTest(1, "▪ Cancelled https://user:secret@/docs" ++ cancellation_follow_up ++ "\n")}, &.{fetchDetailForTest(1, "https://user:secret@/docs", .cancelled)});
     defer alloc.free(cancelled);
     errdefer std.debug.print("cancelled:\n{s}\n", .{cancelled});
-    try std.testing.expectEqualStrings("● Cancelled [redacted URL]", firstLineForTest(cancelled));
-    try std.testing.expect(std.mem.find(u8, cancelled, "▪ Cancelled [redacted URL]" ++ cancellation_follow_up) != null);
-    try std.testing.expect(std.mem.find(u8, cancelled, "secret") == null);
+    try std.testing.expectEqualStrings("● Cancelled https://user:secret@/docs", firstLineForTest(cancelled));
+    try std.testing.expect(std.mem.find(u8, cancelled, "▪ Cancelled https://user:secret@/docs" ++ cancellation_follow_up) != null);
 }
 
 test "fetches from one host share a row that names each page once, and another host keeps its own" {
@@ -5455,7 +5441,7 @@ test "fetches from one host share a row that names each page once, and another h
     }
 }
 
-test "a fetch row names its pages from the path the URL reader shows, so a URL inside the path never shows its user info" {
+test "a fetch row names its pages from the URL's own path, as written" {
     const alloc = std.testing.allocator;
     const first = "https://example.com/r/https://user:tok_test_R1@other.com/x";
     const second = "https://example.com/s/https://user:tok_test_R2@third.com/x";
@@ -5463,29 +5449,28 @@ test "a fetch row names its pages from the path the URL reader shows, so a URL i
     const docs = "https://example.com/docs";
     const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
     const cases = [_]Case{
-        // Two pages named "x" add the part of the shown path before it.
+        // Two pages named "x" add the part of the path before it.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
             .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
-            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+            .rows = "● Fetched user:tok_test_R1@other.com/x, user:tok_test_R2@third.com/x · example.com",
         },
         .{
             .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
             .details = &.{fetchDetailForTest(1, last_part, .completed)},
-            .rows = "● Fetched [redacted]@other.com · example.com",
+            .rows = "● Fetched user:tok_test_R3@other.com · example.com",
         },
-        // A shared row names each page from its shown path too.
+        // A shared row names each page from its path too.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
             .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
-            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+            .rows = "● Fetched user:tok_test_R3@other.com, docs · example.com",
         },
     };
     for (cases) |case| {
         const text = try groupTextForTest(alloc, case.entries, case.details);
         defer alloc.free(text);
         errdefer std.debug.print("rows:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.find(u8, text, "tok_test_") == null);
         try std.testing.expectEqualStrings(case.rows, std.mem.trim(u8, text, "\n"));
     }
 }

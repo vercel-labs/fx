@@ -303,26 +303,12 @@ fn isPlainByte(byte: u8, kind: PartKind) bool {
     };
 }
 
-/// A path segment, the text between two `/`, as the TUI fetch rows show it:
-/// `[redacted]` when it holds a known token shape, such as a GitHub token or
-/// an API key in a webhook path, and as written otherwise.
-pub fn shownSegment(segment: []const u8) []const u8 {
-    return if (text_utils.hasSecretToken(segment)) redacted_text else segment;
-}
-
 /// `writeDisplay` into memory that the caller owns.
 pub fn displayAlloc(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     writeDisplay(&out.writer, text) catch return error.OutOfMemory;
     return out.toOwnedSlice();
-}
-
-/// Door 2, `text_utils.maskSecrets`, which now shows every URL in free text
-/// with `writeDisplay`. Kept for `src/core/agent/runtime/tool_presentation.zig`,
-/// which still calls it by this name.
-pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    return text_utils.maskSecrets(arena, text);
 }
 
 /// The scheme of `url` when it starts with `http://` or `https://` in any case.
@@ -837,7 +823,6 @@ test "url_reader shows no secret of a leak corpus input, as a URL field or in fr
     const Door = struct { name: []const u8, show: *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error![]const u8 };
     const doors = [_]Door{
         .{ .name = "writeDisplay", .show = displayShown },
-        .{ .name = "maskSecretsKeepingShownUrls", .show = maskSecretsKeepingShownUrls },
         .{ .name = "maskSecrets", .show = text_utils.maskSecrets },
     };
     var leaking: usize = 0;
@@ -962,21 +947,18 @@ test "url_reader hides user info and credential values and keeps the rest" {
     try expectDisplay("https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=[redacted]", "https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=v");
 }
 
-test "maskSecretsKeepingShownUrls keeps a shown URL whole and masks the text around it" {
+test "maskSecrets keeps a shown URL whole and masks the text around it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
     const text = "{\"url\":\"" ++ shown ++ "\",\"note\":\"MY_NOTE_" ++ "TOKEN=abcdefgh\"}";
-    const masked = try maskSecretsKeepingShownUrls(arena, text);
+    const masked = try text_utils.maskSecrets(arena, text);
     try std.testing.expect(std.mem.find(u8, masked, "\"" ++ shown ++ "\"") != null);
     try std.testing.expect(std.mem.find(u8, masked, "abcdefgh") == null);
-    // A URL that does not yet read as shown is masked as before.
-    const raw = "see https://example.com/p?token=tok_test_123&b=1 now";
-    try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, raw), try maskSecretsKeepingShownUrls(arena, raw));
-    // Text with no URL is masked as before.
-    const plain = "MY_NOTE_" ++ "TOKEN=abcdefgh";
-    try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, plain), try maskSecretsKeepingShownUrls(arena, plain));
+    // A URL as written shows as `writeDisplay` shows it.
+    const raw = "see https://example.com/p?a&token=tok_test_123&b=1#x&y now";
+    try std.testing.expectEqualStrings("see " ++ shown ++ " now", try text_utils.maskSecrets(arena, raw));
 }
 
 test "url_reader hides a URL nested in a query or fragment value, and all of the URL after it" {
@@ -1061,7 +1043,7 @@ test "url_reader shows a URL joined to a host by a byte that no host name holds 
     }
 }
 
-test "maskSecretsKeepingShownUrls shows no secret of a URL joined by `;` or `,`, of a nested path parameter, or of nested user info that holds a `&`" {
+test "maskSecrets shows no secret of a URL joined by `;` or `,`, of a nested path parameter, or of nested user info that holds a `&`" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1078,11 +1060,11 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by `;` or `,`,
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
         for ([_][]const u8{ url, "{\"url\":\"" ++ url ++ "\"}", "see " ++ url ++ " now" }) |text| {
-            try std.testing.expect(std.mem.find(u8, try maskSecretsKeepingShownUrls(arena, text), "tok_test_") == null);
+            try std.testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, text), "tok_test_") == null);
         }
         // The shown URL stays whole.
         const shown = try displayAlloc(arena, url);
-        try std.testing.expectEqualStrings(shown, try maskSecretsKeepingShownUrls(arena, shown));
+        try std.testing.expectEqualStrings(shown, try text_utils.maskSecrets(arena, shown));
     }
 }
 
@@ -1143,7 +1125,7 @@ test "url_reader reads a query of many `@`, `&` and nested URLs in linear time" 
     }
 }
 
-test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no host name holds, a path that starts with `//`, a `%3B` parameter, or a `&` after a numeric password" {
+test "maskSecrets shows no secret of a URL joined by a byte no host name holds, a path that starts with `//`, a `%3B` parameter, or a `&` after a numeric password" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1167,20 +1149,17 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no h
         "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x",
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
-        // The URL as written never stays as if shown: it is masked as
-        // `maskSecrets` masks free text, whose own rule (FXC-3261) finds
-        // user info only after an `https://` and before any `/`, `?` or `#`.
         for ([_][]const u8{ url, "{\"url\":\"" ++ url ++ "\"}", "see " ++ url ++ " now" }) |text| {
-            try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, text), try maskSecretsKeepingShownUrls(arena, text));
+            try std.testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, text), "tok_test_") == null);
         }
         // The shown URL holds no secret and stays whole.
         const shown = try displayAlloc(arena, url);
         try std.testing.expect(std.mem.find(u8, shown, "tok_test_") == null);
-        try std.testing.expectEqualStrings(shown, try maskSecretsKeepingShownUrls(arena, shown));
+        try std.testing.expectEqualStrings(shown, try text_utils.maskSecrets(arena, shown));
     }
 }
 
-test "maskSecretsKeepingShownUrls masks a URL that is the value of a sensitive assignment as maskSecrets does" {
+test "maskSecrets masks a URL that is the value of a sensitive assignment whole" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1190,13 +1169,12 @@ test "maskSecretsKeepingShownUrls masks a URL that is the value of a sensitive a
         "run DATABASE_URL=https://db.example/prod now",
         "PASSWORD=\"x https://example.com/secret\"",
     }) |text| {
-        const masked = try maskSecretsKeepingShownUrls(arena, text);
-        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, text), masked);
+        const masked = try text_utils.maskSecrets(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "example") == null);
     }
     // A shown URL after an assignment that is not sensitive stays whole.
     const plain = "NEXT=https://example.com/p?token=[redacted]&b=1";
-    try std.testing.expectEqualStrings(plain, try maskSecretsKeepingShownUrls(arena, plain));
+    try std.testing.expectEqualStrings(plain, try text_utils.maskSecrets(arena, plain));
 }
 
 test "url_reader reads the parts of a URL as slices of it" {
@@ -1311,6 +1289,4 @@ test "url_reader hides a path segment that holds a known token, and shows every 
         "https://example.com/tok_test_123/x",
     }) |url| try expectDisplay(url, url);
     try expectStableDisplay("https://api.example.com/v1/ghp_" ++ fake_github_token_body ++ "/x/sk-" ++ fake_api_key_body);
-    try std.testing.expectEqualStrings("[redacted]", shownSegment("ghp_" ++ fake_github_token_body));
-    try std.testing.expectEqualStrings("api-key-rotation", shownSegment("api-key-rotation"));
 }

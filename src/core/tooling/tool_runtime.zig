@@ -1505,7 +1505,7 @@ const BridgeCallRow = struct {
             .reconciles_provisional_call_id = null,
             .tool_name = self.tool,
             .activity_kind = .mcp,
-            .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
+            .arguments_json = if (arguments_json.len <= max_argument_bytes) arguments_json else null,
             .cancelled_summary = try tool_presentation.bridgeCallRowSummary(arena, self.words, .cancelled),
             .mcp_tool = self.name,
         } });
@@ -1917,7 +1917,7 @@ test "a bridge call's row starts with the words its cancelled end writes" {
     try std.testing.expectEqualStrings(rows.ended.?, rows.started.?);
 }
 
-test "a bridge call's row gets its arguments masked by their JSON strings, so a host can still read them" {
+test "a bridge call's row gets its own arguments, as the model wrote them" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1940,8 +1940,8 @@ test "a bridge call's row gets its arguments masked by their JSON strings, so a 
     defer runtime.deinit(std.testing.allocator);
     const publisher: ToolLifecyclePublisher = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
     var cancel: std.atomic.Value(bool) = .init(false);
-    // A quoted secret after a key name, which a text mask cut at the `\` of
-    // its `\"`, closing the JSON string early, and a credential's own key.
+    // The rows are the person's own screen; each exit door masks them at its
+    // writer.
     const arguments =
         \\{"query":"echo ok\nAPI_KEY=\"FAKEVALUE11111\" ./deploy.sh","token":"FAKEVALUE22222"}
     ;
@@ -1952,8 +1952,7 @@ test "a bridge call's row gets its arguments masked by their JSON strings, so a 
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-7", "mcp_fs_read", arguments, .{}, &cancel);
     const started = rows.started orelse return error.TestExpectedStart;
     errdefer std.debug.print("started arguments: {s}\n", .{started});
-    try std.testing.expect(try std.json.validate(arena, started));
-    try std.testing.expect(std.mem.find(u8, started, "FAKEVALUE") == null);
+    try std.testing.expectEqualStrings(arguments, started);
 }
 
 const RunCommandBackendState = struct {

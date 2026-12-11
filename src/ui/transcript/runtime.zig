@@ -6749,10 +6749,7 @@ pub const TranscriptRuntime = struct {
                 started.reconciles_provisional_call_id,
                 started.tool_name,
                 started.activity_kind,
-                // The call's own arguments, as its provisional row and a
-                // resumed session keep them, so the row reads the command
-                // that core's status line names.
-                started.own_arguments_json orelse started.arguments_json,
+                started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
                 started.mcp_tool,
@@ -7887,7 +7884,7 @@ pub const TranscriptRuntime = struct {
         sessions: ?tooling_presentation.LiveSessions,
         started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
     ) void {
-        const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
+        const arguments_json = started.arguments_json orelse return;
         // A row that shows its end keeps the name it shows.
         if (self.notebook.lifecycle_state.record(started.id)) |record| {
             if (record.showsEnd()) return;
