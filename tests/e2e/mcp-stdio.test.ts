@@ -25,8 +25,8 @@ import {
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
-  startDynamicFakeGateway,
-  startFakeGateway,
+  startDynamicFakeGateway as startDynamicFakeGatewayOnce,
+  startFakeGateway as startFakeGatewayOnce,
   TmuxSession,
   tmuxAvailable,
   shellQuote,
@@ -71,6 +71,22 @@ type WireEntry = {
   };
 };
 
+/** Every fake gateway the running test started, which `afterEach` stops, so none stays open past its test,
+ * also when a test or a helper starts more than one. */
+const startedGateways: Array<{ stop(): void }> = [];
+
+function startFakeGateway(...args: Parameters<typeof startFakeGatewayOnce>) {
+  const started = startFakeGatewayOnce(...args);
+  startedGateways.push(started);
+  return started;
+}
+
+function startDynamicFakeGateway(...args: Parameters<typeof startDynamicFakeGatewayOnce>) {
+  const started = startDynamicFakeGatewayOnce(...args);
+  startedGateways.push(started);
+  return started;
+}
+
 let tui: TmuxSession | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let cleanupRoot: string | null = null;
@@ -85,6 +101,8 @@ afterEach(async () => {
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
+  // A gateway the test stopped itself stops again here, which does nothing.
+  for (const started of startedGateways.splice(0)) started.stop();
   if (activeCleanupRoot) {
     rmSync(activeCleanupRoot, { recursive: true, force: true });
   }
