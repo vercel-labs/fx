@@ -1121,6 +1121,11 @@ fn fetchCredits(
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
     }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a saved login's team check.
+    if (input.credential != null and credentials.gatewayEndpointRefuses(input.credential_source)) {
+        return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
+    }
     var local_cancel = std.atomic.Value(bool).init(false);
     return fetchCreditsWithFetch(
         alloc,
@@ -3203,9 +3208,7 @@ fn fetchModelCatalogResponse(
     }
     // While gateway_endpoint is set, no other credential goes to the
     // Gateway, such as a new sign-in's team check.
-    if (access == .authenticated and gateway_endpoint.isSet() and
-        access.credentialSource() != credentials.gateway_endpoint_source)
-    {
+    if (access == .authenticated and credentials.gatewayEndpointRefuses(access.credentialSource())) {
         return error.GatewayEndpointInUse;
     }
 
@@ -4569,6 +4572,12 @@ test "with the gateway endpoint setting on, every Gateway address is the endpoin
     try std.testing.expectEqual(api_key_validator_contract.Result.accepted, validateApiKey(null, alloc, "vck_unchecked"));
     const login = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_1");
     try std.testing.expectError(error.GatewayEndpointInUse, fetchModelCatalogResponse(alloc, login, models_path, null, null));
+    // Nor is a credits request, such as a saved login's team check.
+    for ([_]?credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token, null }) |source| {
+        var refused = fetchCredits(null, alloc, .{ .credential = "login-token", .credential_source = source, .tenant = "team_1" });
+        defer refused.deinit(alloc);
+        try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, refused.err_message.?);
+    }
 
     gateway_endpoint.resetForTest();
     try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));

@@ -13797,6 +13797,67 @@ tmuxTest(
 );
 
 tmuxTest(
+  "picking a Vercel team while a gateway endpoint is set sends the login to no Gateway address",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-gateway-endpoint-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const bearers: string[] = [];
+    const seen = (request: Request) => bearers.push(request.headers.get("authorization") ?? "none");
+    gateway = startFakeGateway([], {
+      models: (request) => {
+        seen(request);
+        return tokenPassCatalog(false);
+      },
+      usage: (_url, request) => {
+        seen(request);
+        return Response.json({ balance: "12.50", token_pass: null });
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      teams: [
+        { id: "team_plain", slug: "plain-team", name: "Plain Team" },
+        { id: "team_tp", slug: "tp-team", name: "Token Pass Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_plain");
+    const endpointKey = "vck_gateway_endpoint_tui";
+    writeFileSync(join(home, ".fx", "endpoint.key"), `${endpointKey}\n`, { mode: 0o600 });
+    chmodSync(join(home, ".fx", "endpoint.key"), 0o600);
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({ gateway_endpoint: { base_url: gateway.baseUrl, key_file: "endpoint.key" } }) + "\n",
+      { mode: 0o600 },
+    );
+
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForText("A gateway endpoint in ~/.fx/settings.json is in use;", TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("tp-team", TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    // The team is kept for when the setting is removed, and the endpoint stays in use.
+    await session.waitForPane((pane) => pane.split("A gateway endpoint in ~/.fx/settings.json is in use;").length > 2, TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toContain("could not be loaded");
+
+    // Only the endpoint's key reached the Gateway address; the login never did.
+    expect(bearers.length).toBeGreaterThan(0);
+    expect(bearers.filter((bearer) => bearer !== `Bearer ${endpointKey}`)).toEqual([]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "picking a Vercel team with catalog Token Pass marks confirms active when credits fails",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-team-token-pass-marks-"));

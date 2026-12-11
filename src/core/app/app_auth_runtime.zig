@@ -1870,7 +1870,12 @@ pub fn Runtime(comptime App: type) type {
             defer app.alloc.free(body);
 
             if (!try selectCredentialSource(app, source)) {
-                try app.writeDomainNotice(.{
+                const endpoint_note = if (credentials.isGatewaySource(source)) gateway_endpoint.inUseNote() else null;
+                try app.writeDomainNotice(if (endpoint_note) |note| .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = note,
+                } else .{
                     .topic = "auth",
                     .tone = .warning,
                     .body = "That credential is no longer available. The current source is unchanged.",
@@ -3037,7 +3042,11 @@ pub fn Runtime(comptime App: type) type {
             if (!try selectCredentialSource(app, .fx_login)) {
                 cancelPromptRetryAfterAuth(app, agent);
                 app.auth.closePicker(app.alloc);
-                try app.writeDomainNotice(.{
+                try app.writeDomainNotice(if (gateway_endpoint.inUseNote()) |note| .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = note,
+                } else .{
                     .topic = "auth",
                     .tone = .@"error",
                     .body = "Changed the Vercel team, but the fx login credential could not be loaded.",
