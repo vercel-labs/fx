@@ -18116,8 +18116,10 @@ const RESTORE_SKILL = "s1r-skill";
 /// Saves a one-turn session, adds `prompt` to its log as a prompt fx
 /// accepted and never delivered, and resumes it with `RESTORE_SKILL`
 /// installed, so the resume puts `prompt` back in the empty composer.
-async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
-  const root = mkdtempSync(join(tmpdir(), "fx-resume-restore-skill-"));
+/// A fresh profile with `RESTORE_SKILL` installed, and a fake Gateway that
+/// answers each request with `respond`.
+function restoreSkillProfile(prefix: string, respond: (body: string) => Response | Promise<Response>) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
@@ -18125,7 +18127,7 @@ async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: Tmu
   mkdirSync(workspace);
   writeFileSync(join(skillDir, "SKILL.md"), `---\nname: ${RESTORE_SKILL}\ndescription: A test skill named ${RESTORE_SKILL}.\n---\n\n# ${RESTORE_SKILL}\n`);
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
-  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("SEED_DONE"));
+  const gateway = startDynamicFakeGateway(respond);
   const env = {
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "fake-tui-resume-key",
@@ -18135,6 +18137,16 @@ async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: Tmu
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
+  return { root, home, workspace, gateway, env };
+}
+
+/// The command that starts the TUI with only `env`, as a fresh shell would.
+function fxCommandWithEnv(env: Record<string, string>, args: string[]): string {
+  return `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${[FX_BIN, ...args].map(shellQuote).join(" ")}`;
+}
+
+async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
+  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-resume-restore-skill-", () => fakeGatewayFinalText("SEED_DONE"));
   const stderrPath = join(root, "resume.stderr");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -18154,9 +18166,8 @@ async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: Tmu
       const accepted = { v: 1, seq: 0, ts: line.ts, kind: "input_accepted", id: 1000, text: prompt };
       return line.kind === "closed" ? [accepted, line] : [line, accepted];
     });
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}`;
     terminal = await TmuxSession.create({
-      cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      cmd: fxCommandWithEnv(env, ["--resume", sessionId]), cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       width: 100, height: 40, startupWaitMs: 0, stderrPath,
     });
     await drive(terminal);
@@ -18180,6 +18191,84 @@ test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens tha
     const pane = await terminal.waitForPane((text) => composerText(text) === "run $s1" && text.includes(RESTORE_SKILL), TIMEOUT);
     expect(pane).toContain("s1r-skill");
     expect(await terminal.captureFullScrollback()).toContain(RESTORE_SINGULAR_NOTICE);
+  });
+}, TIMEOUT * 3);
+
+/// Saves a session whose one turn's prompt is `run $s1`, with
+/// `RESTORE_SKILL` installed, starts the TUI with `args(sessionId)`, and
+/// drives it. A prompt sent from the TUI fails for good and comes back: its
+/// first request gets a dropped stream, which fx resends, and the next a reply
+/// no retry can fix.
+async function withSavedDollarPrompt(args: (sessionId: string) => string[], drive: (terminal: TmuxSession, failedRequests: () => number) => Promise<void>) {
+  let seeded = false;
+  let failed = 0;
+  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-dollar-prompt-back-", () => {
+    if (!seeded) return fakeGatewayFinalText("SEED_DONE");
+    failed += 1;
+    const body = failed === 1 ? "" : `data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`;
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  });
+  const stderrPath = join(root, "tui.stderr");
+  let terminal: TmuxSession | undefined;
+  let passed = false;
+  try {
+    const seed = bunSpawnFx(["ask", "--json", "--auto", "--", "run $s1"], { cwd: workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const [code, out] = await Promise.all([seed.exited, new Response(seed.stdout).text()]);
+    expect(code).toBe(0);
+    seeded = true;
+    terminal = await TmuxSession.create({
+      cmd: fxCommandWithEnv(env, args(JSON.parse(out).session_id)), cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
+      width: 100, height: 40, startupWaitMs: 0, stderrPath,
+    });
+    await drive(terminal, () => failed);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    if (!passed) console.error(`dollar prompt evidence kept: ${root}`);
+    await terminal?.kill();
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/// Waits until the composer holds `run $s1` with its `$` list on screen, as
+/// when the person types it.
+async function waitForDollarPromptList(terminal: TmuxSession): Promise<string> {
+  return terminal.waitForPane((pane) => composerText(pane) === "run $s1" && pane.includes(RESTORE_SKILL), TIMEOUT);
+}
+
+// #5384: each prompt fx puts back in the composer shows the `$` list of its
+// `$` word, as the same text typed does.
+test.skipIf(!tmuxAvailable())("a failed prompt that ends in a $ word comes back with that word's list", async () => {
+  await withSavedDollarPrompt((id) => ["--resume", id], async (terminal, failedRequests) => {
+    await terminal.waitForComposer(TIMEOUT);
+    await terminal.sendLiteralText("run $s1");
+    await waitForDollarPromptList(terminal);
+    // Esc hides the list, so Enter sends the text as typed.
+    await terminal.sendKeys("Escape");
+    await terminal.waitForPane((pane) => composerText(pane) === "run $s1" && !pane.includes(RESTORE_SKILL), TIMEOUT);
+    await terminal.sendKeys("Enter");
+    // Only the prompt that came back shows the list again.
+    await waitForDollarPromptList(terminal);
+    expect(failedRequests()).toBe(2);
+  });
+}, TIMEOUT * 3);
+
+test.skipIf(!tmuxAvailable())("a forked prompt that ends in a $ word comes back with that word's list", async () => {
+  await withSavedDollarPrompt((id) => ["--resume", id], async (terminal) => {
+    await terminal.waitForComposer(TIMEOUT);
+    await terminal.sendText("/fork");
+    await terminal.waitForPane((pane) => pane.includes("enter fork") && pane.includes("run $s1"), TIMEOUT);
+    await terminal.sendKeys("Enter");
+    await waitForDollarPromptList(terminal);
+  });
+}, TIMEOUT * 3);
+
+test.skipIf(!tmuxAvailable())("a launch prompt that waits after its session picker closes comes back with its $ word's list", async () => {
+  await withSavedDollarPrompt(() => ["--resume", "--", "run $s1"], async (terminal) => {
+    await waitForSessionPicker(terminal);
+    await terminal.sendKeys("Escape");
+    await waitForDollarPromptList(terminal);
   });
 }, TIMEOUT * 3);
 
