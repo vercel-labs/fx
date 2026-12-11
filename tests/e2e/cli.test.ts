@@ -1083,9 +1083,11 @@ describe("cli: closed terminal", () => {
     "    else:",
     "        os.close(master)",
     "closed_at = time.monotonic()",
+    "killed = False",
     "try:",
     `    rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
     "except subprocess.TimeoutExpired:",
+    "    killed = True",
     "    try:",
     "        os.killpg(proc.pid, signal.SIGKILL)",
     "    except (ProcessLookupError, PermissionError):",
@@ -1104,7 +1106,7 @@ describe("cli: closed terminal", () => {
     "else:",
     "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
     "if ctty and rc < 0: rc = 128 - rc  # killed by a signal: the shell's 128 + signal",
-    "result = {'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms}",
+    "result = {'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms, 'killed': killed}",
     "if stdout_file: result['stdout'] = open(stdout_path, encoding='utf-8', errors='replace').read()",
     "print(json.dumps(result))",
   ].join("\n");
@@ -1181,9 +1183,10 @@ describe("cli: closed terminal", () => {
       const exitCode = await proc.exited;
       const helperErr = await new Response(proc.stderr).text();
       if (exitCode !== 0) throw new Error(`pty helper failed (${exitCode}): ${helperErr}`);
-      const { wait_ms: waitMs, ...observed } = JSON.parse(lines[lines.length - 1]!);
-      // With a controlling terminal the helper reports a signal as 128 plus its number, so the wait, not the status, shows the kill.
-      const killed = waitMs >= CHILD_EXIT_BOUND_S * 1000 ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
+      const { wait_ms: waitMs, killed: wasKilled, ...observed } = JSON.parse(lines[lines.length - 1]!);
+      // The helper says when it killed fx: with a controlling terminal it reports a signal as 128 plus its
+      // number, and a wait can also hold time before the bound started.
+      const killed = wasKilled ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
       console.log(`cli: closed terminal: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
       return observed;
     } finally {
