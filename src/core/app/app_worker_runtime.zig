@@ -105,6 +105,7 @@ pub const WorkerEventHandlers = struct {
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
     open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
+    open_provider_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -526,6 +527,7 @@ pub fn Runtime(comptime App: type) type {
                 .assistant_presentation,
                 .open_model_picker,
                 .open_google_api_key_picker,
+                .open_provider_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -1692,6 +1694,15 @@ pub fn Runtime(comptime App: type) type {
                         try handlers.open_google_api_key_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
+                    .open_provider_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_provider_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -1729,6 +1740,7 @@ pub fn Runtime(comptime App: type) type {
                         // its own. The status line returns to normal activity.
                         const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
                         const was_waiting = app.shell.worker_status_state().waitsForUser();
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         if (status.kind == .recovered or status.kind == .failed) {
                             _ = app.shell.worker_status_state().clear_route_recovery();
                         } else {
@@ -1754,6 +1766,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                     },
                     .clear_route_recovery_status => {
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         if (app.shell.worker_status_state().clear_route_recovery()) {
                             app.shell.render_requests.request(.footer);
                         }

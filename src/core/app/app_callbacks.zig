@@ -99,8 +99,30 @@ fn preparedDiffPayloadWithFullAllocator(
 const out_of_credits_options = [_]types.QuestionOption{
     .{ .label = "I added credits, retry", .description = "Send the request again." },
     .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." },
+    .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." },
     .{ .label = "Cancel this turn", .description = "Stop this request." },
 };
+
+/// A subagent's wait continues on its own pick, and no provider switch ends
+/// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
+/// out "Switch provider".
+const subagent_out_of_credits_options = [_]types.QuestionOption{
+    out_of_credits_options[0],
+    out_of_credits_options[1],
+    out_of_credits_options[3],
+};
+
+fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
+    return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
+}
+
+test "a subagent's out-of-credits picker offers no provider switch" {
+    for (outOfCreditsOptions(true)) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.label, "Switch provider"));
+    }
+    try std.testing.expectEqual(@as(usize, 3), outOfCreditsOptions(true).len);
+    try std.testing.expectEqualStrings("Switch provider", outOfCreditsOptions(false)[2].label);
+}
 
 /// The out-of-credits picker's choice for `label`, the option picked. Only a
 /// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
@@ -110,6 +132,7 @@ fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCre
         return .retry;
     }
     if (std.mem.eql(u8, label, out_of_credits_options[1].label)) return .switch_model;
+    if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
     return .cancel;
 }
 
@@ -118,7 +141,7 @@ test "only the out-of-credits retry marks the turn as working" {
     // The user's answer to the picker marks nothing by itself (the worker's
     // test "a turn's start, an accepted answer or approval, and a continued
     // request mark began work until it is taken"); the choice does.
-    const expected = [_]agent_runtime.OutOfCreditsChoice{ .retry, .switch_model, .cancel };
+    const expected = [_]agent_runtime.OutOfCreditsChoice{ .retry, .switch_model, .switch_provider, .cancel };
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
@@ -650,6 +673,7 @@ pub fn Bindings(comptime App: type) type {
                 .hold_model_call = workerBridgeHoldModelCall,
                 .open_model_picker = workerBridgeOpenModelPicker,
                 .open_google_api_key_picker = workerBridgeOpenGoogleApiKeyPicker,
+                .open_provider_picker = workerBridgeOpenProviderPicker,
                 .semantic_notice = workerBridgeSemanticNotice,
                 .credential_refreshed = workerBridgeCredentialRefreshed,
                 .command_output = workerBridgeCommandOutput,
@@ -1640,9 +1664,10 @@ pub fn Bindings(comptime App: type) type {
         /// picker cancels.
         fn agentAskOutOfCredits(ctx: *anyopaque) !agent_runtime.OutOfCreditsChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             const entry = types.QuestionBatchEntry{
                 .question = "Out of credits. What should fx do?",
-                .options = &out_of_credits_options,
+                .options = outOfCreditsOptions(subagent),
             };
             const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
             defer if (answers) |owned| {
@@ -1876,6 +1901,26 @@ pub fn Bindings(comptime App: type) type {
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
+        }
+
+        /// The out-of-credits picker's "Switch provider" opens `/provider`
+        /// as typing it would. The picker takes the composer as its query,
+        /// so a draft there, or one a picker set aside, stays and the notice
+        /// says what to run.
+        fn workerBridgeOpenProviderPicker(ctx: *anyopaque) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime !@hasDecl(App, "runProviderCommand") or !@hasField(App, "input_runtime")) return;
+            if (workerPickerStaysOut(app, agent) or app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("provider", "provider picker not opened reason=composer_occupied", .{});
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .neutral,
+                    .body = "Clear the composer and run /provider to switch provider.",
+                }, true);
+                return;
+            }
+            try app.runProviderCommand(agent);
         }
 
         /// Whether a picker that set the person's draft aside keeps the

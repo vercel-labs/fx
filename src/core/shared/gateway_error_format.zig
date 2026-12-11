@@ -148,8 +148,9 @@ pub fn formatHttpRecoveryDiagnostic(alloc: Allocator, status: std.http.Status, d
 }
 
 /// The codes an error body uses when the account is out of credits or quota:
-/// OpenAI's used-up quota and the AI Gateway's credits requirement.
-const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required" };
+/// OpenAI's used-up quota, the AI Gateway's credits requirement, and the AI
+/// Gateway's HTTP 402 for a team whose credit balance is not positive.
+const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_required", "insufficient_funds" };
 
 /// Whether an HTTP error body says the account is out of credits or quota,
 /// read from the `error.code` or `error.type` its message shows.
@@ -169,6 +170,9 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     const alloc = std.testing.allocator;
     try std.testing.expect(namesOutOfCredits(alloc,
         \\{"error":{"code":"credit_card_required","message":"Buy credits to use AI Gateway."}}
+    ));
+    try std.testing.expect(namesOutOfCredits(alloc,
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at vercel.com.","type":"insufficient_funds"}}
     ));
     try std.testing.expect(namesOutOfCredits(alloc,
         \\{"error":{"type":"insufficient_quota","message":"You exceeded your current quota."}}

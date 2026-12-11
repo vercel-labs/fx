@@ -845,6 +845,9 @@ pub const WorkerEvent = union(enum) {
     question_requested,
     open_model_picker,
     open_google_api_key_picker,
+    /// The out-of-credits picker's "Switch provider": `/provider` opens while
+    /// the request waits.
+    open_provider_picker,
     semantic_notice: *const types.SemanticNotice,
     /// A turn checked the launch `--effort` against the model's levels: the
     /// screen shows the effort it runs at as the session's, and the launch
@@ -1092,6 +1095,15 @@ pub const WorkerRuntime = struct {
     /// a new login; the request's recovery reads and clears it
     /// (`RequestRecovery.sign_in_closed_flag`).
     recovery_sign_in_closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person switches provider while a request waits for
+    /// their answer; the request's recovery reads and clears it
+    /// (`RequestRecovery.end_flag`).
+    recovery_end_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person answers a request that waits for them, and
+    /// cleared when the main loop shows the worker's next recovery status, so
+    /// a provider switch never reads an old wait on the status row while the
+    /// answer's resend is on the wire (`recoveryAnswerUnread`).
+    recovery_answer_unread: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while the request waits for a follow-up the parent may give
     /// (`noteChildWaiting`); the parent's next message takes it.
     parent_may_continue: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1666,6 +1678,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
 
@@ -1681,6 +1694,14 @@ pub const WorkerRuntime = struct {
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
+    /// The person switched provider while a request waits for their answer:
+    /// the request ends on its failure and hands its prompt back, since it
+    /// was built for the old provider and never resends there. A request
+    /// that is not waiting ignores it.
+    pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_end_requested.store(true, .seq_cst);
+    }
+
     /// A request that waited for the user goes on without a call above, as
     /// after the out-of-credits picker's retry, or a sign-in another fx
     /// process stored (`began_work`).
@@ -1688,6 +1709,19 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    /// Whether the person answered a request that waited for them, and the
+    /// status row may still show that wait: its resend can be on the wire.
+    pub fn recoveryAnswerUnread(self: *const WorkerRuntime) bool {
+        return self.recovery_answer_unread.load(.seq_cst);
+    }
+
+    /// The main loop showed a recovery status the worker sent after the
+    /// person's answer, so the status row is current again.
+    pub fn noteRecoveryStatusShown(self: *WorkerRuntime) void {
+        self.recovery_answer_unread.store(false, .seq_cst);
     }
 
     pub fn cancellationStopsTurn(self: *WorkerRuntime) bool {
@@ -5219,6 +5253,23 @@ fn recoveryContinuationAdmission(
     return queued_count == 0 and !processing;
 }
 
+test "an answer to a waiting request stays unread until the next recovery status shows" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    runtime.requestRecoveryContinue();
+    // The request takes the answer and resends before the screen shows it.
+    _ = runtime.recovery_continue_requested.swap(false, .seq_cst);
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+    runtime.noteRecoveryStatusShown();
+    try std.testing.expect(!runtime.recoveryAnswerUnread());
+
+    // A picker's retry marks the turn as going on, as Enter does.
+    runtime.markBeganWork();
+    try std.testing.expect(runtime.recoveryAnswerUnread());
+}
+
 test "a queued worker event takes at most 64 bytes, whatever its kind" {
     // A turn can queue tens of thousands of text and output events, and each
     // takes the size of the largest kind, so large payloads stay boxed.
@@ -7068,6 +7119,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .question_requested => .question_requested,
         .open_model_picker => .open_model_picker,
         .open_google_api_key_picker => .open_google_api_key_picker,
+        .open_provider_picker => .open_provider_picker,
         .semantic_notice => |notice| .{ .semantic_notice = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
         .launch_effort_settled => |settled| .{ .launch_effort_settled = try boxOrFree(alloc, settled.*, freeNothing(model_capabilities.SettledLaunchEffort)) },
         .model_call => |record| .{ .model_call = try boxOrFree(alloc, try types.dupeModelCallRecord(alloc, record.*), types.freeModelCallRecordStrings) },
@@ -7124,7 +7176,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             owned.deinit(alloc);
         },
         .notification => {},
-        .open_model_picker, .open_google_api_key_picker => {},
+        .open_model_picker, .open_google_api_key_picker, .open_provider_picker => {},
         .semantic_notice => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
         .launch_effort_settled => |settled| alloc.destroy(settled),
         .model_call => |record| freeBox(alloc, record, types.freeModelCallRecordStrings),

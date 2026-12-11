@@ -4,6 +4,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -838,6 +839,8 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // A switch ends a wait for the person's answer, so its pickers show during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the
@@ -1113,9 +1116,10 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
+                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
                 else
                     false,
+                .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else

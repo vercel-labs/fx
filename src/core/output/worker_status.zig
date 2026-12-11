@@ -133,6 +133,13 @@ pub const State = union(enum) {
         };
     }
 
+    /// Whether the status shown is a request waiting for the user to answer
+    /// a failure other than an expired sign-in, such as a refusal or running
+    /// out of credits.
+    pub fn waitsForAnswer(self: *const State) bool {
+        return self.waitsForUser() and !self.waitsForSignIn();
+    }
+
     pub fn clear_route_recovery(self: *State) bool {
         return switch (self.*) {
             .route_recovery => blk: {
