@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fnmatch
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -36,7 +38,7 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process, release_dry_run
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, make_folder, path_error, present, read_text, resolved, write_text
 from scripts.zig_imports import show_error
 
 GOOD = "good"
@@ -137,15 +139,38 @@ def round_bound(commit_count: int, width: int) -> int:
     return math.ceil(2 / width) + math.ceil(math.log(max(commit_count - 1, 1), width + 1)) + 1
 
 
+def _json_files_under(root: pathlib.Path, what: str) -> list[pathlib.Path]:
+    """The `*.json` files in `root` and every folder under it, in order. A
+    folder that cannot be listed is PgsoError; a root that is not there has
+    none."""
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    try:
+        if not present(root):
+            return []
+        found = []
+        for folder, _folders, files in os.walk(root, onerror=stop):
+            found += [pathlib.Path(folder) / name for name in files if fnmatch.fnmatchcase(name, "*.json")]
+        return sorted(found)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(root, error)}") from error
+
+
+def _read_json(path: pathlib.Path, what: str) -> object:
+    try:
+        return json.loads(read_text(path, what))
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"the {what} {path} is not JSON: {error.msg}") from None
+
+
 def read_results(directory: pathlib.Path) -> dict[str, str]:
     """Every probe's verdict under `directory`, one `{"sha", "verdict"}` JSON
     file each. Two files that disagree about one commit make it skip."""
     results: dict[str, str] = {}
-    for path in sorted(directory.rglob("*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise PgsoError(f"cannot read the verdict {path}: {error}") from None
+    for path in _json_files_under(directory, "verdict folder"):
+        record = _read_json(path, "verdict")
         if not isinstance(record, dict) or not isinstance(record.get("sha"), str) or record.get("verdict") not in VERDICTS:
             raise PgsoError(f"the verdict {path} is not a sha and a verdict")
         sha, verdict = record["sha"], record["verdict"]
@@ -157,11 +182,8 @@ def read_planned(directory: pathlib.Path) -> set[str]:
     """Every commit an earlier round's plan, one JSON file each under
     `directory`, named to probe."""
     planned: set[str] = set()
-    for path in sorted(directory.rglob("*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise PgsoError(f"cannot read the plan {path}: {error}") from None
+    for path in _json_files_under(directory, "plan folder"):
+        record = _read_json(path, "plan")
         probes = record.get("probes") if isinstance(record, dict) else None
         if not isinstance(probes, list) or not all(isinstance(sha, str) for sha in probes):
             raise PgsoError(f"the plan {path} has no list of probes")
@@ -177,10 +199,7 @@ def with_lost_probes(results: Mapping[str, str], planned: set[str]) -> dict[str,
 
 
 def read_commits(path: pathlib.Path) -> list[str]:
-    try:
-        commits = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise PgsoError(f"cannot read the range {path}: {error}") from None
+    commits = _read_json(path, "range")
     if not isinstance(commits, list) or not all(isinstance(sha, str) and _SHA.fullmatch(sha) for sha in commits):
         raise PgsoError(f"the range {path} is not a list of commit ids")
     return commits
@@ -240,7 +259,7 @@ def download(repo: str, run_id: str, directory: pathlib.Path, gh: release_dry_ru
     `directory/results`. A round before any probe has neither, so those
     folders stay empty."""
     for folder in ("results", "plans"):
-        (directory / folder).mkdir(parents=True, exist_ok=True)
+        make_folder(directory / folder, f"bisect {folder} folder")
     gh(["run", "download", run_id, "--repo", repo, "--name", COMMITS_ARTIFACT, "--dir", str(directory)], None)
     names = gh(["api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100", "--jq", ".artifacts[].name"], None).split()
     for prefix, folder in ((RESULT_PREFIX, "results"), (PLAN_PREFIX, "plans")):
@@ -337,7 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "commits":
             commits = first_parent_range(arguments.good, arguments.bad)
             check_rounds(commits, arguments.width)
-            arguments.output.write_text(json.dumps(commits) + "\n", encoding="utf-8")
+            write_text(arguments.output, json.dumps(commits) + "\n", "bisect range")
             print(f"{len(commits) - 1} commits after {commits[0]}")
         elif arguments.command == "plan":
             outcome = plan(read_commits(arguments.commits), _verdicts(arguments), arguments.width)
@@ -345,7 +364,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif arguments.command == "download":
             download(arguments.repo, arguments.run_id, arguments.dir)
         elif arguments.command == "scenario":
-            run_scenario(arguments.repo_root.resolve(), arguments.binary.resolve(), arguments.name, arguments.output_dir, arguments.bun)
+            run_scenario(
+                resolved(arguments.repo_root, "scenario repository"),
+                resolved(arguments.binary, "candidate binary"),
+                arguments.name,
+                arguments.output_dir,
+                arguments.bun,
+            )
         else:
             found, text = report(read_commits(arguments.commits), _verdicts(arguments), arguments.width, arguments.repo)
             print(text, end="")
