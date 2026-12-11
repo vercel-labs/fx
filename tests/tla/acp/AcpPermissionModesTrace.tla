@@ -24,14 +24,14 @@ Match(o) ==
     /\ last.stored = o.stored
 
 StepFor(o) ==
-    CASE o.op = "set"    -> SetConfig(o.arg)
-      [] o.op = "legacy" -> SetLegacy(o.arg)
+    CASE o.op = "set"    -> DoSet(o.arg)
+      [] o.op = "legacy" -> DoLegacy(o.arg)
       [] o.op = "prompt" -> Prompt
       [] o.op = "resume" -> Resume
       [] o.op = "fresh"  -> Fresh
-      [] o.op = "new"    -> NewSession
-      [] o.op = "other"  -> External(o.arg)
-      [] o.op = "status" -> Status
+      [] o.op = "new"    -> DoNew
+      [] o.op = "other"  -> DoExternal(o.arg)
+      [] o.op = "status" -> DoStatus
       [] OTHER           -> FALSE
 
 ASSUME Len(TraceLog) >= 1 /\ TraceLog[1].op = "new"

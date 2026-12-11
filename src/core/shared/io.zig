@@ -1594,6 +1594,54 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     cleanup_temp = false;
 }
 
+/// `writeFileAtomic` for a file only its owner may read: the temporary file is new (never one another process put at
+/// its name) and private from before its first byte, so no other account can read the text while it is written, also
+/// where the file did not exist and the umask leaves new files readable to others.
+pub fn writeFileAtomicPrivate(alloc: std.mem.Allocator, path: []const u8, text: []const u8) !void {
+    e2eFailIfDurableMutationAttempted();
+    if (existingFilePermissions(path)) |existing_permissions| {
+        if (existing_permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+    }
+    const temp_path = try alloc.print("{s}.tmp.{d}", .{ path, nanoTimestamp() });
+    defer alloc.free(temp_path);
+
+    var cleanup_temp = false;
+    // Only on a failed write, whose error the caller gets: the temporary file left behind is private to the owner, so
+    // its failed removal changes nothing worth reporting over that error.
+    defer if (cleanup_temp) std.Io.Dir.deleteFileAbsolute(getIo(), temp_path) catch {};
+
+    {
+        var file = try std.Io.Dir.createFileAbsolute(getIo(), temp_path, .{ .exclusive = true, .permissions = private_file_permissions });
+        cleanup_temp = true;
+        defer file.close(getIo());
+        try file.writeStreamingAll(getIo(), text);
+        try file.sync(getIo());
+    }
+
+    try std.Io.Dir.renameAbsolute(temp_path, path, getIo());
+    cleanup_temp = false;
+}
+
+test "a private atomic write is private from its first byte, where a plain one takes the umask's mode" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const old_mask = std.c.umask(0o022);
+    defer _ = std.c.umask(old_mask);
+    const plain = try std.Io.Dir.path.join(alloc, &.{ root, "plain.json" });
+    defer alloc.free(plain);
+    const private = try std.Io.Dir.path.join(alloc, &.{ root, "private.json" });
+    defer alloc.free(private);
+    try writeFileAtomic(alloc, plain, "{}");
+    try writeFileAtomicPrivate(alloc, private, "{}");
+    // The plain write leaves a new file readable to others until someone changes its mode; the private one never is.
+    try std.testing.expect(existingFilePermissions(plain).?.toMode() & 0o044 != 0);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), existingFilePermissions(private).?.toMode() & 0o777);
+}
+
 const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
 const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
@@ -2016,6 +2064,32 @@ fn acquireTimedAdvisoryLockFile(
     existing: LockFileMode,
 ) !TimedAdvisoryLock {
     const file = try openOrCreatePrivateLockFile(dir, name, existing);
+    return lockOpenedFile(file, deadline_ms, cancel_flag, ops);
+}
+
+/// `acquireTimedAdvisoryLock` on a lock file that is already there, or null when there is none: it never makes one, for
+/// a writer that must leave no file behind.
+pub fn acquireTimedAdvisoryLockIfPresent(dir: *VerifiedDir, name: []const u8, deadline_ms: u64) !?TimedAdvisoryLock {
+    try validateRelativeLeaf(name);
+    const file = dir.dir.openFile(getIo(), name, .{
+        .mode = .read_write,
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.SymLinkLoop, error.IsDir, error.NotDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    verifyPrivateRegularFile(file) catch |err| {
+        file.close(getIo());
+        return err;
+    };
+    return try lockOpenedFile(file, deadline_ms, null, .{});
+}
+
+/// Waits until `file` is locked or `deadline_ms` passes. Takes `file`: it is closed on every error.
+fn lockOpenedFile(file: std.Io.File, deadline_ms: u64, cancel_flag: ?*const std.atomic.Value(bool), ops: LockOps) !TimedAdvisoryLock {
     errdefer file.close(getIo());
 
     const started = ops.now_ms(ops.ctx);

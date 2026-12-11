@@ -737,15 +737,23 @@ describe("shared MCP servers", () => {
       environment: { FX_MCP_WIRE_LOG: flakyWire, FX_MCP_PID_PATH: join(root.root, "flaky.pid"), FX_MCP_DISCOVER_DELAY_MS: "1500" },
     };
     writeFileSync(root.profile, JSON.stringify(profile));
+    // The change came from outside the sessions between turns, so a session asks about it at its next turn start
+    // (`src/core/control_files/guard.zig`); the person keeps it. A window that learns of the keep from the other asks
+    // nothing.
+    const keepIfAsked = async (tui: TmuxSession, reply: RegExp) => {
+      const pane = await tui.waitForPane((p) => p.includes("Keep the change to the file ~/.fx/mcp.json?") || reply.test(p), 20_000);
+      if (!reply.test(pane)) await tui.sendLiteralText("1");
+      await tui.waitForText(reply, 20_000);
+    };
     // A prompt reloads the config: A's owner starts the server, and B joins it once it is ready.
     await a.sendText("reload");
-    await a.waitForText(/A_RELOADED/, 20_000);
+    await keepIfAsked(a, /A_RELOADED/);
     await waitFor("the shared server's first start", () => serverStarts(flakyWire).length === 1);
     await a.sendText("/mcp");
     await a.waitForText(/flaky +ready · 1 tool/, 20_000);
     for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire), ...serverPids(flakyWire)]) cleanupPids.add(pid);
     await b.sendText("reload");
-    await b.waitForText(/B_RELOADED/, 20_000);
+    await keepIfAsked(b, /B_RELOADED/);
     expect(serverStarts(flakyWire).length).toBe(1);
 
     for (const pid of serverPids(flakyWire)) process.kill(pid, "SIGKILL");

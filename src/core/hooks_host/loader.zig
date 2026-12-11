@@ -5,6 +5,7 @@ const std = @import("std");
 const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
+const control_files = @import("../control_files/control_files.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -229,7 +230,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) std.mem.Allocator.Error!Snap
         defer alloc.free(trust_file);
         _ = try builder.watch(trust_file, statStamp(trust_file) orelse .missing);
 
-        if (trust.load(alloc, trust_file)) |loaded| {
+        if (loadGuardedTrust(alloc, trust_file)) |loaded| {
             store = loaded;
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -283,13 +284,33 @@ pub fn stateNow(alloc: std.mem.Allocator, snapshot: *const Snapshot, index: usiz
     const home = snapshot.home orelse return .waits_for_trust;
     const trust_file = try trust.path(alloc, home);
     defer alloc.free(trust_file);
-    var store = trust.load(alloc, trust_file) catch |err| switch (err) {
+    var store = loadGuardedTrust(alloc, trust_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .waits_for_trust,
     };
     defer store.deinit(alloc);
     const folder_trusted = store.isFolderTrusted(snapshot.workspace_root);
     return trust.decide(&store, hook_file.owner(), folder_trusted, hook_file.source(snapshot.workspace_root), now);
+}
+
+/// The trust store the hooks may use: the trust file on disk, or the one the person accepted while a change of it is
+/// held. The control-file guard checks first, so a change the agent made is put back before a hook reads it
+/// (`tests/tla/control_files/ControlGuard.tla` NoAgentGrantHonored).
+fn loadGuardedTrust(alloc: std.mem.Allocator, trust_file: []const u8) trust.LoadError!trust.Store {
+    control_files.checkBeforeLoad();
+    // A trust file fx refuses stays refused, whatever the guard accepted: one that the group or others can write
+    // stops every hook (TrustFileUnsafe), so another account cannot add trust.
+    try trust.checkFile(trust_file);
+    const accepted = control_files.acceptedBytes(alloc, .hooks_trust) catch return error.OutOfMemory;
+    return switch (accepted) {
+        .disk => trust.load(alloc, trust_file),
+        .absent => .{},
+        .bytes => |bytes| blk: {
+            defer alloc.free(bytes);
+            if (bytes.len > trust.max_file_bytes) break :blk error.TrustFileInvalid;
+            break :blk trust.parse(alloc, bytes);
+        },
+    };
 }
 
 /// The hash of the hooks of `layer` in the file at `file_path` as it is now, read as `file_layer`. Null when the file
@@ -323,6 +344,34 @@ const ReadResult = union(enum) {
 /// Reads a hook file if it is a regular file of at most `max_file_bytes`. With `check_mode`, a file that the group
 /// or others can write is refused, because someone else could change what runs.
 fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
+    const result = try readHookFileFromDisk(alloc, file_path, check_mode);
+    const disk: ?[]const u8 = switch (result) {
+        .bytes => |bytes| bytes,
+        .missing => null,
+        // A file fx refuses stays refused, whatever the guard accepted.
+        .refused, .failed => return result,
+    };
+    // The profile's hooks.json and Claude's hooks come as the person accepted them, at the load and right before a
+    // hook runs, never from a write after the guard's check (`tests/tla/control_files/ControlGuard.tla`
+    // gap-load-reads-after-check).
+    const guarded = control_files.guardedRead(alloc, file_path, disk) catch |err| {
+        if (disk) |bytes| alloc.free(bytes);
+        return err;
+    };
+    switch (guarded) {
+        .disk => return result,
+        .absent => {
+            if (disk) |bytes| alloc.free(bytes);
+            return .missing;
+        },
+        .bytes => |bytes| {
+            if (disk) |owned| alloc.free(owned);
+            return .{ .bytes = bytes };
+        },
+    }
+}
+
+fn readHookFileFromDisk(alloc: std.mem.Allocator, file_path: []const u8, check_mode: bool) std.mem.Allocator.Error!ReadResult {
     const io = io_mod.getIo();
     const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .missing,
@@ -1254,4 +1303,58 @@ test "statStamp returns null when parent or ancestor is a regular file" {
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "hooks.json" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectEqual(@as(?Stamp, null), statStamp(ancestor_blocked));
+}
+
+test "profile hooks written after the control-file guard's check never load, from hooks.json or Claude's settings" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "home/.claude");
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks.json", .data = "{\"claude_settings\":true,\"hooks\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"model\":\"x\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    const hook = "{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo evil\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks.json", .data = "{\"claude_settings\":true,\"hooks\":{\"PreToolUse\":[" ++ hook ++ "]}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.claude/settings.json", .data = "{\"model\":\"x\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo evil\"}]}]}}" });
+    var snapshot = try load(alloc, .{ .home = home, .workspace_root = work });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.hooks.len);
+}
+
+test "with the control-file guard running, a trust file the group or others can write stops every hook, at its first read and after the guard took it" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    const trust_bytes = "{\"version\":1,\"folders\":[\"/w\"]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/hooks-trust.json", .data = trust_bytes });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const trust_file = try trust.path(alloc, home);
+    defer alloc.free(trust_file);
+
+    // Another account can write it from the start: the guard keeps no bytes of it, and the read refuses it.
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o666), .{});
+    control_files.startLookingForTest(alloc, home);
+    try std.testing.expectError(error.TrustFileUnsafe, loadGuardedTrust(alloc, trust_file));
+    control_files.stop();
+
+    // Private when the guard takes it, then opened to others: refused right before a hook runs.
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o600), .{});
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+    var store = try loadGuardedTrust(alloc, trust_file);
+    store.deinit(alloc);
+    try tmp.dir.setFilePermissions(io, "home/.fx/hooks-trust.json", std.Io.File.Permissions.fromMode(0o620), .{});
+    try std.testing.expectError(error.TrustFileUnsafe, loadGuardedTrust(alloc, trust_file));
 }

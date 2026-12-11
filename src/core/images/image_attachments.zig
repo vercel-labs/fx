@@ -6,6 +6,7 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const child_wait = @import("../shared/child_wait.zig");
+const control_files = @import("../control_files/control_files.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
@@ -248,6 +249,9 @@ fn loadResolvedImageAttachment(
     resolved_path: []u8,
 ) !types.ImageAttachment {
     errdefer alloc.free(resolved_path);
+    // The guard's folder keeps copies of the control files, so an `@` path there is never read, as no file tool reads
+    // it (`control_files.classifyPath` `.guard_state`).
+    if (try control_files.classifyPath(alloc, resolved_path) == .guard_state) return error.ControlFilesState;
 
     var header: [64]u8 = undefined;
     const bytes = try readImageHeaderBytes(resolved_path, &header);

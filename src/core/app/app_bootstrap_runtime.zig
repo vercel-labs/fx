@@ -27,6 +27,8 @@ const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_files = @import("../control_files/control_files.zig");
+const control_file_writers = @import("../config/control_file_writers.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -247,6 +249,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn bootstrapInteractiveAppDefault(cfg: app_lifecycle.BootstrapConfig) !startup_state.StartupState {
+            // The guard's first look comes before the startup state reads the settings, the mode, MCP, hooks or
+            // profiles, so the footer and every load show the accepted state. The app's exit ends it.
+            if (comptime !host_target.is_wasm) control_files.start(std.heap.c_allocator, .tui, control_file_writers.writers(), null);
             return app_lifecycle.bootstrapInteractiveApp(cfg);
         }
 
@@ -636,6 +641,7 @@ pub fn Runtime(comptime App: type) type {
             // and are never saved.
             const permission_mode = launch_overrides.permission_mode orelse startup.permission_mode;
             app_permission_runtime.Runtime(App).initMode(app, agent, permission_mode);
+            if (comptime @hasField(App, "control_files_idle")) if (launch_overrides.permission_mode != null) app.control_files_idle.pinMode();
             app.permission_engine.replaceRules(app.alloc, startup.takePermissionRules());
             app.agent_step_limit = startup.agent_step_limit;
             if (comptime @hasField(App, "personal_shortcuts")) {

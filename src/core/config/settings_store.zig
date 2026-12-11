@@ -21,6 +21,7 @@ const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
 const themes = @import("../themes/themes.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -28,6 +29,24 @@ pub const max_model_bytes: usize = durable_model.max_bytes;
 const lock_deadline_ms: u64 = 2000;
 const backup_keep_count: usize = 5;
 const corrupt_keep_count: usize = 3;
+
+/// The store's writer lock, for the control-file guard's own put-back of `settings.json` in `profile_root`, taken only
+/// when `settings.lock` is already there, with the store's own wait. The guard never makes a file of the store's, so a
+/// put-back in a `--no-save` run writes nothing outside the guard's folder. Null when there is no lock file.
+pub fn lockIfPresent(profile_root: []const u8) !?io_mod.TimedAdvisoryLock {
+    var dir: io_mod.VerifiedDir = .{
+        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_root, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        },
+    };
+    defer dir.close();
+    return io_mod.acquireTimedAdvisoryLockIfPresent(&dir, "settings.lock", lock_deadline_ms) catch |err| switch (err) {
+        error.LockBusy => error.SettingsLockBusy,
+        error.LockUnsupported => error.SettingsLockUnsupported,
+        else => err,
+    };
+}
 
 pub const OpenMode = enum {
     read_only,
@@ -521,8 +540,10 @@ pub const Store = struct {
         self.* = undefined;
     }
 
+    /// The settings as fx uses them: the file with the control-file guard's accepted values of the trust and limit
+    /// keys laid over it, so a write after the guard's check never reaches a reader. Writers read the file itself.
     pub fn loadPrimary(self: *Store, alloc: Allocator) !PrimaryLoad {
-        var raw = try self.loadRawPrimary(alloc);
+        var raw = try self.loadGuardedPrimary(alloc);
         switch (raw) {
             .absent => return .absent,
             .oversized => return .oversized,
@@ -649,6 +670,11 @@ pub const Store = struct {
 
             const application = try applyMutationToRoot(arena, &root, mutation);
             if (!application.changed) {
+                // The file already has the mode or the full-access acknowledgment the person chose, as after another
+                // fx wrote the same value: the person's choice still affirms it, so the guard takes it as theirs.
+                if (mutation == .user and (mutation.user.permission_mode != null or mutation.user.yolo_acknowledged != null)) {
+                    control_files.accept(.settings, .{ .file = existing });
+                }
                 debug_trace.logf(
                     "config",
                     "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=unchanged error=none",
@@ -720,6 +746,9 @@ pub const Store = struct {
                 error.DurableReplacePreRenameFailed => return error.SettingsCommitFailed,
                 else => return err,
             };
+            // Only fx's own steps commit through here; the guard's put-back has its own writer, so this never runs
+            // inside a guard check.
+            control_files.accept(.settings, .{ .file = candidate });
             self.commit_count += 1;
             debug_trace.logf(
                 "config",
@@ -835,6 +864,32 @@ pub const Store = struct {
             return try std.Io.Dir.path.join(alloc, &.{ self.display_root, profile_paths.backups_dir_name, name });
         }
         return null;
+    }
+
+    fn loadGuardedPrimary(self: *Store, alloc: Allocator) !RawPrimary {
+        var raw = try self.loadRawPrimary(alloc);
+        if (raw == .oversized) return raw;
+        const disk: ?[]const u8 = switch (raw) {
+            .bytes => |bytes| bytes,
+            else => null,
+        };
+        const path = try std.Io.Dir.path.join(alloc, &.{ self.display_root, "settings.json" });
+        defer alloc.free(path);
+        const guarded = control_files.guardedRead(alloc, path, disk) catch |err| {
+            raw.deinit(alloc);
+            return err;
+        };
+        switch (guarded) {
+            .disk => return raw,
+            .absent => {
+                raw.deinit(alloc);
+                return .absent;
+            },
+            .bytes => |bytes| {
+                raw.deinit(alloc);
+                return .{ .bytes = bytes };
+            },
+        }
     }
 
     fn loadRawPrimary(self: *Store, alloc: Allocator) !RawPrimary {

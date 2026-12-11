@@ -5,6 +5,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("core/shared/io.zig");
 const hooks_host = @import("core/hooks_host/hooks_host.zig");
+const control_files = @import("core/control_files/control_files.zig");
+const startup_state = @import("core/config/startup_state.zig");
 const self_exe = @import("core/shared/self_exe.zig");
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
@@ -130,6 +132,7 @@ const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
+const app_control_files_runtime = @import("core/app/app_control_files_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
@@ -823,6 +826,8 @@ const App = struct {
     mcp: app_mcp_runtime.State = .{},
     /// What the last `/trust` listed, for `/trust yes` (app_folder_trust_runtime.zig).
     folder_trust: app_folder_trust_runtime.State = .{},
+    /// The control-file check while an agent process lives between steps (app_control_files_runtime.zig).
+    control_files_idle: app_control_files_runtime.State = .{},
     /// The `/hook` verbs, run off the UI thread (app_hook_job_runtime.zig).
     hook_job: app_hook_job_runtime.State = .{},
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
@@ -1546,6 +1551,9 @@ const App = struct {
             // running, such as a SessionEnd hook from /new (R3.9).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
+            // The idle check uses the guard, so it ends before the guard does.
+            self.control_files_idle.deinit();
+            control_files.stop();
         }
         self.hook_job.deinit();
         // The `/trace` job that its cancel above did not end gets until the
@@ -1712,6 +1720,9 @@ const App = struct {
             // The check holds the hook runtime, so it ends first (cancel, then join).
             self.hook_gate.deinit();
             if (self.user_hooks) |*rt| rt.deinit();
+            // The idle check uses the guard, so it ends before the guard does.
+            self.control_files_idle.deinit();
+            control_files.stop();
         }
 
         shutdown_trace.begin("credentials_save");
@@ -2801,6 +2812,32 @@ const App = struct {
         }
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
         self.mcp.signInAfterAdd();
+    }
+
+    /// A guard decision changed the accepted state of what this session applied: the mode and the MCP servers are
+    /// derived again from it, and a server whose config is no longer accepted stops (`control_files.Applied`).
+    pub fn reapplyControlFiles(self: *App, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet, mode_pinned: bool) void {
+        if (comptime host_target.is_wasm) return;
+        if (reapply.contains(.mcp_servers)) {
+            // A narrowing or a put-back stops a server fx no longer accepts at once; a change the person kept reaches
+            // the next turn, as a change to the files does.
+            if (person_kept.contains(.mcp_servers)) self.mcp.requestReloadBetweenTurns() else self.requestMcpHostReload();
+            self.applyMcpHostReload(self.screenAgent());
+        }
+        if (reapply.contains(.permission_mode)) {
+            // The agent loop already holds every action to a narrowing (`control_files.modeAtMost`); the footer and the
+            // session's own mode follow here.
+            const saved = startup_state.loadReappliedSettings(self.alloc, null, self.workspace_root) catch |err| {
+                debug_trace.logf("control_files", "mode not derived again err={s}: the session keeps its mode", .{@errorName(err)});
+                return;
+            };
+            const agent = &self.main_agent;
+            const current = app_permission_runtime.Runtime(App).viewOf(self, agent).mode;
+            const mode = control_files.reappliedMode(types.PermissionMode, current, saved.permission_mode, person_kept.contains(.permission_mode), mode_pinned);
+            debug_trace.logf("control_files", "mode derived again current={s} saved={s} applied={s}", .{ @tagName(current), @tagName(saved.permission_mode), @tagName(mode) });
+            if (mode != current) app_permission_runtime.Runtime(App).setMode(self, agent, mode);
+        }
+        RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
     }
 
     /// Whether no agent's turn runs or is queued. A prompt that waits to
@@ -4415,6 +4452,7 @@ const App = struct {
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
+        if (try app_control_files_runtime.tick(self, &self.control_files_idle)) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         try app_commands.Handlers(App).collectTraceFacts(self);
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -9092,7 +9130,17 @@ test "a hidden agent's clipboard read waits while a scrollback handoff is pendin
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    // The notice wraps at the shell's width, which the shell leaves
+    // undefined until fx sets it from the terminal, so the test sets it.
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } } };
     defer app.shell.deinit(alloc);
     defer app.pacer.deinit(alloc);
     defer app.input_runtime.deinit(alloc);

@@ -58,8 +58,10 @@ const runtime_config = @import("config.zig");
 const cache_warming = @import("cache_warming.zig");
 const runtime_finalization = @import("finalization.zig");
 const runtime_deps = @import("deps.zig");
+const ReappliedSettings = runtime_deps.ReappliedSettings;
 const credential_renewal = @import("credential_renewal.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
+const control_files = @import("../../control_files/control_files.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const runtime_context_state = @import("runtime_context.zig");
 const effort_anchor_state = @import("effort_anchor.zig");
@@ -8053,6 +8055,8 @@ pub fn processAgentPrompt(
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
     if (comptime !host_target.is_wasm) {
+        // The person's control files are checked before the turn loads its hooks (`control_files.zig`).
+        guardControlFiles(deps, .turn_start, effective_lifecycle.user_hooks);
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -10643,6 +10647,66 @@ const ToolCallScope = struct {
         if (self.prepared_file_mutation) |*prepared| prepared.deinit(self.arena);
     }
 };
+
+/// Runs the control-file guard's check at `point` and shows what it found: each notice, and each question it asks the
+/// person through the host's prompt. What fx applied from a file whose accepted state changed is derived again at
+/// once: the hooks here, so a put-back or a narrowing holds for the next hook (`tests/tla/control_files/ControlGuard.tla`
+/// NarrowingTakesEffect), and the host's own values through `reapply_control_files`.
+fn guardControlFiles(deps: *const AgentRuntimeDeps, point: control_files.Point, user_hooks: ?*runtime_lifecycle.UserHooksRuntime) void {
+    if (comptime host_target.is_wasm) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const outcome = control_files.check(arena, point);
+    showControlFiles(deps, outcome);
+    var reapply = control_files.reapplyOf(outcome);
+    var person_kept: control_files.AppliedSet = .empty;
+    for (outcome.questions) |question| {
+        const ask = deps.ask_control_file orelse continue;
+        // An unanswered question keeps its change held: fx loads nothing from it.
+        const keep = ask(deps.ctx, arena, question) catch |err| {
+            debug_trace.logf("control_files", "question not answered id={d} err={s}", .{ question.id, @errorName(err) });
+            continue;
+        };
+        const answered = control_files.answer(arena, question.id, keep);
+        showControlFiles(deps, answered);
+        reapply.setUnion(control_files.reapplyOf(answered));
+        person_kept.setUnion(answered.person_kept);
+    }
+    if (reapply.count() == 0) return;
+    debug_trace.logf("control_files", "reapply permission_mode={} permission_rules={} mcp_servers={} hooks={}", .{
+        reapply.contains(.permission_mode),
+        reapply.contains(.permission_rules),
+        reapply.contains(.mcp_servers),
+        reapply.contains(.hooks),
+    });
+    // The settings as accepted now, read once for the mode and the hooks switch.
+    const settings: ?ReappliedSettings = if (reapply.contains(.permission_mode) or reapply.contains(.hooks))
+        if (deps.load_reapplied_settings) |load| load(deps.ctx) else null
+    else
+        null;
+    if (settings) |now| {
+        if (reapply.contains(.permission_mode)) control_files.applyAcceptedMode(types.PermissionMode, now.permission_mode, person_kept.contains(.permission_mode));
+        // A start that held `experimental.hooks` started the hooks off; the person's "keep" turns them on.
+        if (reapply.contains(.hooks)) if (user_hooks) |runtime| {
+            if (now.experimental_hooks) runtime.turnOn() else runtime.turnOff();
+        };
+    }
+    if (reapply.contains(.hooks)) {
+        if (user_hooks) |runtime| runtime.reload();
+        control_files.hooksLoaded();
+    }
+    // The permission rules need nothing here: a narrowing paused the allow rules in the guard (`control_files.allowRulesPaused`).
+    if (deps.reapply_control_files) |host| host(deps.ctx, reapply, person_kept);
+}
+
+fn showControlFiles(deps: *const AgentRuntimeDeps, outcome: control_files.Outcome) void {
+    for (outcome.notices) |notice| {
+        deps.pushControlFileNotice(notice) catch |err| {
+            debug_trace.logf("control_files", "dropped control file notice item={s} err={s}", .{ @tagName(notice.item), @errorName(err) });
+        };
+    }
+}
 
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
@@ -14163,6 +14227,10 @@ fn processQueuedPromptLoop(
         // A direct call of an MCP tool fx didn't send fails and points the
         // model at toolbox run: listing the tool now would change the tools
         // every earlier request sent (`Toolbox.tla` ToolsFixed).
+        // A change made while fx waited for the model is judged before the calls are prepared, so the PreToolUse hooks
+        // see it, and before the step counts as the agent's, so the person's own edit in that wait is asked about or
+        // taken, not put back (`tests/tla/control_files/ControlGuard.tla`).
+        guardControlFiles(deps, .before_step, lifecycle.user_hooks);
         const prepared_tool_calls = try arena.alloc(
             PreparedToolCall,
             completion.tool_calls.len,
@@ -14575,6 +14643,9 @@ fn processQueuedPromptLoop(
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
+        control_files.noteAgentStep();
+        var step_mark_open = true;
+        defer if (step_mark_open) control_files.noteAgentStepEnd();
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             // What the model called, which an interrupted turn saves; the
@@ -16773,7 +16844,13 @@ fn processQueuedPromptLoop(
                     &.{feedback},
                 );
             }
+            // Each call's changes to the person's control files are put back before the next call can load them.
+            guardControlFiles(deps, .after_step, lifecycle.user_hooks);
         }
+        // A parallel group's calls end without the line above.
+        step_mark_open = false;
+        control_files.noteAgentStepEnd();
+        guardControlFiles(deps, .after_step, lifecycle.user_hooks);
 
         if (user_hooks.active()) {
             // The user's PostToolBatch hooks see every call of this step, named as the per-call hooks name them.

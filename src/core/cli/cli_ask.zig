@@ -40,6 +40,8 @@ const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_files = @import("../control_files/control_files.zig");
+const control_file_writers = @import("../config/control_file_writers.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -376,6 +378,9 @@ const JsonNotice = struct {
     topic: []const u8,
     tone: []const u8,
     text: []u8,
+    /// Owned. More members of the notice's JSON object, each after a comma, such as a control-file notice's `file`,
+    /// `action`, `keys`, and `held_copy`. Null for every other notice.
+    extra: ?[]u8 = null,
 };
 
 /// The notices a run showed, kept for `fx ask --json`. Each text is cut to
@@ -389,6 +394,11 @@ const JsonNoticeLog = struct {
     dropped: usize = 0,
 
     pub fn record(self: *JsonNoticeLog, alloc: Allocator, topic: []const u8, tone: []const u8, text: []const u8) void {
+        self.recordWithExtra(alloc, topic, tone, text, null);
+    }
+
+    /// `record` with `extra`, the notice's other JSON members, copied.
+    pub fn recordWithExtra(self: *JsonNoticeLog, alloc: Allocator, topic: []const u8, tone: []const u8, text: []const u8, extra: ?[]const u8) void {
         if (self.items.items.len >= max_count) {
             self.dropped += 1;
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: the {d}-notice limit is full", .{ topic, max_count });
@@ -403,8 +413,15 @@ const JsonNoticeLog = struct {
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its copy could not be made", .{topic});
             return;
         };
-        self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned }) catch {
+        const owned_extra = if (extra) |members| alloc.dupe(u8, members) catch {
             alloc.free(owned);
+            self.dropped += 1;
+            debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its copy could not be made", .{topic});
+            return;
+        } else null;
+        self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned, .extra = owned_extra }) catch {
+            alloc.free(owned);
+            if (owned_extra) |members| alloc.free(members);
             self.dropped += 1;
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its list could not grow", .{topic});
         };
@@ -417,7 +434,10 @@ const JsonNoticeLog = struct {
 };
 
 fn freeJsonNoticeTexts(alloc: Allocator, notices: []const JsonNotice) void {
-    for (notices) |notice| alloc.free(notice.text);
+    for (notices) |notice| {
+        alloc.free(notice.text);
+        if (notice.extra) |members| alloc.free(members);
+    }
 }
 
 /// Copies notices into a result, which then owns the copies.
@@ -430,7 +450,9 @@ fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice 
         alloc.free(out);
     }
     for (notices, 0..) |notice, i| {
-        out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = try alloc.dupe(u8, notice.text) };
+        const text = try alloc.dupe(u8, notice.text);
+        errdefer alloc.free(text);
+        out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = text, .extra = if (notice.extra) |members| try alloc.dupe(u8, members) else null };
         copied += 1;
     }
     return out;
@@ -1014,6 +1036,7 @@ const AskContext = struct {
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
         if (self.user_hooks) |*rt| rt.deinit();
+        control_files.stop();
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -1716,6 +1739,17 @@ fn askErrorNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.ImagePreparationFailed => image_attachments.image_preparation_failed_notice,
         error.ModelImageCapabilityUnavailable => image_attachments.model_image_capability_unavailable_notice,
+        error.InvalidProfileConfiguration => settings_unusable_notice,
+        else => null,
+    };
+}
+
+const settings_unusable_notice = config_runtime.settings_unusable_message;
+
+/// The notice `fx ask --json` keeps for an error that stopped the start, or null.
+fn startErrorJsonNotice(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.InvalidProfileConfiguration => settings_unusable_notice,
         else => null,
     };
 }
@@ -1978,7 +2012,24 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            if (startErrorJsonNotice(err)) |text| {
+                // The settings file is a control file fx uses none of: the notice names it, as the guard's do.
+                const path = config_runtime.userSettingsPath(alloc) catch null;
+                defer if (path) |value| alloc.free(value);
+                var members: std.Io.Writer.Allocating = .init(alloc);
+                defer members.deinit();
+                if (path) |value| {
+                    try members.writer.writeAll(",\"file\":");
+                    try text_utils.writeJsonCompact(value, &members.writer);
+                }
+                try members.writer.writeAll(",\"action\":\"held\"");
+                var notice = [_]JsonNotice{.{ .topic = "control_file", .tone = "warning", .text = try alloc.dupe(u8, text), .extra = try alloc.dupe(u8, members.written()) }};
+                defer alloc.free(notice[0].text);
+                defer alloc.free(notice[0].extra.?);
+                const encoded = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = @errorName(err), .notices = &notice }, options.stream_events);
+                defer alloc.free(encoded);
+                try deps.write_stdout(deps.stdout_ctx, encoded);
+            } else try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
         }
         return 1;
     };
@@ -2161,6 +2212,8 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    /// The run started the control-file guard; it ends after the context, which joins every subagent.
+    stop_control_files: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
         // First: it reads with the run's startup transport.
@@ -2192,6 +2245,7 @@ const AskExitScope = struct {
         if (self.shutdown_command_auth) command_auth.shutdown();
         if (self.startup) |s| s.deinit(self.alloc);
         if (self.owned_prompt) |p| self.alloc.free(p);
+        if (self.stop_control_files) control_files.stop();
     }
 };
 
@@ -2213,6 +2267,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
+    if (comptime !host_target.is_wasm) {
+        // The guard's first look comes before the startup state reads the settings, the mode, MCP, hooks or profiles.
+        control_files.start(std.heap.c_allocator, .ask, control_file_writers.writers(), null);
+        scope.stop_control_files = true;
+    }
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
     // refresh sends, it runs to its end and saves the new login, and the
     // check after it exits 130 before the gateway warm-up starts.
@@ -3144,6 +3203,9 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
         .push_hook_notice = pushHookNotice,
+        .push_control_file_notice = pushControlFileNotice,
+        .load_reapplied_settings = loadReappliedSettings,
+        .reapply_control_files = reapplyControlFiles,
         .push_context_notice = pushContextNotice,
         .push_session_notice = pushSessionNotice,
         .push_route_recovery_status = pushRouteRecoveryStatus,
@@ -4865,6 +4927,73 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     try writeNoticeLine(ctx, text);
 }
 
+fn loadReappliedSettings(raw_ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const now = startup_state.loadReappliedSettings(std.heap.c_allocator, null, ctx.workspace_root) catch |err| {
+        debug_trace.logf("control_files", "settings not read again err={s}: the run keeps what it applied", .{@errorName(err)});
+        return null;
+    };
+    return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
+}
+
+/// The MCP config the guard accepts now goes into the run's host in place, so a server no longer allowed stops and its
+/// tools go. The mode, the rules and the hooks are applied by the agent loop (`control_files.Applied`).
+fn reapplyControlFiles(raw_ctx: *anyopaque, reapply: control_files.AppliedSet, _: control_files.AppliedSet) void {
+    if (comptime host_target.is_wasm) return;
+    if (!reapply.contains(.mcp_servers)) return;
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const run_host = ctx.mcp_host orelse return;
+    const load = ctx.deps.load_mcp_host orelse return;
+    const alloc = std.heap.c_allocator;
+    const loaded = load(alloc, ctx.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities, .reuse = run_host }) catch |err| blk: {
+        debug_trace.logf("control_files", "MCP config not loaded again err={s}: every server stops", .{@errorName(err)});
+        break :blk null;
+    };
+    if (loaded == run_host) return;
+    // No server is left, or the host could not take the config in place: the run's servers stop, and none starts
+    // from a config the guard no longer accepts. The run keeps its one host, which its tools are wired to.
+    if (loaded) |other| other.destroy();
+    var inherited = io_mod.cloneEnvironMap(alloc) catch return;
+    defer inherited.deinit();
+    run_host.reload(&.{}, &inherited, &.{}) catch |err| {
+        debug_trace.logf("control_files", "MCP servers not stopped err={s}", .{@errorName(err)});
+    };
+}
+
+fn pushControlFileNotice(raw_ctx: *anyopaque, notice: control_files.Notice) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    // Every control-file notice is a warning, a narrowing too: a file the person relies on changed.
+    const tone: types.NoticeTone = .warning;
+    if (ctx.output_mode.capturesJson()) {
+        var members: std.Io.Writer.Allocating = .init(ctx.alloc);
+        defer members.deinit();
+        try writeControlFileMembers(&members.writer, notice);
+        ctx.notice_log.recordWithExtra(ctx.alloc, "control_file", @tagName(tone), notice.text, members.written());
+    }
+    // The JSON keeps the topic; the person reads the text alone, which names the file.
+    if (ctx.presenter) |presenter| return presenter.pushNotice(.{ .topic = "", .tone = tone, .body = notice.text });
+    try writeNoticeLine(ctx, notice.text);
+}
+
+/// The control-file notice's own JSON members: `file`, `action`, then `keys` and `held_copy` when it has them.
+fn writeControlFileMembers(writer: *std.Io.Writer, notice: control_files.Notice) !void {
+    try writer.writeAll(",\"file\":");
+    try text_utils.writeJsonCompact(notice.file, writer);
+    try writer.print(",\"action\":\"{s}\"", .{@tagName(notice.action)});
+    if (notice.keys.len > 0) {
+        try writer.writeAll(",\"keys\":[");
+        for (notice.keys, 0..) |key, index| {
+            if (index > 0) try writer.writeByte(',');
+            try text_utils.writeJsonCompact(key, writer);
+        }
+        try writer.writeByte(']');
+    }
+    if (notice.held_copy) |path| {
+        try writer.writeAll(",\"held_copy\":");
+        try text_utils.writeJsonCompact(path, writer);
+    }
+}
+
 /// Keeps a copy of a notice for `fx ask --json`. The notice still prints on stderr either way.
 fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []const u8) void {
     if (!ctx.output_mode.capturesJson()) return;
@@ -5869,6 +5998,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
         try text_utils.writeJsonCompact(notice.text, writer);
+        if (notice.extra) |members| try writer.writeAll(members);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -13406,7 +13536,8 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     const profile_fail_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testFailStartupInvalidProfile);
     const profile_code = try runWithDeps(alloc, &.{ "--stream-events", "hello" }, testConfig(), profile_fail_deps);
     try std.testing.expectEqual(@as(u8, 1), profile_code);
-    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "invalid profile configuration") != null);
+    // A settings file fx cannot use: the words say what fx did and where to look.
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx could not use your settings file, so it sent nothing and ran nothing.") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "InvalidProfileConfiguration") == null);
     {
         var parsed_profile = try std.json.parseFromSlice(
@@ -13417,6 +13548,11 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
         );
         defer parsed_profile.deinit();
         try std.testing.expectEqualStrings("InvalidProfileConfiguration", parsed_profile.value.object.get("error").?.string);
+        const notices = parsed_profile.value.object.get("notices").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), notices.len);
+        try std.testing.expectEqualStrings("control_file", notices[0].object.get("topic").?.string);
+        try std.testing.expectEqualStrings("held", notices[0].object.get("action").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, notices[0].object.get("text").?.string, "fx could not use your settings file"));
     }
 
     if (comptime supports_headless_interrupt) {

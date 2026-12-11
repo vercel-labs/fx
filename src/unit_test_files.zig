@@ -103,6 +103,7 @@ test {
     _ = @import("core/app/app_bootstrap_runtime.zig");
     _ = @import("core/app/app_callbacks.zig");
     _ = @import("core/app/app_commands.zig");
+    _ = @import("core/app/app_control_files_runtime.zig");
     _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
     _ = @import("core/app/app_folder_trust_runtime.zig");
@@ -211,6 +212,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
+    _ = @import("core/config/control_file_writers.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
@@ -228,6 +230,19 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/control_files/compare.zig");
+    _ = @import("core/control_files/control_files.zig");
+    _ = @import("core/control_files/guard.zig");
+    _ = @import("core/control_files/items.zig");
+    _ = @import("core/control_files/keys.zig");
+    _ = @import("core/control_files/live_answer.zig");
+    _ = @import("core/control_files/live_runs.zig");
+    _ = @import("core/control_files/meet.zig");
+    _ = @import("core/control_files/narrows.zig");
+    _ = @import("core/control_files/plan.zig");
+    _ = @import("core/control_files/put_back.zig");
+    _ = @import("core/control_files/record.zig");
+    _ = @import("core/control_files/run_id.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");

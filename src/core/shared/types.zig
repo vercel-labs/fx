@@ -717,6 +717,8 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         .{ "OutputWriteFailed", "couldn't write the output" },
         // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
         .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
+        // A start that could not tell which provider the person chose (`control_files.requestsHeld`).
+        .{ "PromptDestinationUndecided", "fx sent no prompt: your settings changed while fx could not tell who changed them, so fx cannot tell where you chose to send prompts. Run fx in a terminal to choose, then start fx again" },
     };
     inline for (pairs) |pair| {
         if (std.mem.eql(u8, raw, pair[0])) return pair[1];

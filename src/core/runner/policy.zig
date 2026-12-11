@@ -20,6 +20,7 @@ const sha256 = @import("sha256.zig");
 const setup_host = @import("setup_host.zig");
 const vercel = @import("vercel/vercel.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -422,15 +423,7 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
-    var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
-        if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
-    };
-    defer file.close(zio);
-    const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
-    };
+    const text = (try readConfigText(self, arena, &sandbox, config_path)) orelse return;
 
     var diagnostic: config.Diagnostic = .{};
     const parsed = config.parse(arena, text, home, &diagnostic) catch |err| {
@@ -453,6 +446,42 @@ fn read(self: *Policy, fx_home: []const u8, home: []const u8, path_env: ?[]const
     for (parsed.profiles, 0..) |profile, index| profiles[index] = .{ .name = profile.name, .args = profile.args };
     self.profiles = profiles;
     try prepare(self.provider, fx_home, &sandbox, path_env, parsed);
+}
+
+/// The config's text, or null when there is none. While a change to the file made outside fx's steps is held or waits
+/// for the person, the control-file guard gives the text the person accepted, so the rules never come from the
+/// changed file.
+fn readConfigText(self: *Policy, arena: Allocator, sandbox: *io_mod.VerifiedDir, config_path: []const u8) Allocator.Error!?[]const u8 {
+    control_files.checkBeforeLoad();
+    // The rules are read once, here, so a held change that neither version of the file can stand for refuses every
+    // command for this run, also in full access: no config would run them on this machine.
+    if (control_files.sandboxUndecided()) {
+        debug_trace.logf("sandbox", "event=config_held effect=no_command_placed", .{});
+        try invalid(self, arena, "{s} changed while fx could not tell who changed it, so fx runs no shell command in this run. Decide about the change, then start fx again", .{config_path});
+        return null;
+    }
+    switch (try control_files.acceptedBytes(arena, .sandbox)) {
+        .disk => {},
+        .absent => {
+            debug_trace.logf("sandbox", "event=config_held effect=accepted_state_has_no_config", .{});
+            return null;
+        },
+        .bytes => |bytes| {
+            debug_trace.logf("sandbox", "event=config_held effect=accepted_rules_used", .{});
+            return bytes;
+        },
+    }
+    var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
+        if (err == error.FileNotFound) return null;
+        try invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return null;
+    };
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return null;
+    };
 }
 
 /// Creates the state folder and finds the provider. A problem here leaves the
@@ -1279,6 +1308,28 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     const isolated = try policy.place(arena, repo, "zig build test", null, null);
     try testing.expectEqual(command_environment.Placement.isolated, isolated.placement);
     try testing.expect(isolated.launch != null);
+}
+
+test "a sandbox config written after the control-file guard's check is not the one the policy loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    try tmp.dir.createDirPath(testing.io, "home/.fx/sandbox");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"grace_ms\":2000}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ home, ".fx" });
+    defer alloc.free(fx_home);
+    control_files.startLookingForTest(alloc, home);
+    defer control_files.stop();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.fx/sandbox/config.json", .data = "{\"grace_ms\":9000}" });
+    const loaded = try load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    defer loaded.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const expected = try config.fingerprintWithoutRemote(arena_state.allocator(), "{\"grace_ms\":2000}");
+    try testing.expectEqualSlices(u8, &expected, &loaded.config_fingerprint);
 }
 
 test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block the policy or the call gives back holds it" {

@@ -29,6 +29,7 @@ FRONT_DOORS = {
     "agents": ("src/core/agents", "agents.zig"),
     "child-env": ("src/core/child_env", "child_env.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
+    "control-files": ("src/core/control_files", "control_files.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),

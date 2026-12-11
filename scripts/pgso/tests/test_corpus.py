@@ -121,6 +121,10 @@ VERIFICATION_E2E_TESTS = (
     "google-provider.test.ts",
     "google-sign-in.test.ts",
     "agent-profile-escalation.test.ts",
+    "control-files.test.ts",
+    "tui-control-files.test.ts",
+    "control-files-startup.test.ts",
+    "control-files-peers.test.ts",
     "tui-slow-terminal.test.ts",
 )
 

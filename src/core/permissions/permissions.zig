@@ -5,7 +5,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_files = @import("../control_files/control_files.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -401,31 +401,6 @@ const FileTargetPolicyDecision = union(enum) {
     prompt_required: bool,
 };
 
-/// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
-/// folder is resolved the way a target is, so a symlinked parent cannot hide the file. A process with no home
-/// folder has no trust file, so nothing is refused. Names compare without case, because on macOS a name that
-/// differs only in case can be the same file.
-fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
-    const home = io_mod.homeDir() orelse return false;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const trust_path = try hooks_host.trust.path(arena, home);
-    const folder = std.Io.Dir.path.dirname(trust_path) orelse return std.ascii.eqlIgnoreCase(target, trust_path);
-    // The folder resolves through its nearest existing parent, as a new
-    // file's target does, so a symlinked home names the file before the
-    // folder exists. Out of memory is returned: the unresolved folder would
-    // not name the file a target resolves to through a symlink, so the write
-    // would pass. Any other failure, such as no parent that exists, compares
-    // the folder as written.
-    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder, 0) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => folder,
-    };
-    const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
-    return std.ascii.eqlIgnoreCase(target, resolved);
-}
-
 /// The control dir's root (`--control-dir`), absolute, or empty when it is
 /// off. No file tool writes under it: a command there acts for the person
 /// (RULES.md R4.4). The control runtime sets it once at startup, before any
@@ -441,7 +416,7 @@ pub fn protectControlRoot(absolute_root: []const u8) error{NameTooLong}!void {
 
 /// Whether `target`, a canonical path from the resolver, is the control root or
 /// inside it. The root resolves the way a target does, so a symlinked parent
-/// cannot hide it, and names compare without case, as `namesHooksTrustFile`
+/// cannot hide it, and names compare without case, as the control-file guard's path check
 /// does.
 fn insideControlRoot(alloc: std.mem.Allocator, target: []const u8) !bool {
     if (control_root_len == 0) return false;
@@ -488,9 +463,12 @@ pub fn prepareFileMutationTargets(
     }
 
     // Every file tool admits its target here, before any permission mode, so full access is checked too.
-    if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
-        return .{ .target_resolution_failure = .hooks_trust_file };
-    }
+    const control_file = switch (try control_files.classifyPath(alloc, bounded.canonical_target_path)) {
+        .refused => return .{ .target_resolution_failure = .hooks_trust_file },
+        .guard_state => return .{ .target_resolution_failure = .control_files_state },
+        .person_only => true,
+        .free => false,
+    };
     if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .control_dir };
     }
@@ -518,13 +496,15 @@ pub fn prepareFileMutationTargets(
     const item_count = assembleFileTargetDrafts(bounded, walk, traversal, &draft_scratch);
     const drafts = draft_scratch[0..item_count];
 
-    return .{ .prepared = try ownedResolvedFileTargets(
+    var prepared = try ownedResolvedFileTargets(
         alloc,
         bounded,
         walk.anchor_identity,
         traversal,
         drafts,
-    ) };
+    );
+    prepared.control_file = control_file;
+    return .{ .prepared = prepared };
 }
 
 pub fn evaluatePreparedFileMutationTargets(
@@ -1105,14 +1085,16 @@ pub fn resolveFileToolPath(
     path_arg: []const u8,
     mode: types.ResolveMode,
 ) ![]const u8 {
-    if (!allowsExternalPath(tool_name)) {
-        return pathing.resolveWorkspacePath(arena, workspace_root, path_arg, mode);
-    }
-
-    return switch (mode) {
-        .existing => pathing.resolveWorkspaceOrExternalPath(arena, workspace_root, path_arg),
-        .create => pathing.resolveWorkspaceOrExternalCreatePath(arena, workspace_root, path_arg),
+    const resolved = if (!allowsExternalPath(tool_name))
+        try pathing.resolveWorkspacePath(arena, workspace_root, path_arg, mode)
+    else switch (mode) {
+        .existing => try pathing.resolveWorkspaceOrExternalPath(arena, workspace_root, path_arg),
+        .create => try pathing.resolveWorkspaceOrExternalCreatePath(arena, workspace_root, path_arg),
     };
+    // The guard's record and held copies hold copies of the control files, so no tool reads them, in any mode: a read
+    // of one would pass a rule that denies reading the file itself.
+    if (try control_files.classifyPath(arena, resolved) == .guard_state) return error.ControlFilesState;
+    return resolved;
 }
 
 const external_path_tools = [_][]const u8{
@@ -1151,7 +1133,7 @@ test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too
     try std.testing.expect(!rulesHideTool(.{}, "shell"));
 }
 
-test "the hooks trust file is refused as a file-mutation target, and a file beside it is not" {
+test "the hooks trust file is refused as a file-mutation target, the other control files are marked, and a plain file is not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1172,11 +1154,18 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
         ),
         .prepared => return error.TestExpectedRefusal,
     }
-    var beside = switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hooks.json"))) {
+    var hooks = switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hooks.json"))) {
         .target_resolution_failure => return error.TestUnexpectedResult,
         .prepared => |value| value,
     };
-    defer beside.deinit(alloc);
+    defer hooks.deinit(alloc);
+    try std.testing.expect(hooks.control_file);
+    var plain = switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/notes.txt"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer plain.deinit(alloc);
+    try std.testing.expect(!plain.control_file);
 }
 
 test "no file tool writes inside the control dir, and a file beside it is written" {
@@ -1774,7 +1763,10 @@ fn evaluateRulesetForTool(rules: []const types.PermissionRule, permission: []con
     }
 
     var matched: ?RuleDecision = null;
+    const allows_paused = control_files.allowRulesPaused();
     for (rules) |rule| {
+        // A narrowing of the rules came in while fx runs: no allow rule lets an action skip its check.
+        if (allows_paused and rule.action == .allow) continue;
         if (!ruleMatchesPermission(rule.permission, permission, tool_name)) continue;
         const action: RuleDecision = switch (rule.action) {
             .allow => .allow,
@@ -1784,6 +1776,8 @@ fn evaluateRulesetForTool(rules: []const types.PermissionRule, permission: []con
         if (!ruleTargetMatches(permission, action, rule.pattern, pattern)) continue;
         matched = action;
     }
+    // A hook change waits for the person: every action asks them, unless a rule denies it.
+    if (control_files.actionsNeedPerson() and matched != .deny) return .ask;
     return matched;
 }
 
@@ -1791,7 +1785,9 @@ fn evaluateWebFetchRuleset(rules: []const types.PermissionRule, pattern: []const
     if (!isCanonicalWebFetchDomainPattern(pattern)) return null;
 
     var matched: ?RuleDecision = null;
+    const allows_paused = control_files.allowRulesPaused();
     for (rules) |rule| {
+        if (allows_paused and rule.action == .allow) continue;
         if (!webFetchRuleApplies(rule, pattern)) continue;
         matched = switch (rule.action) {
             .allow => .allow,
@@ -1799,6 +1795,7 @@ fn evaluateWebFetchRuleset(rules: []const types.PermissionRule, pattern: []const
             .deny => .deny,
         };
     }
+    if (control_files.actionsNeedPerson() and matched != .deny) return .ask;
     return matched;
 }
 

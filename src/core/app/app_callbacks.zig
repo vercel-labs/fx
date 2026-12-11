@@ -8,6 +8,8 @@ const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const startup_state = @import("../config/startup_state.zig");
+const host_target = @import("../hosts/target.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -33,6 +35,7 @@ const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const control_files = @import("../control_files/control_files.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
@@ -452,6 +455,10 @@ pub fn Bindings(comptime App: type) type {
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
                 .push_hook_notice = agentPushHookNotice,
+                .push_control_file_notice = agentPushControlFileNotice,
+                .ask_control_file = agentAskControlFile,
+                .reapply_control_files = if (comptime @hasField(App, "control_files_idle")) agentReapplyControlFiles else null,
+                .load_reapplied_settings = if (comptime @hasField(App, "control_files_idle")) agentLoadReappliedSettings else null,
                 .push_interactive_notice = agentPushInteractiveNotice,
                 .push_context_notice = agentPushContextNotice,
                 .push_session_notice = agentPushSessionNotice,
@@ -1513,6 +1520,52 @@ pub fn Bindings(comptime App: type) type {
                 .tone = .neutral,
                 .body = text,
             });
+        }
+
+        fn agentPushControlFileNotice(ctx: *anyopaque, notice: control_files.Notice) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            // The guard makes the paths and names in its text terminal-safe where it builds them (R4.6). No topic: the
+            // text names the file, and `control_file` is fx's own word for it.
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
+                .topic = "",
+                .tone = if (notice.action == .narrowed) .neutral else .warning,
+                .body = notice.text,
+            });
+        }
+
+        /// Asks the person on the agent's own permission prompt: allowing keeps the change, denying puts it back, or, for a
+        /// change a start could not attribute, keeps what both versions allow for this run and writes nothing.
+        fn agentAskControlFile(ctx: *anyopaque, alloc: std.mem.Allocator, question: control_files.Question) !bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // A test app's fake worker has no prompt, so no one keeps the change.
+            if (comptime @TypeOf(agent.worker) != worker_runtime.WorkerRuntime) return false;
+            const call_id = try alloc.print("control-file-{d}", .{question.id});
+            var response = try tool_admission.workerPrompter(&agent.worker).request(
+                alloc,
+                .{ .label = question.label, .explanation = question.detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
+                .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
+                null,
+                null,
+            );
+            defer response.deinit();
+            return !response.decision.isDenied();
+        }
+
+        fn agentLoadReappliedSettings(ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+            if (comptime host_target.is_wasm) return null;
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const now = startup_state.loadReappliedSettings(std.heap.c_allocator, null, appOf(agent).workspace_root) catch |err| {
+                debug_trace.logf("control_files", "settings not read again err={s}: the session keeps what it applied", .{@errorName(err)});
+                return null;
+            };
+            return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
+        }
+
+        /// The UI thread's tick derives it again (app_control_files_runtime.zig): the mode and the MCP servers belong to it.
+        fn agentReapplyControlFiles(ctx: *anyopaque, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            appOf(agent).control_files_idle.requestReapply(reapply, person_kept);
         }
 
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {

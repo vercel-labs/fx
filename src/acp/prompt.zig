@@ -35,6 +35,7 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
+const startup_state = @import("../core/config/startup_state.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
@@ -50,6 +51,7 @@ const permission_auto_classifier = @import("../core/permissions/auto_classifier.
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
+const control_files = @import("../core/control_files/control_files.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
 const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
 const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
@@ -3602,6 +3604,9 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
+        .ask_control_file = askControlFile,
+        .load_reapplied_settings = loadReappliedSettings,
+        .reapply_control_files = reapplyControlFiles,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
@@ -4133,6 +4138,45 @@ fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
+/// Asks the editor's person through `session/request_permission`: allowing keeps a control file's change, rejecting
+/// puts it back. Before `initialize` no one can answer, so the guard keeps holding the change.
+fn loadReappliedSettings(raw_ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
+    if (comptime host_target.is_wasm) return null;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const now = startup_state.loadReappliedSettings(std.heap.c_allocator, ctx.state.cfg.home_override, ctx.state.workspace_root) catch |err| {
+        debug_trace.logf("control_files", "settings not read again err={s}: the session keeps what it applied", .{@errorName(err)});
+        return null;
+    };
+    return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
+}
+
+/// The session's MCP host takes the config the guard accepts now, in place. The mode, the rules and the hooks are
+/// applied by the agent loop (`control_files.Applied`).
+fn reapplyControlFiles(raw_ctx: *anyopaque, reapply: control_files.AppliedSet, _: control_files.AppliedSet) void {
+    if (comptime host_target.is_wasm) return;
+    if (!reapply.contains(.mcp_servers)) return;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session_host = ctx.mcpHost() orelse return;
+    sessions.reloadForControlFiles(ctx.state, std.heap.c_allocator, session_host);
+}
+
+fn askControlFile(raw_ctx: *anyopaque, alloc: Allocator, question: control_files.Question) !bool {
+    if (comptime host_target.is_wasm) return error.NoPersonAnswers;
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    if (!ctx.state.initialized) return error.NoPersonAnswers;
+    const call_id = try alloc.print("control-file-{d}", .{question.id});
+    var response = try requestAcpPermission(
+        raw_ctx,
+        alloc,
+        .{ .label = question.label, .explanation = question.detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
+        .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
+        null,
+        null,
+    );
+    defer response.deinit();
+    return !response.decision.isDenied();
+}
+
 fn requestAcpPermission(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -4318,11 +4362,21 @@ fn askAcpPermission(
         try params.writer.writeAll("}}]");
     }
     try params.writer.writeAll("},\"options\":[");
-    try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
-    try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+    switch (request.choice_words) {
+        .confirm_or_cancel => {
+            try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+        },
+        // A changed control file: the same kinds, named as the terminal names them.
+        .keep_or_put_back, .keep_or_not_now => {
+            try writePermissionOption(&params.writer, "allow_once", "Keep this change", "allow_once");
+            try params.writer.writeByte(',');
+            try writePermissionOption(&params.writer, "reject_once", if (request.choice_words == .keep_or_put_back) "Put back" else "Not now", "reject_once");
+        },
+    }
     try params.writer.writeAll("]}");
 
     try ctx.state.writer.writeRequest(

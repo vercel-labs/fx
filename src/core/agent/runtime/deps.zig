@@ -18,6 +18,7 @@ const tool_contracts = @import("tool_contracts.zig");
 const close_latch = @import("../../shared/close_latch.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
+const control_files = @import("../../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -250,6 +251,12 @@ pub const CurrentSelection = struct {
     model: []u8,
 };
 
+/// See `AgentRuntimeDeps.load_reapplied_settings`.
+pub const ReappliedSettings = struct {
+    permission_mode: PermissionMode,
+    experimental_hooks: bool,
+};
+
 pub const AgentRuntimeDeps = struct {
     /// The steps of `start_workspace_capture`.
     pub const WorkspaceCaptureStep = enum { begin, capture, settle };
@@ -456,6 +463,20 @@ pub const AgentRuntimeDeps = struct {
     push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
     /// Shows a hook's notice with its tone, under topic `hooks`. Null: the notice goes to `push_system_notice`.
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
+    /// Shows a control-file guard notice, with no topic label, and with its fields for `fx ask --json`. Null: the
+    /// text goes out as a warning notice.
+    push_control_file_notice: ?*const fn (ctx: *anyopaque, notice: control_files.Notice) anyerror!void = null,
+    /// Asks the person, through the host's permission prompt, whether to keep a change to a control file made
+    /// outside fx's steps. Null where no person answers, as in `fx ask`: the guard then holds the change.
+    ask_control_file: ?*const fn (ctx: *anyopaque, alloc: Allocator, question: control_files.Question) anyerror!bool = null,
+    /// The guard changed the accepted state of what the host applied (`control_files.Applied`): the host derives it
+    /// again from the accepted state and stops what that state no longer allows. `person_kept` holds what the person's
+    /// own "keep" changed. Runs on the agent's thread. Null: the host keeps what it applied until its next start.
+    reapply_control_files: ?*const fn (ctx: *anyopaque, reapply: control_files.AppliedSet, person_kept: control_files.AppliedSet) void = null,
+    /// The settings the guard accepts now, as the host reads them for its workspace, without environment overrides:
+    /// the mode a narrowing lowers every action to, and whether hooks stay on. Null when they cannot be read: the
+    /// session keeps what it applied.
+    load_reapplied_settings: ?*const fn (ctx: *anyopaque) ?ReappliedSettings = null,
     /// A notice the person should see once in a live session, however many
     /// turns repeat its cause. The host shows it where they read the
     /// transcript and drops a text it has already shown. Null: the host has
@@ -532,6 +553,12 @@ pub const AgentRuntimeDeps = struct {
     pub fn pushHookNotice(self: *const AgentRuntimeDeps, tone: HookNoticeTone, text: []const u8) !void {
         if (self.push_hook_notice) |push| return push(self.ctx, tone, text);
         return self.push_system_notice(self.ctx, text);
+    }
+
+    pub fn pushControlFileNotice(self: *const AgentRuntimeDeps, notice: control_files.Notice) !void {
+        if (self.push_control_file_notice) |push| return push(self.ctx, notice);
+        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "", .tone = .warning, .body = notice.text });
+        return self.push_system_notice(self.ctx, notice.text);
     }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
@@ -631,5 +658,6 @@ pub fn permissionModeForAction(
     root_live: ?PermissionMode,
     child_live: ?PermissionMode,
 ) PermissionMode {
-    return child_live orelse root_live orelse captured;
+    // A narrowing of the accepted mode while fx runs holds for every agent's next action (`control_files.modeAtMost`).
+    return control_files.modeAtMost(PermissionMode, child_live orelse root_live orelse captured);
 }

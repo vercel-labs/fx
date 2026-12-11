@@ -10,6 +10,7 @@ const elicitation = @import("../mcp/elicitation.zig");
 const runtime_mod = @import("runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const model = @import("model.zig");
+const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -56,6 +57,31 @@ pub const BeforeChange = struct {
     wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
 
+/// Whether a `LoadFn` may read the MCP config from disk now: false while a change to `~/.fx/mcp.json`, or to the MCP
+/// approvals in `~/.fx/settings.json`, was made outside fx's steps and is held or waits for the person. A load that
+/// may not read keeps the servers that run now.
+pub fn configMayLoad() bool {
+    control_files.checkBeforeLoad();
+    const may = !configHeld();
+    last_load_refused.store(!may, .release);
+    return may;
+}
+
+/// Whether the last `configMayLoad` read nothing: its config was held, or a check ran on another thread right then. An
+/// owner that keeps a config stamp forgets it, so its next refresh loads again. Asking `configHeld` again instead would
+/// miss a refusal by a check that has ended since, and the servers would never load.
+pub fn lastLoadRefused() bool {
+    return last_load_refused.load(.acquire);
+}
+
+var last_load_refused = std.atomic.Value(bool).init(false);
+
+/// Whether a change to the MCP config is held now, or a check runs right now, without waiting.
+fn configHeld() bool {
+    // The TUI refreshes MCP on the UI thread, so this never waits on a running check (`RULES.md` R2.1).
+    return !control_files.mayLoadNow(.mcp) or !control_files.mayLoadNow(.settings);
+}
+
 /// Loads the host for a workspace, or null when there is no home folder or no
 /// server is configured.
 pub const LoadFn = *const fn (
@@ -92,6 +118,32 @@ pub const Host = struct {
     /// uses still running, and whether it was replaced. The owner guards both.
     leases: usize = 0,
     retired: bool = false,
+    /// The ACP request that named this host's servers, so a control-file re-apply can build them again from the state
+    /// the guard accepts (`src/acp/sessions.zig` `reloadForControlFiles`). Owned by `gpa`; null for other hosts.
+    acp_request: ?AcpRequest = null,
+
+    pub const AcpRequest = struct {
+        params: []u8,
+        /// `session/load` with `resume`, whose servers parse another way.
+        resumed: bool,
+        workspace_root: []u8,
+    };
+
+    /// Keeps a copy of the ACP request that named this host's servers.
+    pub fn rememberAcpRequest(h: *Host, params: []const u8, resumed: bool, workspace_root: []const u8) Allocator.Error!void {
+        const params_copy = try h.gpa.dupe(u8, params);
+        errdefer h.gpa.free(params_copy);
+        const root_copy = try h.gpa.dupe(u8, workspace_root);
+        h.forgetAcpRequest();
+        h.acp_request = .{ .params = params_copy, .resumed = resumed, .workspace_root = root_copy };
+    }
+
+    fn forgetAcpRequest(h: *Host) void {
+        const request = h.acp_request orelse return;
+        h.gpa.free(request.params);
+        h.gpa.free(request.workspace_root);
+        h.acp_request = null;
+    }
 
     /// Starts the runtime with `configs`; no server starts until something
     /// needs it. `gpa` must be thread-safe.
@@ -110,6 +162,7 @@ pub const Host = struct {
         h.notes_mutex = .init;
         h.leases = 0;
         h.retired = false;
+        h.acp_request = null;
         try h.runtime.start(gpa, io, configs, inherited, options);
         errdefer h.runtime.deinit();
         try h.catalog.init(gpa, io, &h.runtime, builtins);
@@ -121,6 +174,7 @@ pub const Host = struct {
     pub fn destroy(h: *Host) void {
         const gpa = h.gpa;
         freeNotes(gpa, h.notes);
+        h.forgetAcpRequest();
         h.catalog.deinit();
         const was_retired = h.runtime.teardown();
         const hold: ?*DestroyHold = if (builtin.is_test) if (destroy_hold) |d| if (d.host == h) d else null else null else null;

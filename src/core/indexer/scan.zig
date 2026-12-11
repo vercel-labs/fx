@@ -37,6 +37,10 @@ pub const Options = struct {
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
+    /// Paths relative to the root, `a/b`, that the scan never lists or
+    /// enters, in or out of a repository: they leave no entry, no skip note
+    /// and no count, as if they were not there.
+    hidden_paths: []const []const u8 = &.{},
     max_workers: usize = 8,
     /// When `tree_mod.nowNs()` reaches this, the scan stops with
     /// `error.Canceled`, as when its stop flag is raised. The workers check
@@ -79,12 +83,26 @@ const Rules = struct {
     /// otherwise grow every later arena block.
     index_bytes: []const u8 = &.{},
     skipped_names: []const []const u8,
+    hidden_paths: []const []const u8 = &.{},
     max_path_bytes: usize,
     /// Files the rules read or looked for, stamped once the walk ends.
     sources: std.ArrayList(SourceRequest) = .empty,
 
     fn skipped(self: *const Rules, name: []const u8) bool {
         for (self.skipped_names) |skip| if (std.mem.eql(u8, skip, name)) return true;
+        return false;
+    }
+
+    /// Whether entry `name` of folder `dir` (relative to the root) is a
+    /// hidden path, compared without building the joined path.
+    fn hidden(self: *const Rules, dir: []const u8, name: []const u8) bool {
+        for (self.hidden_paths) |path| {
+            if (dir.len == 0) {
+                if (std.mem.eql(u8, path, name)) return true;
+                continue;
+            }
+            if (path.len == dir.len + 1 + name.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/' and std.mem.endsWith(u8, path, name)) return true;
+        }
         return false;
     }
 };
@@ -247,6 +265,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .fold_case = false,
         .prefix = "",
         .skipped_names = options.skipped_names,
+        .hidden_paths = options.hidden_paths,
         .max_path_bytes = options.max_path_bytes,
     };
     defer alloc.free(rules.index_bytes);
@@ -544,6 +563,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             saw_dot_git = true;
             continue;
         }
+        if (rules.hidden(job.rel, entry.name)) continue;
         listing.has_entries = true;
         if (!rules.repository and rules.skipped(entry.name)) {
             // Kept so a listing can name what it left out
@@ -907,6 +927,43 @@ test "plain scan applies .gitignore files and the skipped names, also below an i
         .{ .path = "sub/dist", .kind = .file },
         .{ .path = "tracked.txt", .kind = .file },
     });
+}
+
+test "a hidden path leaves no entry, no skip note and no count, in a plain folder and in a repository" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    try tree.file("plain/kept.txt", "k");
+    try tree.file("plain/state/accepted.json", "copy");
+    try tree.file("plain/state/held/mcp.json", "copy");
+    try tree.file("plain/deep/state/other.txt", "same name, other place");
+    try tree.repo(arena, "repo", &.{ .{ .path = "kept.txt" }, .{ .path = "state/accepted.json" } });
+    try tree.file("repo/kept.txt", "k");
+    try tree.file("repo/state/accepted.json", "tracked copy");
+
+    var plain = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" }), .{ .hidden_paths = &.{"state"} }, null);
+    defer plain.deinit();
+    try expectEntries(plain, &.{
+        .{ .path = "deep", .kind = .directory },
+        .{ .path = "deep/state", .kind = .directory },
+        .{ .path = "deep/state/other.txt", .kind = .file },
+        .{ .path = "kept.txt", .kind = .file },
+    });
+    try expectSkipped(plain, &.{});
+    try std.testing.expectEqual(@as(usize, 0), plain.tree.skipped_overlong);
+    try std.testing.expect(!plain.tree.incomplete);
+
+    var nested = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" }), .{ .hidden_paths = &.{"deep/state"} }, null);
+    defer nested.deinit();
+    for (nested.tree.entries) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.path, "deep/state"));
+
+    // A tracked file in a hidden folder is left out too.
+    var repository = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" }), .{ .hidden_paths = &.{"state"} }, null);
+    defer repository.deinit();
+    try std.testing.expect(repository.tree.repository);
+    for (repository.tree.entries) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.path, "state"));
 }
 
 fn expectSkipped(result: Result, expected: []const []const u8) !void {
