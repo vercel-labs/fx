@@ -922,9 +922,12 @@ fn reviewRequestForCall(
             break :blk .{ .command = .{
                 .command = command.command,
                 .resolved_cwd = command.resolved_cwd,
-                .background = false,
+                .background = command.monitor_kind != .none,
                 .target_os = command.target_os,
                 .environment = command.environment,
+                .monitor_kind = command.monitor_kind,
+                .monitor_every = command.monitor_every,
+                .monitor_until = command.monitor_until,
             } };
         } else if (builtin_tools_built and try isShellInputCall(input, arena, call)) blk: {
             break :blk .{ .shell_input = .{
@@ -1577,6 +1580,7 @@ fn resolveOrdinaryPermissionOutcome(
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
             if (command.execution_mode == .captured and
+                command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
                     command.command,
@@ -1973,6 +1977,33 @@ fn requestPermissionOutcomeResolved(
             },
             .unresolved => {},
         };
+        // A saved-session deny on the base command also denies any stream or
+        // scheduled monitor of that command, while a base allow never approves one.
+        if (command_call) {
+            const cmd_ctx = runCommandContext(input, arena, call) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (cmd_ctx) |resolved_cmd| {
+                if (resolved_cmd.monitor_kind != .none) {
+                    var base_cmd = resolved_cmd;
+                    base_cmd.monitor_kind = .none;
+                    base_cmd.monitor_every = null;
+                    const base_key = commandStateKeyForContext(arena, base_cmd) catch |err| switch (err) {
+                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (base_key) |resolved_base| {
+                        if (session_permission_state.decide(state.*, resolved_base) == .deny) {
+                            return .{
+                                .decision = .policy_denied,
+                                .denial_reason = .policy_denied,
+                            };
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // A hook that asks for a person prompts the way a configured ask does.
@@ -2968,7 +2999,12 @@ fn promptPermissionOutcome(
     explanation: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     var request = try interactivePermissionRequest(input, arena, call, label_override);
-    request.explanation = explanation;
+    if (explanation) |override| {
+        request.explanation = if (request.explanation) |base|
+            try arena.print("{s} {s}", .{ override, base })
+        else
+            override;
+    }
     const unavailable: command_admission.PermissionOutcome = .{
         .decision = .permission_required,
         .denial_reason = .permission_required,
@@ -3167,6 +3203,23 @@ pub fn runCommandContext(
         runnerRequest(args),
         &refusal,
     );
+    var monitor_kind: command_environment.MonitorKind = .none;
+    var monitor_every: ?[]const u8 = null;
+    var monitor_until: ?[]const u8 = null;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
+        const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
+        if (trimmed_every.len > 0) {
+            monitor_kind = .scheduled;
+            monitor_every = try arena.dupe(u8, trimmed_every);
+        } else {
+            monitor_kind = .stream;
+        }
+        const until_raw = tool_args.nullablePlaceholderStringArg(args, "until");
+        if (until_raw) |val| {
+            if (val.len > 0) monitor_until = try arena.dupe(u8, val);
+        }
+    }
     return .{
         .command = command,
         .resolved_cwd = cwd,
@@ -3176,6 +3229,9 @@ pub fn runCommandContext(
         .placement = placed.placement,
         .placement_profile = placed.profile,
         .sandbox = placed.launch,
+        .monitor_kind = monitor_kind,
+        .monitor_every = monitor_every,
+        .monitor_until = monitor_until,
     };
 }
 
@@ -3452,13 +3508,21 @@ fn commandStateIdentity(
             command.command,
         ),
     };
-    if (command.placement == .local) return identity;
-    return command_environment.placementPermissionCommandIdentity(
+    const placed = if (command.placement == .local)
+        identity
+    else
+        try command_environment.placementPermissionCommandIdentity(
+            arena,
+            command.placement,
+            command.placement_profile,
+            placementDestination(command),
+            identity,
+        );
+    return command_environment.monitorPermissionCommandIdentity(
         arena,
-        command.placement,
-        command.placement_profile,
-        placementDestination(command),
-        identity,
+        command.monitor_kind,
+        command.monitor_every,
+        placed,
     );
 }
 
@@ -3560,15 +3624,23 @@ fn commandPermissionIdentityForContext(
             command.command,
         ),
     };
-    // The placement is the outermost prefix, so
-    // `commandFromPermissionIdentity` strips it first.
-    if (command.placement == .local) return identity;
-    return command_environment.placementPermissionCommandIdentity(
+    // The monitor prefix wraps placement, so `commandFromPermissionIdentity`
+    // strips monitor then placement for configured rules while session grants keep both.
+    const placed = if (command.placement == .local)
+        identity
+    else
+        try command_environment.placementPermissionCommandIdentity(
+            arena,
+            command.placement,
+            command.placement_profile,
+            placementDestination(command),
+            identity,
+        );
+    return command_environment.monitorPermissionCommandIdentity(
         arena,
-        command.placement,
-        command.placement_profile,
-        placementDestination(command),
-        identity,
+        command.monitor_kind,
+        command.monitor_every,
+        placed,
     );
 }
 
@@ -3718,11 +3790,18 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        return .{
-            .label = try tool_presentation.formatRunCommandPermissionLabel(
+        const label = switch (context.monitor_kind) {
+            .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
             ),
+            .stream => try formatMonitorCommandLabel(arena, "monitor.stream", null, context.command),
+            .scheduled => try formatMonitorCommandLabel(arena, "monitor.scheduled", context.monitor_every orelse "", context.command),
+        };
+        const explanation = try monitorCommandExplanation(arena, context);
+        return .{
+            .label = label,
+            .explanation = explanation,
             .command = try command_environment.formatApprovalCommand(
                 arena,
                 context.environment,
@@ -3730,6 +3809,21 @@ fn interactivePermissionRequest(
             ),
             .amendment_allowed = true,
         };
+    }
+    if (builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
+        const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+        const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
+        const every = std.mem.trim(u8, every_raw, " \t\r\n");
+        const prompt_raw = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
+        if (every.len > 0) {
+            const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
+            const label = try arena.print("monitor.reminder {s} {s}", .{ every, encoded_prompt.bytes });
+            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{every});
+            return .{
+                .label = label,
+                .explanation = explanation,
+            };
+        }
     }
     const tool_arguments_preview = if (isAvailableDynamicTool(input, call.name)) blk: {
         const encoded = try text_utils.encodeTerminalSafe(
@@ -3748,6 +3842,49 @@ fn interactivePermissionRequest(
         ),
         .tool_arguments_preview = tool_arguments_preview,
         .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
+    };
+}
+
+fn formatMonitorCommandLabel(
+    arena: Allocator,
+    prefix: []const u8,
+    every: ?[]const u8,
+    command: []const u8,
+) ![]const u8 {
+    const encoded = try text_utils.encodeTerminalSafeInline(arena, command, diff_mod.max_encoded_label_bytes);
+    if (every) |cadence| {
+        return arena.print("{s} {s} {s}", .{ prefix, cadence, encoded.bytes });
+    }
+    return arena.print("{s} {s}", .{ prefix, encoded.bytes });
+}
+
+fn monitorCommandExplanation(
+    arena: Allocator,
+    context: command_admission.CommandContext,
+) !?[]const u8 {
+    return switch (context.monitor_kind) {
+        .none => null,
+        .stream => if (context.monitor_until) |until| blk: {
+            const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
+            break :blk try arena.print(
+                "Runs in the background as a monitor until a line matches \"{s}\", or until it ends, is stopped, or reaches 100 events.",
+                .{encoded.bytes},
+            );
+        } else try arena.dupe(u8, "Runs in the background as a monitor until it ends, is stopped, or reaches 100 events."),
+        .scheduled => blk: {
+            const cadence = context.monitor_every orelse "";
+            if (context.monitor_until) |until| {
+                const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
+                break :blk try arena.print(
+                    "Runs every {s} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
+                    .{ cadence, encoded.bytes },
+                );
+            }
+            break :blk try arena.print(
+                "Runs every {s} until it is stopped, ends, or reaches 100 events.",
+                .{cadence},
+            );
+        },
     };
 }
 
@@ -13312,4 +13449,62 @@ test "monitor reminder start uses monitor permission with no command target, whi
     const admission_key = try permissionStateKeyForCall(input, arena, reminder);
     const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
     try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
+}
+
+test "scheduled monitor permission key, session grant, ask label, and deny rules isolate recurrence from single runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const single_call: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"git push\"}" };
+    const sched_5m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\",\"until\":\"DONE\"}" };
+    const sched_10m: ToolCall = .{ .id = "m3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
+
+    // 1. Permission keys differ across single run, stream monitor, 5m schedule, and 10m schedule.
+    const k_single = try permissionStateKeyForCall(input, arena, single_call);
+    const k_stream = try permissionStateKeyForCall(input, arena, stream_call);
+    const k_5m = try permissionStateKeyForCall(input, arena, sched_5m);
+    const k_10m = try permissionStateKeyForCall(input, arena, sched_10m);
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_single, k_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_single, k_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_stream, k_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_5m, k_10m));
+
+    // 2. Ask-mode request for a scheduled command names recurrence and stop conditions.
+    const req_5m = try interactivePermissionRequest(input, arena, sched_5m, null);
+    try std.testing.expect(std.mem.startsWith(u8, req_5m.label, "monitor.scheduled 5m "));
+    try std.testing.expect(req_5m.explanation != null);
+    try std.testing.expect(std.mem.find(u8, req_5m.explanation.?, "every 5m") != null);
+    try std.testing.expect(std.mem.find(u8, req_5m.explanation.?, "DONE") != null);
+
+    // 3. Session grant for a single shell run does NOT cover a scheduled monitor or stream monitor,
+    //    while a configured command deny STILL denies all four.
+    const single_target = try permissionTargetForCall(input, arena, single_call);
+    const sched_5m_target = try permissionTargetForCall(input, arena, sched_5m);
+    const sched_10m_target = try permissionTargetForCall(input, arena, sched_10m);
+    const single_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, single_call, single_target, 0);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, "run_command", single_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, "run_command", sched_5m_target) == null);
+    const sched_5m_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, sched_5m, sched_5m_target, 0);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, "run_command", sched_5m_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, "run_command", sched_10m_target) == null);
+
+    var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny_rule };
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", single_target, .command_cwd));
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_5m_target, .command_cwd));
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_10m_target, .command_cwd));
 }

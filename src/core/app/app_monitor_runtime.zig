@@ -559,7 +559,7 @@ pub fn Runtime(comptime App: type) type {
                                 var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
                                 defer key_arena_state.deinit();
                                 const key_arena = key_arena_state.allocator();
-                                const key = tool_admission.commandStateKeyForContext(key_arena, .{
+                                const scheduled_ctx: command_admission.CommandContext = .{
                                     .command = fp.command,
                                     .resolved_cwd = fp.resolved_cwd,
                                     .target_os = fp.target_os,
@@ -568,8 +568,21 @@ pub fn Runtime(comptime App: type) type {
                                     .placement = fp.placement,
                                     .placement_profile = fp.placement_profile,
                                     .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
-                                }) catch null;
-                                if (key) |resolved| {
+                                    .monitor_kind = fp.monitor_kind,
+                                    .monitor_every = fp.monitor_every,
+                                };
+                                // Check both the schedule-bound key and the base command key so
+                                // either `/permissions remember deny monitor ...` or
+                                // `/permissions remember deny shell ...` stops the schedule.
+                                if (tool_admission.commandStateKeyForContext(key_arena, scheduled_ctx) catch null) |resolved| {
+                                    if (session_permission_state.decide(state, resolved) == .deny) {
+                                        return "permission rule now denies this monitor";
+                                    }
+                                }
+                                var base_ctx = scheduled_ctx;
+                                base_ctx.monitor_kind = .none;
+                                base_ctx.monitor_every = null;
+                                if (tool_admission.commandStateKeyForContext(key_arena, base_ctx) catch null) |resolved| {
                                     if (session_permission_state.decide(state, resolved) == .deny) {
                                         return "permission rule now denies this monitor";
                                     }

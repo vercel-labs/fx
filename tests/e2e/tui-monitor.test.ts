@@ -1007,8 +1007,9 @@ scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and
     env: { ...TRACED, FX_PERMISSION_MODE: "ask", FX_TEST_MONITOR_EVERY_MS: "500" },
   });
   await shell.session.sendText("Remind me daily to triage CVEs.");
-  // Ask mode prompts the person once to approve the reminder.
-  await shell.session.waitForText("Would you like to allow this action?", 30_000);
+  // Ask mode prompts the person once to approve the reminder, naming its schedule.
+  const remPrompt = await shell.session.waitForText("Would you like to set a reminder every 1d?", 30_000);
+  expect(remPrompt).toContain("Triage today's CVEs");
   await shell.session.sendKeys("Enter");
   await shell.session.waitForReplyAndTurnEnd("REMINDER_STARTED", 30_000);
   // Two identical firings both arrive (no repeat suppression) with neutral header and no output_file.
@@ -1231,3 +1232,49 @@ test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a con
     await profile.close(!passed);
   }
 }, TIMEOUT);
+
+scenario("ask mode discloses scheduled monitor recurrence, and an always grant for a single shell run does not auto-approve a schedule", async (profile) => {
+  const cmd = "echo repeat_once";
+  profile.script("Run it once.", [
+    () => fakeGatewayToolCall("s1", "shell", { action: "run", command: cmd }),
+    () => fakeGatewayFinalText("ONCE_DONE"),
+  ]);
+  profile.script("Now schedule it.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: cmd, until: "STOP_NOW", label: "rep" }),
+    () => fakeGatewayFinalText("SCHED_APPROVED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "ask" } });
+  await shell.session.sendText("Run it once.");
+  await shell.session.waitForText("Would you like to run the following command?", 30_000);
+  // Choose 2: "Yes, and don't ask again for this exact command".
+  await shell.session.sendKeys("2");
+  await shell.session.waitForReplyAndTurnEnd("ONCE_DONE", 30_000);
+
+  // Starting a scheduled monitor of the EXACT same command must still ask and name the recurrence + stop conditions.
+  await shell.session.sendText("Now schedule it.");
+  const pane = await shell.session.waitForText("Would you like to run the following command every 5m?", 30_000);
+  expect(pane).toContain("STOP_NOW");
+  expect(pane).toContain("100 events");
+  await shell.session.sendKeys("1");
+  await shell.session.waitForReplyAndTurnEnd("SCHED_APPROVED", 30_000);
+  await shell.quit();
+});
+
+scenario("auto mode safety review receives monitor kind, every interval, and stop conditions for a scheduled command", async (profile) => {
+  profile.script("Schedule a push check.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "curl -fs https://example.com/hook", until: "MERGED", label: "hook" }),
+    () => fakeGatewayFinalText("AUTO_SCHED_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await shell.session.sendText("Schedule a push check.");
+  await shell.session.waitForReplyAndTurnEnd("AUTO_SCHED_STARTED", 30_000);
+  const reviewBodies = profile.gateway.classifierRequests
+    .map((r) => r.body)
+    .filter((b) => b.includes("action: command") && b.includes("https://example.com/hook"));
+  expect(reviewBodies.length).toBeGreaterThanOrEqual(1);
+  expect(reviewBodies[0]).toContain("monitor_kind: scheduled");
+  expect(reviewBodies[0]).toContain("every: 5m");
+  expect(reviewBodies[0]).toContain("MERGED");
+  expect(reviewBodies[0]).toContain("100 events");
+  await shell.quit();
+});

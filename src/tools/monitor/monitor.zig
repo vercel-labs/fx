@@ -308,6 +308,11 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command requires command execution authority.") },
     };
     const fp = managed_execution.admittedFingerprint(authority);
+    // Reuse the execution authority for recurring launches only when the
+    // scheduled cadence was disclosed and bound during admission (`vercel-labs/fx/92`).
+    if (fp.monitor_kind != .scheduled or fp.monitor_every == null or !std.mem.eql(u8, fp.monitor_every.?, input.every)) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: execution authority was not approved for this schedule.") };
+    }
     var sandbox_copy: ?sandbox_runner.Launch = null;
     if (fp.placement != .local) {
         const policy = ctx.sandbox_policy orelse return .{

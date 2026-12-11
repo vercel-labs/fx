@@ -50,10 +50,61 @@ pub const default_profile_name = "default";
 /// The longest profile name fx accepts. The error texts that name the rule use it too.
 pub const max_profile_name_len: usize = 40;
 
+/// Whether a captured command runs once, as a background streaming monitor, or
+/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+pub const MonitorKind = enum {
+    none,
+    stream,
+    scheduled,
+};
+
+const monitor_stream_identity_prefix = "@fx-monitor:stream:";
+const monitor_scheduled_identity_prefix = "@fx-monitor:scheduled:";
+
 pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
         std.mem.startsWith(u8, value, tty_permission_identity_prefix) or
-        std.mem.startsWith(u8, value, placement_permission_identity_prefix);
+        std.mem.startsWith(u8, value, placement_permission_identity_prefix) or
+        std.mem.startsWith(u8, value, monitor_stream_identity_prefix) or
+        std.mem.startsWith(u8, value, monitor_scheduled_identity_prefix);
+}
+
+/// Wraps a command permission identity with its monitor kind and cadence so a
+/// session or saved approval for a single shell run (or a different schedule)
+/// never auto-approves a recurring monitor, while `commandFromPermissionIdentity`
+/// strips the prefix so configured deny rules still match the underlying command.
+pub fn monitorPermissionCommandIdentity(
+    alloc: std.mem.Allocator,
+    kind: MonitorKind,
+    every: ?[]const u8,
+    inner_identity: []const u8,
+) ![]u8 {
+    return switch (kind) {
+        .none => alloc.dupe(u8, inner_identity),
+        .stream => alloc.print(monitor_stream_identity_prefix ++ "{s}", .{inner_identity}),
+        .scheduled => blk: {
+            const cadence = every orelse "";
+            break :blk alloc.print(
+                monitor_scheduled_identity_prefix ++ "{d}:{s}:{s}",
+                .{ cadence.len, cadence, inner_identity },
+            );
+        },
+    };
+}
+
+fn withoutMonitor(identity: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, identity, monitor_stream_identity_prefix)) {
+        return identity[monitor_stream_identity_prefix.len..];
+    }
+    if (!std.mem.startsWith(u8, identity, monitor_scheduled_identity_prefix)) {
+        return identity;
+    }
+    var rest = identity[monitor_scheduled_identity_prefix.len..];
+    const len_end = std.mem.findScalar(u8, rest, ':') orelse return identity;
+    const cadence_len = std.fmt.parseInt(usize, rest[0..len_end], 10) catch return identity;
+    rest = rest[len_end + 1 ..];
+    if (cadence_len >= rest.len or rest[cadence_len] != ':') return identity;
+    return rest[cadence_len + 1 ..];
 }
 
 /// Binds shell startup to a retained command grant. Legacy callers keep the
@@ -194,7 +245,7 @@ fn formatPermissionCommandIdentity(
 /// Removes the opaque placement and environment prefixes only for configured permission-rule
 /// matching and human-facing policy display. Session grants retain it.
 pub fn commandFromPermissionIdentity(identity: []const u8) []const u8 {
-    const placed_identity = withoutPlacement(identity);
+    const placed_identity = withoutPlacement(withoutMonitor(identity));
     const environment_identity = if (std.mem.startsWith(
         u8,
         placed_identity,

@@ -167,6 +167,8 @@ fn cloneFingerprint(alloc: Allocator, fp: command_admission.AdmissionFingerprint
         .execution_mode = fp.execution_mode,
         .placement = fp.placement,
         .placement_profile = if (fp.placement_profile) |prof| try alloc.dupe(u8, prof) else null,
+        .monitor_kind = fp.monitor_kind,
+        .monitor_every = if (fp.monitor_every) |every| try alloc.dupe(u8, every) else null,
     };
 }
 
