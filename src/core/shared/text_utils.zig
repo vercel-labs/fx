@@ -3059,9 +3059,11 @@ fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
 /// a span that ends inside `API_TOKEN="x y"`, or a quoted value that runs
 /// into the next line and ends at the next field's opening quote, would hide
 /// that field's key and show its value. It reads the span's units once; a
-/// line inside it starts after each line break it reads, and an inner secret
-/// it finds is stepped over, not searched again, so a run such as
-/// `TOKEN=TOKEN=...` costs time in proportion to its length.
+/// line inside it starts after each line break it reads, and an inner key,
+/// token, or cookie it finds is stepped over, not searched again, so a run
+/// such as `TOKEN=TOKEN=...` costs time in proportion to its length. An inner
+/// password value is searched, since a flag inside it can take a longer
+/// value.
 fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
     var covered = span;
     var at = span.prefix_end;
@@ -3081,7 +3083,11 @@ fn coverSecrets(seg: Segment, span: SecretSpan) SecretSpan {
                     covered.value_len = inner_end - covered.prefix_end;
                     covered.quote = found.quote;
                 }
-                skip_to = inner_end;
+                // A key's or token's value, or a cookie's, which runs to its
+                // line's end, holds nothing that ends later, so it is stepped
+                // over. A password value ends at its quote or word, and a
+                // flag inside it can take a longer value, so it is searched.
+                if (!found.structured or std.mem.eql(u8, found.kind, "cookie")) skip_to = inner_end;
             }
         }
         const unit = seg.unitAt(at);
@@ -3721,7 +3727,14 @@ fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, she
         if (open) |string| {
             if (endsString(string, quote)) return joinedWordSpan(seg, quote.end, kind);
         }
-        const end = quotedValueEnd(seg, quote);
+        var end = quotedValueEnd(seg, quote);
+        // A command's argument goes on after its closing quote to the end of
+        // its shell word, as `"pre"suf` is one word, `presuf`, to a shell.
+        if (shell_word and quote.escapes == 0 and end < seg.end and seg.unitAt(end).byte == quote.char) {
+            const after = end + seg.unitAt(end).len;
+            const word_end = shellWordEnd(seg, after);
+            if (word_end > after) end = word_end;
+        }
         if (end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end - quote.end, .kind = kind, .quote = quote.char, .structured = true };
     }
@@ -3786,8 +3799,36 @@ fn shellEscapeEnd(seg: Segment, at: usize) usize {
     }
     if (!odd or i >= seg.end) return i;
     const escaped = seg.unitAt(i);
-    if (escaped.byte == '\n' or escaped.byte == '\r') return i;
+    // An escaped line break is a line continuation: the word goes on after it.
+    if (escaped.byte == '\r' and i + escaped.len < seg.end and seg.unitAt(i + escaped.len).byte == '\n') {
+        return i + escaped.len + seg.unitAt(i + escaped.len).len;
+    }
     return i + escaped.len;
+}
+
+/// Where the shell word that goes on at `start` ends: at whitespace, a shell
+/// operator, or the segment's end. A backslash escapes the unit after it
+/// (`shellEscapeEnd`), and a part in quotes goes on to its closing quote, so
+/// `"pre"suf'x'` is one word.
+fn shellWordEnd(seg: Segment, start: usize) usize {
+    var i = start;
+    while (i < seg.end) {
+        const unit = seg.unitAt(i);
+        if (unit.byte == '\\') {
+            i = shellEscapeEnd(seg, i);
+            continue;
+        }
+        if (unit.byte == '\'' or unit.byte == '"') {
+            const part: QuoteAt = .{ .char = unit.byte, .escapes = 0, .end = i + unit.len };
+            const part_end = quotedValueEnd(seg, part);
+            if (part_end >= seg.end or seg.unitAt(part_end).byte != unit.byte) return part_end;
+            i = part_end + seg.unitAt(part_end).len;
+            continue;
+        }
+        if (std.ascii.isWhitespace(unit.byte) or isShellOperator(unit.byte)) break;
+        i += unit.len;
+    }
+    return i;
 }
 
 /// Where a value that `quote` opens ends: before the quote that closes it
@@ -4962,6 +5003,30 @@ test "a password joined to the quote that closes its string is masked, as a shel
     for ([_][]const u8{ "sh -c \"mysql -p\" && echo hi", "args = [\"--password \", pw]" }) |input| {
         try expectMaskedEverywhere(arena, input, input);
     }
+}
+
+test "a password flag's value is its whole shell word, across a line continuation and joined quotes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "mysql -uroot -pabcS3c\\\nretSuffix prod",
+        "psql --password abcS3c\\\nretSuffix -h db",
+        "docker login \\\n  --password \"preS3c\"retSuffix registry.example",
+        "docker login \\\n  --password 'preS3c'\"mid\"retSuffix registry.example",
+        "{\"command\":\"mysql -uroot -pabcS3c\\\\\\nretSuffix prod\"}",
+        "{\"command\":\"docker login \\\\\\n  --password \\\"preS3c\\\"retSuffix registry.example\"}",
+        // A flag inside a field inside the joined word keeps its own value.
+        "--password \"{\"password\":\"--passwd \"-pS3cretSuffix",
+    }) |input| {
+        for ([_][]const u8{ try maskSecrets(arena, input), try maskToolSecrets(arena, input) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "S3c") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "retSuffix") == null);
+            if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
+        }
+    }
+    // The word after the value stays.
+    try std.testing.expectEqualStrings("psql --password \"[redacted] -h db", try maskSecrets(arena, "psql --password \"pre\"suf -h db"));
 }
 
 test "a shell operator ends a password flag's value, and one right after the flag leaves no value" {
