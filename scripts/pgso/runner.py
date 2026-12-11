@@ -467,12 +467,15 @@ def run_checked(
 
     def fail(status: str, message: str) -> CommandFailed:
         """The CommandFailed to raise after its status is logged. A log that
-        cannot be written is the cause of the error, not a replacement for
-        it, so the command's failure is never lost."""
+        cannot be written, which `_write_log` reports as a PgsoError, is the
+        cause of the error, not a replacement for it, so the command's
+        failure is never lost. The run fails either way."""
         failure = CommandFailed(message)
         try:
             write_status(status)
-        except OSError as log_error:
+        except PipelineCancelled:
+            raise
+        except (OSError, PgsoError) as log_error:
             failure.add_note(f"its log could not be written: {log_error}")
             failure.__cause__ = log_error
         return failure

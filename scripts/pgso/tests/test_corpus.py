@@ -1879,26 +1879,26 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertIn("runner broke", outcome.control_check.verdict)
 
     def test_a_real_control_failure_whose_log_write_failed_is_a_failure(self) -> None:
-        def fails_on(binary, scenario):
-            if binary == "candidate":
-                return True
-            # run_checked's report of a command that ran and failed, whose
-            # log then could not be written.
-            failed = CommandFailed("command failed with exit code 1: bun")
-            failed.__cause__ = OSError(28, "No space left on device")
-            return failed
+        # Real binaries and the real run_checked: both exit 1, and the
+        # control's log path is a folder, so its log write really fails.
+        candidate = self.root / "candidate-fx"
+        candidate.write_text("#!/bin/sh\nexit 1\n")
+        candidate.chmod(0o755)
+        control = self.root / "control-fx"
+        control.write_text("#!/bin/sh\nexit 1\n")
+        control.chmod(0o755)
+        output = self.root / "behavior"
+        (output / "control-check" / "logs" / "broken.json").mkdir(parents=True)
 
-        outcome, _runs = self.control_run((self.make_scenario("broken"),), fails_on)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+            run_behavior_corpus(
+                self.make_corpus(self.make_scenario("broken")), candidate, output, control_binary=control
+            )
 
-        self.assertEqual(("failed", CONTROL_FAILED), (outcome.control_check.status, outcome.control_check.verdict))
-
-    def test_a_log_write_error_without_a_command_result_is_not_run(self) -> None:
-        outcome, _runs = self.control_run(
-            (self.make_scenario("broken"),),
-            lambda binary, _scenario: True if binary == "candidate" else OSError(28, "No space left on device"),
-        )
-
-        self.assertEqual("not_run", outcome.control_check.status)
+        self.assertIn("behavior corpus scenario failed: broken: command failed with exit code 1", str(caught.exception))
+        check = caught.exception.control_check
+        self.assertEqual(("failed", CONTROL_FAILED), (check.status, check.verdict))
+        self.assertIn("its log could not be written", check.error)
 
     def test_a_cancel_while_checking_the_control_binary_is_cancelled(self) -> None:
         real = corpus_module.checked_is_file
