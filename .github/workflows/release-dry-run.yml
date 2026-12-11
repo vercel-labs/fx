@@ -240,10 +240,13 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a release
+      # binary, as in Release.
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
+          use-cache: false
 
       - name: Build
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
