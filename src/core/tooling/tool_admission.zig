@@ -200,7 +200,13 @@ pub fn callUsesCommandAuthority(
     const expected_action = tool.captured_command_action orelse return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected_action);
+    if (!std.mem.eql(u8, action, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        // Reminder starts (`every` + `prompt`) run no shell command.
+        const cmd = tool_args.optionalStringArg(args, "command") orelse return false;
+        return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
+    }
+    return true;
 }
 
 fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
@@ -217,6 +223,15 @@ pub fn permissionNameForTool(
     return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
 }
 
+fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
+    if (!std.mem.eql(u8, call.name, "monitor")) return false;
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const action = tool_args.optionalStringArg(args, "action") orelse return false;
+    if (!std.mem.eql(u8, action, "start")) return false;
+    const cmd = tool_args.optionalStringArg(args, "command") orelse return true;
+    return std.mem.trim(u8, cmd, " \t\r\n").len == 0;
+}
+
 fn permissionNameForCallWithRegistry(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
@@ -225,6 +240,7 @@ fn permissionNameForCallWithRegistry(
     // A toolbox open or search meets the rules of the tool it replaced.
     if (call.toolbox_lookup) |lookup| return lookup.permission;
     const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
+    if (!command_call and try isMonitorReminderStart(arena, call)) return "monitor";
     return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
 }
 
@@ -13169,4 +13185,37 @@ test "canonical Vision path call keeps the parsed request out of the turn arena"
         ),
     );
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "monitor reminder start uses monitor permission with no command target, while command start uses run_command" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.monitor} };
+
+    const reminder: ToolCall = .{
+        .id = "rem-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Triage CVEs\"}",
+    };
+    try std.testing.expect(!try callUsesCommandAuthority(registry, arena, reminder));
+    try std.testing.expectEqualStrings("monitor", try permissionNameForCallWithRegistry(registry, arena, reminder));
+    try std.testing.expectEqual(permissions.PermissionTargetKind.none, try permissionTargetKindForCallWithRegistry(registry, arena, reminder));
+
+    const scheduled_cmd: ToolCall = .{
+        .id = "cmd-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"curl -fs https://example.com\"}",
+    };
+    try std.testing.expect(try callUsesCommandAuthority(registry, arena, scheduled_cmd));
+    try std.testing.expectEqualStrings("run_command", try permissionNameForCallWithRegistry(registry, arena, scheduled_cmd));
+    try std.testing.expectEqual(permissions.PermissionTargetKind.command_cwd, try permissionTargetKindForCallWithRegistry(registry, arena, scheduled_cmd));
+
+    const list_call: ToolCall = .{
+        .id = "list-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"list\"}",
+    };
+    try std.testing.expect(!try callUsesCommandAuthority(registry, arena, list_call));
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCallWithRegistry(registry, arena, list_call));
 }

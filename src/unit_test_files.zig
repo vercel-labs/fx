@@ -404,6 +404,7 @@ test {
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
     _ = @import("core/monitor/saved.zig");
+    _ = @import("core/monitor/schedule.zig");
     _ = @import("core/notifications/sound.zig");
     _ = @import("core/output/activity_runtime.zig");
     _ = @import("core/output/activity_status.zig");

@@ -153,7 +153,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   expect(monitorRequests(profile)[0]).toContain('\\"child_id\\":\\"mon-1\\"');
   // The model reads it as a monitor's event, not a subagent's message, and the
   // screen shows it like a subagent's: from the monitor's label.
-  expect(monitorRequests(profile)[0]).toContain("Monitor event (untrusted command output");
+  expect(monitorRequests(profile)[0]).toContain("Monitor event (untrusted monitor message");
   expect(monitorRequests(profile)[0]).not.toContain("Subagent message");
   expect(await shell.session.capturePane()).toContain("from poll");
   // The next event waits out the gap and holds what came meanwhile.
@@ -507,7 +507,7 @@ for (const [name, settings, listed] of [
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
       // tool is offered.
-      expect(toolResult(profile, "open_monitor").includes("Watch something that takes time")).toBe(listed);
+      expect(toolResult(profile, "open_monitor").includes("Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder.")).toBe(listed);
       expect(toolResult(profile, "run_monitor").includes("No monitors")).toBe(listed);
       passed = true;
     } finally {
@@ -897,3 +897,174 @@ test.skipIf(!tmuxAvailable())("Ctrl+G ends the monitors, and the restarted fx te
     rmSync(installDir, { recursive: true, force: true });
   }
 }, UPGRADE_TIMEOUT * 2);
+
+scenario("a scheduled command wakes only on change, reports failures, and keeps running", async (profile) => {
+  const stateFile = join(profile.workspace, "sched-state.txt");
+  writeFileSync(stateFile, "OK\n");
+  const cmd = `v=$(cat '${stateFile}'); echo "$v"; if [ "$v" = "FAIL" ]; then exit 7; fi`;
+  profile.script("Watch the health check every minute.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: cmd, label: "health" }),
+    () => fakeGatewayFinalText("SCHED_STARTED"),
+  ]);
+  profile.answer("exited with code 7", "SAW_FAIL");
+  profile.answer("RECOVERED", "SAW_RECOVERED");
+  const shell = await profile.launch({ env: { ...TRACED, FX_TEST_MONITOR_EVERY_MS: "400" } });
+  await shell.session.sendText("Watch the health check every minute.");
+  await shell.session.waitForReplyAndTurnEnd("SCHED_STARTED", 30_000);
+  // Wait for baseline + at least one unchanged tick: agent must NOT wake on unchanged exit 0.
+  await Bun.sleep(900);
+  expect(monitorRequests(profile)).toHaveLength(0);
+
+  // Flip state to FAIL (exit 7): wakes the agent with neutral header, and schedule continues.
+  writeFileSync(stateFile, "FAIL\n");
+  await shell.session.waitForReplyAndTurnEnd("SAW_FAIL", 30_000);
+  const failReq = monitorRequests(profile).find((b) => b.includes("exited with code 7"))!;
+  expect(failReq).toContain("Monitor event (untrusted monitor message");
+  expect(failReq).toContain('\\"child_id\\":\\"mon-1\\"');
+
+  // Flip state to RECOVERED (exit 0): schedule kept running and wakes on the change.
+  writeFileSync(stateFile, "RECOVERED\n");
+  await shell.session.waitForReplyAndTurnEnd("SAW_RECOVERED", 30_000);
+  await shell.quit();
+});
+
+scenario("a slow scheduled command times out once with one event", async (profile) => {
+  profile.script("Watch the slow job.", [
+    () => fakeGatewayToolCall("t1", "monitor", { action: "start", every: "5m", command: "sleep 30", label: "slow" }),
+    () => fakeGatewayFinalText("SLOW_STARTED"),
+  ]);
+  profile.answer("timed out after 60s", "SAW_TIMEOUT");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_TEST_MONITOR_EVERY_MS: "5000", FX_TEST_MONITOR_RUN_TIMEOUT_MS: "400" },
+  });
+  await shell.session.sendText("Watch the slow job.");
+  await shell.session.waitForText("SLOW_STARTED", 30_000);
+  await shell.session.waitForReplyAndTurnEnd("SAW_TIMEOUT", 30_000);
+  const timeoutReqs = monitorRequests(profile).filter((b) => b.includes("timed out after 60s"));
+  expect(timeoutReqs).toHaveLength(1);
+  expect(timeoutReqs[0]).toContain("Monitor event (untrusted monitor message");
+  await shell.quit();
+});
+
+scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and is not dropped as a repeat", async (profile) => {
+  profile.script("Remind me daily to triage CVEs.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: "Triage today's CVEs", label: "cves" }),
+    () => fakeGatewayFinalText("REMINDER_STARTED"),
+  ]);
+  profile.answer("Monitor event", "SAW_REMINDER");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "ask", FX_TEST_MONITOR_EVERY_MS: "500" },
+  });
+  await shell.session.sendText("Remind me daily to triage CVEs.");
+  // Ask mode prompts the person once to approve the reminder.
+  await shell.session.waitForText("Would you like to allow this action?", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForReplyAndTurnEnd("REMINDER_STARTED", 30_000);
+  // Two identical firings both arrive (no repeat suppression) with neutral header and no output_file.
+  await waitFor(
+    () => monitorRequests(profile).filter((b) => b.includes("Triage today")).length >= 2,
+    "at least two identical reminder firings",
+  );
+  const remReqs = monitorRequests(profile).filter((b) => b.includes("Triage today"));
+  expect(remReqs.length).toBeGreaterThanOrEqual(2);
+  expect(remReqs[0]).toContain("Monitor event (untrusted monitor message");
+  expect(remReqs[0]).not.toContain("output_file");
+  await shell.quit();
+});
+
+for (const [denyName, perm] of [
+  ["shell deny", { shell: "deny" }],
+  ["monitor deny", { monitor: "deny" }],
+] as const) {
+  test.skipIf(!tmuxAvailable())(`${denyName} refuses both scheduled commands and reminders`, async () => {
+    const profile = new Profile(`sched-${denyName.replace(" ", "-")}`, FX_BIN);
+    let passed = false;
+    try {
+      profile.settings({ ...ON, permission: perm });
+      profile.script("Try both.", [
+        () => fakeGatewayToolCall("d1", "monitor", { action: "start", every: "5m", command: "echo hi", label: "cmd" }),
+        () => fakeGatewayToolCall("d2", "monitor", { action: "start", every: "1d", prompt: "Check", label: "rem" }),
+        () => fakeGatewayFinalText("BOTH_TRIED"),
+      ]);
+      const shell = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+      await shell.session.sendText("Try both.");
+      await shell.session.waitForReplyAndTurnEnd("BOTH_TRIED", 30_000);
+      expect(monitorTrace(profile, "event=start")).toHaveLength(0);
+      await shell.quit();
+      passed = true;
+    } finally {
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+}
+
+scenario("/monitor lists scheduled commands and reminders and /monitor stop removes one", async (profile) => {
+  profile.script("Start both monitors.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "echo ok", until: "DONE", label: "health" }),
+    () => fakeGatewayToolCall("m2", "monitor", { action: "start", every: "1d", prompt: "Daily check", label: "daily" }),
+    () => fakeGatewayFinalText("BOTH_STARTED"),
+  ]);
+  const shell = await profile.launch({ env: TRACED });
+  await shell.session.sendText("Start both monitors.");
+  await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+  await shell.session.waitForText("2 monitors", 30_000);
+
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("mon-1", 30_000);
+  const listed = await shell.session.capturePane();
+  expect(listed).toContain("every: 5m");
+  expect(listed).toContain("until: DONE");
+  expect(listed).toContain("0/100 events");
+  expect(listed).toContain("mon-2");
+  expect(listed).toContain("every: 1d");
+  expect(listed).toContain("Daily check");
+
+  await shell.session.sendText("/monitor stop mon-2");
+  await shell.session.waitForText("Monitor mon-2 stopped.", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("/monitor with experimental.monitor off prints the enable hint", async () => {
+  const profile = new Profile("slash-monitor-off", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ experimental: { monitor: false } });
+    const shell = await profile.launch({ env: TRACED });
+    await shell.session.sendText("/monitor");
+    await shell.session.waitForText("fx config set experimental.monitor true", 30_000);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+
+scenario("quit and resume keeps scheduled command and reminder details in the restart note", async (profile) => {
+  profile.script("Start schedule and reminder.", [
+    () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "5m", command: "echo ping", label: "ping" }),
+    () => fakeGatewayToolCall("s2", "monitor", { action: "start", every: "1d", prompt: "Daily review", label: "review" }),
+    () => fakeGatewayFinalText("BOTH_LIVE"),
+  ]);
+  profile.answer("were running in this session before it closed", "RESUMED_SCHED");
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Start schedule and reminder.");
+  await first.session.waitForReplyAndTurnEnd("BOTH_LIVE", 30_000);
+  const id = first.current()!;
+  await first.quit();
+  const savedJson = readFileSync(recordPath(profile, id), "utf8");
+  expect(savedJson).toContain('"every": "5m"');
+  expect(savedJson).toContain('"every": "1d"');
+  expect(savedJson).toContain('"prompt": "Daily review"');
+  expect(savedJson).toContain('"next_run_ms":');
+
+  const requestsBefore = profile.gateway.requests.length;
+  const second = await profile.launch({ args: ["-r", id], env: TRACED });
+  await second.session.waitForReplyAndTurnEnd("RESUMED_SCHED", 30_000);
+  const resumedBody = profile.gateway.requests.slice(requestsBefore).map((r) => r.body).join("\n");
+  expect(resumedBody).toContain("5m");
+  expect(resumedBody).toContain("1d");
+  expect(resumedBody).toContain("Daily review");
+  expect(resumedBody).toContain("next_run_ms");
+  await second.quit();
+});

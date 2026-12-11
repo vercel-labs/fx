@@ -82,6 +82,7 @@ pub const SlashKind = enum {
     workspace,
     shell,
     sandbox,
+    monitor,
     version,
 };
 

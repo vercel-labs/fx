@@ -2391,7 +2391,12 @@ pub fn isCapturedCommandCall(
     if (tool.executor_kind == .run_command) return true;
     const expected = tool.captured_command_action orelse return false;
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected);
+    if (!std.mem.eql(u8, action, expected)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        const cmd = tool_args.optionalStringArg(args, "command") orelse return false;
+        return std.mem.trim(u8, cmd, " \t\r\n").len > 0;
+    }
+    return true;
 }
 
 fn matchesTestSkillInstall(command: []const u8) bool {
