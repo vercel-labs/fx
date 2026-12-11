@@ -20,11 +20,11 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
@@ -16192,26 +16192,12 @@ async function launchFxRecordingTty(
   return { session, stderrPath, ttyAfterPath, statusPath };
 }
 
-function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
-  if (existsSync(path)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const dir = join(path, "..");
-    const signal = AbortSignal.timeout(timeoutMs);
-    const watcher = watch(dir, () => {
-      if (existsSync(path)) {
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", () => {
-      watcher.close();
-      reject(new Error(`timed out waiting for ${path}`));
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve();
-    }
-  });
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
+async function waitForMarkerFile(path: string, timeoutMs = TIMEOUT): Promise<void> {
+  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
+    throw new Error(`timed out after ${timeoutMs} ms waiting for ${path}`);
+  }
 }
 
 function singleWrapperChildPid(session: TmuxSession): number {
