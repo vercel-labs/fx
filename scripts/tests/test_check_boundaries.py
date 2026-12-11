@@ -382,8 +382,9 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # mods-store reads the files it names without git, so it has no git
-        # error to show.
-        for name in ("agents", "recovery", "toolbox"):
+        # error to show. The #5561 deep review: the reach, door and start
+        # rules needed their named files before git was asked.
+        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
@@ -2320,13 +2321,31 @@ class NameFrontDoorTests(unittest.TestCase):
     def test_the_rule_needs_the_constant_it_names(self) -> None:
         # The #5542 deep review: a renamed constant left the rule nothing to
         # match, and it passed.
-        for text in ('pub const name = "toolbox";\n', 'const tool_name = "toolbox";\n', 'test "tool_name" {}\n'):
+        # The #5561 deep review: a function of that name, or the constant
+        # with another text, passed too.
+        for text in (
+            'pub const name = "toolbox";\n',
+            'const tool_name = "toolbox";\n',
+            'test "tool_name" {}\n',
+            'pub fn tool_name() []const u8 {\n    return "toolbox";\n}\n',
+            'export fn tool_name() void {}\n',
+            'pub const tool_name = "other";\n',
+            'pub var tool_name = "toolbox";\n',
+        ):
             with self.subTest(text=text):
                 repo = Repo(self)
                 repo.write({"src/core/tooling/toolbox.zig": text})
                 result = repo.check("toolbox")
                 self.assertEqual(2, result.returncode, result.stderr)
-                self.assertIn(b"src/core/tooling/toolbox.zig does not declare the pub constant tool_name that a boundary rule names", result.stderr)
+                self.assertIn(b'src/core/tooling/toolbox.zig does not declare pub const tool_name = "toolbox" that a boundary rule names', result.stderr)
+
+    def test_the_rule_takes_the_constant_with_a_type_or_over_lines(self) -> None:
+        for text in ('pub const tool_name: []const u8 = "toolbox";\n', 'pub const tool_name =\n    "toolbox";\n'):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(0, result.returncode, result.stderr)
 
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
