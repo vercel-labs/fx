@@ -79,7 +79,7 @@ fn validate_request(request: stream_provider.RequestData, has_thinking_level: bo
     configured_provider.validate_model_id(request.model) catch return error.InvalidModel;
     const options = request.provider_options;
     if (options.reasoning != null and !has_thinking_level) return error.UnsupportedProviderOption;
-    if (options.fast or options.ultrafast or options.prompt_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
+    if (options.fast or options.ultrafast or options.prompt_caching or options.explicit_prefix_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
     if (options.provider_order.len != 0) return error.UnsupportedProviderOption;
     if (request.response_format) |format| if (format.schema != .object) return error.UnsupportedResponseFormat;
     if (request.verified_images) |images| if (images.len != 0) {
@@ -459,6 +459,7 @@ pub const Limits = struct {
 /// the next accept, finish, or deinit.
 const Deltas = struct {
     content: ?[]const u8 = null,
+    reasoning_started: bool = false,
     reasoning: ?[]const u8 = null,
     tool_started: ?struct { id: []const u8, name: []const u8 } = null,
     tool_input: ?[]const u8 = null,
@@ -679,7 +680,7 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .thought, .slot = self.thoughts.items.len - 1 });
         const part = &self.thoughts.items[self.thoughts.items.len - 1];
         if (non_null(step, "signature")) |value| _ = try self.append_reasoning(&part.signature, try string(value));
-        return .{ .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
+        return .{ .reasoning_started = true, .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
     }
 
     fn append_step_text_parts(
@@ -1049,6 +1050,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
     }
+    if (deltas.reasoning_started) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.reasoning_started);
+    }
     if (deltas.reasoning) |text| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .reasoning_delta = text });
@@ -1180,6 +1185,8 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
     fn sink(self: *Recorder) stream_provider.EventSink {
@@ -1188,6 +1195,9 @@ const Recorder = struct {
 
     fn emit_event(context: *anyopaque, event: stream_provider.Event) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
+        self.kinds.print(self.alloc, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         self.record(event) catch {
             self.failed = true;
         };
@@ -1199,7 +1209,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress => {},
+            .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
 
@@ -1208,6 +1218,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 };
 
@@ -1769,6 +1780,71 @@ test "gemini interactions consume_stream saves thought steps in order and round-
     try std.testing.expectEqualStrings("model_output", steps[3].object.get("type").?.string);
 }
 
+test "gemini interactions reasoning start: a thought step with only a signature says so before the answer" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"thought"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-0"}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Answer."}}
+        ,
+        \\{"event_type":"step.stop","index":1}
+        ,
+        test_completed,
+        test_done,
+    });
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, wire, test_request(), recorder.sink());
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorder.kinds.items);
+    try std.testing.expectEqualStrings("", recorder.reasoning.items);
+}
+
+test "gemini interactions reasoning start: a cancel before a thought step's start ends the stream with no start" {
+    const alloc = std.testing.allocator;
+    // The start checks the cancel flag before it reaches the sink, as every event does.
+    {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectEqualStrings("", recorder.kinds.items);
+    }
+    const Canceller = struct {
+        recorder: *Recorder,
+        flag: *std.atomic.Value(bool),
+        fn emit_event(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Recorder.emit_event(self.recorder, event);
+            if (event == .content_delta) self.flag.store(true, .seq_cst);
+        }
+    };
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var flag = std.atomic.Value(bool).init(false);
+    var canceller: Canceller = .{ .recorder = &recorder, .flag = &flag };
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Answer."}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"thought"}}
+        ,
+    });
+    var source = std.Io.Reader.fixed(wire);
+    try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &canceller, .emit_fn = Canceller.emit_event }, &flag, null));
+    try std.testing.expectEqualStrings("content_delta;", recorder.kinds.items);
+}
+
 test "gemini interactions consume_stream assembles function call from arguments_delta and requires_action" {
     const alloc = std.testing.allocator;
     const wire = sse_wire(&.{
@@ -1823,12 +1899,13 @@ test "gemini interactions consume_stream handles incomplete status" {
 
 test "gemini interactions consume_stream fails on error event or failed status without partial output" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
-        .{ .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "a gateway timeout", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
+        .{ .name = "a rate limit", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
+        .{ .name = "a missing model", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const wire = try test_wire(alloc, &.{ test_created, test_text_start, test_text_delta, case.event, test_done });
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1863,10 +1940,12 @@ test "gemini interactions consume_stream wipes the frame and parse of an error e
 test "gemini interactions reducer wipes the unmasked detail of an error that a late cancel drops" {
     // A cancel between the failing event and `finish` leaves the detail,
     // the event as sent, for `deinit` to give back.
-    for ([_][]const u8{
-        "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}",
-        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}",
-    }) |event| {
+    for ([_]struct { name: []const u8, event: []const u8 }{
+        .{ .name = "an error event", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}" },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const event = case.event;
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
         try test_accept(&reducer, test_created);

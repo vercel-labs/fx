@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import os
 import pathlib
+import re
 import shutil
 import stat
 import uuid
@@ -13,7 +14,21 @@ from collections.abc import Iterator
 from scripts.zig_imports import display
 
 
+SCENARIO_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+
+def is_scenario_name(name: object) -> bool:
+    """Whether `name` is a scenario name: lower-case letters, digits and
+    hyphens, not starting with a hyphen. Such a name is one plain folder
+    name, so it cannot be `..`, a path, or hold a NUL. Training and shard
+    names follow the same rule."""
+    return isinstance(name, str) and SCENARIO_NAME.fullmatch(name) is not None
+
+
 MIB = 1_048_576
+# A candidate under its ceiling but with less room than this left is not
+# adopted (size_gate, preferred_headroom_met).
+PREFERRED_HEADROOM_MIB = 0.250
 
 
 class PgsoError(RuntimeError):
@@ -147,9 +162,9 @@ def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
     make_folder(path.parent, f"folder for {what}")
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     # The removal always runs: a stop can come after the open made the file
-    # and before `made` is set. A failed removal is noted only for a file
-    # that was surely made: in a folder that cannot be searched the open
-    # fails, and so does the removal of a file that is not there.
+    # and before `made` is set (remove_left_file then notes a file that is
+    # still to be seen). A file never made gets no note: in a folder that
+    # cannot be searched the open fails, and so does its removal.
     made = False
     try:
         try:
@@ -164,11 +179,7 @@ def write_text_replacing(path: pathlib.Path, text: str, what: str) -> None:
             raise PgsoError(f"could not write {what}: {path_error(path, error)}") from error
     except BaseException as error:
         # Also on Ctrl+C or SystemExit: no temporary file is left behind.
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            if made:
-                error.add_note(f"the temporary {what} {display(str(temporary))} could not be removed")
+        remove_left_file(temporary, what, error, made=made)
         raise
 
 
@@ -182,15 +193,18 @@ def remove_file(path: pathlib.Path, what: str, *, missing_ok: bool = False) -> N
         raise PgsoError(f"could not remove {what}: {path_error(path, error)}") from error
 
 
-def remove_left_file(path: pathlib.Path, what: str, error: BaseException) -> None:
+def remove_left_file(path: pathlib.Path, what: str, error: BaseException, *, made: bool = False) -> None:
     """After `error`, removes the temporary file `path` that the failed step
-    may have made, also on Ctrl+C. The removal always runs. A file that is
-    there and stays gets a note on `error`; a file that was never made, or
-    one in a folder that cannot be searched, gets none."""
+    may have made, also on Ctrl+C. The removal always runs. A file that
+    stays gets a note on `error` when the caller knows it was `made`, such
+    as after the step that writes it ended, or when it is still to be seen.
+    A file that was never made gets none: in a folder that cannot be
+    searched, its removal fails too. lexists cannot see a file in such a
+    folder, so only `made` tells that one."""
     try:
         path.unlink(missing_ok=True)
     except OSError:
-        if os.path.lexists(path):
+        if made or os.path.lexists(path):
             error.add_note(f"the temporary {what} {display(str(path))} could not be removed")
 
 
@@ -515,7 +529,7 @@ def bytes_to_mib(byte_count: int) -> float:
 def size_gate(
     byte_count: int,
     ceiling_mib: float,
-    preferred_headroom_mib: float = 0.250,
+    preferred_headroom_mib: float = PREFERRED_HEADROOM_MIB,
 ) -> ArtifactEvidence:
     if byte_count <= 0:
         raise PgsoError("artifact is empty or has an invalid negative size")

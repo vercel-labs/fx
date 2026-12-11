@@ -17,7 +17,7 @@ from typing import Any, TextIO
 
 from scripts import child_process
 from scripts.zig_imports import display
-from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
+from scripts.pgso.model import PgsoError, make_folder, write_text, require_empty_stderr as ensure_empty_stderr
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -235,10 +235,15 @@ def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
     return environment
 
 
+class PipelineCancelled(PgsoError):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
+    on past one failed item, such as a measure job, stops for this one."""
+
+
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
-    """Turns SIGINT and SIGTERM on the main thread into PgsoError for the
-    block. The handler tells each command that runs off the main thread
+    """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
+    PgsoError, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own
@@ -247,7 +252,7 @@ def cancellation_guard() -> Iterator[None]:
     def cancel(signum: int, _frame: object) -> None:
         child_process.pass_on(signum)
         handlers.restore()
-        raise PgsoError(f"pipeline cancelled by {signal.Signals(signum).name}")
+        raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
 
     handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
     with handlers:
@@ -285,11 +290,8 @@ def _write_log(
         ),
         "stdout_truncated": stdout_truncated,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    make_folder(path.parent, "command log folder")
+    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
 
 
 class _Shown:

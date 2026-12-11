@@ -68,14 +68,46 @@ python3 -m scripts.pgso all \
 `all` runs the complete fresh-build path: training, profile use, candidate verification, the candidate behavior corpus, four startup comparisons, and six heavy-workload comparisons. It is the canonical CI entry point. `report --output-dir <path>` is the only command that may reuse an existing directory, and it only reads a complete eligible manifest.
 
 The production workflow runs the same gate as a distributed DAG. One seed job
-builds the control, bitcode, and instrumented binary. Up to twenty training
-jobs execute non-overlapping corpus assignments, one coordinator validates and
+builds the control, bitcode, and instrumented binary. Training jobs execute
+non-overlapping corpus assignments, one coordinator validates and
 merges every shard profile, builds three dedicated heavy-workload benchmark
 pairs, adds their hash-compatible speed evidence to the production profile,
-and builds the candidate. Up to twenty behavior jobs then verify
-non-overlapping candidate assignments. The four startup and six heavy-workload
-comparisons run on ten fresh machines. Every performance job measures its
+and builds the candidate. Behavior jobs then verify non-overlapping candidate
+assignments, and two measure jobs run the four startup and six heavy-workload
+comparisons. A measure job runs its comparisons one after
+another, each with its own fresh binary copies, runner probe, and evidence
+document, as a job that measured only that one would, and it measures every
+assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
+
+`SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
+build target, and `plan --target` reads it. macOS runners are few and each
+job waits for one, so macOS uses 5 training and 7 behavior jobs. Linux
+runners do not wait, so Linux uses 7 training and 9 behavior jobs, as many as
+bring its longest job down to its longest single scenario.
+[`shard-weights.json`](shard-weights.json) holds the measured run time in
+seconds of each training and verification scenario, under `scenarios`, and of
+each startup command and heavy workload, under `measurements`. The planner
+puts the heaviest item first into the lightest job so far, so jobs finish
+close together and the longest is near the longest single item:
+`verify-tui-resume` alone takes about 34 minutes of behavior on macOS. A
+scenario's weight is the longest `elapsed_seconds` it took in a training or
+behavior shard manifest on any of the three platforms; a measurement's weight
+is the longest its measure step took. The plan fails on a scenario or
+measurement without a weight and on a weight for one that no longer exists,
+and the PGSO driver tests that pull request CI runs check both, so a new
+corpus entry needs its weight in the same change. Until a PGSO run measures a
+new scenario, use its weight in `tests/e2e/ci-shard-weights.json`.
+
+The same weights limit each scenario in a training or behavior job: one run
+of a scenario fails as hung once it takes three times its weight
+(`SCENARIO_TIME_LIMIT_FACTOR`), or 120 seconds for a shorter one
+(`SCENARIO_TIME_LIMIT_FLOOR_SECONDS`), and never gets longer than its corpus
+timeout. A job as a whole so gets about three times its normal time. A
+scenario past its limit is stopped with its process group, and fails its job
+like any other failure, never as a skip or a pass; the error names the job,
+the scenario, the limit, and the weight it came from. A tmux E2E scenario
+keeps its one retry, which has the same limit.
 
 The fx candidate applies the accepted whole-program profile-use pipeline, then
 runs LLVM's IR outliner once over the whole optimized program. Generated IR
@@ -314,8 +346,8 @@ The driver also streams operational progress to the invoking terminal or GitHub 
 To compare a qualified branch head with its exact main ancestor, dispatch the
 **Benchmarks** workflow on the comparison branch with `pgso_control_artifact`
 and `pgso_candidate_artifact` set to the two qualified aggregate artifact IDs.
-The main control may come from the dedicated PGSO workflow or the Release
-workflow that invokes it. Release runs keep their aggregate evidence for 90
+The main control may come from the dedicated PGSO workflow or from the Release
+or nightly release dry run workflow that invokes it on main. Release runs keep their aggregate evidence for 90
 days, so the last release can serve as the control. Both artifacts must have completed qualification.
 The candidate must come from the dedicated PGSO workflow, which pull requests
 do not run: dispatch it on the branch. Its manifest source must match the
@@ -357,3 +389,11 @@ Where a library differs from an executable, the addon build differs from the fx 
 - Publish libfx builds the Intel macOS addon without a profile. There the 16 x 64 KiB stream came out 14% to 19% slower in every variant measured: the shipped settings, code generation at `-O=3`, without the size passes, without `outline-helpers`, and with the cold cutoff at 990000. A `default<O3>` build through the same `opt` and `llc`, with no profile, matched Zig's own build when `llc` ran at `-O=3`, so the slowdown comes with profile use.
 - Publish libfx builds the Apple silicon addon without a profile too, because the speed gate cannot hold the limit on its `macos-15` runner. There the gate measured the ReleaseSafe addon against a copy of itself more than 10% apart in every A/A run: 18% and 19% on the warm prompt's first text and completion p95 with 100 warm prompts a round, and 13% on the 1000 x 1 B stream's p95 and 19% on the 1 x 1 B stream's p95 with 1000 warm prompts and 100 stream samples a round. Each other way of combining the rounds that was tried on those samples, the p95 over every sample, over pairs of rounds, and a trimmed mean of the rounds, also moved by more than 10% in one of the runs. On Linux x86_64 an A/A run stayed within 2%. `addon.py` still builds and measures the addon on Apple silicon.
 - Each platform trains on its own runner. A Linux x86_64 profile matches another target's code only in part: on Linux arm64 its candidate was 11% larger than one trained there, and 18% slower than the ReleaseSafe addon on the small-chunk stream where that one was 10% slower.
+
+## The stale-profile check
+
+The nightly qualification builds every candidate from fresh profiles and checks every identity strictly, so a change that breaks the pipeline shows up only the next night. `.github/workflows/pgso-stale-linux-arm64.yml` finds such a break within hours. Every two hours it checks main's newest commit, unless it already checked that commit, and it also runs on pull requests that change `scripts/pgso/` or `build.zig`. It never qualifies a release, and the nightly and release qualifications never call it.
+
+`python3 -m scripts.pgso.stale find-profile` names the newest release dry run on main whose Linux arm64 aggregate passed, and its candidate artifact. That artifact is the one source of the profile: `profiles/merged.profdata`, the production profile after the benchmark supplements and the startup exemption, and the startup exemption, startup order, no-merge, and cold-rodata lists in its `logs/`. `python3 -m scripts.pgso.stale candidate` rebuilds the control and the bitcode from the checkout, applies that profile with those lists, outlines, runs the `ir_size.py` passes, links, and runs the candidate gates: the ELF layout against the control, the release-safe IR evidence, the size ceiling and preferred headroom, and the candidate's `help` and `--version`. The workflow then smoke-tests the candidate.
+
+A function whose code changed since the night no longer matches its profile record, and LLVM compiles it as unprofiled after a hash or counter mismatch warning. The check accepts such warnings for at most `MAX_STALE_MISMATCH_SHARE` of the profile's functions. Every other line profile use writes to stderr is judged by the nightly's rule, `check_profile_use_stderr`. It does not train, merge shard profiles, build the benchmark pairs, or shape their supplements, since the night's profile already holds the supplements, and it measures no speed. A failure of a scheduled check opens or updates the issue "Stale-profile PGSO check failed", which names the commit, and the next passing check closes it.

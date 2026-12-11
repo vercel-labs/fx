@@ -109,6 +109,17 @@ pub const LiveToolAuthorityProvider = struct {
         []const u8,
         tool_dispatch.PermissionTargetKind,
     ) anyerror!ResolvedLiveToolAuthority,
+    /// The child's permission mode as its tool calls resolve it now, for what
+    /// its hooks report. Null leaves the host's root mode in its place.
+    permission_mode_fn: ?*const fn (*anyopaque, Allocator) anyerror!PermissionMode = null,
+
+    /// The child's live permission mode, or null when the provider cannot say.
+    /// Only hooks read it, so a lookup that fails reports like a host without
+    /// one instead of failing the turn.
+    pub fn livePermissionMode(self: LiveToolAuthorityProvider, alloc: Allocator) ?PermissionMode {
+        const permission_mode = self.permission_mode_fn orelse return null;
+        return permission_mode(self.context, alloc) catch null;
+    }
 
     pub fn resolve(
         self: LiveToolAuthorityProvider,
@@ -193,9 +204,12 @@ pub const TextEmission = union(enum) {
     assistant_rendered: []const u8,
     assistant_restarted: []const u8,
     /// The next assistant text starts a new answer, as after a tool row,
-    /// though no row shows: fx cut a reply at its output limit and asked
-    /// for new work, not for the rest of its text. A host that shows tool
-    /// rows has already ended the answer and can ignore it.
+    /// though no row may show: a reply ended and another may follow, from
+    /// steering, a Stop hook, a later turn, a failed turn, or a cut reply that
+    /// fx answered with new work rather than the rest of its text. It also
+    /// comes after a provider-run tool in the middle of a reply; there the
+    /// text after the tool brings its own paragraph break. A host that draws
+    /// a separator or a tool row has already ended the answer and can ignore it.
     answer_break,
     /// fx's own text about the turn, such as a notice that it resends.
     operational: []const u8,
@@ -289,6 +303,20 @@ pub const AgentRuntimeDeps = struct {
     /// same way through the prompt's `attached_files`.
     image_folder_rules: bool = false,
     live_tool_authority: ?LiveToolAuthorityProvider = null,
+    /// Whether admission allows this agent's `read_file` of `path` with no
+    /// prompt and no review (`tool_admission.instructionReadAllowed`), under
+    /// the mode, grants, and live authority the agent loop resolved for it, as
+    /// for the agent's own read. A context selection asks it before it touches
+    /// an `AGENTS.md` outside the workspace; a host that leaves it null loads
+    /// none of them.
+    instruction_read_allowed: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        permission_mode: PermissionMode,
+        grants: []const PermissionGrant,
+        live_authority: ?LiveToolAuthority,
+    ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
@@ -314,6 +342,10 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// What the "Cancelled" line of turn `turn_id` asked, which its saved
+    /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
+    /// leave it unset, and the turn asks.
+    cancel_question: ?*const fn (ctx: *anyopaque, turn_id: u64) types.CancelQuestion = null,
     /// Stops the commands that steering moved to the background during turn
     /// `turn_id`, after the user cancelled it (`turn_ends_by_explicit_cancel`).
     /// Called once the turn is reported. It starts the stops and returns
@@ -340,6 +372,10 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
+    /// The names of the MCP tool `call` runs, directly or through a toolbox
+    /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
+    /// null for any other call. A host with no MCP leaves it null.
+    mcp_permission_for_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror!?types.McpPermission = null,
     execute_tool_call: *const fn (ctx: *anyopaque, request: ToolExecutionRequest) anyerror!ToolExecutionResult,
     publish_committed_file_handoff: *const fn (ctx: *anyopaque, handoff: file_mutation.CommittedFileHandoff) tool_contracts.SecondaryPublicationReport,
     publish_deferred_tool_completion: ?*const fn (ctx: *anyopaque, completion: DeferredToolCompletion) TransportPublicationOutcome = null,
@@ -467,7 +503,7 @@ pub const AgentRuntimeDeps = struct {
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer. Only the TUI sets it.
-    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, on_google_plan: bool) anyerror!DailyLimitChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.
@@ -514,8 +550,11 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_context_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
+        // A host ends a notice's line itself, so a notice written as a line,
+        // such as the skill description one, does not end it twice.
+        const line = std.mem.trimEnd(u8, text, "\n");
+        if (self.push_context_notice) |push| return push(self.ctx, line);
+        return self.push_system_notice(self.ctx, line);
     }
 
     /// A warning in the transcript where the host shows one, else the plain system notice.
@@ -598,4 +637,14 @@ test "a reached directory comes only from a command's or a mutation's typed auth
     try std.testing.expectEqualStrings("/repo/sub", reachedDirectory(.{ .run_command = .{ .shell_allowed = .{ .fingerprint = fingerprint, .source = .auto_mode } } }).?);
     try std.testing.expect(reachedDirectory(.ordinary) == null);
     try std.testing.expect(reachedDirectory(.{ .vision_paths = .{ .targets = &.{} } }) == null);
+}
+
+/// The permission mode an action runs under: a child's live mode, else the
+/// host's live root mode, else the mode the turn captured.
+pub fn permissionModeForAction(
+    captured: PermissionMode,
+    root_live: ?PermissionMode,
+    child_live: ?PermissionMode,
+) PermissionMode {
+    return child_live orelse root_live orelse captured;
 }

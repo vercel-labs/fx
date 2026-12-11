@@ -36,6 +36,30 @@ const unheld_approval_feedback = "fx could not hold this request for your parent
 /// `src/core/app/app_render_runtime.zig`).
 pub const unshown_approval_feedback = "fx could not show this request, so it was refused.";
 
+/// The permission mode child `child_id`'s tool calls are decided in now, as
+/// `resolveLiveToolActionFor` resolves it, so its hooks report the mode its
+/// actions run under. Keeps nothing in `alloc`.
+pub fn livePermissionModeFor(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !types.PermissionMode {
+    return resolver.liveMode(alloc, child_id, user_mode);
+}
+
+fn liveSnapshot(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !authority_mod.Snapshot {
+    return if (user_mode) |mode|
+        try resolver.resolveForUser(alloc, child_id, mode)
+    else
+        try resolver.resolve(alloc, child_id);
+}
+
 /// Decides one tool call against a subagent's live authority, resolved fresh
 /// from `resolver` for `child_id`. The child engine and child agents both use
 /// it, so a subagent is held to its admission's tools and integrations
@@ -52,10 +76,7 @@ pub fn resolveLiveToolActionFor(
     target: []const u8,
     target_kind: tool_dispatch.PermissionTargetKind,
 ) !runtime_deps.ResolvedLiveToolAuthority {
-    const snapshot = if (user_mode) |mode|
-        try resolver.resolveForUser(alloc, child_id, mode)
-    else
-        try resolver.resolve(alloc, child_id);
+    const snapshot = try liveSnapshot(resolver, child_id, user_mode, alloc);
     const decision = try authority_mod.decideToolAuthority(
         alloc,
         snapshot.view(),
@@ -336,6 +357,11 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host as it builds the hosted turn's prompt, before
+    /// the child's worker can take it, with the prompt's turn: from then on
+    /// a stop of the work stops that turn alone. Shares `begin_context`;
+    /// null where no slot owns the turn.
+    named_fn: ?*const fn (*anyopaque, u64) void = null,
     /// Called by that host once the child's worker took the hosted turn, and
     /// never for a start that failed: from then on the turn has begun.
     /// Shares `begin_context`; null where no slot owns the turn.
@@ -444,6 +470,13 @@ pub const TurnContext = struct {
         return begin(self.begin_context orelse return true);
     }
 
+    /// The hosted turn's prompt is built as turn `prompt_turn_id`, and the
+    /// child's worker does not have it yet (`named_fn`).
+    pub fn hostedPromptNamed(self: *TurnContext, prompt_turn_id: u64) void {
+        const named = self.named_fn orelse return;
+        named(self.begin_context orelse return, prompt_turn_id);
+    }
+
     /// The child's worker took the hosted turn (`taken_fn`).
     pub fn hostedTurnTaken(self: *TurnContext) void {
         const taken = self.taken_fn orelse return;
@@ -521,7 +554,13 @@ pub const TurnContext = struct {
     pub fn liveToolAuthorityProvider(
         self: *TurnContext,
     ) runtime_deps.LiveToolAuthorityProvider {
-        return .{ .context = self, .resolve_fn = resolveLiveToolAction };
+        return .{ .context = self, .resolve_fn = resolveLiveToolAction, .permission_mode_fn = livePermissionMode };
+    }
+
+    fn livePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+        const self: *TurnContext = @ptrCast(@alignCast(raw));
+        const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
+        return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
     }
 
     pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
@@ -1455,4 +1494,43 @@ test "a subagent's approval offer records the shell epoch it was made under" {
     const grant = offeredChildGrant("run_command", "npm test");
     try std.testing.expectEqual(@as(u64, 1), grant.shell_epoch);
     try std.testing.expectEqualStrings("npm test", grant.target_path);
+}
+
+test "a child's live permission mode is read without a leak and follows its parent, its screen, and a typed turn" {
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{ "read_file", "write_file" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+        fn parentMode(context: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const mode: *const ?types.PermissionMode = @ptrCast(@alignCast(context.?));
+            return mode.*;
+        }
+    };
+    // std.testing.allocator, so a snapshot the lookup left behind fails the test.
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "look"), .permission_mode = .ask, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "child", work);
+    try parent.stateStore().save(alloc, registry);
+
+    var parent_mode: ?types.PermissionMode = .auto;
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &parent_mode, .resolve_fn = Host.resolve, .parent_permission_mode_fn = Host.parentMode },
+    };
+
+    try std.testing.expectEqual(types.PermissionMode.auto, try livePermissionModeFor(&resolver, "child", null, alloc));
+    // Where the host can't say the parent's mode, a typed turn keeps the user's
+    // and the work keeps the mode it was sent under.
+    parent_mode = null;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", .yolo, alloc));
+    try std.testing.expectEqual(types.PermissionMode.ask, try livePermissionModeFor(&resolver, "child", null, alloc));
+    try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
 }

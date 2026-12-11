@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 /// Transport parser callback shapes. Provider boundaries expose `EventSink`;
 /// concrete reducers may use these adapters internally.
 pub const StreamCallback = *const fn (ctx: *anyopaque, chunk: []const u8) void;
+pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
@@ -28,6 +29,8 @@ pub const ToolStartCallback = *const fn (
     label_value: ?[]const u8,
     arguments_json: ?[]const u8,
 ) void;
+/// A provider-run call with its final result, borrowed for the call only.
+pub const ProviderToolResultCallback = *const fn (ctx: *anyopaque, call: types.ToolCall) void;
 
 pub const Event = union(enum) {
     content_delta: []const u8,
@@ -47,6 +50,13 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    /// A call the provider ran whose final result streamed in, while the
+    /// reply may still stream text after it. Borrowed only for synchronous
+    /// event delivery.
+    provider_tool_result: types.ToolCall,
+    /// The provider began a reasoning block. It carries no text, so it also
+    /// comes for reasoning the provider encrypts or redacts.
+    reasoning_started,
 };
 
 pub const EventSink = struct {
@@ -68,6 +78,10 @@ pub const EventSink = struct {
         fromContext(context).emit(.{ .reasoning_delta = chunk });
     }
 
+    pub fn onReasoningStart(context: *anyopaque) void {
+        fromContext(context).emit(.reasoning_started);
+    }
+
     pub fn onToolInputChunk(context: *anyopaque, chunk: []const u8) void {
         fromContext(context).emit(.{ .tool_input_delta = chunk });
     }
@@ -84,6 +98,10 @@ pub const EventSink = struct {
         arguments_json: ?[]const u8,
     ) void {
         fromContext(context).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
+    }
+
+    pub fn onProviderToolResult(context: *anyopaque, call: types.ToolCall) void {
+        fromContext(context).emit(.{ .provider_tool_result = call });
     }
 
     fn fromContext(context: *anyopaque) *EventSink {
@@ -239,6 +257,37 @@ pub const CooperativePulse = struct {
         try self.run(self.ctx);
     }
 };
+
+/// Whether the turn was cancelled, read after one run of `cooperative_pulse`.
+/// A one-thread host, such as the browser terminal, learns of a cancel such
+/// as `abort()` only in its pulse, and a host call such as a workspace
+/// `shell.run` waits with no pulse. So every check that decides whether work
+/// goes on after such a wait, a request about to open or the next tool call,
+/// runs the pulse first.
+pub fn cancelledAfterPulse(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?CooperativePulse) anyerror!bool {
+    if (cooperative_pulse) |callback| try callback.pulse();
+    return cancel_flag.load(.seq_cst);
+}
+
+test "a cancel the pulse learns of counts, and a host with no pulse reads the flag alone" {
+    const CancellingPulse = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.runs += 1;
+            self.cancel_flag.store(true, .seq_cst);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!try cancelledAfterPulse(&cancel_flag, null));
+    var pulse: CancellingPulse = .{ .cancel_flag = &cancel_flag };
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, .{ .ctx = &pulse, .run = CancellingPulse.run }));
+    try std.testing.expectEqual(@as(usize, 1), pulse.runs);
+    // The Node addon's cancel comes from another thread, with no pulse.
+    try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
+}
 
 pub const VisionMode = enum {
     unavailable,
@@ -513,6 +562,11 @@ pub const ModelRequest = struct {
     observer: ?*observation.Observer = null,
     parent_call_id: ?[]const u8 = null,
     purpose: observation.ModelPurpose = .agent,
+    /// The first step of a main turn the person started: its request, its
+    /// resends, and a compaction that makes room for it. False for every
+    /// request fx sends on its own, such as a later step, a subagent's, a
+    /// title, or a review.
+    starts_user_turn: bool = false,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
     /// Null when the sending agent is unknown.
@@ -626,6 +680,10 @@ pub const Failure = struct {
     interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
+    /// The provider's own waits before each resend of this failure, in
+    /// order, in place of fx's backoff; their count caps the resends. Static
+    /// data, never freed. Null keeps fx's backoff.
+    resend_waits_ms: ?[]const u32 = null,
     /// The response's own status, so messages name the code it sent.
     http_status: ?std.http.Status = null,
     /// The connection gets a new credential on its next send (a custom
@@ -720,7 +778,9 @@ pub const Result = union(enum) {
     }
 
     /// Providers mark allocated response fields as `owned`; test and embedded
-    /// providers may return stable borrowed fields instead.
+    /// providers may return stable borrowed fields instead. A failure's detail
+    /// is the provider's own words until a transport masks it, and a cancel
+    /// or deadline can drop it before, so it is freed wiped.
     pub fn deinit(self: *Result, alloc: Allocator) void {
         switch (self.*) {
             .completed => |completed| if (completed.ownership == .owned) {
@@ -729,12 +789,12 @@ pub const Result = union(enum) {
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
                 if (completed.completion.served_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
-                if (completed.completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
+                if (completed.completion.provider_failure_detail) |detail| secret.zeroAndFree(alloc, @constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
             },
             .failed => |failure| if (failure.ownership == .owned) {
-                if (failure.detail) |detail| alloc.free(detail);
-                if (failure.interactive_detail) |detail| alloc.free(detail);
+                if (failure.detail) |detail| secret.zeroAndFree(alloc, detail);
+                if (failure.interactive_detail) |detail| secret.zeroAndFree(alloc, detail);
                 // A schema copies names from the provider's error body.
                 if (failure.diagnostics.schema) |schema| secret.zeroAndFree(alloc, schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
@@ -821,6 +881,37 @@ test "an owned failure wipes its schema diagnostic before it frees it" {
         .ownership = .owned,
     } };
     result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "an owned failure wipes its interactive detail before it frees it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .interactive_detail = try alloc.dupe(u8, "refused SECRET_MARK"),
+        .ownership = .owned,
+    } };
+    result.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), scan.released);
+    try scan.expectWiped();
+}
+
+test "an owned result wipes the unmasked failure detail a cancel or deadline drops" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var failed: Result = .{ .failed = .{
+        .kind = .unauthorized,
+        .detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"refused SECRET_MARK\"}}"),
+        .ownership = .owned,
+    } };
+    failed.deinit(alloc);
+    var completed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_detail = try alloc.dupe(u8, "invalid_api_key: refused SECRET_MARK") },
+        .ownership = .owned,
+    } };
+    completed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), scan.released);
     try scan.expectWiped();
 }
 
@@ -1073,6 +1164,10 @@ test "event sink callback adapters emit the matching events" {
     const on_reasoning: StreamCallback = EventSink.onReasoningChunk;
     on_reasoning(&sink, "thought");
     try std.testing.expectEqualStrings("thought", capture.last.?.reasoning_delta);
+
+    const on_reasoning_start: ReasoningStartCallback = EventSink.onReasoningStart;
+    on_reasoning_start(&sink);
+    try std.testing.expect(capture.last.? == .reasoning_started);
 
     const on_tool_input: StreamCallback = EventSink.onToolInputChunk;
     on_tool_input(&sink, "{\"a\"");

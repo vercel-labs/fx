@@ -235,13 +235,14 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "the transcript window keeps the model's laws on arbitrary event sequences" {
-    try std.testing.fuzz({}, fuzzCore, .{
-        .corpus = &(.{
-            // The draws `driveCore` reads, in order. A saved session, window 2: a turn with two blocks, a
-            // save, a compaction, the turn's end, then Ctrl+O scrolled older to the log.
-            comptime @import("fuzz_seed").sequence(.{ 1, 0, 0, 1, 12, 0, 4, 0, 4, 1, 6, 2, 7, 1, 11, 12, 1, 14, 1, 1 }),
-        } ++ @import("fuzz_corpus").transcript_window.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The draws `driveCore` reads, in order. A saved session, window 2: a turn with two blocks, a
+        // save, a compaction, the turn's end, then Ctrl+O scrolled older to the log.
+        comptime fuzz_seed.sequence(.{ 1, 0, 0, 1, 12, 0, 4, 0, 4, 1, 6, 2, 7, 1, 11, 12, 1, 14, 1, 1 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCore, &seeds);
+    try std.testing.fuzz({}, fuzzCore, .{ .corpus = &(seeds ++ @import("fuzz_corpus").transcript_window.*) });
 }
 
 test "the transcript window keeps the model's laws on seeded random event sequences" {

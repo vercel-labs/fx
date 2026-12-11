@@ -10,7 +10,9 @@
 \* `installed_flow_unwritten` marks a flow none of whose rows is written yet.
 \* A slice is `history_bytes_per_frame` of the flow (`historySliceRows`).
 \* The code meets L7 only for frames without a content change: a content
-\* change still prepares the whole store again (FXC-1862).
+\* change projects the tool groups again only from the first one it changed
+\* (`src/ui/transcript/derived/`), but its commit still copies the store and
+\* the frozen prefix's key still reads every entry (FXC-1862).
 \*
 \* Rows are whole terminal rows; columns, colors and wrapping are left to the
 \* transcript window model. `screen` is S rows. A row reaches native
@@ -30,7 +32,9 @@
 \*
 \* A resize keeps main's one-frame replay of the whole flow. That is a
 \* ruling, not a result of this model, so the frame bounds (L4, L7) do not
-\* apply to it.
+\* apply to it. A terminal that takes only part of the replay is owed its
+\* tail, and fx plans no frame until the tail is out (ResizeCut,
+\* RedrawDrain, OneFrameOwed).
 \*
 \* Variant:
 \*   "design"   each frame prepares only the history rows of its slice and the
@@ -67,8 +71,16 @@
 \*                                view passes then commit with no debt, and
 \*                                no frame writes them.
 \*   "mutant_reset_resends"       a resize's replay a busy terminal cut is
-\*                                sent again from the start, and cut again,
-\*                                without end (busy loop).
+\*                                sent again from the start in place of its
+\*                                tail, and cut again, without end (busy
+\*                                loop).
+\*   "mutant_replay_keeps_receipt" a replay retried after a try the terminal
+\*                                took no byte of keeps the ledger of the
+\*                                receipt that try left, as if no row were in
+\*                                scrollback (FXC-3767).
+\*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
+\*                                cut replay is owed: one is planned, and its
+\*                                rows queue behind that tail.
 \*   "mutant_drop_debt"           a live row's replacement drops the debt.
 \*   "mutant_stale_prepare"       a frame paints the live rows prepared by the
 \*                                frame before it, as a second frame source
@@ -110,6 +122,15 @@
 \*                                holds the rows the cut frame planned, and
 \*                                appends the rows after them below it before
 \*                                it repaints the band.
+\*   "mutant_rewrite_trusted"     after a live row was replaced (LiveReplace)
+\*                                while the screen still shows its old
+\*                                version, the frame after a cut trusts the
+\*                                rows on screen by their identity alone, as
+\*                                if the rewrite were on screen (fx checks
+\*                                the rows against the shadow instead:
+\*                                `src/ui/transcript/screen_proof.zig`): it
+\*                                does not send them again, so the old version
+\*                                scrolls into scrollback.
 \*   "mutant_defer_forever"       after the transcript area gets shorter while
 \*                                fx recovers (AreaShrink), the recovery waits
 \*                                for a view its progress can reach: each frame
@@ -149,6 +170,23 @@
 \* frames, so a key waits for at most one frame, and a frame writes at most
 \* one slice plus a screen (L8). The other configs keep Keys = FALSE, so their
 \* state spaces do not grow.
+\*
+\* Launch: fx asks the terminal where the cursor is, so its first row is the
+\* row below the shell's text (`launch_cursor.zig`, read before the first
+\* frame in `app_lifecycle.finishLaunchViewport`). Without the answer fx
+\* puts its first row at the footer row, so the blank rows between the
+\* shell's text and that row count as the shell's and scroll into
+\* scrollback above fx (`invented`). Only these variants model the launch;
+\* the others start with it settled, so their state spaces do not grow:
+\*   "launch_design"        waits for the answer until cursor_reply_deadline_ms
+\*                          after the query, so a late answer (LateCursorReply)
+\*                          is still read; only a terminal that never answers
+\*                          leaves fx to guess, and fx traces it.
+\*   "launch_main"          the code before it: fx stopped waiting 100 ms
+\*                          after a query it sent late, guessed, and traced
+\*                          nothing.
+\*   "mutant_launch_silent" waits as the design does, but guesses without
+\*                          the trace.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS H, S, P, K, MaxLive, MaxVer, MaxGen, MaxChanges, MaxResets, Variant, Keys, Take
@@ -182,7 +220,7 @@ VARIABLES
     recovering, \* the last frame was cut; the next frame recovers from it
     liveSincePartial, \* the live view changed while fx recovers
     behind,     \* the cut frame, or one it recovers from, wrote rows behind the live view
-    resetting,  \* mutant_reset_resends only: a cut replay is sent again
+    owed,       \* rows of a cut replay the terminal has not taken yet
     cut,        \* Take > 0: a busy terminal cut the last frame; the screen holds what it took
     base,       \* Take > 0: the ledger when the frame that started the recovery began
     shrunk,     \* the transcript area got shorter while fx recovers
@@ -192,24 +230,34 @@ VARIABLES
                 \* "cut_top", a row such a cut left half painted; or "unknown",
                 \* a screen the shadow could not follow. The mutants alone use
                 \* "lost_as_progress" and "stale_as_progress".
-                \* Every paint sets it (`ScreenTop` in
+                \* Every paint sets it; fx reads it from the shadow
+                \* (`TranscriptRuntime.screenProofRun` in
                 \* `src/ui/transcript/runtime.zig`).
-    grown       \* the area grew back after a deferred paint
+    grown,      \* the area grew back after a deferred paint
+    launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
+    invented,   \* blank rows above fx's first row that fx counts as the shell's
+    answered,   \* the terminal answered within cursor_reply_deadline_ms
+    traced      \* fx traced `launch_cursor_unknown`
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
           gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
-          recovering, liveSincePartial, behind, resetting, cut, base, shrunk, screenTop, grown>>
+          recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown,
+          launch, invented, answered, traced>>
 keyVars == <<key, keyWork>>
-recoveryVars == <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, screenTop, grown>>
+recoveryVars == <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown>>
+launchVars == <<launch, invented, answered, traced>>
 
 Blank == <<"blank">>
 \* A row a busy terminal took only part of.
 Damaged == <<"x">>
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
+LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent"}
 
 PreRow(i) == <<"p", i>>
-PreSeq == IF preLost THEN <<>> ELSE [i \in 1..P |-> PreRow(i)]
+\* The rows fx counts as the shell's: its text, then any blank rows fx
+\* invented below it at launch.
+PreSeq == IF preLost THEN <<>> ELSE [i \in 1..P |-> PreRow(i)] \o [i \in 1..invented |-> Blank]
 History == [i \in 1..H |-> <<"h", gen, i>>]
 LiveRows == [j \in 1..Len(live) |-> <<"l", gen, j, live[j]>>]
 CardSeq == IF card THEN <<<<"c", gen>>>> ELSE <<>>
@@ -287,12 +335,16 @@ Init ==
     /\ recovering = FALSE
     /\ liveSincePartial = FALSE
     /\ behind = FALSE
-    /\ resetting = FALSE
+    /\ owed = 0
     /\ cut = FALSE
     /\ base = 0
     /\ shrunk = FALSE
     /\ screenTop = "progress"
     /\ grown = FALSE
+    /\ launch = IF LaunchModeled THEN "asking" ELSE "known"
+    /\ invented = 0
+    /\ answered = FALSE
+    /\ traced = FALSE
 
 \* A frame moves the debt: in the design whenever rows are owed. Only a
 \* planted bug clears `paced`: the pacing flag, or a debt the anchor does
@@ -349,9 +401,19 @@ RecoverHolds ==
 \* after a cut one recovers from it and runs even with no change; rows that
 \* landed meanwhile are live rows like any other, so it ends the recovery
 \* (`recovery_tracks_semantic_progress` in `src/ui/transcript/runtime.zig`).
+\* A frame waits while a cut replay's tail is owed (OneFrameOwed). In
+\* mutant_frame_while_owed, WholeFrame, BusyFrame, FramePartial and the
+\* deferred paints do not wait, and a frame they plan meanwhile queues its
+\* rows behind the tail.
+FrameMayGo == owed = 0 \/ Variant = "mutant_frame_while_owed"
+
+\* What fx owes after a frame of `rows` rows: they queue behind a tail
+\* still owed.
+OwedAfterFrame(rows) == IF owed > 0 THEN owed + rows ELSE owed
+
 WholeFrame ==
     /\ Take = 0
-    /\ phase = "run" /\ ~resetting
+    /\ phase = "run" /\ FrameMayGo
     /\ KeysRead
     /\ ~alt \/ Variant = "mutant_alt_write"
     /\ ~DefersForever /\ ~(ScrollsAfterDeferral /\ Gap > 0 /\ pres < S)
@@ -392,7 +454,8 @@ WholeFrame ==
                             ELSE PaintFrom(res[1], p2, painted)
        /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE /\ shrunk' = FALSE
        /\ screenTop' = "progress" /\ grown' = FALSE
-       /\ UNCHANGED <<resetting, cut, base>>
+       /\ owed' = OwedAfterFrame(Len(slice) + S)
+       /\ UNCHANGED <<cut, base>>
        \* mutant_recut_drops_behind: the recovery commits the rows the view
        \* passed with no debt recorded, so no later frame moves them.
        /\ paced' = IF Variant = "mutant_recut_drops_behind" /\ recovering /\ ~behind /\ liveSincePartial
@@ -409,7 +472,7 @@ WholeFrame ==
 \* the code).
 FramePartial ==
     /\ Take = 0
-    /\ phase = "run" /\ KeysRead /\ ~alt /\ ~resetting
+    /\ phase = "run" /\ KeysRead /\ ~alt /\ FrameMayGo
     /\ (Gap > 0 /\ CanMoveDebt) \/ recovering
     /\ LET pub == Min(K, RelGap)
            slice == SubSeq(ViewFlow, ledger + 1, Min(Len(ViewFlow), ledger + pub + S))
@@ -442,7 +505,8 @@ FramePartial ==
                /\ recovering' = TRUE /\ liveSincePartial' = FALSE
                /\ behind' = IF Variant = "mutant_recut_drops_behind" THEN pub > 0
                             ELSE pub > 0 \/ (recovering /\ behind)
-               /\ UNCHANGED <<resetting, cut, base, shrunk, screenTop, grown>>
+               /\ owed' = OwedAfterFrame(c + S)
+               /\ UNCHANGED <<cut, base, shrunk, screenTop, grown>>
     /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 \* The leading rows of `rows`, written from screen row `p` + 1, that `scr`
@@ -451,6 +515,14 @@ RECURSIVE OnScreenRun(_, _, _, _)
 OnScreenRun(scr, p, rows, n) ==
     IF n >= Len(rows) \/ p + n + 1 > S THEN n
     ELSE IF scr[p + n + 1] = rows[n + 1] THEN OnScreenRun(scr, p, rows, n + 1) ELSE n
+
+\* As OnScreenRun, but a row counts as shown when the screen holds any
+\* version of it (mutant_rewrite_trusted only).
+RECURSIVE OnScreenIdRun(_, _, _, _)
+OnScreenIdRun(scr, p, rows, n) ==
+    IF n >= Len(rows) \/ p + n + 1 > S THEN n
+    ELSE IF SubSeq(scr[p + n + 1], 1, Min(3, Len(scr[p + n + 1]))) = SubSeq(rows[n + 1], 1, Min(3, Len(rows[n + 1])))
+        THEN OnScreenIdRun(scr, p, rows, n + 1) ELSE n
 
 \* The first row below the shell rows `p` where `scr` differs from `view`,
 \* the view of its S - p rows, or S + 1.
@@ -472,7 +544,7 @@ FirstDiff(scr, p, view) ==
 \* the terminal holds made no progress (NoBusyFrames).
 BusyFrame ==
     /\ Take > 0
-    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ ~DefersForever /\ ~(ScrollsAfterDeferral /\ Gap > 0 /\ pres < S)
     /\ \/ ~framed
        \/ recovering /\ ~ScreenOffProgress
@@ -486,11 +558,17 @@ BusyFrame ==
            from == IF recovering /\ Variant \in {"main_retry", "mutant_resume_at_base"}
                    THEN base ELSE ledger
            pastCut == recovering /\ Variant = "mutant_append_past_cut"
+           rewriteTrusted == recovering /\ Variant = "mutant_rewrite_trusted"
            start == IF pastCut THEN S + 1 ELSE pres + 1
        IN
        \E slice \in {SubSeq(ViewFlow, from + 1, Min(Len(ViewFlow), ledger + pub + S))}:
-       \E skip \in {IF wholeBand THEN 0 ELSE OnScreenRun(screen, pres, slice, 0)}:
-       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice)) ELSE slice}:
+       \E skip \in {IF wholeBand THEN 0
+                     ELSE IF rewriteTrusted THEN OnScreenIdRun(screen, pres, slice, 0)
+                     ELSE OnScreenRun(screen, pres, slice, 0)}:
+       \* The leading rows fx does not send again stay as the screen shows them.
+       \E rows \in {IF pastCut THEN SubSeq(slice, S - pres + 1, Len(slice))
+                     ELSE IF rewriteTrusted THEN [i \in 1..Len(slice) |-> IF i <= skip THEN screen[pres + i] ELSE slice[i]]
+                     ELSE slice}:
        \E full \in {Write(screen, sb, start, rows)}:
        \E fullP \in {Max(0, pres - (Len(full[2]) - Len(sb)))}:
        \E view \in {Viewport(S - fullP)}:
@@ -536,7 +614,8 @@ BusyFrame ==
        \* A cut puts no row the deferred frame passed back on a screen.
        /\ screenTop' = IF isCut THEN screenTop ELSE "progress"
        /\ grown' = (isCut /\ grown)
-       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key, resetting>>
+       /\ owed' = OwedAfterFrame(sliceOps + paintOps)
+       /\ UNCHANGED <<preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key>>
 
 \* The transcript area gets one row shorter while fx recovers: a tool row
 \* after raw rows adds a gap row above the footer, or a draft wraps the
@@ -545,7 +624,7 @@ BusyFrame ==
 \* still move it to the view by scrolling; a deferred frame paints the view
 \* without those rows, so from then they are owed behind the live view, and
 \* the frames after it write them from the ledger as slices, as WholeFrame
-\* and BusyFrame do (`ScreenTop` in
+\* and BusyFrame do (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`). Rows keep their identity, so the
 \* model's view, which ends at the flow's last row, does not change. Only
 \* the busy-terminal configs (Take > 0) and mutant_defer_forever take this
@@ -559,19 +638,19 @@ AreaShrink ==
     /\ shrunk' = TRUE /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, screenTop, grown>>
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, cut, base, screenTop, grown>>
 
 \* The first frame after the area got shorter defers its projection: it
 \* paints the view, which moved past rows no progress counts, and writes
 \* nothing. Those rows are then on no screen, so the frames after it write
-\* them from the ledger, as slices (`ScreenTop` in
+\* them from the ledger, as slices (`TranscriptRuntime.screenProofRun` in
 \* `src/ui/transcript/runtime.zig`), whether or not the view fits again.
 \* Its commit asks for no further frame, so the next one runs for a change
 \* or for debt it can move.
 DeferPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"
-    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
@@ -579,20 +658,22 @@ DeferPaint ==
     /\ screenTop' = "view"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, grown>>
 
 \* The area grows back after a deferred frame painted the view: the draft
 \* that wrapped the composer is sent, or the gap row goes. The next view is
 \* then above the one the deferred frame painted, but the rows between the
 \* progress and it are still on no screen: the screen's top row is a row of
-\* the painted view (`ScreenTop` in `src/ui/transcript/runtime.zig`).
+\* the painted view (`TranscriptRuntime.screenProofRun` in
+\* `src/ui/transcript/runtime.zig`).
 GrowBack ==
     /\ AreaShrinks
     /\ phase = "run" /\ ~alt /\ recovering /\ screenTop # "progress" /\ ~grown /\ changes < MaxChanges
     /\ grown' = TRUE /\ shrunk' = FALSE /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, screenTop>>
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, cut, base, screenTop>>
 
 \* The first frame after the area got shorter defers its projection, and a
 \* busy terminal cuts it in its paint, after the area's top row: that row
@@ -601,7 +682,7 @@ GrowBack ==
 CutDeferPaint ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
-    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Viewport(S - pres)[1] ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
@@ -609,15 +690,17 @@ CutDeferPaint ==
     /\ screenTop' = "cut_view" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, base, shrunk, grown>>
 
 \* As CutDeferPaint, but the terminal took the paint only partway into the
 \* area's top row: that row is part the row it showed, part the view's first
-\* row, and no row is known there (`ScreenTop.unknown`).
+\* row, and no row is known there: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 CutDeferPaintTop ==
     /\ AreaShrinks /\ Take > 0 /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress" /\ pres < S
-    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = [i \in 1..S |-> IF i = pres + 1 THEN Damaged ELSE screen[i]]
     /\ framed' = TRUE /\ written' = 1 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork + 1 ELSE 0
@@ -625,15 +708,17 @@ CutDeferPaintTop ==
     /\ screenTop' = "cut_top" /\ cut' = TRUE
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, base, shrunk, grown>>
 
 \* As DeferPaint, but fx's shadow fails to follow the frame the terminal
 \* took whole, so fx does not know what the screen shows: no row is known at
-\* the area's top (`ScreenTop.unknown`).
+\* the area's top: the shadow proves none
+\* (`src/ui/transcript/screen_proof.zig`).
 ShadowLostPaint ==
     /\ AreaShrinks /\ Variant # "mutant_defer_forever"
     /\ recovering /\ shrunk /\ screenTop = "progress"
-    /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ phase = "run" /\ FrameMayGo /\ KeysRead /\ ~alt
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
@@ -641,10 +726,11 @@ ShadowLostPaint ==
     /\ screenTop' = IF Variant = "mutant_shadow_lost_trusted" THEN "lost_as_progress" ELSE "unknown"
     /\ UNCHANGED <<sb, pres, ledger, preLost, live, liveFinal, card, paced, gen, alt, resets,
                    changes, phase, key>>
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, grown>>
+    /\ owed' = OwedAfterFrame(S)
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, grown>>
 
 ScrollFromProgress ==
-    /\ ScrollsAfterDeferral /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ ScrollsAfterDeferral /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
     /\ pres < S /\ Gap > 0
     /\ sb' = Append(sb, screen[pres + 1])
     /\ ledger' = ledger + 1
@@ -655,10 +741,10 @@ ScrollFromProgress ==
     /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE
     /\ shrunk' = FALSE /\ screenTop' = "progress" /\ grown' = FALSE
     /\ UNCHANGED <<pres, preLost, live, liveFinal, card, paced, gen, alt, resets, changes, phase, key,
-                   resetting, cut, base>>
+                   owed, cut, base>>
 
 DeferFrame ==
-    /\ DefersForever /\ phase = "run" /\ ~resetting /\ KeysRead /\ ~alt
+    /\ DefersForever /\ phase = "run" /\ owed = 0 /\ KeysRead /\ ~alt
     /\ screen' = PaintFrom(screen, pres, ViewFlow)
     /\ framed' = TRUE /\ written' = 0 /\ prepared' = PrepareCost(<<>>) /\ prepLive' = Len(live)
     /\ keyWork' = IF key THEN keyWork ELSE 0
@@ -678,7 +764,7 @@ LiveChange(l2, f2, rebase) ==
     /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, card, prepLive, gen, alt, written, prepared, resets, phase>>
-    /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, resetting, cut, base, shrunk, screenTop, grown>>
+    /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, owed, cut, base, shrunk, screenTop, grown>>
 
 \* A tool row, an assistant row, a subagent row, or steering.
 LiveAppend == Len(live) < MaxLive /\ LiveChange(Append(live, 1), liveFinal, FALSE)
@@ -695,14 +781,14 @@ Submit ==
     /\ card' = TRUE /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, resetting, cut, base, shrunk, screenTop, grown>>
+                   gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, owed, cut, base, shrunk, screenTop, grown>>
 \* The store adopts the prompt: its entry replaces the card.
 Adopt ==
     /\ phase = "run" /\ card
     /\ card' = FALSE /\ live' = Append(live, 1) /\ framed' = FALSE /\ idle' = 0
     /\ liveSincePartial' = (liveSincePartial \/ recovering)
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, liveFinal, prepLive, paced,
-                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, resetting, cut, base, shrunk, screenTop, grown>>
+                   gen, alt, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars /\ UNCHANGED <<recovering, behind, owed, cut, base, shrunk, screenTop, grown>>
 
 \* A source rewrite while a cut frame's receipt owes rows: the store
 \* rewrites the flow it holds (a notice replaces the last entry, a retint);
@@ -722,7 +808,7 @@ SourceRewrite ==
                   [] OTHER -> paced
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive,
                    gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
-    /\ UNCHANGED <<recovering, behind, resetting, cut, base, shrunk, screenTop, grown>>
+    /\ UNCHANGED <<recovering, behind, owed, cut, base, shrunk, screenTop, grown>>
 
 \* A theme change repaints the screen; the rows keep their identity.
 Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ framed' = FALSE /\ idle' = 0
@@ -730,42 +816,71 @@ Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ fram
                    gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
 \* A resize keeps main's one-frame replay: it clears the scrollback and
-\* writes every releasable row above the live view, then the live view.
-Resize ==
-    /\ phase = "run" /\ ~alt /\ resets < MaxResets
+\* writes every releasable row above the live view, then the live view. The
+\* replay is a frame, so it waits while a cut replay is still owed.
+ReplayKeeping(keepsReceipt) ==
+    /\ phase = "run" /\ ~alt /\ owed = 0 /\ resets < MaxResets
     /\ LET n == RelRun(1, Max(0, Len(ViewFlow) - S))
        IN /\ sb' = SubSeq(ViewFlow, 1, n)
-          /\ ledger' = n
+          /\ ledger' = IF keepsReceipt THEN 0 ELSE n
           /\ screen' = [i \in 1..S |-> IF n + i <= Len(ViewFlow) THEN ViewFlow[n + i] ELSE Blank]
     /\ pres' = 0 /\ preLost' = TRUE
     /\ resets' = resets + 1 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
     /\ prepLive' = Len(live)
     /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE /\ cut' = FALSE
     /\ shrunk' = FALSE /\ screenTop' = "progress" /\ grown' = FALSE
-    /\ UNCHANGED <<resetting, base>>
+    /\ UNCHANGED base
     /\ UNCHANGED <<live, liveFinal, card, paced, gen, alt, changes, phase>> /\ UNCHANGED keyVars
 
-\* A resize on a terminal that takes only part of a write: the one-frame
-\* replay is cut. While its reset is pending every next frame would replay
-\* the whole flow again from the start, so fx ends with its busy redraw
-\* message, as before a cut could be recovered (`TerminalRedrawCut` in
-\* `terminal_diff.recoverPartialFrame`). The same holds for a theme change,
-\* whose replay is the same frame.
-ResizeCut ==
-    /\ phase = "run" /\ ~alt /\ ~resetting /\ resets < MaxResets
-    /\ resets' = resets + 1
-    /\ IF Variant = "mutant_reset_resends"
-       THEN /\ resetting' = TRUE /\ idle' = 0
-            /\ UNCHANGED <<framed, phase, recovering, liveSincePartial, behind, cut, base, shrunk, screenTop, grown>>
-       ELSE /\ phase' = "quit"
-            /\ UNCHANGED <<framed, idle>> /\ UNCHANGED recoveryVars
-    /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
-                   gen, alt, written, prepared, changes>> /\ UNCHANGED keyVars
+Replay == ReplayKeeping(FALSE)
 
-\* mutant_reset_resends: the cut replay goes out again from the start and is
-\* cut again; nothing changes between these frames.
+\* The rows the replay writes: the scrollback it writes again, then a screen.
+ReplayRows == RelRun(1, Max(0, Len(ViewFlow) - S)) + S
+
+\* A replay a busy terminal takes no byte of: nothing reaches the terminal,
+\* fx keeps the reset pending, and the next frame is the replay again
+\* (`src/ui/render_engine/terminal_diff.zig` retry at 0 accepted bytes). The
+\* try changes nothing on the terminal, so the model takes it with its
+\* retry, which lands whole or with its tail owed. The retry writes the
+\* whole flow as a replay does, so its ledger is the rows it writes, not
+\* those of the receipt the refused try left; mutant_replay_keeps_receipt
+\* keeps that receipt's (`resolveTransitionTarget` in
+\* `src/ui/transcript/runtime.zig`, FXC-3767).
+ReplayRefused ==
+    /\ Take > 0
+    /\ ReplayKeeping(Variant = "mutant_replay_keeps_receipt")
+    /\ (owed' = 0 \/ \E k \in 1..ReplayRows : owed' = k)
+
+Resize == Replay /\ owed' = 0
+
+\* A resize on a terminal that takes only part of a write: the replay is
+\* cut, and fx owes the terminal its unsent tail (`OwedBytes.oweFrameTail`
+\* in `src/ui/transcript/io.zig`). The model writes the replay's rows at
+\* once, since OwedQueue checks that owed bytes land whole and in order
+\* (OwedInOrder): until the tail drains (RedrawDrain), the terminal holds
+\* the replay's first rows. fx plans no frame, a second replay included,
+\* while the tail is owed (OneFrameOwed, NoBusyFrames), so the screen's
+\* laws wait for the frame after it. The same holds for a theme change,
+\* whose replay is the same frame. fx once ended here instead, with its
+\* busy redraw message (FXC-3067); a replay the terminal took part of is
+\* now drained and lands whole.
+ResizeCut == Replay /\ \E k \in 1..ReplayRows : owed' = k
+
+\* The terminal reads again and takes some of the cut replay's tail, with
+\* no frame needed (`transcript_io.drainOwedBytes`). Once the last owed row
+\* is out, the replay has landed whole and frames go on. In
+\* mutant_reset_resends the tail is never sent: the whole replay is.
+RedrawDrain ==
+    /\ phase = "run" /\ owed > 0 /\ Variant # "mutant_reset_resends"
+    /\ \E k \in 1..owed : owed' = owed - k
+    /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                   gen, alt, framed, written, prepared, resets, changes, idle, phase>> /\ UNCHANGED keyVars
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, cut, base, shrunk, screenTop, grown>>
+
+\* mutant_reset_resends: the cut replay goes out again from its start in
+\* place of its tail, and is cut again; nothing changes between these frames.
 ResetResend ==
-    /\ phase = "run" /\ resetting
+    /\ Variant = "mutant_reset_resends" /\ phase = "run" /\ owed > 0
     /\ idle' = idle + 1
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, phase>> /\ UNCHANGED keyVars
@@ -783,14 +898,14 @@ CtrlOClose == alt /\ alt' = FALSE /\ framed' = FALSE /\ idle' = 0
 \* A session switch (or the relaunch after an update) clears the terminal and
 \* starts the new session's fill.
 SessionSwitch ==
-    /\ phase = "run" /\ ~alt /\ gen < MaxGen
+    /\ phase = "run" /\ ~alt /\ owed = 0 /\ gen < MaxGen
     /\ gen' = gen + 1 /\ live' = <<>> /\ liveFinal' = 0 /\ card' = FALSE /\ prepLive' = 0
     /\ paced' = TRUE
     /\ sb' = <<>> /\ screen' = [i \in 1..S |-> Blank] /\ pres' = 0 /\ preLost' = TRUE
     /\ ledger' = 0 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
     /\ recovering' = FALSE /\ liveSincePartial' = FALSE /\ behind' = FALSE /\ cut' = FALSE
     /\ shrunk' = FALSE /\ screenTop' = "progress" /\ grown' = FALSE
-    /\ UNCHANGED <<resetting, base>>
+    /\ UNCHANGED <<owed, base>>
     /\ UNCHANGED <<alt, resets, changes, phase>> /\ UNCHANGED keyVars
 
 \* The person presses a key, and fx reads it.
@@ -816,26 +931,72 @@ RetainWhileRecovering ==
     /\ screenTop' = IF Variant = "mutant_rebase_keeps_top" THEN "stale_as_progress" ELSE screenTop
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, written, prepared, resets, phase>> /\ UNCHANGED keyVars
-    /\ UNCHANGED <<recovering, liveSincePartial, behind, resetting, cut, base, shrunk, grown>>
+    /\ UNCHANGED <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, grown>>
 
 Quit == phase = "run" /\ phase' = "quit"
     /\ UNCHANGED <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
                    gen, alt, framed, written, prepared, resets, changes, idle>> /\ UNCHANGED keyVars
     /\ UNCHANGED recoveryVars
 
-Next == Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
-     \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering
+\* Launch. fx's first row goes where the terminal's answer puts it: the
+\* row below the shell's text. Without an answer, fx puts it at the footer
+\* row, the content bottom (here the screen's last row), and every blank row
+\* between the shell's text and it counts as the shell's.
+Guess(trace) ==
+    /\ launch' = "guessed"
+    /\ pres' = Max(P, S - 1)
+    /\ invented' = Max(0, S - 1 - P)
+    /\ traced' = trace
 
-\* Quit and ResizeCut, which end fx, are left out of the fair spec, so
-\* liveness reads "while fx runs".
-FairNext == Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
+OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                               gen, alt, framed, written, prepared, resets, changes, idle, phase>>
+                   /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
+
+\* The terminal answers at once.
+CursorReply ==
+    /\ launch = "asking"
+    /\ launch' = "known" /\ answered' = TRUE
+    /\ UNCHANGED <<pres, invented, traced>> /\ OthersUnchanged
+
+\* The answer comes after the 100 ms fx used to wait, but within
+\* cursor_reply_deadline_ms of the query. The design still waits for it;
+\* main had stopped waiting and guessed, silently.
+LateCursorReply ==
+    /\ launch = "asking"
+    /\ answered' = TRUE
+    /\ IF Variant = "launch_main"
+       THEN Guess(FALSE)
+       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
+    /\ OthersUnchanged
+
+\* No answer within cursor_reply_deadline_ms, as from a terminal that
+\* ignores the query: fx guesses, and the design traces it.
+NoCursorReply ==
+    /\ launch = "asking"
+    /\ answered' = FALSE
+    /\ Guess(Variant = "launch_design")
+    /\ OthersUnchanged
+
+LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply
+
+\* Every other step waits until fx knows where its rows begin: the first
+\* frame needs it.
+Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
+
+Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
+     \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
+     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+
+\* Quit, which ends fx, is left out of the fair spec, so liveness reads
+\* "while fx runs".
+FairNext == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled
-     \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering
+     \/ ResizeCut \/ RedrawDrain \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 Spec == Init /\ [][Next]_vars
-FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Frame) /\ WF_vars(CtrlOClose)
-    /\ WF_vars(LiveFinalize) /\ WF_vars(Adopt) /\ WF_vars(KeyHandled)
+FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Settled(Frame)) /\ WF_vars(Settled(CtrlOClose))
+    /\ WF_vars(Settled(LiveFinalize)) /\ WF_vars(Settled(Adopt)) /\ WF_vars(Settled(KeyHandled))
+    /\ WF_vars(LaunchStep) /\ WF_vars(Settled(RedrawDrain))
 
 ----------------------------------------------------------------------------
 \* L1: scrollback holds the shell rows, then the flow from its first row, in
@@ -875,13 +1036,27 @@ Completes == <>[](Gap = 0 \/ RelGap = 0)
 \* not take whole, so it gets there however little the terminal takes.
 CutRepaired == cut ~> ~cut
 
+\* L10: fx owes the terminal at most one frame: a cut replay's tail. It
+\* plans no frame, a second replay included, until that tail is out
+\* (`flushRequestedFrame` in `src/core/app/app_render_runtime.zig`), so
+\* what it owes stays bounded however long the terminal reads nothing.
+MaxFrameRows == Max(H + MaxLive + 1, S)
+OneFrameOwed == owed <= MaxFrameRows
+
 \* L8: a key waits for at most one frame, and so for at most one slice and
 \* a screen of rows written.
 KeyWaitsForOneSlice == key => keyWork <= K + S
 
+\* L10: fx never writes a row it did not mean. Blank rows count as the
+\* shell's only when the terminal did not answer within
+\* cursor_reply_deadline_ms, and then fx traced `launch_cursor_unknown`.
+NoInventedRows == invented > 0 => (~answered /\ traced)
+
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
+          /\ launch \in {"asking", "known", "guessed"} /\ invented \in Nat
+          /\ answered \in BOOLEAN /\ traced \in BOOLEAN
           /\ key \in BOOLEAN /\ keyWork \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
-          /\ resetting \in BOOLEAN /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN
+          /\ owed \in Nat /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN
           /\ screenTop \in {"progress", "view", "cut_view", "cut_top", "unknown", "lost_as_progress", "stale_as_progress"} /\ grown \in BOOLEAN
 =============================================================================

@@ -80,9 +80,9 @@ pub fn walkText(start_row: u32, start_col: u16, bytes: []const u8, cols: u16) Wa
 }
 
 /// The end of the run of printable ASCII that starts at `start`. A rune after
-/// the run may join its last byte into one cluster, so that byte is left out
-/// and goes the slow way.
-fn asciiRunEnd(bytes: []const u8, start: usize) usize {
+/// the run may join its last byte into one cluster, such as a keycap, so that
+/// byte is left out and goes the slow way, through `displayUnitAt`.
+pub fn asciiRunEnd(bytes: []const u8, start: usize) usize {
     var end = start + 1;
     while (end < bytes.len and bytes[end] >= 0x20 and bytes[end] <= 0x7e) end += 1;
     if (end < bytes.len and bytes[end] >= 0x80) end -= 1;

@@ -1,5 +1,4 @@
 const std = @import("std");
-const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const grok_session = @import("../core/auth/grok_session.zig");
@@ -200,7 +199,7 @@ const FetchOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.credential) |credential| {
-            auth_header = try fmt_rt.allocPrint(self.alloc, "Bearer {s}", .{credential});
+            auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{credential});
             headers.authorization = .{ .override = auth_header.? };
         }
         const body_buffer = try self.alloc.alloc(u8, max_catalog_bytes + 1);
@@ -567,6 +566,7 @@ test "Grok catalog uses the subscription inventory when modality metadata is abs
         ,
     };
     for (cases) |modalities| {
+        errdefer std.debug.print("failed case: modalities {?s}\n", .{modalities});
         var catalog = try parseCatalog(alloc, subscription, modalities);
         defer model_catalog.freeModelCatalog(alloc, &catalog);
         try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
@@ -586,6 +586,7 @@ test "Grok catalog rejects malformed subscription data without requiring modalit
         ,
     };
     for (cases) |subscription| {
+        errdefer std.debug.print("failed case: {s}\n", .{subscription});
         try expectCatalogParseError(error.InvalidGrokModelCatalog, subscription, modalities);
     }
     const valid_subscription =
@@ -606,6 +607,7 @@ test "Grok catalog rejects malformed subscription data without requiring modalit
         ,
     };
     for (malformed_modalities) |metadata| {
+        errdefer std.debug.print("failed case: {s}\n", .{metadata});
         var catalog = try parseCatalog(std.testing.allocator, valid_subscription, metadata);
         defer model_catalog.freeModelCatalog(std.testing.allocator, &catalog);
         try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
@@ -1120,4 +1122,29 @@ test "a Grok catalog fetch ends at its deadline during a lookup that hangs" {
         std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(100) }),
     ));
     try std.testing.expect(stuck_lookup_testing.elapsedMsSince(started) < 1_000);
+}
+
+test "a Grok catalog fetch gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "{\"data\":[]}");
+    defer alloc.free(answer);
+    var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+    const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, answer, &head);
+    const url = try server.url(alloc, "/models");
+    defer alloc.free(url);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var operation = FetchOperation{
+        .alloc = scan.allocator(),
+        .url = url,
+        .credential = "SECRET_MARK",
+        .account_id = "acct_grok",
+        .include_subscription_headers = true,
+    };
+    const fetched = operation.run();
+    try server.finish();
+    var response = try fetched;
+    response.deinit(scan.allocator());
+    try std.testing.expect(std.mem.find(u8, head.bytes(), "Bearer SECRET_MARK\r\n") != null);
+    try scan.expectWiped();
 }

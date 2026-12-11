@@ -109,6 +109,21 @@ pub const State = union(enum) {
         };
     }
 
+    /// What a turn's "Cancelled" line asks when the person cancels it now:
+    /// nothing when the cancel stops a model request that failed.
+    pub fn cancelQuestion(self: *const State) types.CancelQuestion {
+        return if (self.showsFailedRequest()) .none else .ask;
+    }
+
+    /// Whether a cancel now stops a model request that failed
+    /// (`types.RouteRecoveryStatus.stopsFailedRequest`).
+    fn showsFailedRequest(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.stopsFailedRequest(),
+            .none, .api => false,
+        };
+    }
+
     /// Whether the status shown is a request waiting for the user to sign in.
     pub fn waitsForSignIn(self: *const State) bool {
         return switch (self.*) {

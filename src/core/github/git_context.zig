@@ -117,17 +117,24 @@ pub const Parts = struct {
 /// git, for `/trace`, within `budget_ms` in all: safe git's own checks and
 /// every query share it. Each command runs in its own process group, which
 /// the deadline terminates and reaps, and the queries after it do not
-/// start. `/trace` runs on the terminal's thread, so this bounds how long
-/// the terminal waits.
-pub fn queryParts(alloc: Allocator, cwd: []const u8, budget_ms: u32) Allocator.Error!Parts {
-    const deadline_ms: i64 = io_mod.milliTimestamp() + budget_ms;
+/// start. Once `cancel` is set, the command that runs is ended and reaped
+/// the same way and this returns error.Canceled, so exit, which cancels
+/// `/trace`'s job and awaits it, does not wait for git.
+pub fn queryParts(
+    alloc: Allocator,
+    cwd: []const u8,
+    budget_ms: u32,
+    cancel: ?*std.atomic.Value(bool),
+) error{ OutOfMemory, Canceled }!Parts {
+    const limit: Limit = .{ .deadline_ms = io_mod.milliTimestamp() + budget_ms, .cancel = cancel };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const checks: safe_git.CheckRunner = .{ .context = &deadline_ms, .run = runCheckBefore };
+    const checks: safe_git.CheckRunner = .{ .context = &limit, .run = runCheckBefore };
     const prepared = safe_git.prepareWith(arena, cwd, checks) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TimeoutExpired => {
+            if (limit.cancelled()) return error.Canceled;
             var parts: Parts = .{ .timed_out = true };
             for (queries) |query| parts.unfinished.put(query.part, .timeout);
             logUnfinished(parts, budget_ms);
@@ -146,8 +153,9 @@ pub fn queryParts(alloc: Allocator, cwd: []const u8, budget_ms: u32) Allocator.E
             continue;
         }
         const argv = try buildGitArgv(arena, ready, query);
-        const outcome = runBefore(alloc, argv, cwd, deadline_ms, trace_output_limit) catch |err| switch (err) {
+        const outcome = runBefore(alloc, argv, cwd, limit, trace_output_limit) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
             error.TimeoutExpired => {
                 result.timed_out = true;
                 result.unfinished.put(query.part, .timeout);
@@ -199,21 +207,35 @@ const Outcome = union(enum) {
 /// The direct read-only executor runs commands only on macOS and Linux.
 const direct_supported = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
 
+/// When the trace's git commands stop: at `deadline_ms`, or once `cancel`
+/// is set.
+const Limit = struct {
+    deadline_ms: i64,
+    cancel: ?*std.atomic.Value(bool) = null,
+
+    fn cancelled(self: Limit) bool {
+        const flag = self.cancel orelse return false;
+        return flag.load(.acquire);
+    }
+};
+
 /// Runs `argv`, a safe git command, in `cwd` through the direct read-only
 /// executor with safe git's environment. The command runs in its own process
-/// group, which the executor terminates and reaps when `deadline_ms` passes;
-/// then this returns `error.TimeoutExpired`. Where the executor does not
-/// run, such as WebAssembly, the command fails.
+/// group, which the executor terminates and reaps when `limit`'s deadline
+/// passes or its cancel is set; then this returns `error.TimeoutExpired` or
+/// `error.Canceled`. Where the executor does not run, such as WebAssembly,
+/// the command fails.
 fn runBefore(
     alloc: Allocator,
     argv: []const []const u8,
     cwd: []const u8,
-    deadline_ms: i64,
+    limit: Limit,
     output_limit: usize,
-) error{ OutOfMemory, TimeoutExpired }!Outcome {
+) error{ OutOfMemory, TimeoutExpired, Canceled }!Outcome {
+    if (limit.cancelled()) return error.Canceled;
     const now = io_mod.milliTimestamp();
-    if (now >= deadline_ms) return error.TimeoutExpired;
-    return if (direct_supported) runDirect(alloc, argv, cwd, now, deadline_ms, output_limit) else .failed;
+    if (now >= limit.deadline_ms) return error.TimeoutExpired;
+    return if (direct_supported) runDirect(alloc, argv, cwd, now, limit, output_limit) else .failed;
 }
 
 fn runDirect(
@@ -221,9 +243,9 @@ fn runDirect(
     argv: []const []const u8,
     cwd: []const u8,
     now: i64,
-    deadline_ms: i64,
+    limit: Limit,
     output_limit: usize,
-) error{ OutOfMemory, TimeoutExpired }!Outcome {
+) error{ OutOfMemory, TimeoutExpired, Canceled }!Outcome {
     const stages = [_]command_effect.DirectStage{.{
         .executable = argv[0],
         .argv = argv,
@@ -231,11 +253,13 @@ fn runDirect(
     }};
     const captured = direct_command.captureDirectReadOnly(.{
         .max_command_output_bytes = output_limit,
-        .timeout_ms = @intCast(deadline_ms - now),
+        .timeout_ms = @intCast(limit.deadline_ms - now),
         .timeout_started_ms = now,
+        .cancel_flag = limit.cancel,
     }, alloc, .{ .command = "git", .cwd = cwd, .stages = &stages }, output_limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TimeoutExpired => return error.TimeoutExpired,
+        error.Cancelled, error.CancelledBeforeExecution => return error.Canceled,
         else => {
             debug_trace.logf("core", "trace git command left out err={s} limit_bytes={d}", .{ @errorName(err), output_limit });
             return .failed;
@@ -262,8 +286,14 @@ fn runCheckBefore(
     cwd: []const u8,
     output_limit: usize,
 ) safe_git.CheckError!?[]const u8 {
-    const deadline_ms: *const i64 = @ptrCast(@alignCast(context.?));
-    return switch (try runBefore(arena, argv, cwd, deadline_ms.*, output_limit)) {
+    const limit: *const Limit = @ptrCast(@alignCast(context.?));
+    const outcome = runBefore(arena, argv, cwd, limit.*, output_limit) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // safe git's checks stop at a cancel as at the deadline, and
+        // `queryParts` tells the two apart.
+        error.TimeoutExpired, error.Canceled => return error.TimeoutExpired,
+    };
+    return switch (outcome) {
         .output => |stdout| stdout,
         .failed, .signal => null,
     };
@@ -522,7 +552,7 @@ test "trace git keeps the spaces git starts its first line with" {
     defer arena_state.deinit();
     const repo = try testRepo(arena_state.allocator(), tmp.dir, .file);
 
-    var parts = try queryParts(std.testing.allocator, repo, 10_000);
+    var parts = try queryParts(std.testing.allocator, repo, 10_000, null);
     defer parts.deinit(std.testing.allocator);
     if (parts.refused != null) return error.SkipZigTest;
     try std.testing.expect(!parts.timed_out);
@@ -544,7 +574,7 @@ test "trace git stops at its deadline, ends the waiting query, and keeps what fi
 
     const budget_ms: u32 = 500;
     const started = io_mod.milliTimestamp();
-    var parts = try queryParts(std.testing.allocator, repo, budget_ms);
+    var parts = try queryParts(std.testing.allocator, repo, budget_ms, null);
     defer parts.deinit(std.testing.allocator);
     const elapsed = io_mod.milliTimestamp() - started;
     // No trusted git at a fixed system path.
@@ -572,7 +602,7 @@ test "trace git with no time left starts no git and says so" {
     defer arena_state.deinit();
     const cwd = try io_mod.dirRealpathAlloc(arena_state.allocator(), tmp.dir, ".");
 
-    var parts = try queryParts(std.testing.allocator, cwd, 0);
+    var parts = try queryParts(std.testing.allocator, cwd, 0, null);
     defer parts.deinit(std.testing.allocator);
     if (parts.refused != null) return error.SkipZigTest;
     try std.testing.expect(parts.timed_out);
@@ -580,8 +610,66 @@ test "trace git with no time left starts no git and says so" {
     for (std.enums.values(Part)) |part| try std.testing.expectEqual(Unfinished.timeout, parts.unfinished.get(part).?);
 }
 
+test "trace git whose job was cancelled starts no git and says so" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const repo = try testRepo(arena_state.allocator(), tmp.dir, .fifo);
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, queryParts(std.testing.allocator, repo, 10_000, &cancel));
+    try std.testing.expectError(error.Canceled, runBefore(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, "/tmp", .{
+        .deadline_ms = io_mod.milliTimestamp() + 10_000,
+        .cancel = &cancel,
+    }, 1024));
+}
+
+test "a trace git command ends when its job is cancelled while it runs" {
+    if (!direct_supported) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ dir, "started" }), 0);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
+
+    // Sets the cancel once the command has opened the FIFO to write: each
+    // open waits for the other, so the command runs by then.
+    const Canceller = struct {
+        fn run(path: [*:0]const u8, flag: *std.atomic.Value(bool)) void {
+            const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (fd >= 0) _ = std.c.close(fd);
+            flag.store(true, .release);
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var canceller = try io_mod.getIo().concurrent(Canceller.run, .{ fifo.ptr, &cancel });
+    defer {
+        // Lets the open above go if the command never opened the FIFO.
+        const fd = std.c.open(fifo, .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true });
+        if (fd >= 0) _ = std.c.close(fd);
+        canceller.await(io_mod.getIo());
+    }
+    // Shell builtins only: it holds the FIFO open to write, then reads from
+    // it, which waits until a signal ends the shell.
+    const script = try arena.print("exec 3>'{s}'; read line <'{s}'", .{ fifo, fifo });
+    const started = io_mod.milliTimestamp();
+    try std.testing.expectError(error.Canceled, runBefore(std.testing.allocator, &.{ "/bin/sh", "-c", script }, "/tmp", .{
+        .deadline_ms = started + 30_000,
+        .cancel = &cancel,
+    }, 1024));
+    // SIGTERM ends the shell at once, long before the deadline.
+    try std.testing.expect(io_mod.milliTimestamp() - started < 10_000);
+}
+
 test "a trace git command that a signal ends reports the signal" {
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
-    const outcome = try runBefore(std.testing.allocator, &.{ "/bin/sh", "-c", "kill -KILL $$" }, "/tmp", io_mod.milliTimestamp() + 10_000, 1024);
+    const outcome = try runBefore(std.testing.allocator, &.{ "/bin/sh", "-c", "kill -KILL $$" }, "/tmp", .{ .deadline_ms = io_mod.milliTimestamp() + 10_000 }, 1024);
     try std.testing.expectEqual(@as(u32, @backingInt(std.posix.SIG.KILL)), outcome.signal);
 }

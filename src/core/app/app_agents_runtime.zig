@@ -24,10 +24,12 @@ const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
 const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const session_mod = @import("../session/session.zig");
+const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const input_submit_runtime = @import("input_submit_runtime.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const continuation = @import("../continuation/continuation.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -923,18 +925,14 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
 
 /// Waits until the main loop ends the run `completion` belongs to. A run
 /// always ends: its turn finishes, or shutdown ends it after joining the
-/// child's worker. The end wakes this at once. While `cancel` is set, each
-/// wake also cancels the turn on `worker` again: a worker clears its cancel
-/// flag when a turn begins, the same worker code main's Esc uses, so a
-/// cancel that lands before then would otherwise be lost.
-pub fn waitForCompletion(
-    completion: *agents.ChildRunCompletion,
-    cancel: *std.atomic.Value(bool),
-    worker: *worker_runtime.WorkerRuntime,
-) agents.ChildRunCompletion.Outcome {
+/// child's worker. The end wakes this at once. It cancels nothing: the
+/// child's agent runs other turns beside the run's, and the work's stop
+/// already reached the run's own turn, running or from its take
+/// (`managed_owner.stopHostedTurn`, `tests/tla/subagent/TurnStop.tla`
+/// StopOnlyItsTurn).
+pub fn waitForCompletion(completion: *agents.ChildRunCompletion) agents.ChildRunCompletion.Outcome {
     while (true) {
         if (completion.result()) |outcome| return outcome;
-        if (cancel.load(.seq_cst)) worker.requestTurnCancel();
         completion.done.waitTimeout(io_mod.getIo(), wake_check) catch {};
     }
 }
@@ -1250,6 +1248,32 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Writes a semantic domain notice to `agent`'s own transcript: directly
+        /// when `agent` is on screen, or by swapping in its `ScreenSlot` via
+        /// `visitScreen` when hidden. Returns without writing if `agent` is no
+        /// longer open.
+        pub fn writeNoticeForAgent(app: *App, agent: *AppAgent, notice: types.SemanticNotice, record: bool) !void {
+            if (agent == agents.screenAgentOf(app)) {
+                try app.writeDomainNotice(notice, record);
+                return;
+            }
+            if (comptime !@hasField(App, "screen_owner")) return;
+            const screen: *ScreenSlot = if (agent == &app.main_agent and firstOpen(app))
+                &app.main_screen
+            else for (app.child_agents.items) |child| {
+                if (agent == &child.agent) break &child.screen;
+            } else return;
+            const Payload = struct {
+                notice: types.SemanticNotice,
+                record: bool,
+
+                fn run(self: @This(), visited: *App, _: *agents.Agent) anyerror!void {
+                    try visited.writeDomainNotice(self.notice, self.record);
+                }
+            };
+            try visitScreen(app, agent, screen, Payload{ .notice = notice, .record = record }, Payload.run);
+        }
+
         /// True when the hidden `child` has events for the loop to handle or
         /// assistant text left to pace out.
         pub fn hasPendingWork(child: *ChildAgent) bool {
@@ -1295,21 +1319,27 @@ pub fn Runtime(comptime App: type) type {
 
         /// Runs `body` for every hidden agent with a prompt waiting to start, each in its own context, so the
         /// prompt goes on while another agent is on screen. While a scrollback handoff is pending it waits for a
-        /// later pass, as `tickChildren` does. A closed first instance has no prompt.
+        /// later pass and says so, as `tickChildren` does. A closed first instance has no prompt.
         pub fn visitHiddenWaitingPrompts(
             app: *App,
             context: anytype,
             comptime body: fn (@TypeOf(context), *App, *agents.Agent) anyerror!void,
         ) !void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
-            if (app.shell.sessionScrollbackHandoffPending()) return;
+            const handoff_pending = app.shell.sessionScrollbackHandoffPending();
+            var deferred: usize = 0;
             if (firstOpen(app) and app.agent_on_screen != null and app.main_agent.submission.pending != null) {
-                try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
+                if (handoff_pending) deferred += 1 else try visitScreen(app, &app.main_agent, &app.main_screen, context, body);
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen or child.agent.submission.pending == null) continue;
+                if (handoff_pending) {
+                    deferred += 1;
+                    continue;
+                }
                 try visit(app, child, context, body);
             }
+            if (deferred > 0) debug_trace.eventf("host", "hidden_tick_deferred", .{}, "reason=scrollback_handoff_pending agents={d}", .{deferred});
         }
 
         /// The first instance's worker queue outlives it: every instance's
@@ -1456,15 +1486,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Opens the work in the parent's log for the turn `prepareOwnTurn`
-        /// admitted, once the user's text is queued for it. A submit that
-        /// queues nothing, such as an empty Enter or a refused image, opens
-        /// none, so no work waits for a turn that never comes.
-        pub fn openOwnTurnWork(app: *App) void {
+        /// admitted, once the user's text is queued for it as turn
+        /// `prompt_turn_id`. A submit that queues nothing, such as an empty
+        /// Enter or a refused image, opens none, so no work waits for a turn
+        /// that never comes.
+        pub fn openOwnTurnWork(app: *App, prompt_turn_id: ?u64) void {
             const child = app.agent_on_screen orelse return;
             const run = if (child.agent.child_run) |*value| value else return;
             if (run.inFlight() or run.turn_work_id.len > 0) return;
             const host = hostOf(app, child) orelse return;
-            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            if (host.beginUserWork(app.alloc, child.id, &child.agent.worker, prompt_turn_id)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Installs a run admitted for a turn the user starts on `child`'s
@@ -1849,10 +1880,12 @@ pub fn Runtime(comptime App: type) type {
         /// Cancels the waiting subagent's turn with the steps its own screen
         /// takes and none of the app-level ones: `cancelActiveOperation` also
         /// clears the screen's tool rows and its provider preparation, which
-        /// belong to the view's agent (`R2.4`).
+        /// belong to the view's agent (`R2.4`). The subagent's status shows
+        /// here, so its turn's saved end keeps the line its own screen's
+        /// cancel would ask.
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteUserStop(app, agent);
-            agent.worker.requestInteractiveCancel();
+            _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
         }
 
@@ -2822,6 +2855,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.edit_run = null;
             putDraftBack(app);
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
             app.shell.render_requests.request(.footer);
         }
 
@@ -3276,8 +3310,10 @@ pub fn Runtime(comptime App: type) type {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
             }
+            // Each worker stops, its cancel and its stop in one step, before any thread is joined below, so none
+            // starts a queued prompt that `dropSet` then misses (`tests/tla/submit_gate/SubmitGate.tla`
+            // NoSilentDrop, `mutant-join-before-stop`, `mutant-cancel-then-stop`).
             for (set) |entry| {
-                entry.agent.worker.requestCancel();
                 entry.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
@@ -3464,8 +3500,15 @@ pub fn Runtime(comptime App: type) type {
             // A hidden instance is never polled, so its picker closes and its
             // open is dropped before it leaves the screen, or that open would
             // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
-            // SwitchAway, OpenFromCard, ThemeNotWedged).
-            if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
+            // SwitchAway, OpenFromCard, ThemeNotWedged). Help, `/effort`, and
+            // `/usage` close too, with no key, so each gives its draft back to
+            // the agent leaving and never shows over the next one's (R3.8),
+            // and so do `/status`, `/permissions`, `/statusline`, and
+            // `/workspace`, which showed the screen that leaves.
+            if (comptime @hasDecl(App, "closeFooterMenusForSwitch")) app.closeFooterMenusForSwitch(if (from) |child| &child.agent else &app.main_agent);
+            // The sign-in picker and its key field take every key on screen,
+            // so they close before another agent's draft shows.
+            if (comptime @hasDecl(App, "closeAuthForScreenChange")) app.closeAuthForScreenChange();
             // A `/model <name>` waiting for the catalog was for the agent
             // leaving; its notice goes on that agent's screen, still shown.
             // Only here: shutdown's own `attach` drops nothing.
@@ -3543,6 +3586,9 @@ pub fn Runtime(comptime App: type) type {
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
+            // A choice started on the agent that leaves, such as a key save that
+            // would switch its provider, must not act on the one that comes.
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
             // Now, before another agent's check can choose another credential: a check that holds only on screen
             // goes with the switch, not with a later hidden tick (R4.8).
             input_submit_runtime.SubmitRuntime(App).noteLeftScreen(app, agents.screenAgentOf(app));
@@ -3568,6 +3614,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app.agent_on_screen = target;
             app.screen_owner = if (target) |child| &child.agent else null;
+            // A `$` list is open for the draft that left, so it follows the
+            // one that came (`tui-host-switch.test.ts` S1c).
+            if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
         }
 
         /// Whether a turn of `child`'s is going, its paced output included. A
@@ -3591,10 +3640,10 @@ pub fn Runtime(comptime App: type) type {
             return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
         }
 
-        /// The app's subagents in the order they started, for `/trace`.
-        /// Main loop only. `alloc` owns each row's `status`. A crash report
-        /// (`crash_report`) never waits on a subagent's worker.
-        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow), crash_report: bool) !void {
+        /// The app's subagents in the order they started, for `/trace` and a
+        /// crash report. Main loop only. `alloc` owns each row's `status`.
+        /// Neither waits on a subagent's worker.
+        pub fn traceRows(app: *App, alloc: Allocator, out: *std.ArrayList(TraceRow)) !void {
             for (app.child_agents.items) |child| {
                 const agent = &child.agent;
                 if (agent.role != .subagent) continue;
@@ -3604,7 +3653,7 @@ pub fn Runtime(comptime App: type) type {
                     .name = child.name,
                     .profile = if (child.profile.len > 0) child.profile else profiles.main_name,
                     .title = agent.session_title.items,
-                    .state = try traceState(app, child, alloc, crash_report),
+                    .state = try traceState(app, child, alloc),
                     .model = model,
                     .effort = effortLabel(app, agent, model),
                     .status = try statusText(app, child, alloc),
@@ -3613,12 +3662,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// What `child`'s trace row says it is doing. A crash report reads its
-        /// worker in one try of the worker lock, and says `unavailable` while
-        /// another thread holds it, so the save never waits on a worker
-        /// (`RULES.md` R2.3).
-        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator, crash_report: bool) ![]const u8 {
-            if (!crash_report) return @tagName(stateOf(app, child));
+        /// What `child`'s trace row says it is doing. It reads the worker in
+        /// one try of the worker lock, and says `unavailable` while another
+        /// thread holds it, so a trace never waits on a worker (`RULES.md`
+        /// R2.1, R2.3).
+        fn traceState(app: *App, child: *ChildAgent, alloc: Allocator) ![]const u8 {
             const worker = (try child.agent.worker.trySnapshotState(alloc)) orelse return "unavailable";
             defer worker.deinit(alloc);
             return @tagName(stateRead(app, child, .{ .snapshot = &worker }));
@@ -3813,7 +3861,40 @@ pub fn Runtime(comptime App: type) type {
         /// waiting on a subagent call, which waits for its run to end. Each
         /// worker is joined before its run ends, so no worker still uses the
         /// run's turn context once the slot thread frees it.
-        pub fn stopChildren(app: *App, comptime mode: enum { cooperative, force }) void {
+        /// How each child's commands stop: as a cooperative host ends, or at
+        /// the process's exit.
+        pub const ChildStop = enum { cooperative, force };
+
+        pub fn stopChildren(app: *App, comptime mode: ChildStop) void {
+            requestChildrenStop(app, mode);
+            for (app.child_agents.items) |child| {
+                if (child.agent.worker_thread) |thread| thread.join();
+                child.agent.worker_thread = null;
+                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
+            }
+        }
+
+        /// `stopChildren(.force)` for the process's exit, with no join that
+        /// can wait past the exit's handover (`closer.exitHandoverMs`, the
+        /// awake clock's `deadline_ms`): each child's worker gets until then
+        /// to end. Returns false when one still runs; its run stays in flight,
+        /// and the close's save marks its turn (`tests/tla/tui_close/TuiClose.tla`
+        /// ExitWithinBudget, SessionResumable).
+        pub fn stopChildrenForExit(app: *App, deadline_ms: i64) bool {
+            requestChildrenStop(app, .force);
+            var ended = true;
+            for (app.child_agents.items) |child| {
+                if (!child.agent.waitWorkerEnded(io_mod.getIo(), deadline_ms)) {
+                    debug_trace.logf("host", "child_worker_still_running child={s} reason=exit_deadline", .{child.id});
+                    ended = false;
+                    continue;
+                }
+                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
+            }
+            return ended;
+        }
+
+        fn requestChildrenStop(app: *App, comptime mode: ChildStop) void {
             noteQuitting(app);
             releaseScreenForShutdown(app);
             // Main's own shutdown writes to its transcript, so it goes back on
@@ -3821,7 +3902,6 @@ pub fn Runtime(comptime App: type) type {
             attach(app, null);
             closeHandoffs(app);
             for (app.child_agents.items) |child| {
-                child.agent.worker.requestCancel();
                 child.agent.worker.requestShutdown();
                 // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -3829,11 +3909,6 @@ pub fn Runtime(comptime App: type) type {
                     .cooperative => child.agent.managed_executions.shutdown(),
                     .force => child.agent.managed_executions.terminateForProcessExit(),
                 }
-            }
-            for (app.child_agents.items) |child| {
-                if (child.agent.worker_thread) |thread| thread.join();
-                child.agent.worker_thread = null;
-                if (child.agent.child_run) |*run| finishRun(run, .cancelled);
             }
         }
 
@@ -4173,6 +4248,11 @@ pub fn Runtime(comptime App: type) type {
             try installChildRun(app, child, post.run.?);
             post.run = null;
             const start: Start = .{ .post = post, .child = child };
+            // The slot learns the turn of the work's prompt as it is built,
+            // before the child's worker can take it, so a stop of the work
+            // stops that turn and no other (R2.4).
+            child.agent.prompt_turn_note = .{ .context = post.turn, .note_fn = notePromptNamed };
+            defer child.agent.prompt_turn_note = null;
             visit(app, child, start, startInContext) catch |err| {
                 finishRun(&child.agent.child_run.?, .failed);
                 return err;
@@ -4186,6 +4266,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         const Start = struct { post: *Post, child: *ChildAgent };
+
+        fn notePromptNamed(raw: *anyopaque, prompt_turn_id: u64) void {
+            const turn: *subagent_execution.TurnContext = @ptrCast(@alignCast(raw));
+            turn.hostedPromptNamed(prompt_turn_id);
+        }
 
         /// Opens the child's session, with the same recovery as a run's
         /// open, and attaches it to the child's agent in context, which saves
@@ -4220,7 +4305,7 @@ pub fn Runtime(comptime App: type) type {
             defer agent.prompt_work_id = null;
             if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                 if (post.continues_yielded) {
-                    try continueChildYieldedTurn(app, agent, start.child);
+                    try continueChildStoppedTurn(app, agent, start.child);
                     return;
                 }
             }
@@ -4228,23 +4313,30 @@ pub fn Runtime(comptime App: type) type {
             if (!try app.enqueueParentMessage(agent, post.message)) return error.PromptNotAdmitted;
         }
 
-        fn continueChildYieldedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
+        /// Continues the child's turn that fx's restart or close stopped, as
+        /// the root's turn goes on after either: after a close the model
+        /// reads fx's resume notice once. A crashed turn does not go on here;
+        /// its work stays interrupted and owes its report
+        /// (`tests/tla/recovery/ChildResume.tla`).
+        fn continueChildStoppedTurn(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
             const SessionRuntime = app_session_runtime.Runtime(App);
             const work_id = child.agent.child_run.?.work_id;
             const v2 = agent.session_persistence.v2 orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
-                return error.YieldedTurnMissing;
+                return error.StoppedTurnMissing;
             };
-            SessionRuntime.noteInterruptedRequest(agent, v2);
-            const resumed = agent.session_persistence.pending_request_resume;
-            const yielded = agent.session_persistence.pending_resume_yielded;
-            agent.session_persistence.pending_request_resume = null;
-            agent.session_persistence.pending_resume_yielded = false;
-            if (!yielded or resumed == null) {
+            const found = (v2.interruptedRequest() catch |err| {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                return err;
+            }) orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
-                return error.YieldedTurnMissing;
-            }
-            SessionRuntime.continueStoppedTurn(app, agent, resumed.?, .yielded) catch |err| {
+                return error.StoppedTurnMissing;
+            };
+            const stop: continuation.Stop = if (found.yielded) .yielded else if (found.closed) .interrupted else {
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=crashed", .{ child.id, work_id });
+                return error.StoppedTurnMissing;
+            };
+            SessionRuntime.continueStoppedTurn(app, agent, .{ .record = found.record, .crashes = found.crashes }, stop) catch |err| {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
                 return err;
             };
@@ -4343,11 +4435,9 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             dropInterruptedTurnHintOnClose(first);
-            // A close the user chose leaves no monitors to restart, as a quit
-            // does; after it no session is left to name the record by. It
-            // clears the record only once the close can no longer fail and
-            // leave this instance open with its monitors running.
-            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
+            // The close resets the first instance, so a launch prompt it still
+            // held goes now, before that reset loses it (R3.8, R3.9).
+            input_submit_runtime.SubmitRuntime(App).dropLaunchPromptOnFirstClose(app);
             first.worker.requestShutdown();
             dropped.add(dropPrompts(app, first));
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
@@ -4426,7 +4516,7 @@ pub fn Runtime(comptime App: type) type {
         /// when it is the first row (`tests/tla/agents_menu/spec/AgentsMenu.tla`
         /// CloseShowsRowAbove). Then stops and drops every subagent in the
         /// tree, each before the agent that started it. The instance's own
-        /// turn is cancelled; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
+        /// worker is stopped, so it starts no queued prompt; its teardown is the caller's. Returns the prompts the tree's subagents dropped before
         /// they started, which the caller counts in its one notice.
         fn closeTree(app: *App, root: *AppAgent, hosted: ?*ChildAgent, next: ?*ChildAgent, label: []const u8) !DroppedPrompts {
             var tree: std.ArrayList(*ChildAgent) = .empty;
@@ -4442,8 +4532,15 @@ pub fn Runtime(comptime App: type) type {
             // The instance's own host stops first, so no work the close ends
             // owes a report into the tree.
             const root_host: ?*subagent_tool_host.Runtime = if (comptime agents.hasAgentField(App, "session_persistence")) root.session_persistence.subagent_host else null;
+            if (root_host) |host| host.closeTree();
+            // A stop, not only a cancel, and before `stopSet` joins the
+            // subagents' threads, which can take seconds: a worker that is
+            // not stopped goes on to its next queued prompt, which would
+            // start before the close counts it (`dropPrompts`,
+            // `tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop,
+            // `mutant-close-cancels-only`, `mutant-join-before-stop`).
+            root.worker.requestShutdown();
             stopSet(app, tree.items, root_host);
-            root.worker.requestCancel();
             debug_trace.eventf("host", "instance_closed", .{}, "agent={s} subagents={d}", .{ label, tree.items.len });
             return dropSet(app, tree.items);
         }
@@ -4502,15 +4599,16 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones its worker
-        /// had queued and not started, which leave with it. Call once its worker was told to stop: a stopped worker
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones the person
+        /// typed that its worker had queued and not started, which leave with it, whether its session log kept
+        /// them or not. Call once its worker was told to stop: a stopped worker
         /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
         /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
         /// exit line instead.
         fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
             return .{
                 .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
-                .queued = agent.worker.countPendingAcceptedUserPrompts(),
+                .queued = agent.worker.countPendingUserPrompts().total(),
             };
         }
 
@@ -4629,14 +4727,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The user stops a turn on its screen (Esc, cancelling its approval
-        /// or question, or a subagent card's cancel): the turn's own log
-        /// keeps the cancel, main's or a subagent's (D108). For a subagent's
+        /// or question, or a subagent card's cancel); the caller's cancel of
+        /// that turn keeps the cancel in its own log, main's or a subagent's
+        /// (D108, `WorkerRuntime.cancelRunningTurn`). For a subagent's
         /// turn while it works for its parent, the other agents' messages
         /// waiting in its queue are dropped, and its parent's host drops
         /// those waiting there (`subagent_tool_host.Runtime.userStopped`). A
         /// turn the user started there has no parent's messages behind it.
         pub fn noteUserStop(app: *App, agent: *AppAgent) void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "noteDurableCancel")) agent.worker.noteDurableCancel();
             const run = runInFlight(app, agent) orelse userWorkRun(app, agent) orelse return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
@@ -4660,7 +4758,11 @@ pub fn Runtime(comptime App: type) type {
                 else => return,
             };
             const host = hostOf(app, child) orelse return;
-            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker)) |work_id| run.turn_work_id = work_id;
+            // The turn that began, so the parent's stop names it. The worker
+            // begins no next turn before the loop saves this one's end, so the
+            // turn that runs now is this one, or none once it ended.
+            const turn_id = child.agent.worker.activeTurnId();
+            if (host.beginTurnWork(app.alloc, child.id, started_by, &child.agent.worker, if (turn_id != 0) turn_id else null)) |work_id| run.turn_work_id = work_id;
         }
 
         /// Records how a child's turn ended. The finished turn can still be
@@ -4727,7 +4829,8 @@ pub fn Runtime(comptime App: type) type {
         fn endAndFollowUserWork(alloc: std.mem.Allocator, host: *subagent_tool_host.Runtime, run: *agents.ChildRun, worker: *worker_runtime.WorkerRuntime, outcome: subagent_child_state.Outcome, reply: []const u8) void {
             const handed_off = run.handed_off;
             endUserWork(alloc, host, run, outcome, reply);
-            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker)) |work_id| {
+            const next_turn_id = worker.handOffPromptTurnId();
+            if (handed_off) if (host.beginUserWork(alloc, run.child_id, worker, if (next_turn_id != 0) next_turn_id else null)) |work_id| {
                 run.turn_work_id = work_id;
             };
         }
@@ -5101,54 +5204,53 @@ test "a hand-off whose cancel is already set is never queued for the main loop" 
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.capacity);
 }
 
-/// Runs a question beside the cancel of the run that waits on it; `starter`
+/// The two sides of a run whose turn asks a question: the asker, and the
+/// slot thread that waits for the run (`waitForCompletion`).
+const RunQuestionSide = struct {
+    fn ask(
+        runtime: *worker_runtime.WorkerRuntime,
+        batch: []const types.QuestionBatchEntry,
+        answered: *std.atomic.Value(bool),
+        returned: *std.Io.Event,
+    ) void {
+        defer returned.set(io_mod.getIo());
+        const answers = (runtime.requestQuestionBatchAnswerBlocking(std.testing.allocator, batch) catch return) orelse return;
+        for (answers) |answer| std.testing.allocator.free(answer);
+        std.testing.allocator.free(answers);
+        answered.store(true, .release);
+    }
+
+    fn wait(done: *agents.ChildRunCompletion, outcome: *agents.ChildRunCompletion.Outcome) void {
+        outcome.* = waitForCompletion(done);
+    }
+
+    /// Whether the question opens within a bounded time. Nothing signals it, so
+    /// it is polled; the end of the wait is waited for on an event.
+    fn questionOpens(runtime: *worker_runtime.WorkerRuntime) bool {
+        for (0..2000) |_| {
+            var snapshot = runtime.snapshotPendingQuestionBatch(std.testing.allocator) catch return false;
+            if (snapshot) |*batch| {
+                batch.deinit(std.testing.allocator);
+                return true;
+            }
+            io_mod.sleep(1 * std.time.ns_per_ms);
+        }
+        return false;
+    }
+};
+
+/// Runs a question beside the stop of the run whose turn asks it; `starter`
 /// starts the asker and the waiter.
 fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
+    // The run's own turn asks the question.
+    try std.testing.expect(worker.beginDirectProcessing(11));
+    defer worker.finishProcessing();
     var completion: agents.ChildRunCompletion = .{};
-    var cancel = std.atomic.Value(bool).init(false);
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
-
-    const Side = struct {
-        fn ask(
-            runtime: *worker_runtime.WorkerRuntime,
-            batch: []const types.QuestionBatchEntry,
-            answered: *std.atomic.Value(bool),
-            returned: *std.Io.Event,
-        ) void {
-            defer returned.set(io_mod.getIo());
-            const answers = (runtime.requestQuestionBatchAnswerBlocking(std.testing.allocator, batch) catch return) orelse return;
-            for (answers) |answer| std.testing.allocator.free(answer);
-            std.testing.allocator.free(answers);
-            answered.store(true, .release);
-        }
-
-        fn wait(
-            done: *agents.ChildRunCompletion,
-            flag: *std.atomic.Value(bool),
-            runtime: *worker_runtime.WorkerRuntime,
-            outcome: *agents.ChildRunCompletion.Outcome,
-        ) void {
-            outcome.* = waitForCompletion(done, flag, runtime);
-        }
-
-        /// Whether the question opens within a bounded time. Nothing signals it, so
-        /// it is polled; the end of the wait is waited for on an event.
-        fn questionOpens(runtime: *worker_runtime.WorkerRuntime) bool {
-            for (0..2000) |_| {
-                var snapshot = runtime.snapshotPendingQuestionBatch(std.testing.allocator) catch return false;
-                if (snapshot) |*batch| {
-                    batch.deinit(std.testing.allocator);
-                    return true;
-                }
-                io_mod.sleep(1 * std.time.ns_per_ms);
-            }
-            return false;
-        }
-    };
 
     var answered = std.atomic.Value(bool).init(false);
     var returned: std.Io.Event = .unset;
@@ -5158,15 +5260,16 @@ fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     // Both threads join once when this block ends, so a failing assertion below
     // cannot join one twice.
     {
-        const asker = try starter.spawn(Side.ask, .{ &worker, &entries, &answered, &returned });
+        const asker = try starter.spawn(RunQuestionSide.ask, .{ &worker, &entries, &answered, &returned });
         defer asker.join();
         // The asker waits until an answer or a stop, so a failed waiter start
         // must stop it before its join.
         errdefer worker.requestStop();
-        const waiter = try starter.spawn(Side.wait, .{ &completion, &cancel, &worker, &outcome });
+        const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
         defer waiter.join();
-        opened = Side.questionOpens(&worker);
-        cancel.store(true, .seq_cst);
+        opened = RunQuestionSide.questionOpens(&worker);
+        // The work's stop names the run's turn (`managed_owner.stopHostedTurn`).
+        _ = worker.stopTurn(11, .kept_in_log);
         ended = opened and testing_event.setInTime(&returned);
         // A question that stayed open is released, so the test fails instead of hanging.
         if (!ended) worker.requestStop();
@@ -5178,7 +5281,43 @@ fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
     try std.testing.expectEqual(agents.ChildRunCompletion.Outcome.cancelled, outcome);
 }
 
-test "the cancel a run's wait repeats ends the question that run waits on" {
+test "a stopped run's wait leaves alone the question of a turn the run does not own (R2.4)" {
+    // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: the person's own turn
+    // runs on the child's agent and asks a question, while the stopped run's
+    // prompt waits behind it.
+    const alloc = std.testing.allocator;
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try std.testing.expect(worker.beginDirectProcessing(10));
+    var completion: agents.ChildRunCompletion = .{};
+    const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
+    var answered = std.atomic.Value(bool).init(false);
+    var returned: std.Io.Event = .unset;
+    var outcome: agents.ChildRunCompletion.Outcome = .completed;
+    var opened = false;
+    var ended = false;
+    {
+        var starter: testing_threads.Starter = .{};
+        const asker = try starter.spawn(RunQuestionSide.ask, .{ &worker, &entries, &answered, &returned });
+        defer asker.join();
+        errdefer worker.requestStop();
+        opened = RunQuestionSide.questionOpens(&worker);
+        // The parent stops the run, whose turn 11 has not begun.
+        try std.testing.expectEqual(worker_runtime.TurnStop.before_start, worker.stopTurn(11, .kept_in_log));
+        const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
+        defer waiter.join();
+        // A wait that cancels the turn ends the question at once.
+        ended = testing_event.setWithin(&returned, 200);
+        completion.finish(.cancelled);
+        if (!ended) worker.requestStop();
+    }
+    worker.finishProcessing();
+    try std.testing.expect(opened);
+    try std.testing.expect(!ended);
+}
+
+test "the stop of a run's turn ends the question that turn waits on" {
     var starter: testing_threads.Starter = .{};
     try cancelBesideQuestion(&starter);
 }

@@ -7,15 +7,19 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_render = @import("../render.zig");
 const markdown_document = @import("markdown_document.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Copies `answers` and every string in them. The caller owns the result and
-/// frees it with `freeAnswers`.
+/// Copies `answers` and every string in them, terminal-safe as streamed text
+/// is (R4.6): the block draws them, and a saved result that a resume decodes
+/// can hold any byte. The caller owns the result and frees it with
+/// `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
     const owned = try alloc.alloc(types.QuestionAnswer, answers.len);
     var copied: usize = 0;
@@ -27,9 +31,9 @@ pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]t
         alloc.free(owned);
     }
     for (answers, owned) |answer, *slot| {
-        const question = try alloc.dupe(u8, answer.question);
+        const question = try text_utils.dupeTerminalSafeText(alloc, answer.question);
         errdefer alloc.free(question);
-        slot.* = .{ .question = question, .answer = try alloc.dupe(u8, answer.answer) };
+        slot.* = .{ .question = question, .answer = try text_utils.dupeTerminalSafeText(alloc, answer.answer) };
         copied += 1;
     }
     return owned;
@@ -76,6 +80,9 @@ pub fn compose(
         try writeQuestionAnswer(alloc, &out.writer, answer.question, answer.answer, index + 1, cols);
     }
 
+    // At one column the ordinal leaves no room, so each row goes out wider
+    // than the terminal for its wrap to break.
+    if (try transcript_blocks.markUnfitCharacters(alloc, out.written(), cols)) |marked| return marked;
     return out.toOwnedSlice();
 }
 
@@ -137,7 +144,7 @@ fn writeMarkdownQuestion(
     while (rows.next()) |row| {
         if (!markdown_document.isBlankRow(row)) {
             try writer.writeAll(if (first) first_prefix else indent);
-            try writer.writeAll(if (std.mem.startsWith(u8, row, "  ")) row[gutter..] else row);
+            try writeWithoutLeadingMarks(writer, if (std.mem.startsWith(u8, row, "  ")) row[gutter..] else row);
         }
         try writer.writeByte('\n');
         first = false;
@@ -165,7 +172,7 @@ fn writeField(
 
         if (style) |row_style| try writer.writeAll(row_style);
         try writer.writeAll(prefix);
-        try writer.writeAll(text[start..line.content_end]);
+        try writeWithoutLeadingMarks(writer, text[line.content_start..line.content_end]);
         if (style != null) try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
 
@@ -175,7 +182,51 @@ fn writeField(
     }
 }
 
+/// Writes `text`, a row's text after its prefix or indent, without the
+/// zero-width marks before its first character, on the blanks before it too
+/// (`blankLength`): they have no character of the row's own to mark, so they
+/// would join the blank or the ordinal before it (FXC-3447). The blanks and
+/// the escape sequences among them stay.
+pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    // The bytes from `kept` on are still to write.
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            if (end <= index) break;
+            index = end;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.byte_len == 0) break;
+        const blank = blankLength(text[index..]);
+        if (unit.cell_width > 0 and blank == 0) break;
+        // A blank keeps its own bytes, and a mark alone keeps none.
+        if (unit.byte_len > blank) {
+            try writer.writeAll(text[kept .. index + blank]);
+            kept = index + unit.byte_len;
+        }
+        index += unit.byte_len;
+    }
+    try writer.writeAll(text[kept..]);
+}
+
+/// The bytes of the blank that `text` starts with: a space separator
+/// (Unicode Zs), such as a space, a no-break space, an em space, or an
+/// ideographic space; 0 when it starts with anything else, a tab too.
+pub fn blankLength(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    if (text[0] == ' ') return 1;
+    if (text[0] < 0x80) return 0;
+    const rune = display_width.decodeNextRune(text, 0);
+    return if (unicode_classes.isWhitespace(rune.codepoint)) rune.len else 0;
+}
+
 pub const WrappedTextLine = struct {
+    /// Where the row's text starts: at `start`, or past zero-width
+    /// characters that a break left alone, which make no row.
+    content_start: usize,
     content_end: usize,
     next_start: usize,
 };
@@ -183,37 +234,124 @@ pub const WrappedTextLine = struct {
 /// The next row of `text` from `start` that fits `content_width` columns:
 /// it breaks at a space when one fits, at a hard line break, or inside a word
 /// only when the word alone is wider than the row.
+///
+/// A break can leave zero-width characters alone, such as a zero-width space
+/// or a combining mark between two spaces. tmux 3.6 draws such a character on
+/// the space before it, which the wrap drops at the break, so the characters
+/// go with that break too: they make no row of their own, at a row's start or
+/// after its last break (FXC-3803). A line of only such characters keeps its
+/// row, as an empty line does.
 pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize) WrappedTextLine {
-    if (start >= text.len) return .{ .content_end = text.len, .next_start = text.len };
+    var content_start = start;
+    var row = cutTextRow(text, content_start, content_width);
+    while (row.next_start < row.line_end and onlyZeroWidthCharacters(text[content_start..row.content_end])) {
+        content_start = row.next_start;
+        row = cutTextRow(text, content_start, content_width);
+    }
+    var next_start = row.next_start;
+    if (next_start < row.line_end and onlyZeroWidthCharacters(text[next_start..row.line_end])) {
+        next_start = if (row.line_end < text.len) row.line_end + 1 else row.line_end;
+    }
+    return .{ .content_start = content_start, .content_end = row.content_end, .next_start = next_start };
+}
+
+/// Whether `text` holds a zero-width character, such as a joiner or a
+/// combining mark, and nothing else but break spaces and tabs, so a row of
+/// it draws no cell of its own. Text with an escape sequence is not.
+fn onlyZeroWidthCharacters(text: []const u8) bool {
+    var zero_width = false;
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte == ' ' or byte == '\t') {
+            index += 1;
+            continue;
+        }
+        if (byte == 0x1b) return false;
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.byte_len == 0 or unit.cell_width > 0) return false;
+        zero_width = true;
+        index += unit.byte_len;
+    }
+    return zero_width;
+}
+
+const TextRow = struct {
+    content_end: usize,
+    next_start: usize,
+    /// Where the row's line ends: at its line break, or at the text's end.
+    line_end: usize,
+};
+
+/// The row of `text` from `start`, with the break spaces after it skipped.
+fn cutTextRow(text: []const u8, start: usize, content_width: usize) TextRow {
+    if (start >= text.len) return .{ .content_end = text.len, .next_start = text.len, .line_end = text.len };
 
     const newline = std.mem.findScalar(u8, text[start..], '\n');
     const segment_end = if (newline) |relative| start + relative else text.len;
     const segment = text[start..segment_end];
     const prefix = display_width.wrapCutIgnoringAnsi(segment, content_width);
     if (prefix.len < segment.len) {
-        if (prefix.len > 0) {
-            const content_end = start + prefix.len;
-            var next_start = content_end;
-            while (next_start < segment_end and
-                (text[next_start] == ' ' or text[next_start] == '\t'))
-            {
-                next_start += 1;
-            }
-            // Only break spaces were left before the line break, so it ends
-            // this row too, and no blank row follows.
-            if (next_start == segment_end and segment_end < text.len) next_start += 1;
-            return .{ .content_end = content_end, .next_start = next_start };
+        // A word wider than the row breaks after its first character.
+        const content_end = if (prefix.len > 0)
+            start + prefix.len
+        else
+            @min(start + display_width.displayUnitAt(text, start).byte_len, segment_end);
+        var next_start = content_end;
+        while (next_start < segment_end and
+            (text[next_start] == ' ' or text[next_start] == '\t'))
+        {
+            next_start += 1;
         }
-
-        const unit = display_width.displayUnitAt(text, start);
-        const end = @min(start + unit.byte_len, segment_end);
-        return .{ .content_end = end, .next_start = end };
+        // Only break spaces were left before the line break, so it ends
+        // this row too, and no blank row follows.
+        if (next_start == segment_end and segment_end < text.len) next_start += 1;
+        return .{ .content_end = content_end, .next_start = next_start, .line_end = segment_end };
     }
 
     return .{
         .content_end = segment_end,
         .next_start = if (segment_end < text.len) segment_end + 1 else segment_end,
+        .line_end = segment_end,
     };
+}
+
+test "an answered question draws no mark on the blank before its question or its answer" {
+    // From #4788's review: the answered rows wrote the text straight after
+    // the ordinal's space or the indent, so a mark at its start joined that
+    // blank.
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    // From #4844's ship gate: an answer that starts with a space, a no-break
+    // space, or an ideographic space and then a mark kept the mark on it.
+    const answers = [_]types.QuestionAnswer{
+        .{ .question = "\u{0301}Which one?", .answer = "\u{0301}this one" },
+        .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
+        .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
+        .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
+        // From #4844's deep review: the other Unicode spaces kept the mark.
+        .{ .question = "\u{202F}\u{0301}Narrow?", .answer = "\u{2003}\u{0301}an em one" },
+        .{ .question = "\u{2000}\u{0301}En quad?", .answer = "\u{205F}\u{0301}a math one" },
+        .{ .question = "\u{1680}\u{0301}Ogham?", .answer = "\u{200A}\u{0301}a hair one" },
+    };
+    var cols: u16 = 10;
+    while (cols <= 60) : (cols += 1) {
+        const text = try compose(alloc, &answers, cols);
+        defer alloc.free(text);
+        var rows = std.mem.splitScalar(u8, text, '\n');
+        while (rows.next()) |row| {
+            errdefer std.debug.print("cols {d}: {s}\n", .{ cols, row });
+            var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+            defer grid.deinit();
+            try grid.feed(row);
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = grid.cellAt(1, col).?;
+                const blank = cell.codepoint == ' ' or cell.codepoint == 0 or (cell.codepoint >= 0x80 and unicode_classes.isWhitespace(cell.codepoint));
+                if (blank) try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+            }
+        }
+    }
 }
 
 test "nextWrappedTextLine leaves no blank row when only spaces come between the cut and a line break" {
@@ -223,6 +361,140 @@ test "nextWrappedTextLine leaves no blank row when only spaces come between the 
     const second = nextWrappedTextLine(text, first.next_start, 9);
     try std.testing.expectEqualStrings("cccc", text[first.next_start..second.content_end]);
     try std.testing.expectEqual(text.len, second.next_start);
+}
+
+/// The rows `nextWrappedTextLine` makes of `text` at `width`, as its callers
+/// loop over them: one row at least, then one for each start before the end.
+/// The rows borrow `text`; the caller frees the list.
+fn wrappedRowsForTest(alloc: Allocator, text: []const u8, width: usize) !std.ArrayList([]const u8) {
+    var rows: std.ArrayList([]const u8) = .empty;
+    errdefer rows.deinit(alloc);
+    var start: usize = 0;
+    var first = true;
+    while (first or start < text.len) {
+        const line = nextWrappedTextLine(text, start, width);
+        try rows.append(alloc, text[line.content_start..line.content_end]);
+        if (text.len == 0) break;
+        first = false;
+        start = line.next_start;
+    }
+    return rows;
+}
+
+/// Whether `row` draws a cell other than a blank. It skips escape sequences.
+fn drawsACellForTest(row: []const u8) bool {
+    var index: usize = 0;
+    while (index < row.len) {
+        if (row[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(row, index);
+            continue;
+        }
+        const unit = display_width.displayUnitAt(row, index);
+        if (unit.byte_len == 0) break;
+        if (unit.cell_width > 0 and blankLength(row[index..]) == 0) return true;
+        index += unit.byte_len;
+    }
+    return false;
+}
+
+// FXC-3803: a break left a zero-width character alone, such as a zero-width
+// space between two spaces, and it was a row of its own that drew only its
+// indent. tmux 3.6 draws such a character on the space before it, which the
+// wrap drops at a break, so the character goes with that break too.
+test "a question row never holds only the zero-width characters that a break left alone" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, width: usize, rows: []const []const u8 };
+    const cases = [_]Case{
+        .{ .text = "abc \u{200b} def", .width = 3, .rows = &.{ "abc", "def" } },
+        .{ .text = "abc \u{200b} def", .width = 1, .rows = &.{ "a", "b", "c", "d", "e", "f" } },
+        .{ .text = "\u{200b}\tabc", .width = 2, .rows = &.{ "ab", "c" } },
+        .{ .text = "\u{200b}\tabc", .width = 1, .rows = &.{ "a", "b", "c" } },
+        .{ .text = "abc \u{0301} def", .width = 3, .rows = &.{ "abc", "def" } },
+        .{ .text = "abc \u{200c}", .width = 3, .rows = &.{"abc"} },
+        .{ .text = "abc \u{200c}", .width = 1, .rows = &.{ "a", "b", "c" } },
+        .{ .text = "abc \u{200c}\ndef", .width = 3, .rows = &.{ "abc", "def" } },
+        // The same at a wider row, before a word too long for the rest of it.
+        .{ .text = "abcde \u{200b} fghijklmn", .width = 5, .rows = &.{ "abcde", "fghij", "klmn" } },
+        // A mark that a character carries stays with it.
+        .{ .text = "abc\u{0301} def\u{200d}", .width = 3, .rows = &.{ "abc\u{0301}", "def\u{200d}" } },
+        // A line of only zero-width characters keeps its row, as an empty
+        // line does, and so does a text of them.
+        .{ .text = "abc\n\u{200b}\ndef", .width = 3, .rows = &.{ "abc", "\u{200b}", "def" } },
+        .{ .text = "\u{200b}", .width = 3, .rows = &.{"\u{200b}"} },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.width });
+        var rows = try wrappedRowsForTest(alloc, case.text, case.width);
+        defer rows.deinit(alloc);
+        errdefer for (rows.items) |row| std.debug.print("  row {f}\n", .{std.zig.fmtString(row)});
+        try std.testing.expectEqual(case.rows.len, rows.items.len);
+        for (case.rows, rows.items) |expected, row| try std.testing.expectEqualStrings(expected, row);
+    }
+}
+
+// FXC-3803: tmux 3.6 draws a mark right after a line break, at column 0,
+// nowhere, and a mark after an indent on the indent's blank, which FXC-3447
+// keeps it off. A mark alone between two breaks sits on the break space
+// there, which the wrap drops.
+test "an answered row draws a mark after a line break, an indent, or a break on no blank and in no row of its own" {
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const answers = [_]types.QuestionAnswer{.{ .question = "Q?", .answer = "abc\n\u{0301}def\n\u{0301}\nghi \u{0301} jkl" }};
+    // Eight columns leave three for the answer after its indent.
+    const cols: u16 = 8;
+    const block = try compose(alloc, &answers, cols);
+    defer alloc.free(block);
+    errdefer std.debug.print("block {f}\n", .{std.zig.fmtString(block)});
+    const fed = try std.mem.replaceOwned(u8, alloc, block, "\n", "\r\n");
+    defer alloc.free(fed);
+    var grid = try vt_emulator.Grid.init(alloc, cols, 8);
+    defer grid.deinit();
+    try grid.feed(fed);
+    // A line of only a mark keeps its row, as an empty line does.
+    const expected = [_][]const u8{ "  1) Q? ", "     abc", "     def", "        ", "     ghi", "     jkl", "        " };
+    for (expected, 1..) |row_text, row| {
+        var drawn: [8]u8 = undefined;
+        for (&drawn, 1..) |*byte, col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            try std.testing.expectEqual(@as(u32, 0), cell.combining_suffix_id);
+            byte.* = if (cell.codepoint == 0) ' ' else @intCast(cell.codepoint);
+        }
+        errdefer std.debug.print("row {d}: {s}\n", .{ row, &drawn });
+        try std.testing.expectEqualStrings(row_text, &drawn);
+    }
+}
+
+test "no question row draws nothing for zero-width characters at word edges, at 0 to 40 columns" {
+    const alloc = std.testing.allocator;
+    const zero_width = [_][]const u8{ "\u{200b}", "\u{200c}", "\u{200d}", "\u{200f}", "\u{fe0f}", "\u{0301}" };
+    const shapes = [_][]const u8{
+        "ab {z} cd ef", "{z} ab",          "ab {z}",                  "ab{z} cd",       "ab {z}cd",
+        "{z}\tab cd",   "ab\t{z}\tcd {z}", "ab {z}{z} {z} cdefghijk", "ab {z}\ncd {z}", "{z} {z} abcdef {z}",
+    };
+    for (zero_width) |z| for (shapes) |shape| {
+        const text = try std.mem.replaceOwned(u8, alloc, shape, "{z}", z);
+        defer alloc.free(text);
+        for (0..41) |width| {
+            errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(text), width });
+            var rows = try wrappedRowsForTest(alloc, text, width);
+            defer rows.deinit(alloc);
+            for (rows.items) |row| {
+                errdefer std.debug.print("  row {f}\n", .{std.zig.fmtString(row)});
+                try std.testing.expect(drawsACellForTest(row));
+            }
+        }
+        // The answered block draws each row of an answer past its indent.
+        // A question that fits its Markdown wraps as the reply's prose does.
+        const answers = [_]types.QuestionAnswer{.{ .question = "Pick one?", .answer = text }};
+        var cols: u16 = 1;
+        while (cols <= 40) : (cols += 1) {
+            const block = try compose(alloc, &answers, cols);
+            defer alloc.free(block);
+            errdefer std.debug.print("text {f} at {d} columns: {f}\n", .{ std.zig.fmtString(text), cols, std.zig.fmtString(block) });
+            var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, block, "\n"), '\n');
+            while (rows.next()) |row| try std.testing.expect(drawsACellForTest(row));
+        }
+    };
 }
 
 test "dupeAnswers frees what it copied when an allocation fails" {
@@ -240,4 +512,28 @@ test "dupeAnswers frees what it copied when an allocation fails" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "an answered question draws the control bytes of its question and answer as text" {
+    // From FXC-3645 (R4.6): a resume decodes the saved result, whose JSON can
+    // hold any control byte, and the block drew the question and the answer
+    // as they came.
+    const alloc = std.testing.allocator;
+    const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
+    const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};
+    const owned = try dupeAnswers(alloc, &answers);
+    defer freeAnswers(alloc, owned);
+    for ([_]u16{ 8, 12, 40, 120 }) |cols| {
+        const text = try compose(alloc, owned, cols);
+        defer alloc.free(text);
+        for ([_][]const u8{ "\x1b[2J", "\x1b[31m", "\x1b]8;;https://example.com", "\xc2\x9b" }) |control| {
+            errdefer std.debug.print("cols {d}: raw {f} in {f}\n", .{ cols, std.zig.fmtString(control), std.zig.fmtString(text) });
+            try std.testing.expect(std.mem.find(u8, text, control) == null);
+        }
+        if (cols < 40) continue;
+        for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
+            errdefer std.debug.print("cols {d}: no {s} in {f}\n", .{ cols, shown, std.zig.fmtString(text) });
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, shown));
+        }
+    }
 }

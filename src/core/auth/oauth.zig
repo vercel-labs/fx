@@ -206,7 +206,7 @@ pub fn discover(
 ) !Metadata {
     const url = try alloc.print("{s}/.well-known/openid-configuration", .{issuer_url});
     defer alloc.free(url);
-    const bytes = try fetchJson(alloc, transport, .get, url, null, .{});
+    const bytes = try fetchMetadata(alloc, transport, url);
     defer alloc.free(bytes);
     var metadata = try parseMetadata(alloc, bytes);
     errdefer metadata.deinit(alloc);
@@ -287,16 +287,18 @@ pub fn refreshToken(
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        metadata.token_endpoint,
-        writer.written(),
-        .{ .outlives_cancel = true },
-    );
-    defer secret.zeroAndFree(alloc, bytes);
-    return parseTokenSet(alloc, bytes);
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = metadata.token_endpoint,
+        .payload = writer.written(),
+        .outlives_cancel = true,
+    });
+    defer response.deinit(alloc);
+    if (response.disposition == .accepted) return parseTokenSet(alloc, response.body);
+    // The error a refusal names can end the saved login, so it is read only
+    // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
+    if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
+    return OAuthError.OAuthRequestFailed;
 }
 
 /// Runs once just before a logout asks the issuer to revoke its login, so the
@@ -445,7 +447,6 @@ fn fetchJson(
     bounds: struct {
         cancel_flag: ?*std.atomic.Value(bool) = null,
         deadline: ?std.Io.Clock.Timestamp = null,
-        outlives_cancel: bool = false,
     },
 ) ![]u8 {
     var response = try transport.execute(alloc, .{
@@ -454,7 +455,6 @@ fn fetchJson(
         .url = url,
         .cancel_flag = bounds.cancel_flag,
         .deadline = bounds.deadline,
-        .outlives_cancel = bounds.outlives_cancel,
     });
     defer response.deinit(alloc);
 
@@ -466,8 +466,22 @@ fn fetchJson(
     return OAuthError.OAuthRequestFailed;
 }
 
+/// Fetches the discovery document at `url`; the caller owns the bytes.
+/// Discovery answers only with metadata, never with an OAuth error, so any
+/// answer but a 200 is a failed request whatever its body says. A 429 or a
+/// 5xx proxy page that quotes `invalid_grant` must not refuse a login.
+fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []const u8) ![]u8 {
+    var response = try transport.execute(alloc, .{ .method = .get, .url = url });
+    defer response.deinit(alloc);
+    if (response.redirected() or response.disposition != .accepted) return OAuthError.OAuthRequestFailed;
+    return response.takeBody();
+}
+
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return OAuthError.OAuthRequestFailed;
+    // A refused reply can quote the device code or token it refused, so
+    // every block the parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
     defer parsed.deinit();
     if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
     const object = parsed.value.object;
@@ -978,8 +992,8 @@ test "oauth polling forwards bounds and preserves pending responses" {
     try std.testing.expectEqual(PollResult.pending, result);
 }
 
-/// An issuer that answers every request with a redirect whose body is `body`,
-/// and counts the requests it gets.
+/// An issuer that answers every request with a refusal, such as a redirect,
+/// of status `status` and body `body`, and counts the requests it gets.
 const RedirectingIssuer = struct {
     status: u16,
     body: []const u8,
@@ -1032,6 +1046,26 @@ test "a device code start or a refresh that gets a redirect fails without readin
     try std.testing.expectEqual(@as(usize, 1), refresh.requests);
 }
 
+test "a discovery that is not answered with a 200 is a failed request, whatever its body says" {
+    // A 429 or a 5xx proxy page that quotes invalid_grant used to make an fx
+    // login refresh say the login was refused. Discovery never answers an
+    // OAuth error.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_client\"}",
+        "{\"error\":\"access_denied\"}",
+        "{\"error\":\"expired_token\"}",
+        "{\"error\":\"slow_down\"}",
+    };
+    for ([_]u16{ 307, 400, 401, 404, 429, 500, 502, 503 }) |status| {
+        for (bodies) |body| {
+            var issuer: RedirectingIssuer = .{ .status = status, .body = body };
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, discover(std.testing.allocator, issuer.provider(), "https://vercel.test"));
+            try std.testing.expectEqual(@as(usize, 1), issuer.requests);
+        }
+    }
+}
+
 test "a reduced grant names the scope the issuer withheld" {
     try std.testing.expect(missingGrantedScope("openid offline_access", "openid offline_access") == null);
     try std.testing.expect(missingGrantedScope("openid", "openid email profile") == null);
@@ -1066,6 +1100,36 @@ test "oauth maps provider errors" {
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "{\"error\":42}"));
     try std.testing.expectError(OAuthError.InvalidClient, mapOAuthHttpError(std.testing.allocator, "{\"error\":\"invalid_client\"}"));
     try std.testing.expectError(OAuthError.InvalidGrant, mapOAuthHttpError(std.testing.allocator, "{\"error\":\"invalid_grant\"}"));
+}
+
+const quoted_device_code = "SECRET_MARK_device_code";
+const escaped_device_code = "\\u0053" ++ quoted_device_code[1..];
+
+test "an OAuth error reply that quotes a device code plain gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.AuthorizationPending,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"authorization_pending\",\"device_code\":\"" ++ quoted_device_code ++ "\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that quotes a device code as a JSON escape gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.InvalidGrant,
+        mapOAuthHttpError(scan.allocator(), "{\"error\":\"invalid_grant\",\"error_description\":\"code " ++ escaped_device_code ++ " expired\"}"),
+    );
+    try scan.expectWiped();
+}
+
+test "an OAuth error reply that fails its parse after a device code gives back no block that still holds it" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_device_code };
+    try std.testing.expectError(
+        OAuthError.OAuthRequestFailed,
+        mapOAuthHttpError(scan.allocator(), "{\"device_code\":\"" ++ escaped_device_code ++ "\",\"error\":"),
+    );
+    try scan.expectWiped();
 }
 
 test "oauth parses token set" {
@@ -1290,4 +1354,9 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
         } else |_| {}
         try std.testing.expectEqual(@as(usize, 0), scan.holding);
     }
+    var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
+    // The same bytes as a refused reply. Every reply maps to some error, and
+    // only the blocks its parse gives back count here, so the error is dropped.
+    mapOAuthHttpError(scan.allocator(), bytes) catch {};
+    try std.testing.expectEqual(@as(usize, 0), scan.holding);
 }

@@ -11,6 +11,8 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_errors = @import("gemini_errors.zig");
+const google_oauth = @import("../core/auth/google_oauth.zig");
+const google_plan_pause = @import("../core/auth/google_plan_pause.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -39,6 +41,16 @@ const max_refusal_detail_bytes: usize = 256;
 const max_refusal_parse_bytes: usize = 8 * 1024;
 const refused_api_key_cli_message = "Google refused this Gemini API key. Paste a valid key: fx login google --api-key.";
 const refused_api_key_tui_message = "Google refused this Gemini API key. Paste a valid key: /provider google api-key";
+const plan_not_entitled_text = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: " ++ google_oauth.plan_upgrade_url;
+const plan_not_entitled_cli_message = plan_not_entitled_text ++ ". Or use a Gemini API key: fx login google --api-key.";
+const plan_not_entitled_tui_message = plan_not_entitled_text ++ " \u{00b7} Use a Gemini API key: /provider google api-key";
+const plan_allowance_used_up = "Monthly Google AI Ultra plan allowance used up";
+const plan_allowance_shared = ". All Gemini models share it";
+const plan_allowance_cli_suffix = plan_allowance_shared ++ ". Use a Gemini API key: fx login google --api-key. Help: " ++ google_oauth.plan_help_url;
+const plan_allowance_tui_suffix = plan_allowance_shared ++ " \u{00b7} Use a Gemini API key: /provider google api-key \u{00b7} Help: " ++ google_oauth.plan_help_url;
+/// Google's rule for the plan's 503 and 504: wait 2 s, then 4 s, and resend at
+/// most twice, since every resend spends the per-minute burst quota.
+const plan_unavailable_resend_waits_ms = [_]u32{ 2_000, 4_000 };
 
 pub const bundle_capabilities: provider_set.Bundle.Capabilities = .{ .sends_output_limit = false };
 
@@ -55,9 +67,11 @@ pub const agent_stream_provider = stream_provider.Provider{
 test "Gemini replies bind no reasoning, but the kept replies of Claude 4.6 and GPT-6 on do" {
     // A session can hold replies other routes wrote before a switch to Gemini.
     for ([_][]const u8{ "gemini-4-hydrogen", "gemini-3.5-flash-lite", "google/gemini-3-flash", "grok-4.20", "claude-sonnet-4-5-20250929", "gpt-5.4-mini" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(!agent_stream_provider.bindsReasoning(model));
     }
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "claude-opus-4-6", "claude-sonnet-4.6", "openai/gpt-6.1-sol", "gpt-6.1-sol" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(agent_stream_provider.bindsReasoning(model));
     }
     try std.testing.expect(agent_stream_provider.providerCompaction("anthropic/claude-opus-4.6") == null);
@@ -280,11 +294,15 @@ fn validatedRoute(lease: stream_provider.CredentialLease) !Route {
     return route;
 }
 
-/// Formats a reset duration in whole hours and minutes. Caller owns the slice.
+/// Formats a reset duration in whole days and hours, or hours and minutes
+/// under a day. Caller owns the slice.
 fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     if (seconds < 60) return alloc.dupe(u8, "under a minute");
-    const hours = seconds / 3_600;
-    const minutes = (seconds % 3_600) / 60;
+    const days = seconds / std.time.s_per_day;
+    const hours = (seconds % std.time.s_per_day) / std.time.s_per_hour;
+    if (days > 0 and hours > 0) return alloc.print("{d} d {d} h", .{ days, hours });
+    if (days > 0) return alloc.print("{d} d", .{days});
+    const minutes = (seconds % std.time.s_per_hour) / std.time.s_per_min;
     if (hours > 0 and minutes > 0) {
         return alloc.print("{d} h {d} min", .{ hours, minutes });
     }
@@ -301,7 +319,17 @@ pub const HttpFailurePlan = struct {
     message: []u8,
     interactive_message: ?[]u8 = null,
     retry_after_seconds: ?u64,
+    resend_waits_ms: ?[]const u32 = null,
 };
+
+/// The plan's own resend waits for a 503 or 504, or null to keep fx's backoff.
+fn resendWaitsForServerError(route: Route, status: std.http.Status) ?[]const u32 {
+    if (route != .plan) return null;
+    return switch (status) {
+        .service_unavailable, .gateway_timeout => &plan_unavailable_resend_waits_ms,
+        else => null,
+    };
+}
 
 /// Maps an HTTP error response through `gemini_errors.classify` to fx's
 /// `FailureKind`, a route-appropriate short user message, and preserved `Retry-After`.
@@ -328,12 +356,14 @@ pub fn classifyHttpFailure(
             .message = try alloc.print("Rate limited by Gemini; retry in {d} s.", .{limited.retry_after_s}),
             .retry_after_seconds = parsed_retry_after orelse @as(u64, limited.retry_after_s),
         },
-        .daily_limit => |daily| blk: {
-            const reset_s: ?u64 = if (daily.reset_after_s) |secs| @as(u64, secs) else parsed_retry_after;
-            const message = try formatDailyLimitMessage(alloc, route, daily.model, reset_s, false);
+        .allowance_limit => |limit| blk: {
+            // Only the classifier's reset counts: a short Retry-After here is
+            // Google's default wait, not when the allowance resets.
+            const reset_s: ?u64 = if (limit.reset_after_s) |secs| @as(u64, secs) else null;
+            const message = try formatAllowanceLimitMessage(alloc, route, limit.model, reset_s, false);
             errdefer secret.zeroAndFree(alloc, message);
             const interactive_message: ?[]u8 = if (route == .plan)
-                try formatDailyLimitMessage(alloc, route, daily.model, reset_s, true)
+                try formatAllowanceLimitMessage(alloc, route, limit.model, reset_s, true)
             else
                 null;
             break :blk .{
@@ -341,7 +371,7 @@ pub fn classifyHttpFailure(
                 .daily_limit = true,
                 .message = message,
                 .interactive_message = interactive_message,
-                .retry_after_seconds = parsed_retry_after orelse if (daily.reset_after_s) |secs| @as(u64, secs) else null,
+                .retry_after_seconds = reset_s,
             };
         },
         .model_unavailable => |unavail| .{
@@ -352,7 +382,7 @@ pub fn classifyHttpFailure(
                 try alloc.dupe(u8, "This Gemini model is unavailable on this route. Switch to a supported Gemini model."),
             .retry_after_seconds = parsed_retry_after,
         },
-        .not_entitled => |plan| blk: {
+        .not_entitled => blk: {
             if (route == .api_key) {
                 break :blk .{
                     .kind = .forbidden,
@@ -360,16 +390,17 @@ pub fn classifyHttpFailure(
                     .retry_after_seconds = parsed_retry_after,
                 };
             }
-            break :blk try planRouteNotEntitledFailure(alloc, plan.upgrade_url, parsed_retry_after);
+            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
         },
         .api_key_invalid => blk: {
             if (route == .api_key) break :blk try refusedApiKeyFailure(alloc, parsed_retry_after);
-            break :blk try planRouteNotEntitledFailure(alloc, gemini_errors.google_ai_plans_url, parsed_retry_after);
+            break :blk try planRouteNotEntitledFailure(alloc, parsed_retry_after);
         },
         .server_error => .{
             .kind = stream_provider.FailureKind.fromHttpStatus(status),
             .message = try alloc.print("Gemini service error (HTTP {d}); please retry.", .{status_code}),
             .retry_after_seconds = parsed_retry_after,
+            .resend_waits_ms = resendWaitsForServerError(route, status),
         },
         .other => |other| blk: {
             const kind = stream_provider.FailureKind.fromHttpStatus(status);
@@ -438,23 +469,10 @@ fn simpleFailurePlan(
     };
 }
 
-fn planRouteNotEntitledFailure(
-    alloc: Allocator,
-    upgrade_url: []const u8,
-    retry_after_seconds: ?u64,
-) Allocator.Error!HttpFailurePlan {
-    // The link can come from the body, so the prints and their frees wipe.
-    const message = try secret.allocPrint(
-        alloc,
-        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s}. Or use a Gemini API key: fx login google --api-key.",
-        .{upgrade_url},
-    );
-    errdefer secret.zeroAndFree(alloc, message);
-    const interactive_message = try secret.allocPrint(
-        alloc,
-        "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: {s} \u{00b7} Use a Gemini API key: /provider google api-key",
-        .{upgrade_url},
-    );
+fn planRouteNotEntitledFailure(alloc: Allocator, retry_after_seconds: ?u64) Allocator.Error!HttpFailurePlan {
+    const message = try alloc.dupe(u8, plan_not_entitled_cli_message);
+    errdefer alloc.free(message);
+    const interactive_message = try alloc.dupe(u8, plan_not_entitled_tui_message);
     return .{
         .kind = .forbidden,
         .needs_account_change = true,
@@ -505,7 +523,11 @@ fn extractRedactedRefusalDetail(
     defer if (extracted) |text| secret.zeroAndFree(alloc, text);
     const candidate = extracted orelse std.mem.trim(u8, bounded, " \t\r\n");
     if (candidate.len == 0) return null;
-    const prefix = text_utils.utf8PrefixByBytes(candidate, max_refusal_detail_bytes);
+    // Masked before the cut, so a cut that splits the key shows none of it.
+    var key_slot: [1][]const u8 = undefined;
+    const masked = try chat_completions_protocol.maskedForCut(alloc, candidate, chat_completions_protocol.secretList(&key_slot, credential_secret), max_refusal_detail_bytes);
+    defer secret.zeroAndFree(alloc, masked);
+    const prefix = text_utils.utf8PrefixByBytes(masked, max_refusal_detail_bytes);
     if (prefix.len == 0) return null;
     const owned = try alloc.dupe(u8, prefix);
     const redacted = try chat_completions_protocol.redactOwnedErrorBody(alloc, owned, credential_secret);
@@ -532,7 +554,10 @@ fn extractErrorMessage(alloc: Allocator, body: []const u8) Allocator.Error!?[]u8
     return try alloc.dupe(u8, trimmed);
 }
 
-fn formatDailyLimitMessage(
+/// The plan's allowance is one monthly pool for every Gemini model, so its
+/// message names no model and offers no other model. An API key's quota is
+/// daily and per model. Caller owns the slice and frees it wiped.
+fn formatAllowanceLimitMessage(
     alloc: Allocator,
     route: Route,
     model: ?[]const u8,
@@ -543,19 +568,55 @@ fn formatDailyLimitMessage(
     defer if (reset_duration) |text| alloc.free(text);
     const reset_prefix = if (reset_duration != null) "; resets in " else "";
     const reset_text = reset_duration orelse "";
-    const suffix = if (route == .plan and interactive)
-        ". Switch models: /model \u{00b7} Use a Gemini API key: /provider google api-key"
-    else if (route == .plan)
-        ". Switch models or try again after reset. Or use a Gemini API key: fx login google --api-key."
-    else
-        ". Switch models or try again after reset.";
-    // The model name comes from the body, which can quote the credential.
-    return secret.allocPrint(alloc, "Daily limit reached for {s}{s}{s}{s}", .{
-        model orelse "Gemini",
-        reset_prefix,
-        reset_text,
-        suffix,
-    });
+    switch (route) {
+        .plan => return alloc.print("{s}{s}{s}{s}", .{
+            plan_allowance_used_up,
+            reset_prefix,
+            reset_text,
+            if (interactive) plan_allowance_tui_suffix else plan_allowance_cli_suffix,
+        }),
+        // The model name comes from the body, which can quote the credential.
+        .api_key => return secret.allocPrint(alloc, "Daily limit reached for {s}{s}{s}. Switch models or try again after reset.", .{
+            model orelse "Gemini",
+            reset_prefix,
+            reset_text,
+        }),
+    }
+}
+
+/// While the plan's monthly allowance is paused, a request fx sends on its
+/// own fails here with the allowance message, and nothing goes to Google
+/// (`google_plan_pause.zig`). Null sends the request. Caller owns the result.
+fn failureWhileAllowancePaused(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+) Allocator.Error!?stream_provider.Result {
+    const now_ms = io_mod.milliTimestamp();
+    const pause = google_plan_pause.current();
+    const sender: google_plan_pause.Sender = if (request.starts_user_turn) .person else .automatic;
+    const agent = if (request.agent_trace) |trace| @tagName(trace.kind) else "none";
+    const reset_s = google_plan_pause.secondsUntilReset(pause, now_ms);
+    switch (google_plan_pause.decide(pause, sender, now_ms)) {
+        .send => {
+            if (pause.paused and sender == .person) {
+                debug_trace.logf("gateway", "google_plan_request_sent_while_paused reason=person_retry purpose={s} agent={s} reset_in_s={?d}", .{ @tagName(request.purpose), agent, reset_s });
+            }
+            return null;
+        },
+        .skip => {},
+    }
+    debug_trace.logf("gateway", "google_plan_request_skipped reason=monthly_allowance_paused purpose={s} agent={s} reset_in_s={?d}", .{ @tagName(request.purpose), agent, reset_s });
+    const message = try formatAllowanceLimitMessage(alloc, .plan, null, reset_s, false);
+    errdefer secret.zeroAndFree(alloc, message);
+    const interactive_message = try formatAllowanceLimitMessage(alloc, .plan, null, reset_s, true);
+    return .{ .failed = .{
+        .kind = .quota_exhausted,
+        .daily_limit = true,
+        .detail = message,
+        .interactive_detail = interactive_message,
+        .retry_after_seconds = reset_s,
+        .ownership = .owned,
+    } };
 }
 
 fn streamCompletion(
@@ -611,6 +672,20 @@ pub fn streamPrepared(
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const api_key: ?[]const u8 = if (route == .api_key) request.credential.secret() else null;
     const extra_headers = extraHeaders(&extra_headers_buf, api_key);
+
+    if (route == .plan) {
+        if (try failureWhileAllowancePaused(alloc, request)) |paused| {
+            var result = paused;
+            // A failed result is always an admitted one (`gateway_step.zig`
+            // streamModelCompletion), as Google's own answer would be; the
+            // request stays definitely unsent.
+            request.admission.admit() catch |err| {
+                result.deinit(alloc);
+                return err;
+            };
+            return result;
+        }
+    }
 
     var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
         .clock = .awake,
@@ -676,6 +751,10 @@ pub fn streamPrepared(
             retry_after_str,
             request.credential.secret(),
         );
+        if (route == .plan and plan.daily_limit) {
+            google_plan_pause.pause(io_mod.milliTimestamp(), plan.retry_after_seconds);
+            debug_trace.logf("gateway", "google_plan_paused reason=monthly_allowance reset_after_s={?d}", .{plan.retry_after_seconds});
+        }
         var pending_interactive = plan.interactive_message;
         errdefer if (pending_interactive) |msg| secret.zeroAndFree(alloc, msg);
         const detail = try chat_completions_protocol.redactOwnedErrorBody(
@@ -701,10 +780,13 @@ pub fn streamPrepared(
                 .detail = detail,
                 .interactive_detail = interactive_detail,
                 .retry_after_seconds = plan.retry_after_seconds,
+                .resend_waits_ms = plan.resend_waits_ms,
                 .ownership = .owned,
             },
         };
     }
+    // Google checks the allowance before it answers 200, so it is back.
+    if (route == .plan) google_plan_pause.clear();
 
     // Its frames, an error event's too, can quote the key.
     var transfer_buffer: [stream_transfer_buffer_bytes]u8 = undefined;
@@ -733,13 +815,7 @@ fn finishConsumedStream(
 ) anyerror!stream_provider.Result {
     var result = consumed;
     if (watch_error) |err| {
-        // The failure is not masked yet and can quote the credential.
-        if (result == .failed and result.failed.ownership == .owned) {
-            if (result.failed.detail) |detail| {
-                result.failed.detail = null;
-                secret.zeroAndFree(alloc, detail);
-            }
-        }
+        // The failure is not masked yet; `deinit` frees its detail wiped.
         result.deinit(alloc);
         return err;
     }
@@ -1098,6 +1174,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://localhost:9000",
         "http://[::1]:9001",
     }) |override| {
+        errdefer std.debug.print("failed case: {s}\n", .{override});
         const url = try selectInteractionsEndpoint(alloc, override);
         defer alloc.free(url);
         try std.testing.expect(std.mem.endsWith(u8, url, "/v1beta/interactions"));
@@ -1111,6 +1188,7 @@ test "Google Gemini base URL override accepts loopback HTTP only" {
         "http://127.0.0.1:8080/?key=leak",
         "http://user@127.0.0.1:8080",
     }) |bad| {
+        errdefer std.debug.print("failed case: {s}\n", .{bad});
         try std.testing.expectError(error.InvalidE2EGeminiBaseUrl, selectInteractionsEndpoint(alloc, bad));
     }
 }
@@ -1157,7 +1235,7 @@ test "each Google model sends the exact thinking level for every fx effort or re
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
     for (rows) |row| {
         for (efforts, row.levels) |effort, level| {
-            errdefer std.debug.print("model={s} effort={s}\n", .{ row.model, effort.label() });
+            errdefer std.debug.print("failed case: model={s} effort={s}\n", .{ row.model, effort.label() });
             const request: stream_provider.RequestData = .{
                 .model = row.model,
                 .messages = &messages,
@@ -1351,7 +1429,7 @@ test "Google Gemini 429 daily-limit and 403 plan errors map to quota_exhausted a
     }
 }
 
-test "Google Gemini formatResetDuration formats seconds into hours and minutes" {
+test "Google Gemini formatResetDuration formats seconds into days, hours, and minutes" {
     const alloc = std.testing.allocator;
     const cases = [_]struct {
         seconds: u64,
@@ -1363,13 +1441,20 @@ test "Google Gemini formatResetDuration formats seconds into hours and minutes" 
         .{ .seconds = 3_599, .expected = "59 min" },
         .{ .seconds = 3_600, .expected = "1 h" },
         .{ .seconds = 19_104, .expected = "5 h 18 min" },
+        .{ .seconds = 86_399, .expected = "23 h 59 min" },
+        .{ .seconds = 86_400, .expected = "1 d" },
+        .{ .seconds = 90_000, .expected = "1 d 1 h" },
+        .{ .seconds = 2_591_999, .expected = "29 d 23 h" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {d} seconds\n", .{case.seconds});
         const formatted = try formatResetDuration(alloc, case.seconds);
         defer alloc.free(formatted);
         try std.testing.expectEqualStrings(case.expected, formatted);
     }
 }
+
+const monthly_allowance_body = "{\"error\":{\"code\":\"too_many_requests\",\"message\":\"You have reached your monthly allowance.\"}}";
 
 test "Google Gemini classifyHttpFailure covers every gemini_errors Classification across routes" {
     const alloc = std.testing.allocator;
@@ -1408,14 +1493,36 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
         .{
             .route = .plan,
             .status = .too_many_requests,
+            .body = monthly_allowance_body,
+            .retry_after = "86400",
+            .kind = .quota_exhausted,
+            .needle = "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it. Use a Gemini API key: fx login google --api-key. Help: https://ai.dev/connect",
+            .interactive_needle = "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it \u{00b7} Use a Gemini API key: /provider google api-key \u{00b7} Help: https://ai.dev/connect",
+            .forbidden_needle = "Switch models",
+            .interactive_forbidden_needle = "/model",
+            .expected_retry_after = 86400,
+        },
+        .{
+            .route = .plan,
+            .status = .too_many_requests,
+            .body = monthly_allowance_body,
+            .retry_after = "30",
+            .kind = .quota_exhausted,
+            .needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it. Use a Gemini API key: fx login google --api-key. Help: https://ai.dev/connect",
+            .interactive_needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it \u{00b7} Use a Gemini API key: /provider google api-key",
+            .forbidden_needle = "resets in",
+            .interactive_forbidden_needle = "resets in",
+        },
+        .{
+            .route = .plan,
+            .status = .too_many_requests,
             .body = "{\"error\":{\"code\":\"too_many_requests\",\"message\":\"You've reached today's AI Ultra limit for gemini-4-hydrogen in third-party apps.\"}}",
             .retry_after = "45",
             .kind = .quota_exhausted,
-            .needle = "Daily limit reached for gemini-4-hydrogen; resets in under a minute. Switch models or try again after reset. Or use a Gemini API key: fx login google --api-key.",
-            .interactive_needle = "Daily limit reached for gemini-4-hydrogen; resets in under a minute. Switch models: /model \u{00b7} Use a Gemini API key: /provider google api-key",
-            .forbidden_needle = "one.google.com",
-            .interactive_forbidden_needle = "one.google.com",
-            .expected_retry_after = 45,
+            .needle = "Monthly Google AI Ultra plan allowance used up. All Gemini models share it.",
+            .interactive_needle = "Use a Gemini API key: /provider google api-key",
+            .forbidden_needle = "gemini-4-hydrogen",
+            .interactive_forbidden_needle = "/model",
         },
         .{
             .status = .bad_request,
@@ -1428,7 +1535,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .payment_required,
             .body = "{\"error\":{\"message\":\"Plan required.\"}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://ai.dev/ultra. Or use a Gemini API key: fx login google --api-key.",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
@@ -1535,13 +1642,14 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
             .status = .bad_request,
             .body = "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"API_KEY_INVALID\",\"domain\":\"googleapis.com\"}]}}",
             .kind = .forbidden,
-            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://one.google.com/",
+            .needle = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx. Upgrade to Google AI Ultra: https://ai.dev/ultra. Or use a Gemini API key: fx login google --api-key.",
             .interactive_needle = "Use a Gemini API key: /provider google api-key",
             .needs_account_change = true,
         },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s} route, {s}, {s}\n", .{ @tagName(case.route), @tagName(case.status), case.body });
         const plan = try classifyHttpFailure(alloc, case.route, case.status, case.body, case.retry_after, case.secret_value);
         defer alloc.free(plan.message);
         defer if (plan.interactive_message) |msg| alloc.free(msg);
@@ -1566,7 +1674,7 @@ test "Google Gemini classifyHttpFailure covers every gemini_errors Classificatio
     defer alloc.free(plan_not_entitled.message);
     defer if (plan_not_entitled.interactive_message) |msg| alloc.free(msg);
     try std.testing.expect(std.mem.endsWith(u8, plan_not_entitled.message, "Or use a Gemini API key: fx login google --api-key."));
-    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://one.google.com/") != null);
+    try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Upgrade to Google AI Ultra: https://ai.dev/ultra \u{00b7} Use a Gemini API key: /provider google api-key") != null);
     try std.testing.expect(std.mem.find(u8, plan_not_entitled.interactive_message.?, "Google AI Ultra subscription") != null);
 }
 
@@ -1597,9 +1705,43 @@ test "Google Gemini refused API key 400 tells the person which key to paste" {
     );
 }
 
+test "Google Gemini's refusal detail shows none of the bytes of a key that its cut splits" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    const stars: [key.len]u8 = @splat('*');
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, key.len - 1 }) |before_cut| {
+        const message = try raw_answer_testing.messageQuotingAt(alloc, key, max_refusal_detail_bytes - before_cut, escaped, 40);
+        defer alloc.free(message);
+        const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+        defer alloc.free(body);
+        const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+        defer secret.zeroAndFree(alloc, detail);
+        try std.testing.expectEqual(max_refusal_detail_bytes, detail.len);
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+    };
+}
+
+test "Google Gemini's refusal detail with no key near its cut keeps every byte" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, 40, false, 400);
+    defer alloc.free(message);
+    const body = try alloc.print("{{\"error\":{{\"code\":403,\"message\":\"{s}\"}}}}", .{message});
+    defer alloc.free(body);
+    const detail = (try extractRedactedRefusalDetail(alloc, body, key)).?;
+    defer secret.zeroAndFree(alloc, detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [key.len]u8 = @splat('*');
+    const head = &filler ++ " " ++ &stars ++ " ";
+    const tail: [max_refusal_detail_bytes - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail, detail);
+}
+
 test "Google Gemini error body reader bounds oversized payloads" {
     const alloc = std.testing.allocator;
     inline for (.{ max_error_body_bytes, max_error_body_bytes + 1 }) |body_len| {
+        errdefer std.debug.print("failed case: {d}\n", .{body_len});
         const run = try TestServerRun.start(alloc, .{ .error_body_splat = body_len });
         defer run.deinit();
 
@@ -1615,6 +1757,7 @@ test "Google Gemini wipes an error body that quotes the key, its parse, and its 
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // A short body fits the refusal parse, which copies its message out.
     for ([_]usize{ 64, 16 * 1024, max_error_body_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         const body = try raw_answer_testing.echoingErrorBody(std.testing.allocator, "SECRET_MARK", pad);
         defer std.testing.allocator.free(body);
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1659,17 +1802,22 @@ test "Google Gemini wipes every message it prints from a refusal's model or plan
     // Google's refusal names the model and the plan link, and both can
     // quote the key or token the request sent.
     const cases = [_]struct {
+        name: []const u8,
         source: types.CredentialSource,
         status_line: []const u8,
         body: []const u8,
         kind: stream_provider.FailureKind,
     }{
-        .{ .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
-        .{ .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = zero_quota_quoting_body, .kind = .invalid_request },
-        .{ .source = .google_subscription, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
-        .{ .source = .google_subscription, .status_line = "402 Payment Required", .body = plan_link_quoting_body, .kind = .forbidden },
+        .{ .name = "an API key's daily limit", .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
+        .{ .name = "an API key with no quota", .source = .gemini_api_key, .status_line = "429 Too Many Requests", .body = zero_quota_quoting_body, .kind = .invalid_request },
+        .{ .name = "a subscription's daily limit", .source = .google_subscription, .status_line = "429 Too Many Requests", .body = daily_limit_quoting_body, .kind = .quota_exhausted },
+        .{ .name = "a subscription's plan link", .source = .google_subscription, .status_line = "402 Payment Required", .body = plan_link_quoting_body, .kind = .forbidden },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        // A subscription's allowance 429 pauses the plan; each case is a
+        // fresh account.
+        defer google_plan_pause.clear();
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const run = try TestServerRun.start(scan.allocator(), .{ .http_error = .{
             .status_line = case.status_line,
@@ -1689,13 +1837,21 @@ test "Google Gemini wipes a refusal's messages when it runs out of memory readin
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The token is not the marker, so masking keeps the body's text in each
     // message; an allocation that fails partway frees them on error paths.
-    for (
-        [_][]const u8{ daily_limit_quoting_body, zero_quota_quoting_body, plan_link_quoting_body },
-        [_][]const u8{ "429 Too Many Requests", "429 Too Many Requests", "402 Payment Required" },
-    ) |body, status_line| {
+    for ([_]struct { name: []const u8, body: []const u8, status_line: []const u8 }{
+        .{ .name = "a subscription's daily limit", .body = daily_limit_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "a subscription with no quota", .body = zero_quota_quoting_body, .status_line = "429 Too Many Requests" },
+        .{ .name = "a subscription's plan link", .body = plan_link_quoting_body, .status_line = "402 Payment Required" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const body = case.body;
+        const status_line = case.status_line;
         var failed_runs: usize = 0;
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
+            errdefer std.debug.print("failing allocation: {d}\n", .{fail_index});
+            // The plan token's allowance 429 pauses the plan; each run reads
+            // the refusal from the server again.
+            defer google_plan_pause.clear();
             var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
             var once: testing_allocator.OneShotFailure = .{ .child = scan.allocator(), .fail_index = fail_index };
             const run = try TestServerRun.start(std.testing.allocator, .{ .http_error = .{
@@ -1828,6 +1984,7 @@ test "Google Gemini routeForCredential maps only valid Google sources and fails 
         .grok_subscription,
         .configured,
     }) |source| {
+        errdefer std.debug.print("failed case: {s}\n", .{if (source) |s| @tagName(s) else "null"});
         try std.testing.expectEqual(@as(?Route, null), routeForCredential(source));
     }
 }
@@ -1835,6 +1992,7 @@ test "Google Gemini routeForCredential maps only valid Google sources and fails 
 test "Google Gemini unknown credential source fails closed before admission in stream and streamPrepared" {
     var state: TestRequestState = .{};
     for ([_]types.CredentialSource{ .grok_subscription, .ai_gateway_api_key, .fx_login, .configured }) |source| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(source)});
         const request = state.request("secret-token", source);
         try std.testing.expectError(error.GeminiCredentialRequired, agent_stream_provider.stream(std.testing.allocator, request));
         try std.testing.expectError(error.GeminiCredentialRequired, streamPrepared(std.testing.allocator, request, "{}"));
@@ -1864,6 +2022,112 @@ test "Google Gemini plan request goes to createPerUserQuota with Bearer and no A
     try std.testing.expect(run.fixture.captured.headerValue("x-goog-api-key") == null);
     try std.testing.expect(run.fixture.captured.headerValue("dpop") == null);
     try std.testing.expect(run.fixture.captured.headerValue("x-goog-user-project") == null);
+}
+
+const plan_allowance_429_body =
+    \\{"error":{"code":"too_many_requests","message":"You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."}}
+;
+
+test "after the plan's monthly allowance 429, every request fx sends on its own fails with the allowance message and sends nothing" {
+    const alloc = std.testing.allocator;
+    defer google_plan_pause.clear();
+    // The server answers once, then refuses connections, so a request that
+    // is sent fails to connect instead of reaching any other host.
+    const run = try TestServerRun.start(alloc, .{ .http_error = .{
+        .status_line = "429 Too Many Requests",
+        .retry_after = "86400",
+        .body = plan_allowance_429_body,
+    } });
+    defer run.deinit();
+    var limited = try run.stream("ya29.plan-access-token", .google_subscription);
+    defer limited.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, limited.failed.kind);
+
+    const Purpose = @FieldType(stream_provider.ModelRequest, "purpose");
+    for ([_]Purpose{ .agent, .title, .compaction, .permission_review, .vision, .auxiliary }) |purpose| {
+        for ([_]?stream_provider.AgentTrace{ null, .{ .kind = .main }, .{ .kind = .subagent } }) |agent_trace| {
+            errdefer std.debug.print("failed case: purpose={s} agent={s}\n", .{ @tagName(purpose), if (agent_trace) |trace| @tagName(trace.kind) else "none" });
+            var state: TestRequestState = .{};
+            var request = state.request("ya29.plan-access-token", .google_subscription);
+            request.purpose = purpose;
+            request.agent_trace = agent_trace;
+            var skipped = try agent_stream_provider.stream(alloc, request);
+            defer skipped.deinit(alloc);
+            // Admitted, as Google's own refusal would be, and never sent.
+            try std.testing.expectEqual(@as(usize, 1), state.admission.calls);
+            try std.testing.expectEqual(stream_provider.DeliveryCertainty.State.definitely_unsent, state.delivery.load());
+            try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, skipped.failed.kind);
+            try std.testing.expect(skipped.failed.daily_limit);
+            try std.testing.expect(std.mem.startsWith(u8, skipped.failed.detail.?, "Monthly Google AI Ultra plan allowance used up; resets in "));
+            try std.testing.expect(std.mem.find(u8, skipped.failed.detail.?, "fx login google --api-key") != null);
+            try std.testing.expect(std.mem.find(u8, skipped.failed.interactive_detail.?, "/provider google api-key") != null);
+            try std.testing.expect(skipped.failed.retry_after_seconds.? <= 86_400);
+        }
+    }
+}
+
+test "the person's new turn still goes to Google while the plan is paused, and its reply ends the pause" {
+    const alloc = std.testing.allocator;
+    defer google_plan_pause.clear();
+    google_plan_pause.pause(io_mod.milliTimestamp(), 86_400);
+    const run = try TestServerRun.start(alloc, .{ .ok_sse = testInteractionSse("int_plan_retry", "allowance is back", "3") });
+    defer run.deinit();
+    var request = run.state.request("ya29.plan-access-token", .google_subscription);
+    request.starts_user_turn = true;
+    var result = try agent_stream_provider.stream(alloc, request);
+    defer result.deinit(alloc);
+    run.fixture.stop();
+    try std.testing.expectEqual(@as(usize, 1), run.state.admission.calls);
+    try std.testing.expectEqualStrings("allowance is back", result.completed.completion.content.?);
+    try std.testing.expectEqual(google_plan_pause.State{}, google_plan_pause.current());
+}
+
+test "a paused plan's skipped request frees its messages when memory runs out" {
+    defer google_plan_pause.clear();
+    google_plan_pause.pause(io_mod.milliTimestamp(), null);
+    const Probe = struct {
+        fn run(alloc: Allocator) !void {
+            var state: TestRequestState = .{};
+            const request = state.request("ya29.plan-access-token", .google_subscription);
+            var result = (try failureWhileAllowancePaused(alloc, request)).?;
+            result.deinit(alloc);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../core/shared/testing_allocator.zig").no_resize, Probe.run, .{});
+}
+
+test "the plan's 503 and 504 carry Google's 2 s and 4 s waits, and every other failure keeps fx's backoff" {
+    const alloc = std.testing.allocator;
+    const unavailable_body = "{\"error\":{\"code\":\"service_unavailable\",\"message\":\"Unable to verify your Google AI subscription.\"}}";
+    const cases = [_]struct { route: Route, status: std.http.Status, waits: ?[]const u32 }{
+        .{ .route = .plan, .status = .service_unavailable, .waits = &.{ 2_000, 4_000 } },
+        .{ .route = .plan, .status = .gateway_timeout, .waits = &.{ 2_000, 4_000 } },
+        .{ .route = .plan, .status = .internal_server_error, .waits = null },
+        .{ .route = .plan, .status = .bad_gateway, .waits = null },
+        .{ .route = .api_key, .status = .service_unavailable, .waits = null },
+        .{ .route = .api_key, .status = .gateway_timeout, .waits = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: route={s} status={d}\n", .{ @tagName(case.route), @backingInt(case.status) });
+        const plan = try classifyHttpFailure(alloc, case.route, case.status, unavailable_body, "30", null);
+        defer alloc.free(plan.message);
+        try std.testing.expectEqual(case.waits == null, plan.resend_waits_ms == null);
+        try std.testing.expectEqualSlices(u32, case.waits orelse &.{}, plan.resend_waits_ms orelse &.{});
+    }
+}
+
+test "the plan's 503 reaches the agent with Google's waits" {
+    const alloc = std.testing.allocator;
+    const run = try TestServerRun.start(alloc, .{ .http_error = .{
+        .status_line = "503 Service Unavailable",
+        .retry_after = "30",
+        .body = "{\"error\":{\"code\":\"service_unavailable\",\"message\":\"Unable to verify your Google AI subscription.\"}}",
+    } });
+    defer run.deinit();
+    var result = try run.stream("ya29.plan-access-token", .google_subscription);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, result.failed.kind);
+    try std.testing.expectEqualSlices(u32, &.{ 2_000, 4_000 }, result.failed.resend_waits_ms orelse &.{});
 }
 
 test "a project permission 403 on the plan route says Google is still setting up the plan" {

@@ -1518,8 +1518,7 @@ test "text_only reads text only from a JSON string, at any depth, and parses the
     }) |raw| {
         _ = try parseFromSliceLeaky(Wire, a, raw, .{});
         try std.testing.expectError(error.UnexpectedToken, text_only.parseFromSliceLeaky(Wire, a, raw, .{}));
-        const parsed = text_only.parseFromSlice(Wire, std.testing.allocator, raw, .{});
-        try std.testing.expectError(error.UnexpectedToken, parsed);
+        try expectParseError(error.UnexpectedToken, text_only.parseFromSlice(Wire, std.testing.allocator, raw, .{}));
     }
 }
 
@@ -1709,14 +1708,26 @@ test "mutated documents parse to the same value or error as std.json" {
     }
 }
 
+/// Fails unless `result`, a parse, is the error `expected`. A parse that
+/// succeeds is freed before the test fails, so the failure is not hidden in
+/// a leak report.
+fn expectParseError(expected: anyerror, result: anytype) !void {
+    if (result) |parsed| {
+        parsed.deinit();
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(expected, err);
+}
+
 test "parseFromSlice frees everything on success and on failure" {
     const ok = try parseFromSlice(TestDoc, testing.allocator, test_documents[2], .{});
     defer ok.deinit();
     try testing.expectEqual(@as(usize, 3), ok.value.items.len);
     try testing.expectEqual(TestColor.green, ok.value.items[1].color);
 
-    try testing.expectError(error.MissingField, parseFromSlice(TestDoc, testing.allocator, "{\"id\":1}", .{}));
-    try testing.expectError(error.UnexpectedToken, parseFromSlice(TestDoc, testing.allocator, "{\"id\":1,\"name\":\"a\",\"items\":[{\"a\":1},7]}", .{}));
+    try expectParseError(error.MissingField, parseFromSlice(TestDoc, testing.allocator, "{\"id\":1}", .{}));
+    // A parse that succeeds where an error should be fails, and is freed.
+    try testing.expectError(error.TestExpectedError, expectParseError(error.MissingField, parseFromSlice(TestDoc, testing.allocator, test_documents[2], .{})));
+    try expectParseError(error.UnexpectedToken, parseFromSlice(TestDoc, testing.allocator, "{\"id\":1,\"name\":\"a\",\"items\":[{\"a\":1},7]}", .{}));
 }
 
 test "table entries stay small" {
@@ -1821,8 +1832,8 @@ test "json integer parsing handles boundary, exponent, negative zero, and huge i
     }
 
     // Exact decimal cases where f128 previously rounded/underflowed silently.
-    try testing.expectError(error.InvalidNumber, parseFromSlice(u8, testing.allocator, "1e-5000", .{}));
-    try testing.expectError(error.InvalidNumber, parseFromSlice(i64, testing.allocator, "1.00000000000000000000000000000000000001", .{}));
+    try expectParseError(error.InvalidNumber, parseFromSlice(u8, testing.allocator, "1e-5000", .{}));
+    try expectParseError(error.InvalidNumber, parseFromSlice(i64, testing.allocator, "1.00000000000000000000000000000000000001", .{}));
     const max_i128 = try parseFromSlice(i128, testing.allocator, "170141183460469231731687303715884105727.0", .{});
     defer max_i128.deinit();
     try testing.expectEqual(std.math.maxInt(i128), max_i128.value);
@@ -1832,7 +1843,7 @@ test "json integer parsing handles boundary, exponent, negative zero, and huge i
     const max_u128 = try parseFromSlice(u128, testing.allocator, "340282366920938463463374607431768211455.0", .{});
     defer max_u128.deinit();
     try testing.expectEqual(std.math.maxInt(u128), max_u128.value);
-    try testing.expectError(error.Overflow, parseFromSlice(u128, testing.allocator, "340282366920938463463374607431768211456.0", .{}));
+    try expectParseError(error.Overflow, parseFromSlice(u128, testing.allocator, "340282366920938463463374607431768211456.0", .{}));
 }
 
 test "differential fuzzed corpus matches std.json on integer numbers and stringified numbers" {

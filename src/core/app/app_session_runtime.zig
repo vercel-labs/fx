@@ -1,5 +1,6 @@
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
+const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -26,6 +27,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -37,6 +39,11 @@ const session_runtime = @import("../session/session.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
 const continuation = @import("../continuation/continuation.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
+
+/// What `/fork` says when a damaged line in the session's log hides the
+/// prompts its menu would offer (D39).
+const fork_unreadable_notice = "/fork can't read this session's prompts because a line of its log is damaged. Run `" ++ doctor_areas.Area.command(.sessions) ++ "`; if it is recoverable, use `fx session recover <id>`.";
 const js_host_session_store = @import("../session/js_host_session_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const result_store = @import("../session/result_store.zig");
@@ -44,6 +51,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tooling_presentation = @import("../tooling/tool_presentation.zig");
 const tool_args = @import("../tooling/tool_args.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const mcp_tool_words = @import("../mcp/tool_words.zig");
@@ -52,6 +60,7 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const resume_folder = @import("../session/resume_folder.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("../session/session_store.zig");
 const session_catalog_cache = @import("../session/session_catalog_cache.zig");
@@ -607,7 +616,7 @@ pub const PreferenceCommitResult = struct {
 /// toolbox's name, so the result's own tool name does not say.
 fn showsCommittedFilePresentation(call: types.ToolCall, result: types.PersistedToolResult) bool {
     return result.status == .success and
-        (std.mem.eql(u8, call.name, "write_file") or std.mem.eql(u8, call.name, "edit_file"));
+        file_mutation_contract.isToolName(call.name);
 }
 
 test "a resumed file change shows its diff for the call fx ran, also through toolbox" {
@@ -646,21 +655,48 @@ pub const DroppedPrompts = struct {
     }
 };
 
-/// What one operation's notice says: a close's, or a session switch's.
+/// What one operation's notice says: a close's, or a session switch's. Each group of prompts has its own sentence,
+/// which says what happened to them and what that means for the person. Only `back` promises anything, and only
+/// for prompts that do come back.
 const PromptsNotice = struct {
     /// Prompts that had not started, which no worker had.
     unsent: usize = 0,
-    /// The prompts the root agent's worker had queued, which a switch leaves in the session it left, so they come
-    /// back when that session is reopened.
-    kept_queued: usize = 0,
-    /// Queued prompts that leave for good: a closed agent's, or a switch's stopped subagents'.
-    lost_queued: usize = 0,
-    /// Whose `lost_queued` they are. A switch names its subagents', so they read apart from the root's.
-    lost_from: enum { closed_agents, subagents } = .closed_agents,
+    /// The root agent's queued prompts that the session log keeps: a switch leaves them in the session it left,
+    /// which gives them back when it is reopened.
+    back: usize = 0,
+    /// The root agent's queued prompts that the session the person is still in keeps pending, after a
+    /// switch that failed before it left that session and could not withdraw them: they come back when
+    /// this session is reopened.
+    here: usize = 0,
+    /// The root agent's queued prompts that will not come back: after a switch that failed, the ones it withdrew
+    /// from the session log and the ones the log never kept.
+    gone: usize = 0,
+    /// The root agent's queued prompts that the session log does not keep, from an unsaved session or a failed
+    /// write, which a switch drops.
+    unsaved: usize = 0,
+    /// A closed agent's queued prompts.
+    dropped: usize = 0,
+    /// The queued prompts of the subagents a switch stopped.
+    subagent: usize = 0,
 };
 
-/// The one notice for `notice`, written into `buf`, in this order: the prompts that had not started, the root's
-/// queued prompts, then the lost queued ones. Empty when nothing was dropped. Fails only when `buf` is too small.
+/// Writes one group's sentence: `count` prompts, as "1 queued prompt was" or "2 queued prompts were", with "more"
+/// when another group of queued prompts came before, then `one` or `many` for what follows.
+fn writeQueuedSentence(w: *std.Io.Writer, count: usize, more: bool, kind: []const u8, one: []const u8, many: []const u8) std.Io.Writer.Error!void {
+    if (w.end > 0) try w.writeAll(" ");
+    const another = if (more) "more " else "";
+    if (count == 1) {
+        try w.print("1 {s}queued {s}prompt was not sent{s}", .{ another, kind, one });
+    } else {
+        try w.print("{d} {s}queued {s}prompts were not sent{s}", .{ count, another, kind, many });
+    }
+}
+
+/// The one notice for `notice`, written into `buf`, in this order: the prompts that had not started, then the root
+/// agent's queued prompts that come back with the session the person left, that come back with this session, that
+/// will not, that were not saved, a closed agent's, then the subagents'.
+/// Each group of queued prompts after the first says "more", so it reads as another group. Empty when nothing was
+/// dropped. Fails only when `buf` is too small.
 fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]const u8 {
     var w = std.Io.Writer.fixed(buf);
     if (notice.unsent == 1) {
@@ -668,53 +704,84 @@ fn droppedPromptsNotice(buf: []u8, notice: PromptsNotice) std.Io.Writer.Error![]
     } else if (notice.unsent > 1) {
         try w.print("Your last {d} prompts had not started, so they were not sent.", .{notice.unsent});
     }
-    if (notice.kept_queued > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (notice.kept_queued == 1) {
-            try w.writeAll("1 queued prompt was not sent. It comes back when you reopen this session.");
-        } else {
-            try w.print("{d} queued prompts were not sent. They come back when you reopen this session.", .{notice.kept_queued});
-        }
+    var groups: usize = 0;
+    if (notice.back > 0) {
+        try writeQueuedSentence(&w, notice.back, groups > 0, "", ". It comes back when you reopen the session you left.", ". They come back when you reopen the session you left.");
+        groups += 1;
     }
-    if (notice.lost_queued > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        const kind = switch (notice.lost_from) {
-            .closed_agents => "",
-            .subagents => "subagent ",
-        };
-        if (notice.lost_queued == 1) {
-            try w.print("1 queued {s}prompt was not sent.", .{kind});
-        } else {
-            try w.print("{d} queued {s}prompts were not sent.", .{ notice.lost_queued, kind });
-        }
+    if (notice.here > 0) {
+        try writeQueuedSentence(&w, notice.here, groups > 0, "", ". It comes back when you reopen this session.", ". They come back when you reopen this session.");
+        groups += 1;
     }
+    if (notice.gone > 0) {
+        try writeQueuedSentence(&w, notice.gone, groups > 0, "", ", and it will not come back.", ", and they will not come back.");
+        groups += 1;
+    }
+    if (notice.unsaved > 0) {
+        try writeQueuedSentence(&w, notice.unsaved, groups > 0, "", ". It was not saved, so it cannot come back.", ". They were not saved, so they cannot come back.");
+        groups += 1;
+    }
+    if (notice.dropped > 0) {
+        try writeQueuedSentence(&w, notice.dropped, groups > 0, "", ".", ".");
+        groups += 1;
+    }
+    if (notice.subagent > 0) try writeQueuedSentence(&w, notice.subagent, false, "subagent ", ".", ".");
     return w.buffered();
 }
 
 /// Room for the longest notice, with the largest count in each sentence.
-const prompts_notice_max_bytes = 384;
+const prompts_notice_max_bytes = 768;
 
-test "the dropped prompts notice names each kind of prompt in one line, in order" {
+test "the dropped prompts notice says each group once, in order, with the second root group as more" {
     var buf: [prompts_notice_max_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("", try droppedPromptsNotice(&buf, .{}));
-    try std.testing.expectEqualStrings(dropped_unstarted_prompt_notice, try droppedPromptsNotice(&buf, .{ .unsent = 1 }));
-    try std.testing.expectEqualStrings("Your last 3 prompts had not started, so they were not sent.", try droppedPromptsNotice(&buf, .{ .unsent = 3 }));
-    // A close.
-    try std.testing.expectEqualStrings("1 queued prompt was not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 1 }));
-    try std.testing.expectEqualStrings(
-        "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.",
-        try droppedPromptsNotice(&buf, .{ .unsent = 1, .lost_queued = 2 }),
-    );
-    // A switch.
-    try std.testing.expectEqualStrings("1 queued subagent prompt was not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 1, .lost_from = .subagents }));
-    try std.testing.expectEqualStrings("2 queued subagent prompts were not sent.", try droppedPromptsNotice(&buf, .{ .lost_queued = 2, .lost_from = .subagents }));
-    try std.testing.expectEqualStrings("1 queued prompt was not sent. It comes back when you reopen this session.", try droppedPromptsNotice(&buf, .{ .kept_queued = 1 }));
-    try std.testing.expectEqualStrings(
-        "Your last 2 prompts had not started, so they were not sent. 3 queued prompts were not sent. They come back when you reopen this session. 1 queued subagent prompt was not sent.",
-        try droppedPromptsNotice(&buf, .{ .unsent = 2, .kept_queued = 3, .lost_queued = 1, .lost_from = .subagents }),
-    );
+    const cases = [_]struct { notice: PromptsNotice, text: []const u8 }{
+        .{ .notice = .{}, .text = "" },
+        // Each group alone, one prompt and several.
+        .{ .notice = .{ .unsent = 1 }, .text = "Your last prompt had not started, so it was not sent." },
+        .{ .notice = .{ .unsent = 3 }, .text = "Your last 3 prompts had not started, so they were not sent." },
+        .{ .notice = .{ .back = 1 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left." },
+        .{ .notice = .{ .back = 2 }, .text = "2 queued prompts were not sent. They come back when you reopen the session you left." },
+        .{ .notice = .{ .here = 1 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session." },
+        .{ .notice = .{ .here = 2 }, .text = "2 queued prompts were not sent. They come back when you reopen this session." },
+        .{ .notice = .{ .gone = 1 }, .text = "1 queued prompt was not sent, and it will not come back." },
+        .{ .notice = .{ .gone = 2 }, .text = "2 queued prompts were not sent, and they will not come back." },
+        .{ .notice = .{ .unsaved = 1 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back." },
+        .{ .notice = .{ .unsaved = 2 }, .text = "2 queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .dropped = 1 }, .text = "1 queued prompt was not sent." },
+        .{ .notice = .{ .dropped = 2 }, .text = "2 queued prompts were not sent." },
+        .{ .notice = .{ .subagent = 1 }, .text = "1 queued subagent prompt was not sent." },
+        .{ .notice = .{ .subagent = 2 }, .text = "2 queued subagent prompts were not sent." },
+        // Each pair.
+        .{ .notice = .{ .unsent = 1, .back = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left." },
+        .{ .notice = .{ .unsent = 1, .here = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen this session." },
+        .{ .notice = .{ .unsent = 1, .gone = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent, and they will not come back." },
+        .{ .notice = .{ .unsent = 1, .unsaved = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .unsent = 1, .dropped = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent." },
+        .{ .notice = .{ .unsent = 1, .subagent = 2 }, .text = "Your last prompt had not started, so it was not sent. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .back = 1, .here = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They come back when you reopen this session." },
+        .{ .notice = .{ .here = 1, .gone = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent, and they will not come back." },
+        .{ .notice = .{ .here = 1, .unsaved = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .here = 1, .dropped = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 more queued prompts were not sent." },
+        .{ .notice = .{ .here = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen this session. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .back = 1, .gone = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent, and they will not come back." },
+        .{ .notice = .{ .back = 1, .unsaved = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .back = 1, .dropped = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent." },
+        .{ .notice = .{ .back = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. It comes back when you reopen the session you left. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .gone = 1, .unsaved = 2 }, .text = "1 queued prompt was not sent, and it will not come back. 2 more queued prompts were not sent. They were not saved, so they cannot come back." },
+        .{ .notice = .{ .gone = 1, .dropped = 2 }, .text = "1 queued prompt was not sent, and it will not come back. 2 more queued prompts were not sent." },
+        .{ .notice = .{ .gone = 1, .subagent = 2 }, .text = "1 queued prompt was not sent, and it will not come back. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .unsaved = 1, .dropped = 2 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back. 2 more queued prompts were not sent." },
+        .{ .notice = .{ .unsaved = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. It was not saved, so it cannot come back. 2 queued subagent prompts were not sent." },
+        .{ .notice = .{ .dropped = 1, .subagent = 2 }, .text = "1 queued prompt was not sent. 2 queued subagent prompts were not sent." },
+        // All of them.
+        .{
+            .notice = .{ .unsent = 2, .back = 1, .here = 2, .gone = 1, .unsaved = 3, .dropped = 1, .subagent = 1 },
+            .text = "Your last 2 prompts had not started, so they were not sent. 1 queued prompt was not sent. It comes back when you reopen the session you left. 2 more queued prompts were not sent. They come back when you reopen this session. 1 more queued prompt was not sent, and it will not come back. 3 more queued prompts were not sent. They were not saved, so they cannot come back. 1 more queued prompt was not sent. 1 queued subagent prompt was not sent.",
+        },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.text, try droppedPromptsNotice(&buf, case.notice));
     const max = std.math.maxInt(usize);
-    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .kept_queued = max, .lost_queued = max, .lost_from = .subagents });
+    _ = try droppedPromptsNotice(&buf, .{ .unsent = max, .back = max, .here = max, .gone = max, .unsaved = max, .dropped = max, .subagent = max });
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -809,17 +876,19 @@ pub fn Runtime(comptime App: type) type {
         /// Keeps a copy of what the launch's flags chose for `agent`'s
         /// sessions (`session_codec.runChoices`), in place of the one before.
         /// Its `--effort` waits in `launch_effort_choice` until a turn's check
-        /// accepts it (`saveLaunchEffort`), and its provider and model wait in
-        /// `launch_pair_choice` until the model's catalog answers
-        /// (`settleLaunchPair`).
+        /// accepts it (`saveLaunchEffort`), and a flagged `--model` waits with
+        /// its provider in `launch_pair_choice` until the model's catalog
+        /// answers (`settleLaunchPair`). A `--provider` alone pairs with that
+        /// provider's own model, which the session keeps at once, as fx ask's
+        /// does (`cli_ask` `flaggedModel`).
         pub fn adoptLaunchChoices(app: *App, agent: *AppAgent, choices: session_codec.RunChoices) !void {
             const persistence = &agent.session_persistence;
             const pair: ?session_codec.ProviderModel = if (choices.pair) |value| .{ .provider = value.provider, .model = try app.alloc.dupe(u8, value.model) } else null;
             if (persistence.launch_choices.pair) |old| app.alloc.free(old.model);
             if (persistence.launch_pair_choice) |old| app.alloc.free(old.model);
             persistence.launch_choices = choices;
-            persistence.launch_choices.pair = null;
-            persistence.launch_pair_choice = pair;
+            persistence.launch_choices.pair = if (choices.pair_model_flagged) null else pair;
+            persistence.launch_pair_choice = if (choices.pair_model_flagged) pair else null;
             // The startup notes borrow the flags' text and are shown once.
             persistence.launch_choices.provider_not_kept = null;
             persistence.launch_choices.model_not_kept = null;
@@ -845,11 +914,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Settles the provider and model the launch's flags chose for
-        /// `agent` once the catalog of the provider it runs on answers: the
-        /// session keeps them when the catalog lists the model or cannot say,
-        /// and saves them; otherwise fx says that they are not kept, as fx ask
-        /// does (`cli_ask.catalogListsModel`). The run uses them either way
-        /// (`process_model_override`). Returns whether it settled.
+        /// `agent` once the catalog of the provider its open session runs on
+        /// answers: the session keeps them when the catalog lists the model
+        /// or cannot say, and saves them; otherwise fx says that they are not
+        /// kept, as fx ask does (`cli_ask.catalogListsModel`). The run uses
+        /// them either way (`process_model_override`). An agent that no longer
+        /// runs on the pair's provider drops it, so no session moves back to
+        /// it (R4.7). Returns whether it settled.
         pub fn settleLaunchPair(app: *App, agent: *AppAgent) !bool {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             const persistence = &agent.session_persistence;
@@ -867,8 +938,13 @@ pub fn Runtime(comptime App: type) type {
                 list.deinit(app.alloc);
             };
             const catalog: LaunchCatalog = catalog: {
-                if (!pair.provider.eql(provider_runtime.providerOf(app, agent))) break :catalog .none;
-                if (!app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog) break :catalog .none;
+                if (launchCatalogBeforeRead(pair.provider, .{
+                    .session_open = activeSessionId(agent) != null,
+                    .agent_provider = provider_runtime.providerOf(app, agent),
+                    .screen_provider = provider_runtime.provider(app),
+                    .catalog_provider = app.model_cache.catalog_provider,
+                    .authoritative = app.providerSet().select(pair.provider).capabilities.authoritative_model_catalog,
+                })) |known| break :catalog known;
                 if (app.isModelCacheFailed()) break :catalog .failed;
                 if (!app.model_cache.isReady()) break :catalog .loading;
                 ids = try app.snapshotCachedModelIds(app.alloc);
@@ -877,6 +953,10 @@ pub fn Runtime(comptime App: type) type {
             switch (launchPairVerdict(catalog, pair.model)) {
                 .wait => return false,
                 .keep => keepLaunchPair(app, agent, pair),
+                .cancel => {
+                    persistence.launch_pair_choice = null;
+                    app.alloc.free(pair.model);
+                },
                 .drop => {
                     persistence.launch_pair_choice = null;
                     defer app.alloc.free(pair.model);
@@ -902,10 +982,16 @@ pub fn Runtime(comptime App: type) type {
         /// once its catalog let the session keep them (`settleLaunchPair`).
         fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-            app.alloc.free(preferences.model);
-            preferences.provider = pair.provider;
-            preferences.model = model;
+            // A later instance runs its preferences' model, which the launch's
+            // `--model`, `--provider`, or `FX_MODEL` set already
+            // (`applyProcessModelOverride`), so only its saved session takes
+            // the pair.
+            if (!isLaterInstance(app, agent)) {
+                const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+                app.alloc.free(preferences.model);
+                preferences.provider = pair.provider;
+                preferences.model = model;
+            }
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -1483,16 +1569,17 @@ pub fn Runtime(comptime App: type) type {
             var carried = agent.session_persistence.next_session_preferences;
             agent.session_persistence.next_session_preferences = null;
             defer if (carried) |*value| value.deinit(app.alloc);
-            const keeps_process_model = runsProcessModel(app, agent);
-            const run_model = try laterInstanceRunModel(app, agent);
-            defer if (run_model) |model| app.alloc.free(model);
+            const run_pair = try laterInstanceRunPair(app, agent);
+            defer if (run_pair) |pair| app.alloc.free(pair.model);
             try beginFresh(app, agent, .later, carried);
+            // A /new before the launch's first prompt went replaced the
+            // session it was for, so it waits in this one's composer, unsent,
+            // as for a session the person picks (D112).
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.launch_prompt != null) agent.submission.launch_prompt_waits = true;
+            }
             enableSessionStores(app, agent);
-            // An instance launched after the first runs its session's model,
-            // so the --model or FX_MODEL it ran is laid over it again; the
-            // first keeps the app's selection across sessions.
-            if (keeps_process_model) try applyProcessModelOverride(app, agent);
-            if (run_model) |model| try keepRunModel(app, agent, model);
+            if (run_pair) |pair| try keepRunPair(app, agent, pair);
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             noteSwitchDroppedPrompts(app, agent);
@@ -1518,38 +1605,121 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says, in the session a switch opened, in one notice, what the switch did not send: the prompts that
-        /// had not started, the root agent's queued prompts, which come back with the session it left, and its
-        /// stopped subagents' queued prompts, which do not (R3.8).
+        /// had not started, the root agent's queued prompts the session log keeps, which the session it left gives
+        /// back when it is reopened, the ones the log does not keep, and its stopped subagents' queued prompts
+        /// (R3.8).
         fn noteSwitchDroppedPrompts(app: *App, agent: *AppAgent) void {
             var notice = takeSwitchDropped(agent);
-            if (comptime runtime_profile.allows(App, .durable_sessions) and
-                agents.hasAgentField(App, "session_persistence") and
-                @hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
-            {
-                notice.kept_queued = agent.session_persistence.switch_kept_queued_prompts;
-                agent.session_persistence.switch_kept_queued_prompts = 0;
-            }
+            const root = takeSwitchRootQueued(agent);
+            forgetSwitchInputIds(app, agent);
+            notice.back = root.recorded;
+            notice.unsaved = root.unrecorded;
             writePromptsNotice(app, notice);
         }
 
-        /// Says how many prompts that had not started were not sent, and how many queued prompts the switch's
-        /// subagents had, in the session the switch kept when it failed. The worker never had the first, so the
-        /// session the switch left keeps no record of them (R3.8).
+        /// The input ids a switch kept for a withdrawal it did not need, which it then forgets.
+        fn forgetSwitchInputIds(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids"))
+            {
+                return;
+            }
+            agent.session_persistence.switch_recorded_input_ids.clearAndFree(app.alloc);
+            agent.session_persistence.switch_recorded_session = .{};
+        }
+
+        /// Where a switch that failed left the person, relative to the saved session it began in, whose log holds the recorded
+        /// prompts it cleared from the queue, and how many of them it withdrew there.
+        const FailedSwitchInputs = struct {
+            /// The person is still in that session. Otherwise the switch closed it, and its log keeps the
+            /// prompts pending, so a reopen gives them back.
+            stayed: bool,
+            withdrawn: usize = 0,
+        };
+
+        /// Withdraws the root agent's queued prompts that a failed switch counted from the session log that
+        /// holds their ids, so a later reopen does not give them back, but only while the person is still in
+        /// that session: a switch that closed it, or opened another, leaves them pending there and writes
+        /// nothing into another session's log. Forgets the ids either way.
+        fn settleFailedSwitchInputs(app: *App, agent: *AppAgent) FailedSwitchInputs {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or
+                !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids") or
+                !@hasField(@TypeOf(agent.session_persistence), "v2"))
+            {
+                return .{ .stayed = true };
+            }
+            const persistence = &agent.session_persistence;
+            defer forgetSwitchInputIds(app, agent);
+            // The switch began in no saved session, so it closed none.
+            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = true };
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = persistence.v2 orelse return .{ .stayed = false };
+            if (!persistence.switch_recorded_session.is(v2.id())) return .{ .stayed = false };
+            var withdrawn: usize = 0;
+            for (persistence.switch_recorded_input_ids.items) |id| {
+                v2.recordInputWithdrawn(id) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s} reason=switch_failed", .{ id, @errorName(err) });
+                    continue;
+                };
+                withdrawn += 1;
+            }
+            return .{ .stayed = true, .withdrawn = withdrawn };
+        }
+
+        /// The root agent's queued prompts that the switch counted before it cleared the queue, which it then
+        /// forgets: the ones its session log keeps and the ones it does not.
+        fn takeSwitchRootQueued(agent: *AppAgent) worker_runtime.PendingUserPrompts {
+            var root: worker_runtime.PendingUserPrompts = .{};
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return root;
+            if (comptime runtime_profile.allows(App, .durable_sessions) and
+                @hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
+            {
+                root.recorded = agent.session_persistence.switch_kept_queued_prompts;
+                agent.session_persistence.switch_kept_queued_prompts = 0;
+            }
+            if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_unsaved_queued_prompts")) {
+                root.unrecorded = agent.session_persistence.switch_unsaved_queued_prompts;
+                agent.session_persistence.switch_unsaved_queued_prompts = 0;
+            }
+            return root;
+        }
+
+        /// Says how many prompts that had not started were not sent, how many queued prompts the switch's
+        /// subagents had, and what became of the root agent's queued prompts, which the switch had cleared from
+        /// the queue before it failed. The worker never had the first, so no session log keeps them. Each
+        /// sentence follows from where the root's prompts are kept, relative to the session the person is in
+        /// now: where the person stayed, the recorded ones are withdrawn and will not come back, and one whose
+        /// withdrawal was not written comes back when this session is reopened; where the switch had closed
+        /// the session, its log keeps them all, and they come back when it is reopened. The unrecorded ones
+        /// never come back (R3.8).
         fn noteDroppedUnstartedPrompt(app: *App, agent: *AppAgent) void {
-            writePromptsNotice(app, takeSwitchDropped(agent));
+            var notice = takeSwitchDropped(agent);
+            const root = takeSwitchRootQueued(agent);
+            const settled = settleFailedSwitchInputs(app, agent);
+            if (settled.stayed) {
+                const withdrawn = @min(settled.withdrawn, root.recorded);
+                notice.here = root.recorded - withdrawn;
+                notice.gone = withdrawn + root.unrecorded;
+            } else {
+                notice.back = root.recorded;
+                notice.unsaved = root.unrecorded;
+            }
+            writePromptsNotice(app, notice);
         }
 
         /// The prompts a switch dropped before they started and its subagents' queued prompts, which it then
         /// forgets.
         fn takeSwitchDropped(agent: *AppAgent) PromptsNotice {
-            var notice: PromptsNotice = .{ .lost_from = .subagents };
+            var notice: PromptsNotice = .{};
             if (comptime !agents.hasAgentField(App, "session_persistence")) return notice;
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_unstarted_prompts")) {
                 notice.unsent = agent.session_persistence.switch_dropped_unstarted_prompts;
                 agent.session_persistence.switch_dropped_unstarted_prompts = 0;
             }
             if (comptime @hasField(@TypeOf(agent.session_persistence), "switch_dropped_queued_prompts")) {
-                notice.lost_queued = agent.session_persistence.switch_dropped_queued_prompts;
+                notice.subagent = agent.session_persistence.switch_dropped_queued_prompts;
                 agent.session_persistence.switch_dropped_queued_prompts = 0;
             }
             return notice;
@@ -1559,7 +1729,7 @@ pub fn Runtime(comptime App: type) type {
         /// closed agents waited to send, which no session keeps, and the ones their stopped workers had queued
         /// (R3.8).
         pub fn noteDroppedPrompts(app: *App, dropped: DroppedPrompts) void {
-            writePromptsNotice(app, .{ .unsent = dropped.unsent, .lost_queued = dropped.queued });
+            writePromptsNotice(app, .{ .unsent = dropped.unsent, .dropped = dropped.queued });
         }
 
         fn writePromptsNotice(app: *App, notice: PromptsNotice) void {
@@ -1571,7 +1741,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn tracePromptsNoticeLost(notice: PromptsNotice, err: anyerror) void {
-            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} kept_queued={d} queued={d} err={s}", .{ notice.unsent, notice.kept_queued, notice.lost_queued, @errorName(err) });
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.subagent, notice.dropped, @errorName(err) });
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
@@ -1602,30 +1772,29 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.session_preferences != null;
         }
 
-        /// Whether `agent`, an instance launched after the first, runs the
-        /// model `--model` or `FX_MODEL` chose, not one picked since with
-        /// `/model`.
-        fn runsProcessModel(app: *App, agent: *AppAgent) bool {
-            if (!isLaterInstance(app, agent)) return false;
-            return provider_runtime.runsProcessModel(app, agent);
-        }
-
-        /// The model a later instance runs, copied, for a fresh session that
-        /// saved no model (`keepRunModel`); null for the first. Caller owns it.
-        fn laterInstanceRunModel(app: *App, agent: *AppAgent) !?[]u8 {
+        /// The provider and model a later instance runs, its model copied,
+        /// for the fresh session it starts next (`keepRunPair`); null for the
+        /// first. Caller owns the model.
+        fn laterInstanceRunPair(app: *App, agent: *AppAgent) !?session_codec.ProviderModel {
             if (!isLaterInstance(app, agent)) return null;
-            return try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent));
+            return .{
+                .provider = provider_runtime.providerOf(app, agent),
+                .model = try app.alloc.dupe(u8, provider_runtime.modelOf(app, agent)),
+            };
         }
 
-        /// A later instance's fresh session that saved no model
-        /// (`session_codec.no_model`) runs `model`, the one the instance ran,
-        /// as the first instance keeps the app's selection across sessions.
-        fn keepRunModel(app: *App, agent: *AppAgent, model: []const u8) !void {
+        /// A later instance's fresh session runs `pair`, the provider and
+        /// model the instance ran: the settings' model for a session that
+        /// saved none, `--model`, `--provider`, FX_MODEL, FX_PROVIDER, or a
+        /// pick, as the first instance keeps the app's selection across
+        /// sessions. The session saves the pair it carried
+        /// (`commitRuntimePreferences`).
+        fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            if (!session_codec.isNoModel(preferences.model)) return;
-            const owned = try app.alloc.dupe(u8, model);
+            const owned = try app.alloc.dupe(u8, pair.model);
             app.alloc.free(preferences.model);
             preferences.model = owned;
+            preferences.provider = pair.provider;
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -1665,6 +1834,11 @@ pub fn Runtime(comptime App: type) type {
             background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
+            // No queued prompt starts from the cancel below until the worker is idle, so the count, the ids, and
+            // the cleared queue in `beginLiveSessionCancellation` are all of the same prompts. `/new` holds it
+            // already; `/resume` and `/fork` take it here.
+            const took_hold = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSessionTransitionHold")) agent.worker.takeSessionTransitionHold() else false;
+            defer if (took_hold) agent.worker.releaseSessionTransitionHold();
             if (preserve_scrollback) {
                 agent.worker.requestCancel();
             } else {
@@ -1677,13 +1851,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn beginLiveSessionCancellation(app: *App, agent: *AppAgent) void {
             agent.worker.requestCancel();
-            if (comptime runtime_profile.allows(App, .durable_sessions) and
-                agents.hasAgentField(App, "session_persistence") and
-                @hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts") and
-                @hasDecl(@TypeOf(agent.worker), "countPendingAcceptedUserPrompts"))
-            {
-                agent.session_persistence.switch_kept_queued_prompts = agent.worker.countPendingAcceptedUserPrompts();
-            }
+            countSwitchRootQueued(app, agent);
             if (comptime agents.hasAgentField(App, "session_persistence") and
                 @hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
             {
@@ -1715,6 +1883,37 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Counts the root agent's queued prompts before a switch clears the queue: the prompts the session log
+        /// keeps come back with the session, and the rest are dropped for good. Added, since a second begin
+        /// finds the queue empty. The caller holds the session transition, so no counted prompt starts.
+        fn countSwitchRootQueued(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_unsaved_queued_prompts") or
+                !@hasDecl(@TypeOf(agent.worker), "countPendingUserPrompts"))
+            {
+                return;
+            }
+            const persistence = &agent.session_persistence;
+            const queued = agent.worker.countPendingUserPrompts();
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_kept_queued_prompts"))
+            {
+                persistence.switch_unsaved_queued_prompts += queued.total();
+                return;
+            }
+            persistence.switch_kept_queued_prompts += queued.recorded;
+            persistence.switch_unsaved_queued_prompts += queued.unrecorded;
+            if (comptime !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids")) return;
+            // The saved session the switch began in, so a switch that fails after it closed that session says so
+            // even when no prompt has a record there, and the recorded prompts' ids, for the withdrawal a switch
+            // that fails while the person is still in it writes. Without the ids such a prompt stays in the log,
+            // and the notice says it comes back.
+            if (persistence.v2) |v2| persistence.switch_recorded_session.keep(v2.id());
+            agent.worker.appendPendingRecordedInputIds(app.alloc, &persistence.switch_recorded_input_ids) catch |err| {
+                debug_trace.logf("session", "event=switch_input_ids_unkept err={s}", .{@errorName(err)});
+            };
+        }
+
         fn retireLiveSessionCompaction(agent: *AppAgent) void {
             // Called after the worker is idle, before installing the next session.
             const observed = agent.worker.compactionActivitySnapshot();
@@ -1739,7 +1938,14 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
-                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
+                // The handoff's frame keeps the terminal's background while a
+                // read of it waits to ask, as every frame does
+                // (`tests/tla/theme/ThemeReads.tla` FrameBg).
+                const keep_terminal_background = if (comptime @hasDecl(App, "keepsTerminalBackground"))
+                    app.keepsTerminalBackground()
+                else
+                    false;
+                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
             // The switch goes ahead now: a `/model <name>` still waiting for
@@ -1813,8 +2019,91 @@ pub fn Runtime(comptime App: type) type {
             try shell_runtime.requestRedraw(&app.shell, &app.metrics, .replay_viewport);
         }
 
-        pub fn resumeRequestedSession(app: *App, agent: *AppAgent) !void {
+        /// When a launch's resume brings the session's host group back:
+        /// with the startup instances, or once the picker opens the session
+        /// the person chose.
+        pub const GroupRestore = enum { at_startup, on_pick };
+
+        pub fn resumeRequestedSession(app: *App, agent: *AppAgent) !GroupRestore {
+            if (comptime runtime_profile.allows(App, .durable_sessions)) {
+                if (app.requested_resume) |target| switch (target) {
+                    .id => |session_id| return resumeLaunchSession(app, agent, session_id),
+                    else => {},
+                };
+            }
             return resumeRequestedSessionWithNotice(app, agent, .session);
+        }
+
+        /// A launch that names a session, such as `fx --resume <id>`, first
+        /// reads the folder the session works in, without its lock, as the
+        /// picker's open does (D112). One lockless peek of one session, so
+        /// the launch's cost does not grow with saved sessions (R2.2).
+        fn resumeLaunchSession(app: *App, agent: *AppAgent, session_id: []const u8) !GroupRestore {
+            const v2_store = agent.session_persistence.v2_store orelse return resumeRequestedSessionWithNotice(app, agent, .session);
+            const saved = session_adapter.sessionFolder(v2_store, app.alloc, session_id) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    // The resume reports a session it cannot read.
+                    debug_trace.logf("session", "event=launch_folder_unread err={s}", .{@errorName(err)});
+                    return resumeRequestedSessionWithNotice(app, agent, .session);
+                },
+            };
+            defer if (saved) |folder| app.alloc.free(folder);
+            const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(app.alloc, folder) else null;
+            defer if (saved_real) |folder| app.alloc.free(folder);
+            const choice = resume_folder.choose(saved, saved_real, app.workspace_root);
+            const busy = choice == .elsewhere and v2_store.sessionBusy(session_id);
+            switch (resume_folder.planLaunch(choice, busy)) {
+                .resume_here => return resumeRequestedSessionWithNotice(app, agent, .session),
+                .ask => {
+                    var target = app.requested_resume.?;
+                    app.requested_resume = null;
+                    defer target.deinit(app.alloc);
+                    try askWhereLaunchSessionWorks(app, agent, session_id);
+                    return .on_pick;
+                },
+                .resume_gone => |folder| {
+                    const restore = try resumeRequestedSessionWithNotice(app, agent, .session);
+                    try writeLaunchFolderGone(app, folder);
+                    return restore;
+                },
+            }
+        }
+
+        /// Opens the picker on every folder's sessions for the launch's
+        /// session, which works in another folder. The listing that shows
+        /// its row opens it there, as Enter does, so the picker's folder
+        /// question shows on it (`openLaunchPick`). The launch's first prompt
+        /// waits for the session the person opens.
+        fn askWhereLaunchSessionWorks(app: *App, agent: *AppAgent, session_id: []const u8) !void {
+            debug_trace.logf("session", "event=launch_folder_question session={s}", .{session_id});
+            try openAllSessionPicker(app, agent);
+            // Set after the listing starts: a launch holds no listing yet, so
+            // the first one lands in a later poll.
+            agent.session_persistence.session_picker.launch_pick = try app.alloc.dupe(u8, session_id);
+            if (comptime agents.hasAgentField(App, "submission")) {
+                const waits = agent.submission.launch_prompt != null;
+                agent.submission.launch_prompt_waits = waits;
+                if (waits and !agent.submission.launch_prompt_session.set(session_id)) {
+                    debug_trace.logf("input", "event=launch_prompt_session_unknown bytes={d}", .{session_id.len});
+                }
+            }
+        }
+
+        /// A bare `fx --resume` names no session, so its first prompt is
+        /// for none (D112): it waits while the picker shows, and then goes to
+        /// the composer of the session the person opens, unsent.
+        fn launchPromptWaitsForPick(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "submission")) return;
+            agent.submission.launch_prompt_waits = agent.submission.launch_prompt != null;
+            agent.submission.launch_prompt_session = .{};
+        }
+
+        fn writeLaunchFolderGone(app: *App, saved: []const u8) !void {
+            var line: std.Io.Writer.Allocating = .init(app.alloc);
+            defer line.deinit();
+            try resume_folder.writeGone(&line.writer, saved, app.workspace_root);
+            try app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = line.written() }, true);
         }
 
         /// The update's notice, in the fresh session an update relaunch
@@ -1875,7 +2164,7 @@ pub fn Runtime(comptime App: type) type {
             channel: update_target.Channel,
             previous_revision: []const u8,
             revision: []const u8,
-        ) !void {
+        ) !GroupRestore {
             return resumeRequestedSessionWithNotice(app, agent, .{ .upgrade = .{
                 .version = version,
                 .channel = channel,
@@ -1900,19 +2189,25 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             notice: ResumeNotice,
-        ) !void {
+        ) !GroupRestore {
+            const picks = if (app.requested_resume) |target| target == .pick else false;
             if (comptime runtime_profile.allows(App, .js_host_sessions) and
                 !runtime_profile.allows(App, .durable_sessions))
             {
-                return resumeRequestedJsHostSessionWithNotice(app, agent, notice);
+                try resumeRequestedJsHostSessionWithNotice(app, agent, notice);
+                return if (picks) .on_pick else .at_startup;
             }
-            var target = app.requested_resume orelse return;
+            var target = app.requested_resume orelse return .at_startup;
             app.requested_resume = null;
             defer target.deinit(app.alloc);
 
             const v2_store = agent.session_persistence.v2_store orelse return error.SessionStoreUnavailable;
             const v2_target: session_adapter.Target = switch (target) {
-                .pick => return openSessionPicker(app, agent),
+                .pick => {
+                    try openSessionPicker(app, agent);
+                    launchPromptWaitsForPick(agent);
+                    return .on_pick;
+                },
                 .last => .last,
                 // The manager records the session each host last worked in
                 // (D104).
@@ -1928,6 +2223,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer closeWritableSession(app, agent);
             if (notice == .upgrade) try requestUpgradeRelaunchRedraw(app);
             try app.commitStartupResumeReplayAnchor();
+            return .at_startup;
         }
 
         /// An update relaunch takes over the previous build's screen. Its
@@ -1958,7 +2254,7 @@ pub fn Runtime(comptime App: type) type {
                     "event=js_host_session_restore outcome=dropped reason=picker_unsupported",
                     .{},
                 );
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 try app.writeDomainNotice(.{
                     .topic = "session",
                     .tone = .neutral,
@@ -1979,7 +2275,7 @@ pub fn Runtime(comptime App: type) type {
                 .remembered, .last => latest: {
                     const entries = agent.session_persistence.js_host_store.list(app.alloc) catch |err| {
                         traceJsHostRestoreFailure("list", null, err);
-                        try continueWithFreshJsHostSession(app, agent);
+                        try continueWithFreshJsHostSessionForResume(app, agent);
                         return;
                     };
                     listed = entries;
@@ -1989,7 +2285,7 @@ pub fn Runtime(comptime App: type) type {
                             "event=js_host_session_restore outcome=dropped reason=missing_record target=last",
                             .{},
                         );
-                        try continueWithFreshJsHostSession(app, agent);
+                        try continueWithFreshJsHostSessionForResume(app, agent);
                         return;
                     }
                     var latest_index: usize = 0;
@@ -2004,7 +2300,7 @@ pub fn Runtime(comptime App: type) type {
 
             var loaded = (agent.session_persistence.js_host_store.load(app.alloc, session_id) catch |err| {
                 traceJsHostRestoreFailure(jsHostLoadFailureStage(err), session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             }) orelse {
                 debug_trace.logf(
@@ -2012,7 +2308,7 @@ pub fn Runtime(comptime App: type) type {
                     "event=js_host_session_restore outcome=dropped reason=missing_record id={s}",
                     .{session_id},
                 );
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             var loaded_owned = true;
@@ -2024,7 +2320,7 @@ pub fn Runtime(comptime App: type) type {
             if (resend) {
                 appendCheckpointInterruptedTurn(app, &loaded.state) catch |err| {
                     traceJsHostRestoreFailure("checkpoint", session_id, err);
-                    try continueWithFreshJsHostSession(app, agent);
+                    try continueWithFreshJsHostSessionForResume(app, agent);
                     return;
                 };
             }
@@ -2034,19 +2330,19 @@ pub fn Runtime(comptime App: type) type {
                 loaded.state.history,
             ) catch |err| {
                 traceJsHostRestoreFailure("display", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             defer display.deinit(app.alloc);
             const resume_model = resumeModel(app, agent, loaded.state.preferences) catch |err| {
                 traceJsHostRestoreFailure("model", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
             defer if (resume_model) |model| app.alloc.free(model);
             hydrateResumedSession(app, agent, loaded.state, &display, notice, resume_model) catch |err| {
                 traceJsHostRestoreFailure("hydrate", session_id, err);
-                try continueWithFreshJsHostSession(app, agent);
+                try continueWithFreshJsHostSessionForResume(app, agent);
                 return;
             };
 
@@ -2088,6 +2384,15 @@ pub fn Runtime(comptime App: type) type {
             state.history = grown;
             checkpoint.deinit(app.alloc);
             state.recovery_checkpoint = null;
+        }
+
+        /// A resume this host cannot open, or a bare --resume with no picker,
+        /// falls back to a fresh session, which the launch did not name, so
+        /// the launch's first prompt waits in its composer, unsent, as when a
+        /// picker closes without opening one (D112).
+        fn continueWithFreshJsHostSessionForResume(app: *App, agent: *AppAgent) !void {
+            try continueWithFreshJsHostSession(app, agent);
+            launchPromptWaitsForPick(agent);
         }
 
         fn continueWithFreshJsHostSession(app: *App, agent: *AppAgent) !void {
@@ -2216,6 +2521,14 @@ pub fn Runtime(comptime App: type) type {
                     };
                     debug_trace.logf("session", "event=picker_folder_restart session={s}", .{question.request.session_id});
                     if (comptime @hasField(App, "session_folder_relaunch")) {
+                        if (takeWaitingLaunchPrompt(agent, question.request.session_id)) |prompt| {
+                            if (prompt.sends) {
+                                relaunch.launch_prompt = prompt.text;
+                            } else {
+                                relaunch.unsent_prompt = prompt.text;
+                                relaunch.unsent_named_session = prompt.named_session;
+                            }
+                        }
                         if (app.session_folder_relaunch) |*old| old.deinit(app.alloc);
                         app.session_folder_relaunch = relaunch;
                     } else relaunch.deinit(app.alloc);
@@ -2241,6 +2554,25 @@ pub fn Runtime(comptime App: type) type {
                 1;
             const turn_running = if (comptime @hasDecl(App, "anyTurnRunning")) app.anyTurnRunning() else false;
             return session_persistence.FolderRelaunch.stopsWork(instances, turn_running);
+        }
+
+        /// The launch's first prompt while it waits (D112), for the answer or
+        /// behind a picker opened before it went, for the restart into
+        /// `session_id`: the restart sends it only when it opens the launch's
+        /// own session, and prints it otherwise so it is not lost. Null when
+        /// no prompt waits. Caller owns the prompt.
+        fn takeWaitingLaunchPrompt(agent: *AppAgent, session_id: []const u8) ?session_persistence.FolderRelaunch.Prompt {
+            if (comptime !agents.hasAgentField(App, "submission")) return null;
+            const prompt = agent.submission.launch_prompt orelse return null;
+            // Set at launch, so a pick that moved the prompt to wait does not
+            // turn a plain launch's prompt into one the launch named no
+            // session for.
+            const named_session = agent.submission.launch_prompt_has_session;
+            agent.submission.launch_prompt = null;
+            agent.submission.launch_prompt_waits = false;
+            const sends = agent.submission.launch_prompt_session.is(session_id);
+            debug_trace.logf("input", "event=launch_prompt_to_restart sends={} named_session={} prompt_bytes={d}", .{ sends, named_session, prompt.len });
+            return .{ .text = prompt, .sends = sends, .named_session = named_session };
         }
 
         /// One loop turn of the picker's open: takes a finished worker
@@ -2351,6 +2683,9 @@ pub fn Runtime(comptime App: type) type {
             /// The agent's diff id when the replay began: the projection
             /// numbers its diffs from it.
             first_diff_id: u32,
+            /// The edits the opening session made, which the agent's tracker
+            /// takes when the session installs.
+            resumed_edits: change_tracker.ChangeTracker = .{},
             notice_written: bool = false,
             has_prior_turns: bool = false,
             next: usize = 0,
@@ -2389,6 +2724,7 @@ pub fn Runtime(comptime App: type) type {
             fn destroy(state: *anyopaque) void {
                 const self: *PickerReplay = @ptrCast(@alignCast(state));
                 self.projection.deinit();
+                self.resumed_edits.deinit(std.heap.c_allocator);
                 self.labels.deinit(self.alloc);
                 self.display.deinit(self.alloc);
                 self.alloc.destroy(self);
@@ -2406,6 +2742,7 @@ pub fn Runtime(comptime App: type) type {
                 .labels = &replay.labels,
                 .agent = agent,
                 .session = task.session,
+                .resumed_edits = &replay.resumed_edits,
             };
             // A saved call's relative path names a file here only when the
             // session never ran elsewhere.
@@ -2467,7 +2804,8 @@ pub fn Runtime(comptime App: type) type {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
                 try app.installResumeProjection(agent, &held.projection, task.holds_previous_cycle);
-                setResumedArchiveBoundary(app, agent, task.holds_previous_cycle);
+                if (resumedEditsOf(agent)) |tracker| tracker.adoptResumedPaths(std.heap.c_allocator, &held.resumed_edits);
+                setResumedArchiveBoundary(agent, task.holds_previous_cycle);
                 debug_trace.logf("session", "event=picker_open_installed session={s} turns={d} read_us={d} replay_us={d} longest_slice_us={d} finalize_us={d} total_us={d}", .{
                     v2.id(),
                     task.cycle.items.len,
@@ -2485,7 +2823,7 @@ pub fn Runtime(comptime App: type) type {
                 defer display.deinit(app.alloc);
                 var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
                 defer labels.deinit(app.alloc);
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, &display, .session, resumed.state.history, &labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -2506,10 +2844,30 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
-            startPendingResume(app, agent);
+            // The launch's first prompt goes in the launch's own session; any
+            // other session the person opened gets it in its composer, unsent
+            // (D112), as a picker that opens none does. A plain launch's
+            // prompt was for the new session it opened, which this replaces.
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.launch_prompt != null) {
+                    agent.submission.launch_prompt_waits = !agent.submission.launch_prompt_session.is(v2.id());
+                }
+            }
+            startPickedSessionWork(app, agent, startup_pick);
+        }
+
+        /// Starts the work of a session the picker installed. The startup
+        /// picker's host group comes back first: it puts back the profile the
+        /// session ran in, with its permission mode. Only then does the
+        /// request the session left unfinished go to the running worker, so
+        /// none of its tool calls runs under the mode fx started in, as a
+        /// launch's own resume orders them (`launchStartupInstances`, then
+        /// `startPendingResume`).
+        fn startPickedSessionWork(app: *App, agent: *AppAgent, startup_pick: bool) void {
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
             }
+            startPendingResume(app, agent);
         }
 
         /// Opens `/fork`'s menu of the session's prompts, newest selected,
@@ -2525,7 +2883,17 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .neutral,
                 .body = "/fork is available once the current turn finishes",
             }, true);
-            const points = try v2.forkPoints(app.alloc);
+            const points = v2.forkPoints(app.alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // A damaged line hides prompts the menu would offer; the
+                // session itself stays open, and the person hears why.
+                error.InvalidSessionFormat => return app.writeDomainNotice(.{
+                    .topic = "session",
+                    .tone = .warning,
+                    .body = fork_unreadable_notice,
+                }, true),
+                else => |other| return other,
+            };
             if (points.len == 0) {
                 session_adapter.Session.freeForkPoints(app.alloc, points);
                 return app.writeDomainNotice(.{
@@ -2711,6 +3079,10 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (resumeHandoffPending(app)) return;
+            // While a key field takes keys, its line holds the composer:
+            // prompts added to it would end the field mid-key and leave with
+            // the line. They wait in the log until the field closes.
+            if (provider_picker_runtime.Runtime(App).keyFieldTakesKeys(app)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
@@ -2826,6 +3198,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         staged_attachments.clearRetainingCapacity();
                     }
+                    if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
                     if (comptime @hasField(App, "shell")) {
                         app.shell.render_requests.request(.footer);
                     }
@@ -3294,13 +3667,14 @@ pub fn Runtime(comptime App: type) type {
                     .projection = &projection,
                     .labels = &historical_labels,
                     .agent = agent,
+                    .resumed_edits = resumedEditsOf(agent),
                 };
                 const holds_previous = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
                 try projection.finalize();
                 const finalization_finished_ns = io_mod.nanoTimestamp();
                 try app.installResumeProjection(agent, &projection, holds_previous);
-                setResumedArchiveBoundary(app, agent, holds_previous);
+                setResumedArchiveBoundary(agent, holds_previous);
                 const install_finished_ns = io_mod.nanoTimestamp();
                 debug_trace.logf(
                     "session",
@@ -3313,7 +3687,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 );
             } else {
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -3373,6 +3747,9 @@ pub fn Runtime(comptime App: type) type {
         /// Lists the first page for `scope` and the composer's text from the
         /// held catalog, refreshing a stale or missing catalog in the background.
         fn listSessionPicker(app: *App, agent: *AppAgent, scope: SessionPickerScope) !void {
+            // The question is about a row of the list it asked on, so a new
+            // list drops it, as a move off the row does.
+            agent.session_persistence.session_picker_open.dropQuestion("list_reloaded");
             var picker = &agent.session_persistence.session_picker;
             const previous_generation = picker.generation;
             picker.deinit(app.alloc);
@@ -3447,6 +3824,8 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn pollSessionPicker(app: *App, agent: *AppAgent) !void {
             try pollSessionPickerOpen(app, agent);
+            // After whatever listing this poll shows, on every return below.
+            defer openLaunchPick(app, agent);
             const loader = &agent.session_persistence.session_picker_load;
             if (loader.takeFirstPart()) |running| showFirstListingPart(app, agent, running);
             const task = loader.takeCompleted() orelse return;
@@ -3523,6 +3902,45 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "shell")) {
                 if (picker.active) app.shell.render_requests.request(.footer);
             }
+        }
+
+        /// The session the launch named (D112), once a listing shows its
+        /// row, which the listing selected: opens it there, as Enter does,
+        /// so its folder question shows on it. When no listing can show the
+        /// row, opens it here, with the line that says it moved.
+        fn openLaunchPick(app: *App, agent: *AppAgent) void {
+            const picker = &agent.session_persistence.session_picker;
+            const session_id = picker.launch_pick orelse return;
+            const row_selected = if (picker.selectedId(app.input_runtime.edit_state.input.items)) |selected| std.mem.eql(u8, selected, session_id) else false;
+            const step = session_persistence.planLaunchPick(.{
+                .load_state = picker.load_state,
+                .rest_loading = agent.session_persistence.pickerListingRest(),
+                .row_selected = row_selected,
+                .searching = app.input_runtime.edit_state.input.items.len > 0,
+                .open_busy = agent.session_persistence.session_picker_open.busy(),
+            });
+            if (step == .wait) return;
+            picker.launch_pick = null;
+            defer app.alloc.free(session_id);
+            debug_trace.logf("session", "event=launch_pick step={s} session={s}", .{ @tagName(step), session_id });
+            const opened = switch (step) {
+                .wait, .drop => return,
+                .open_row => resumeSelectedSession(app, agent),
+                .open_here => openLaunchSessionHere(app, agent, session_id),
+            };
+            _ = opened catch |err| {
+                debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
+            };
+        }
+
+        fn openLaunchSessionHere(app: *App, agent: *AppAgent, session_id: []const u8) !bool {
+            const v2_store = agent.session_persistence.v2_store orelse return error.SessionStoreUnavailable;
+            var request = try session_persistence.SessionPickerOpen.Request.init(session_id, app.workspace_root);
+            request.stay_here = true;
+            const started = try agent.session_persistence.session_picker_open.enter(v2_store, request);
+            requestPickerFrame(app);
+            return started;
         }
 
         /// Shows a running listing's v2 sessions while it reads v1's
@@ -4274,10 +4692,9 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.v2) |v2| {
                 if (result.session_error != null) return result;
                 const preferences = agent.session_persistence.session_preferences orelse return result;
-                // An instance launched after the first runs this run's model
-                // in its preferences: the --model or FX_MODEL one, or the one
-                // it takes for a session that saved no model. The session
-                // keeps its own pair unless this change picked a model.
+                // An instance launched after the first runs this run's pair
+                // in its preferences (`keepRunPair`). The session keeps its
+                // own pair unless this change picked a model.
                 var without_run_model: ?session_codec.DurableSessionPreferences = null;
                 defer if (without_run_model) |*value| value.deinit(app.alloc);
                 if (patch.model == null and isLaterInstance(app, agent)) {
@@ -4909,6 +5326,19 @@ pub fn Runtime(comptime App: type) type {
             return closeWritableSessionWithResumeHandoff(app, agent);
         }
 
+        /// The session a resume line names when the process's exit is cut
+        /// before its own close: the one that close would name for `agent`,
+        /// or null when it would name none.
+        pub fn exitResumeSessionId(agent: *AppAgent) ?[]const u8 {
+            const v2 = agent.session_persistence.v2 orelse return null;
+            if (!shouldCreateResumeHandoff(.{
+                .intent = agent.session_persistence.resume_handoff_intent,
+                .has_writable_session = true,
+                .is_pristine = !v2.saved(),
+            })) return null;
+            return v2.id();
+        }
+
         pub fn requestResumeHandoff(agent: *AppAgent) void {
             agent.session_persistence.resume_handoff_intent = .requested;
         }
@@ -4994,6 +5424,9 @@ pub fn Runtime(comptime App: type) type {
                 app: *SinkApp,
                 /// Whose history this is, for the names of its MCP calls.
                 agent: ?*AppAgent = null,
+                /// Keeps the paths of the edits replayed, when this replay
+                /// opens the session (see `recordResumedEdit`).
+                resumed_edits: ?*change_tracker.ChangeTracker = null,
 
                 const Self = @This();
 
@@ -5023,12 +5456,8 @@ pub fn Runtime(comptime App: type) type {
                     try self.app.writeTranscript(text, true);
                 }
 
-                fn appendTurnCancellation(self: *Self) !void {
-                    const line = try transcript_runtime.formatHistoricalToolStatusLine(
-                        self.app.alloc,
-                        .cancelled,
-                        "Cancelled",
-                    );
+                fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
+                    const line = try transcript_runtime.formatHistoricalTurnCancellation(self.app.alloc, question);
                     defer self.app.alloc.free(line);
                     try self.app.writeTranscriptClassified(
                         line,
@@ -5209,6 +5638,9 @@ pub fn Runtime(comptime App: type) type {
                 /// The session the history comes from, when it is not yet
                 /// the agent's open one: the picker's open replays first.
                 session: ?*session_adapter.Session = null,
+                /// Keeps the paths of the edits replayed, when this replay
+                /// opens the session (see `recordResumedEdit`).
+                resumed_edits: ?*change_tracker.ChangeTracker = null,
 
                 const Self = @This();
 
@@ -5306,12 +5738,8 @@ pub fn Runtime(comptime App: type) type {
                     _ = try self.projection.appendRawClassified(text, .unknown_raw);
                 }
 
-                fn appendTurnCancellation(self: *Self) !void {
-                    const line = try transcript_runtime.formatHistoricalToolStatusLine(
-                        self.projection.alloc,
-                        .cancelled,
-                        "Cancelled",
-                    );
+                fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
+                    const line = try transcript_runtime.formatHistoricalTurnCancellation(self.projection.alloc, question);
                     defer self.projection.alloc.free(line);
                     _ = try self.projection.appendRawClassified(
                         line,
@@ -5672,7 +6100,7 @@ pub fn Runtime(comptime App: type) type {
                 const next_back: u32 = @intCast(cache.starts.items.len + 1);
                 const end = (if (next_back == 1) cache.held_start else cache.starts.items[next_back - 2]) orelse
                     return if (cache.damages(next_back)) error.TranscriptArchiveDamaged else error.TranscriptArchiveUnavailable;
-                try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(app.alloc, end)));
+                try cache.starts.append(app.alloc, cache.startOf(next_back, try v2.previousCompactionCursor(end)));
             }
             const start = cache.starts.items[back - 1];
             const reader = try v2.cycleReader(std.heap.c_allocator);
@@ -5788,7 +6216,7 @@ pub fn Runtime(comptime App: type) type {
                 // this ends.
                 const v2 = agent.session_persistence.v2 orelse return error.SessionPersistenceUnavailable;
                 if (cache.starts.items.len < back) return error.TranscriptArchiveUnavailable;
-                cache.starts.items[back - 1] = cache.startOf(back, try v2.previousCompactionCursor(app.alloc, empty_start));
+                cache.starts.items[back - 1] = cache.startOf(back, try v2.previousCompactionCursor(empty_start));
                 cache.starts.shrinkRetainingCapacity(back);
                 debug_trace.logf("full_transcript_cache", "archive_empty_cycle_skipped back={d}", .{back});
                 return .empty_cycle_skipped;
@@ -5816,15 +6244,15 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn setResumedArchiveBoundary(app: *App, agent: *AppAgent, holds_previous: bool) void {
+        fn setResumedArchiveBoundary(agent: *AppAgent, holds_previous: bool) void {
             agent.session_persistence.resumed_archive_boundary = null;
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            const newest = v2.previousCompactionCursor(app.alloc, null) catch return;
+            const newest = v2.previousCompactionCursor(null) catch return;
             const boundary = if (!holds_previous)
                 newest.cursor
             else if (newest.cursor) |cursor|
-                (v2.previousCompactionCursor(app.alloc, cursor) catch return).cursor
+                (v2.previousCompactionCursor(cursor) catch return).cursor
             else
                 null;
             agent.session_persistence.resumed_archive_boundary = boundary;
@@ -5875,7 +6303,7 @@ pub fn Runtime(comptime App: type) type {
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
-            setResumedArchiveBoundary(app, agent, holds_previous);
+            setResumedArchiveBoundary(agent, holds_previous);
             syncTranscriptArchiveAvailable(app, agent);
         }
 
@@ -6066,7 +6494,7 @@ pub fn Runtime(comptime App: type) type {
                         // it did live.
                         switch (interruptedTurnEnd(entry, wrote_cancelled_call)) {
                             .none => {},
-                            .cancellation => try sink.appendTurnCancellation(),
+                            .cancellation => try sink.appendTurnCancellation(entry.cancel_question),
                             .notice => try sink.appendNotice(
                                 session_runtime.interruptedTurnNotice(entry),
                             ),
@@ -6796,6 +7224,25 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        /// The `@` picker lists the files a resumed session edited as recent.
+        /// Only a replay that opens the session keeps them: a replay of an
+        /// older cycle or of a subagent's view has no `resumed_edits`, and the
+        /// picker's open keeps them apart until it installs the session
+        /// (`tests/tla/session_picker/SessionOpen.tla` OldKeptUntilInstall).
+        fn recordResumedEdit(sink: anytype, path: []const u8) void {
+            if (comptime !@hasField(@TypeOf(sink.*), "resumed_edits")) return;
+            const tracker = sink.resumed_edits orelse return;
+            tracker.recordResumedEdit(std.heap.c_allocator, path) catch |err| {
+                // Without it the picker lists this file in its usual place.
+                debug_trace.logf("session", "resumed edit not listed as recent err={s}", .{@errorName(err)});
+            };
+        }
+
+        fn resumedEditsOf(agent: *AppAgent) ?*change_tracker.ChangeTracker {
+            if (comptime !agents.hasAgentField(App, "change_tracker")) return null;
+            return &agent.change_tracker;
+        }
+
         fn writeCommittedFilePresentation(
             app: *App,
             agent: *AppAgent,
@@ -6804,8 +7251,9 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) !bool {
             const presentation = result.committed_file_presentation orelse return false;
-            if (!showsCommittedFilePresentation(call, result) or
-                !@hasDecl(App, "preparePersistedFileDiff") or
+            if (!showsCommittedFilePresentation(call, result)) return false;
+            recordResumedEdit(sink, presentation.path);
+            if (!@hasDecl(App, "preparePersistedFileDiff") or
                 !@hasDecl(App, "registerAndEmitDiffBlock")) return false;
 
             // Spilled snapshots stay on disk: the transcript renders the inline
@@ -7125,7 +7573,10 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
-                    if (app.user_hooks) |*rt| rt.endSession(v2.id(), if (exiting) "exit" else "other");
+                    if (app.user_hooks) |*rt| {
+                        const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+                        rt.endSession(v2.id(), if (exiting) "exit" else "other", mode.label());
+                    }
                 }
             }
         }
@@ -7172,6 +7623,9 @@ pub fn Runtime(comptime App: type) type {
             } else null;
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
+            }
+            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+                if (v2.saved()) app.flushMonitorRecordForSession(agent, v2.id());
             }
             disableSubagentHost(app, agent);
             v2.close();
@@ -7222,7 +7676,7 @@ pub fn Runtime(comptime App: type) type {
                     // the fold skips the works they replace. Their slots start
                     // from the main loop (`takePosts`): this can run inside
                     // `App.init`, before the app moves.
-                    host.continueYieldedWorks();
+                    host.continueStoppedWorks();
                 }
                 // What a restart left owed reaches this agent now.
                 host.resumeReports(v2);
@@ -7670,11 +8124,23 @@ pub fn Runtime(comptime App: type) type {
                 const persistence = &agent.session_persistence;
                 if (persistence.process_model_override != null or persistence.process_provider_override != null) return null;
             }
-            if (config_runtime.providerEnvOverride() != null) return null;
+            if (envProviderMovesResume(agent)) return null;
             var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
             defer settings.deinit(app.alloc);
             const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
             return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
+        }
+
+        /// Whether `FX_PROVIDER` moves a session `agent` resumes to its
+        /// provider: only until the person chose the provider and model in a
+        /// session of this launch, after which a resumed session stays on
+        /// its own provider (R4.7).
+        fn envProviderMovesResume(agent: *AppAgent) bool {
+            if (config_runtime.providerEnvOverride() == null) return false;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (agent.session_persistence.chose_pair) return false;
+            }
+            return true;
         }
 
         fn restoreRuntimePreferences(
@@ -7695,7 +8161,7 @@ pub fn Runtime(comptime App: type) type {
                 // --provider pins the provider for this resumed launch; the
                 // resolved model arrives through process_model_override below.
                 .{ .provider = override_provider, .model = preferences.model }
-            else if (config_runtime.providerEnvOverride() != null) env: {
+            else if (envProviderMovesResume(agent)) env: {
                 settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
                 const selected = settings.?.provider orelse return error.InvalidProviderValue;
                 const model = settings.?.models.get(selected) orelse fallback: {
@@ -7804,21 +8270,77 @@ fn replacePreferences(
 
 /// What can speak for a launch's provider and model (`settleLaunchPair`).
 const LaunchCatalog = union(enum) {
-    /// No catalog can: the agent runs on another provider, or its provider's
-    /// catalog does not list every model it serves.
+    /// The agent has no session open for the pair yet, as while the startup
+    /// picker is open.
+    no_session,
+    /// The agent no longer runs on the pair's provider: the person moved it.
+    moved,
+    /// No catalog can: the provider's catalog does not list every model it
+    /// serves, or the app's one catalog is of another provider and will not
+    /// load this one's.
     none,
     loading,
     failed,
     ready: []const []const u8,
 };
 
+/// What `settleLaunchPair` reads of the app and the agent before the catalog.
+const LaunchPairFacts = struct {
+    session_open: bool,
+    agent_provider: model_provider.ProviderId,
+    /// The provider on screen, whose catalog the app loads.
+    screen_provider: model_provider.ProviderId,
+    /// The provider whose catalog the app holds or loads now.
+    catalog_provider: model_provider.ProviderId,
+    /// Whether the pair's provider's catalog lists every model it serves.
+    authoritative: bool,
+};
+
+/// What speaks for a launch pair of `pair_provider` before the app's catalog
+/// is read, or null when that catalog does. The app keeps one catalog, so it
+/// speaks only for its own provider.
+fn launchCatalogBeforeRead(pair_provider: model_provider.ProviderId, facts: LaunchPairFacts) ?LaunchCatalog {
+    if (!facts.session_open) return .no_session;
+    if (!pair_provider.eql(facts.agent_provider)) return .moved;
+    if (!facts.authoritative) return .none;
+    if (!facts.catalog_provider.eql(pair_provider)) return if (pair_provider.eql(facts.screen_provider)) .loading else .none;
+    return null;
+}
+
+test "a launch pair waits for its session and its own provider's catalog, and its agent moving off cancels it" {
+    const settled: LaunchPairFacts = .{ .session_open = true, .agent_provider = .gateway, .screen_provider = .gateway, .catalog_provider = .gateway, .authoritative = true };
+    try std.testing.expectEqual(@as(?LaunchCatalog, null), launchCatalogBeforeRead(.gateway, settled));
+    // `fx --resume --model`: the startup picker has opened no session yet.
+    var facts = settled;
+    facts.session_open = false;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .no_session), launchCatalogBeforeRead(.gateway, facts));
+    // `/provider` moved the agent to another provider.
+    facts = settled;
+    facts.agent_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .moved), launchCatalogBeforeRead(.gateway, facts));
+    // A second instance on gateway while the first, on screen, holds codex's catalog.
+    facts = settled;
+    facts.screen_provider = .codex;
+    facts.catalog_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .none), launchCatalogBeforeRead(.gateway, facts));
+    // The agent on screen, before its own provider's catalog starts loading.
+    facts = settled;
+    facts.catalog_provider = .codex;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .loading), launchCatalogBeforeRead(.gateway, facts));
+    facts = settled;
+    facts.authoritative = false;
+    try std.testing.expectEqual(@as(?LaunchCatalog, .none), launchCatalogBeforeRead(.gateway, facts));
+}
+
 /// Whether a session keeps a launch's provider and model: when the catalog
 /// lists the model or cannot say, as fx ask's run does, and only once a
-/// loading catalog has answered.
-fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait } {
+/// loading catalog has answered and the agent has a session open for it.
+/// A pair whose agent moved off its provider is cancelled, never kept.
+fn launchPairVerdict(catalog: LaunchCatalog, model: []const u8) enum { keep, drop, wait, cancel } {
     return switch (catalog) {
+        .moved => .cancel,
         .none, .failed => .keep,
-        .loading => .wait,
+        .no_session, .loading => .wait,
         .ready => |ids| for (ids) |id| {
             if (std.mem.eql(u8, id, model)) break .keep;
         } else if (ids.len == 0) .keep else .drop,
@@ -7834,6 +8356,10 @@ test "a launch's model is kept once its catalog lists it or cannot say, and only
     try std.testing.expectEqual(.wait, launchPairVerdict(.loading, "acme/unlisted"));
     try std.testing.expectEqual(.keep, launchPairVerdict(.failed, "acme/unlisted"));
     try std.testing.expectEqual(.keep, launchPairVerdict(.none, "acme/unlisted"));
+    // `fx --resume --model`: the picker has not opened the session yet.
+    try std.testing.expectEqual(.wait, launchPairVerdict(.no_session, "openai/gpt-5"));
+    // A `/provider` switch moved the agent off the pair's provider.
+    try std.testing.expectEqual(.cancel, launchPairVerdict(.moved, "openai/gpt-5"));
 }
 
 /// What the launch's flags chose for a session it resumes, which ran on
@@ -8088,6 +8614,10 @@ const FakeWorker = struct {
     acknowledged_answer: ?[]const u8 = null,
     acknowledged_ownership: bool = false,
     acknowledged_history_limit: usize = 0,
+    /// The person's queued prompts that have not started: the session log's input ids of the recorded ones, and
+    /// how many others there are. A queue clear forgets them.
+    queued_recorded_ids: []const u64 = &.{},
+    queued_unrecorded: usize = 0,
 
     fn deinit(self: *FakeWorker, alloc: Allocator) void {
         self.model.deinit(alloc);
@@ -8119,8 +8649,24 @@ const FakeWorker = struct {
     }
 
     pub fn queuedPromptCount(self: *const FakeWorker) usize {
-        _ = self;
-        return 0;
+        return self.queued_recorded_ids.len + self.queued_unrecorded;
+    }
+
+    pub fn requestCancel(self: *FakeWorker) void {
+        self.cancel_requested.store(true, .seq_cst);
+    }
+
+    pub fn countPendingUserPrompts(self: *FakeWorker) worker_runtime.PendingUserPrompts {
+        return .{ .recorded = self.queued_recorded_ids.len, .unrecorded = self.queued_unrecorded };
+    }
+
+    pub fn appendPendingRecordedInputIds(self: *FakeWorker, alloc: Allocator, ids: *std.ArrayList(u64)) !void {
+        try ids.appendSlice(alloc, self.queued_recorded_ids);
+    }
+
+    pub fn clearQueuedPrompts(self: *FakeWorker, _: Allocator, _: []const types.ImageAttachment) void {
+        self.queued_recorded_ids = &.{};
+        self.queued_unrecorded = 0;
     }
 
     fn syncQueuedPromptModel(
@@ -8185,6 +8731,8 @@ const ReplayEvent = enum {
 const TestApp = struct {
     alloc: Allocator,
     workspace_root: []u8,
+    /// For a switch's cancellation, which clears it (`beginLiveSessionCancellation`).
+    pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
     main_agent: struct {
         session_title: std.ArrayList(u8) = .empty,
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
@@ -8266,6 +8814,9 @@ const TestApp = struct {
     continued: ?session_codec.RecoveryCheckpoint = null,
     continued_kind: ?continuation.Stop = null,
     continued_count: usize = 0,
+    /// `continued_count` when the startup picker's group came back, or null
+    /// when it never did.
+    group_restored_at: ?usize = null,
     continue_error: ?anyerror = null,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !TestApp {
@@ -8273,6 +8824,10 @@ const TestApp = struct {
             .alloc = alloc,
             .workspace_root = try alloc.dupe(u8, workspace_root),
         };
+    }
+
+    pub fn restoreStartupPickerGroup(self: *TestApp) void {
+        self.group_restored_at = self.continued_count;
     }
 
     pub fn queueContinuedTurn(
@@ -8342,6 +8897,7 @@ const TestApp = struct {
     }
 
     fn deinit(self: *TestApp) void {
+        self.pacer.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         self.agent().session_title.deinit(self.alloc);
@@ -8794,6 +9350,21 @@ test "a launch's flagged model resumes on the session's own provider, unless its
     try std.testing.expectEqual(model_provider.ProviderId.gateway, persistence.launch_choices.pair.?.provider);
 }
 
+test "a launch's flagged --model waits for its catalog, and a --provider alone is kept at once" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const persistence = &(&app).agent().session_persistence;
+    // `fx --provider gateway`: the provider's own model, which no catalog refuses.
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "settings/model" } });
+    try std.testing.expectEqualStrings("settings/model", persistence.launch_choices.pair.?.model);
+    try std.testing.expect(persistence.launch_pair_choice == null);
+    // `fx --model flag/model`.
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .pair_model_flagged = true });
+    try std.testing.expect(persistence.launch_choices.pair == null);
+    try std.testing.expectEqualStrings("flag/model", persistence.launch_pair_choice.?.model);
+}
+
 test "a launch's flags replace what a resumed session saved, and the session keeps them" {
     const alloc = std.testing.allocator;
     var fake = FakeJsHostSessionStore{
@@ -8821,7 +9392,7 @@ test "a launch's flags replace what a resumed session saved, and the session kee
         false,
         null,
     );
-    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .fast_mode = false });
+    try Runtime(TestApp).adoptLaunchChoices(&app, (&app).agent(), .{ .pair = .{ .provider = .gateway, .model = "flag/model" }, .pair_model_flagged = true, .fast_mode = false });
     // This app has no model catalog, so nothing can refuse the model.
     try std.testing.expect(try Runtime(TestApp).settleLaunchPair(&app, (&app).agent()));
     app.agent().session_persistence.js_host_store = fake.store();
@@ -8934,6 +9505,54 @@ test "a resumed request that cannot be queued says so in a notice" {
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], "AccessDenied") != null);
     try std.testing.expect(agent.session_persistence.pending_request_resume == null);
     try std.testing.expectEqual(@as(usize, 1), agent.session.historyLen());
+}
+
+test "the startup picker brings back the session's host group, and its profile's mode, before the interrupted request goes on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+
+    Runtime(TestApp).startPickedSessionWork(&app, agent, true);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    // The group, which sets the restored profile's permission mode, came
+    // back before the request was queued on the running worker.
+    try std.testing.expectEqual(@as(?usize, 0), app.group_restored_at);
+}
+
+test "a picker that is not the startup one restores no group, and the interrupted request still goes on" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+
+    Runtime(TestApp).startPickedSessionWork(&app, agent, false);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    try std.testing.expectEqual(@as(?usize, null), app.group_restored_at);
 }
 
 test "a crash-stopped turn resumes as the same turn with the resume notice" {
@@ -9655,6 +10274,42 @@ test "/fork waits for the turn and a prompt, then opens on the newest prompt (D5
     try std.testing.expectEqual(@as(usize, 3), menu.points.len);
     try std.testing.expectEqualStrings("first", menu.points[0].prompt);
     try std.testing.expectEqualStrings("third", menu.points[menu.selected].prompt);
+}
+
+test "/fork on a session with a damaged line says why it can't list the prompts, and fx goes on (D39)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    for ([_][]const u8{ "DAMAGE_ME first", "second" }) |prompt| {
+        try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast(prompt) },
+            .assistant = @constCast("answer"),
+        } }, types.ConversationLanguage.default());
+    }
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ paths.home, ".fx", "sessions", "v2", app.agent().session_persistence.v2.?.id(), "log.jsonl" });
+    defer alloc.free(log_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    const at = std.mem.find(u8, bytes, "DAMAGE_ME") orelse return error.TestUnexpectedResult;
+    bytes[at] ^= 0x01;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = log_path, .data = bytes });
+
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+    try std.testing.expectEqualStrings("⚠ session: " ++ fork_unreadable_notice, app.notices.last().?);
+    try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
 }
 
 test "the startup session keeps its store, and the store's notice the app, after App.init copies the app" {
@@ -11114,7 +11769,7 @@ test "resume restores complete command output stored behind a result handle" {
     defer alloc.free(handle);
     results[0].output_handle = handle;
     app.requested_resume = .{ .id = try commitSessionFixture(&app, history[0]) };
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     // A plain startup resume draws below the shell's earlier output.
     try std.testing.expectEqual(@as(usize, 1), app.startup_resume_anchor_count);
@@ -11185,7 +11840,7 @@ test "resume falls back to saved command output when replay contains an empty fr
     defer alloc.free(handle);
     results[0].command_output_replay.?.available.handle = handle;
     app.requested_resume = .{ .id = try commitSessionFixture(&app, history[0]) };
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     try std.testing.expectEqualStrings("FALLBACK_STDOUT_MARKER", app.command_stdout.items);
     try std.testing.expectEqual(@as(usize, 1), app.command_output_writes.items.len);
@@ -11837,7 +12492,7 @@ test "upgrade resume restores active session with the installed version notice" 
     app.requested_resume = .{ .id = try alloc.dupe(u8, session_id) };
     app.agent().total_web_search_requests = 99;
 
-    try Runtime(TestApp).resumeRequestedSessionAfterUpgrade(
+    _ = try Runtime(TestApp).resumeRequestedSessionAfterUpgrade(
         &app,
         (&app).agent(),
         "9.9.9",
@@ -11924,7 +12579,7 @@ test "upgrade resume caches the derived title for a session with usable history"
     defer alloc.free(session_hello_id);
     app.requested_resume = .{ .id = try alloc.dupe(u8, session_hello_id) };
 
-    try Runtime(TestApp).resumeRequestedSessionAfterUpgrade(
+    _ = try Runtime(TestApp).resumeRequestedSessionAfterUpgrade(
         &app,
         (&app).agent(),
         "9.9.9",
@@ -12007,7 +12662,7 @@ test "requested pick target opens the session picker instead of loading a sessio
     defer alloc.free(saved_session_id);
 
     app.requested_resume = .pick;
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     try std.testing.expectEqual(@as(?TestResumeTarget, null), app.requested_resume);
     try std.testing.expect(app.agent().session_persistence.session_picker.active);
@@ -12120,7 +12775,7 @@ test "a resumed session's subagent host finds abandoned child work interrupted" 
 
     // The reopen repair finishes the open work (D33) before the host loads it.
     app.requested_resume = .{ .id = try alloc.dupe(u8, session_id) };
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
     const state_store = subagent_child_state.Store{ .children = app.agent().session_persistence.v2_children.?, .parent_id = session_id };
     var recovered = try state_store.load(alloc);
@@ -12509,7 +13164,7 @@ test "resumeRequestedSession replays persisted model Markdown without parsing ge
     defer alloc.free(markdown_replay_id);
     app.requested_resume = .{ .id = try alloc.dupe(u8, markdown_replay_id) };
 
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     const expected_events = [_]AssistantPresentationEvent{
         .text,
@@ -12658,7 +13313,7 @@ test "resumeRequestedSession replays active-tool interruption with live cancella
     defer alloc.free(session_1_id);
     app.requested_resume = .{ .id = try alloc.dupe(u8, session_1_id) };
 
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     try std.testing.expectEqual(@as(usize, 1), app.cards.items.len);
     try std.testing.expectEqualStrings("inspect the browser", app.cards.items[0].text);
@@ -12701,7 +13356,7 @@ test "resumeRequestedSession preserves failed partial terminal reason" {
     defer alloc.free(session_1_id);
     app.requested_resume = .{ .id = try alloc.dupe(u8, session_1_id) };
 
-    try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 
     try std.testing.expect(std.mem.find(u8, app.assistant_text.items, "partial response") != null);
     try std.testing.expectEqual(@as(usize, 2), app.notices.items.len);
@@ -12779,7 +13434,7 @@ test "cancelled command presentation survives a persisted session restart" {
     try configureTestPreferences(&resumed);
     try Runtime(TestApp).initializePersistence(&resumed, (&resumed).agent(), true);
     resumed.requested_resume = .{ .id = try alloc.dupe(u8, session_id.?) };
-    try Runtime(TestApp).resumeRequestedSession(&resumed, (&resumed).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&resumed, (&resumed).agent());
 
     try std.testing.expectEqualStrings("INTERRUPT_START\n", resumed.command_stdout.items);
     try std.testing.expectEqualStrings("warning\n", resumed.command_stderr.items);
@@ -13208,7 +13863,7 @@ test "a command cancelled before it printed anything keeps its row across a pers
     try configureTestPreferences(&resumed);
     try Runtime(TestApp).initializePersistence(&resumed, (&resumed).agent(), true);
     resumed.requested_resume = .{ .id = try alloc.dupe(u8, session_id.?) };
-    try Runtime(TestApp).resumeRequestedSession(&resumed, (&resumed).agent());
+    _ = try Runtime(TestApp).resumeRequestedSession(&resumed, (&resumed).agent());
 
     // The command's row comes back, with no output under it.
     try std.testing.expectEqual(@as(usize, 1), resumed.cancelled_command_detail_count);
@@ -13782,7 +14437,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     try std.testing.expect(worker.isCancelRequested());
     try std.testing.expect(!flag.load(.seq_cst));
     // The user's Ctrl+C stops it.
-    worker.requestInteractiveCancel();
+    worker.requestInteractiveCancel(.ask);
     try std.testing.expect(flag.load(.seq_cst));
     worker.finishProcessing();
 }
@@ -15336,14 +15991,14 @@ test "a live session switch drops the finishes it holds, so a later report is no
     // Turn A's finish was committed and acknowledged at drain while its
     // presentation stayed in the pacer; turn B's finish is still queued.
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     var taken = worker.takeEvents();
     for (taken.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     taken.deinit(alloc);
     worker.acknowledgeFinishCommitted();
     try app.pacer.enqueue(app.alloc, "still showing");
     try std.testing.expect(app.pacer.deferFinish(@import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn })));
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try std.testing.expectEqual(@as(u32, 1), worker.unacknowledged_finishes);
 
     // The switch cancels and clears the pacer's presentation without touching the
@@ -15358,7 +16013,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.worker_processing = true;
     worker.active_turn_id = 9;
     worker.direct_steering_closed = true;
-    try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
+    try worker.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = turn } });
     try worker.postMail(alloc, .{
         .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
@@ -15864,7 +16519,7 @@ test "eb03: /new switch keeps accepted records and shows singular and plural swi
 
     var saw_singular = false;
     for (app.notices.items) |notice| {
-        if (std.mem.eql(u8, notice, "1 queued prompt was not sent. It comes back when you reopen this session.")) {
+        if (std.mem.eql(u8, notice, "1 queued prompt was not sent. It comes back when you reopen the session you left.")) {
             saw_singular = true;
         }
     }
@@ -15883,7 +16538,7 @@ test "eb03: /new switch keeps accepted records and shows singular and plural swi
 
     var saw_plural = false;
     for (app.notices.items) |notice| {
-        if (std.mem.eql(u8, notice, "2 queued prompts were not sent. They come back when you reopen this session.")) {
+        if (std.mem.eql(u8, notice, "2 queued prompts were not sent. They come back when you reopen the session you left.")) {
             saw_plural = true;
         }
     }
@@ -17612,6 +18267,59 @@ fn countTranscriptSaveFailureNotices(shell: *const transcript_runtime.Transcript
     return count;
 }
 
+test "/resume and /fork hold the session transition from their cancel on, so no queued prompt they count starts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const c_alloc = std.heap.c_allocator;
+    try app.agent().worker.admitInteractivePrompt(c_alloc, .{
+        .turn_id = 10,
+        .author = .user,
+        .prompt = try c_alloc.dupe(u8, "queued"),
+        .images = &.{},
+        .model = try c_alloc.dupe(u8, "test-model"),
+        .api_key = try c_alloc.dupe(u8, "test-key"),
+        .permission_mode = .auto,
+        .history = try c_alloc.alloc(types.HistoryTurn, 0),
+        .grants = try c_alloc.alloc(types.PermissionGrant, 0),
+    });
+    // A worker the switch's cancel wakes starts its next queued prompt unless a stop or the transition holds it.
+    const Seen = struct {
+        var held_at_cancel: ?bool = null;
+        fn observe(worker: *worker_runtime.WorkerRuntime) void {
+            held_at_cancel = worker.session_transition_held or worker.worker_stop_requested;
+        }
+    };
+    Seen.held_at_cancel = null;
+    app.agent().worker.test_cancel_observer = Seen.observe;
+
+    // `/resume` and `/fork` both begin with this step.
+    try Runtime(SwitchSaveNoticeApp).prepareLiveSessionResume(&app, app.agent());
+
+    try std.testing.expectEqual(@as(?bool, true), Seen.held_at_cancel);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+    // The open session's log recorded it, so the switch counted it as one that comes back, with its id.
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session_persistence.switch_kept_queued_prompts);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session_persistence.switch_recorded_input_ids.items.len);
+    // The hold ends with the step that took it.
+    try std.testing.expect(!app.agent().worker.session_transition_held);
+    Runtime(SwitchSaveNoticeApp).noteSwitchDroppedPrompts(&app, app.agent());
+}
+
 test "session switch keeps deferred save-failure notice on screen once after clear" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -18085,4 +18793,345 @@ test "FXC-2245: TUI resume uses display_output when present and falls back to ou
     try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir", resumed_results[0].output);
     try std.testing.expect(resumed_results[1].display_output == null);
     try std.testing.expectEqualStrings("Path not found: old&quot;dir", resumed_results[1].output);
+}
+
+/// A test app for a switch's notice of the root agent's queued prompts, with `profile`'s capabilities.
+fn QueuedNoticeApp(comptime profile: runtime_profile.Profile) type {
+    return struct {
+        pub const host_profile = profile;
+        alloc: Allocator = std.heap.c_allocator,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            session_persistence: struct {
+                switch_kept_queued_prompts: usize = 0,
+                switch_unsaved_queued_prompts: usize = 0,
+                switch_dropped_unstarted_prompts: usize = 0,
+                switch_dropped_queued_prompts: usize = 0,
+            } = .{},
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        notices: std.ArrayList([]u8) = .empty,
+        fail_notices: bool = false,
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (self.fail_notices) return error.InjectedNoticeFailure;
+            try self.notices.append(std.testing.allocator, try std.testing.allocator.dupe(u8, notice.body));
+        }
+    };
+}
+
+test "a prompts notice that cannot be written traces every group, the ones that come back with this session too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "notice.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "session");
+
+    const App = QueuedNoticeApp(runtime_profile.native);
+    var app: App = .{ .fail_notices = true };
+    Runtime(App).writePromptsNotice(&app, .{ .unsent = 1, .here = 2, .gone = 3 });
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "unstarted prompt notice dropped kind=semantic_notice size=1 prompts=1 back_queued=0 here_queued=2 gone_queued=3 unsaved_queued=0 subagent_queued=0 queued=0 err=InjectedNoticeFailure") != null);
+}
+
+/// Queues a prompt the session log keeps and one it does not, runs the switch's cancellation, which clears the
+/// queue, then ends the switch as it opened a session or as it failed, and checks its one notice.
+fn expectSwitchQueuedNotice(comptime profile: runtime_profile.Profile, expected: []const u8) !void {
+    const App = QueuedNoticeApp(profile);
+    const alloc = std.heap.c_allocator;
+    var app: App = .{};
+    defer app.pacer.deinit(app.alloc);
+    defer app.agent().worker.deinit(alloc);
+    defer {
+        for (app.notices.items) |body| std.testing.allocator.free(body);
+        app.notices.deinit(std.testing.allocator);
+    }
+    for ([_]?u64{ 7, null }, 0..) |input_id, index| {
+        try app.agent().worker.admitInteractivePrompt(alloc, .{
+            .turn_id = 10 + index,
+            .input_id = input_id,
+            .author = .user,
+            .prompt = try alloc.dupe(u8, "queued"),
+            .images = &.{},
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "test-key"),
+            .permission_mode = .auto,
+            .history = try alloc.alloc(types.HistoryTurn, 0),
+            .grants = try alloc.alloc(types.PermissionGrant, 0),
+        });
+    }
+
+    Runtime(App).beginLiveSessionCancellation(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+    Runtime(App).noteSwitchDroppedPrompts(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
+    try std.testing.expectEqualStrings(expected, app.notices.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_kept_queued_prompts);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_unsaved_queued_prompts);
+}
+
+test "a switch promises back only the queued prompts its session log keeps, and on a host with no saved sessions none" {
+    try expectSwitchQueuedNotice(runtime_profile.native, "1 queued prompt was not sent. It comes back when you reopen the session you left. 1 more queued prompt was not sent. It was not saved, so it cannot come back.");
+    // As fx-term.wasm, which keeps no session.
+    try expectSwitchQueuedNotice(runtime_profile.wasm, "2 queued prompts were not sent. They were not saved, so they cannot come back.");
+}
+
+/// Opens a real session for `app`, records two accepted inputs, queues them in the root agent's worker as the
+/// person's prompts, and runs the switch's cancellation, which clears the queue. Returns the session.
+fn queueTwoRecordedThenBeginSwitch(app: *TestApp, ids: *[2]u64) !*session_adapter.Session {
+    try configureTestPreferences(app);
+    try Runtime(TestApp).initializePersistence(app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(app, app.agent(), .later, null);
+    const v2 = app.agent().session_persistence.v2.?;
+    // A session with a turn is one that a reopen finds.
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    for ([_][]const u8{ "first queued", "second queued" }, ids) |text, *id| id.* = try v2.recordInputAccepted(text);
+    app.agent().worker.queued_recorded_ids = ids;
+    Runtime(TestApp).beginLiveSessionCancellation(app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+    return v2;
+}
+
+test "a switch that fails after it cleared the queue withdraws the recorded prompts, so they do not come back" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const v2 = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+
+    // The switch fails here, and the person stays in this session.
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    // A reopen of the session gives back what its log still holds pending.
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    defer reopened.close();
+    var pending = try reopened.pendingAcceptedInputs(alloc);
+    defer pending.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+    var said: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, "2 queued prompts were not sent, and they will not come back.") != null) said += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), said);
+}
+
+test "a switch that opens a session leaves the recorded prompts pending in the log it left, so its reopen gives them back" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const v2 = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+
+    Runtime(TestApp).noteSwitchDroppedPrompts(&app, app.agent());
+
+    // A reopen of the session gives back what its log still holds pending.
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    defer reopened.close();
+    var pending = try reopened.pendingAcceptedInputs(alloc);
+    defer pending.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), pending.ids.len);
+    var said: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, "2 queued prompts were not sent. They come back when you reopen the session you left.") != null) said += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), said);
+}
+
+/// How many of `id`'s queued prompts its log still holds pending, after a reopen.
+fn pendingAfterReopen(app: *TestApp, workspace: []const u8, id: []const u8) !usize {
+    const reopened = try session_adapter.Session.resumeSession(std.testing.allocator, app.agent().session_persistence.v2_store.?, .{ .id = id }, workspace, .app);
+    defer reopened.close();
+    var pending = try reopened.pendingAcceptedInputs(std.testing.allocator);
+    defer pending.deinit(std.testing.allocator);
+    return pending.ids.len;
+}
+
+/// How many input withdrawals `id`'s log holds.
+fn withdrawalsInLog(app: *TestApp, id: []const u8) !usize {
+    const alloc = std.testing.allocator;
+    const path = try std.Io.Dir.path.join(alloc, &.{ app.agent().session_persistence.v2_store.?.manager.root_path, id, "log.jsonl" });
+    defer alloc.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    return std.mem.count(u8, bytes, "input_withdrawn");
+}
+
+/// How many notices say `text`.
+fn noticesSaying(app: *TestApp, text: []const u8) usize {
+    var said: usize = 0;
+    for (app.notices.items) |notice| {
+        if (std.mem.find(u8, notice, text) != null) said += 1;
+    }
+    return said;
+}
+
+test "a /new that fails after its new session opened leaves the prompts pending in the session it left, and writes nothing into the new one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const old = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const old_id = try alloc.dupe(u8, old.id());
+    defer alloc.free(old_id);
+    // As /new does before a failure in keepRunPair, finishLiveSessionTransition, or noteStoppedSubagentTasks:
+    // the old session closes and beginFresh opens the new one; then the errdefer says what was lost.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    const fresh = app.agent().session_persistence.v2.?;
+    try fresh.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("fresh turn") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const fresh_id = try alloc.dupe(u8, fresh.id());
+    defer alloc.free(fresh_id);
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen the session you left."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
+    try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, fresh_id));
+    try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, old_id));
+}
+
+test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const old = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const old_id = try alloc.dupe(u8, old.id());
+    defer alloc.free(old_id);
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen the session you left."));
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, old_id));
+}
+
+test "a switch that fails before it left the session and cannot withdraw the prompts says they come back with this session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    var ids: [2]u64 = undefined;
+    const v2 = try queueTwoRecordedThenBeginSwitch(&app, &ids);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    // As when appendPendingRecordedInputIds fails: its catch keeps no ids, so no withdrawal can be written.
+    app.agent().session_persistence.switch_recorded_input_ids.clearAndFree(app.alloc);
+    // The switch fails in stopSubagentsForSwitch, before it closed this session: the person stays here.
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+    try std.testing.expectEqualStrings(sid, app.agent().session_persistence.v2.?.id());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They come back when you reopen this session."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "the session you left"));
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 2), try pendingAfterReopen(&app, paths.workspace, sid));
+}
+
+/// An app that holds only a launch prompt's state.
+const LaunchPromptApp = struct {
+    main_agent: struct { submission: @import("../session/submission_state.zig").State = .{} } = .{},
+};
+
+/// The words a folder restart into `session_id` prints for the launch prompt
+/// `app` holds, which it does not send.
+fn launchPromptRestartReason(app: *LaunchPromptApp, session_id: []const u8) ![]const u8 {
+    const prompt = Runtime(LaunchPromptApp).takeWaitingLaunchPrompt(&app.main_agent, session_id) orelse return error.TestNoLaunchPrompt;
+    defer std.testing.allocator.free(prompt.text);
+    try std.testing.expect(!prompt.sends);
+    var relaunch = try session_persistence.FolderRelaunch.init("/other", session_id);
+    relaunch.unsent_named_session = prompt.named_session;
+    return relaunch.unsentReason();
+}
+
+test "a plain launch's prompt that a pick moved to wait restarts as for another session (D112)" {
+    var app: LaunchPromptApp = .{};
+    app.main_agent.submission.launch_prompt = try std.testing.allocator.dupe(u8, "PLAIN_PROMPT");
+    // The pick of a session the launch did not name, as `installPickedSession` does.
+    app.main_agent.submission.launch_prompt_waits = true;
+    try std.testing.expectEqualStrings(
+        "the first prompt of the launch was for another session, so it was not sent",
+        try launchPromptRestartReason(&app, "picked"),
+    );
+}
+
+test "a bare --resume's prompt restarts with the words that the launch named no session (D112)" {
+    var app: LaunchPromptApp = .{};
+    app.main_agent.submission.launch_prompt = try std.testing.allocator.dupe(u8, "BARE_PROMPT");
+    app.main_agent.submission.launch_prompt_has_session = false;
+    app.main_agent.submission.launch_prompt_waits = true;
+    try std.testing.expectEqualStrings(
+        "the launch named no session, so its first prompt was not sent",
+        try launchPromptRestartReason(&app, "picked"),
+    );
 }

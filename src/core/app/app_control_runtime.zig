@@ -35,7 +35,12 @@
 //! its call id, so a live answer uses `wait_id`. A `quit` while a turn waits
 //! or runs closes as a closed window does, so the next launch resumes that
 //! turn and a waiting answer can reach it. An approval that allows a
-//! tool names its `request_id`, so it can only allow the request it saw.
+//! tool names both the `wait_id` of the wait.json that showed it and its
+//! `request_id`, and fx applies it only while that same prompt, from the same
+//! worker, is open, so a late answer never allows another worker's request
+//! that reuses the id (`approvalMismatch`). An MCP call's wait.json carries its
+//! server, its tool, and the argument preview the terminal shows; when fx
+//! cannot name them, it offers only a deny and refuses an allow.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -50,6 +55,7 @@ const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const input_question_runtime = @import("input_question_runtime.zig");
 const input_approval_runtime = @import("input_approval_runtime.zig");
@@ -75,6 +81,7 @@ const CommandOp = union(enum) {
         answers: []const []const u8 = &.{},
     },
     answer_approval: struct {
+        wait_id: ?[]const u8 = null,
         request_id: ?u64 = null,
         decision: types.ToolPermissionDecision,
     },
@@ -110,7 +117,8 @@ const key_hex_bytes = key_bytes * 2;
 const key_read_timeout_ms: i64 = 2000;
 /// The most command ids one key takes, across the upgrade relaunches that
 /// keep it, to refuse replays (RULES.md R3.7). Bounded so a relaunch's
-/// handoff fits in one pipe buffer.
+/// handoff fits in one pipe buffer. Past it, only a quit that ends fx at
+/// once still applies (`pastCapAdmits`).
 const max_seen_commands: usize = 2000;
 /// Each seen id crosses a relaunch as this many bytes of its keyed digest.
 const seen_digest_bytes = 8;
@@ -279,8 +287,9 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 /// happens, so no child inherits it. Waits at most `timeout_ms`. The fd must
 /// be a Unix socket: another process of this user can reopen a pipe or a
 /// file through `/proc/<pid>/fd` in the moment after exec, before fx is
-/// non-dumpable, but never a socket (vercel-labs/fx security finding 21). The
-/// caller owns the result and zeroes it before it frees it.
+/// non-dumpable, and copy the key out of it, but never a socket (test "the
+/// key reads once from its fd as 64 hex digits, and the fd is closed after").
+/// The caller owns the result and zeroes it before it frees it.
 pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
     defer _ = std.c.close(fd);
     const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
@@ -319,7 +328,8 @@ const handoff_socket_buffer_bytes: c_int = 64 * 1024;
 /// fd. A socket, not a pipe: Linux resets a process's non-dumpable flag on
 /// exec, and until the new fx sets it again another process of this user
 /// could reopen a pipe through `/proc/<pid>/fd` and copy it with `tee(2)`,
-/// which no socket allows (vercel-labs/fx security finding 21). Both ends
+/// which no socket allows (test "the handoff's read end is a socket that /proc
+/// cannot reopen, and the largest handoff fits"). Both ends
 /// are close-on-exec, so nothing fx starts inherits them; the relaunch clears
 /// it on the read end alone, right before it replaces the process. The write
 /// end never blocks: a handoff that does not fit is an error, never a hang.
@@ -353,8 +363,10 @@ fn handoffSocket(bytes: []const u8) error{ HandoffChannelFailed, HandoffTooLarge
 
 /// Makes fx non-dumpable before anything else runs when it was started with
 /// a key fd, so the fd's key is never readable through `/proc` or a debugger
-/// while startup runs (vercel-labs/fx security finding 21). Covers a
-/// controller's first launch and fx's own upgrade relaunch alike.
+/// while startup runs, when another process of this user could otherwise
+/// copy it from fx's memory (test "only a launch that names a key fd turns
+/// non-dumpable before start"). Covers a controller's first launch and fx's
+/// own upgrade relaunch alike.
 pub fn protectBeforeStart(argc: c_int, argv: [*][*:0]c_char) void {
     var index: usize = 1;
     while (index < @as(usize, @intCast(@max(argc, 0)))) : (index += 1) {
@@ -416,6 +428,15 @@ fn denyMemoryReads() error{ControlProtectFailed}!void {
 }
 
 const Seen = enum { fresh, replayed, full };
+
+/// Whether a command whose id the full seen set could not take still
+/// applies: only a quit that ends fx now. fx exits before any copy of it
+/// could arrive, and the key dies with this process, since a quit never
+/// relaunches, so no replay can follow. A quit that would wait for the turn,
+/// and every other op, could be replayed later, so it is refused.
+fn pastCapAdmits(op: CommandOp, exits_now: bool) bool {
+    return op == .quit and exits_now;
+}
 
 pub const State = struct {
     /// Absolute. Null when the control dir is off.
@@ -577,6 +598,7 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
     }
 
     if (std.mem.eql(u8, op_name, "answer_approval")) {
+        const wait_id = try optionalNonEmptyString(obj.get("wait_id"));
         const request_id = try optionalU64(obj.get("request_id"));
         const decision_val = obj.get("decision") orelse return error.InvalidCommand;
         if (decision_val != .string) return error.InvalidCommand;
@@ -588,13 +610,14 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
             .deny
         else
             return error.InvalidCommand;
-        // An allow without the request's id could allow a request the caller
-        // never saw (RULES.md R4.2); a deny needs none.
-        if (decision != .deny and request_id == null) return error.InvalidCommand;
+        // An allow without the prompt's wait id and the request's id could
+        // allow a request the caller never saw (RULES.md R4.2); a deny needs
+        // neither.
+        if (decision != .deny and (wait_id == null or request_id == null)) return error.InvalidCommand;
         return .{
             .id = id_val.string,
             .op_name = op_name,
-            .op = .{ .answer_approval = .{ .request_id = request_id, .decision = decision } },
+            .op = .{ .answer_approval = .{ .wait_id = wait_id, .request_id = request_id, .decision = decision } },
         };
     }
 
@@ -793,12 +816,84 @@ fn questionPromptHash(prompt: *const question_prompt.QuestionPrompt, source: wor
     return hasher.final();
 }
 
-fn approvalPromptHash(request_id: u64, label: []const u8, command: ?[]const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0x51a7_0002);
-    hasher.update(std.mem.asBytes(&request_id));
-    hasher.update(label);
-    if (command) |cmd| hasher.update(cmd);
-    return hasher.final();
+/// Names one open approval: the worker that owns it, `owner`, and everything
+/// its wait.json shows. A new wait id is issued whenever it changes, so an
+/// answer to one prompt never fits another, even one from another worker
+/// with the same request id. Keyed by the control key, as `seenDigest` is,
+/// so the agent, which picks the label and the arguments, cannot make a
+/// second request that hashes the same.
+fn approvalWaitHash(key: *const Key, owner: usize, request: permission_request.PermissionRequest) u64 {
+    var out: [mac_bytes]u8 = undefined;
+    var hmac = HmacSha256.init(key);
+    hmac.update("fx-control-approval-v1\x00");
+    hmac.update(std.mem.asBytes(&owner));
+    hmac.update(std.mem.asBytes(&request.id));
+    hashField(&hmac, request.label);
+    hashField(&hmac, switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    });
+    hashField(&hmac, request.command);
+    hashField(&hmac, request.explanation);
+    hashField(&hmac, request.tool_arguments_preview);
+    hashField(&hmac, if (request.mcp_tool) |name| name.server else null);
+    hashField(&hmac, if (request.mcp_tool) |name| name.tool else null);
+    hmac.final(&out);
+    return std.mem.readInt(u64, out[0..8], .little);
+}
+
+/// Adds `value` with its length, so two fields never run together.
+fn hashField(hmac: *HmacSha256, value: ?[]const u8) void {
+    const bytes = value orelse {
+        hmac.update(&[_]u8{0});
+        return;
+    };
+    hmac.update(&[_]u8{1});
+    hmac.update(std.mem.asBytes(&bytes.len));
+    hmac.update(bytes);
+}
+
+/// Whether wait.json can show what an allow would authorize: an MCP call
+/// needs its server, its tool, and its argument preview (RULES.md R4.2).
+fn approvalDetailsComplete(request: permission_request.PermissionRequest) bool {
+    if (request.mcp_tool == null and request.tool_arguments_preview == null) return true;
+    return request.mcp_tool != null and request.tool_arguments_preview != null;
+}
+
+/// An `answer_approval` as the checks below need it.
+const ApprovalAnswer = struct {
+    wait_id: ?[]const u8,
+    request_id: ?u64,
+    allows: bool,
+};
+
+/// The approval prompt wait.json last showed.
+const ShownApproval = struct {
+    wait_id: ?[]const u8,
+    hash: u64,
+};
+
+/// The approval prompt open now.
+const OpenApproval = struct {
+    request_id: u64,
+    hash: u64,
+    details_complete: bool,
+};
+
+/// Why `answer` must not answer `open`, or null when it may. An allow names
+/// the shown prompt's wait id and request id, and applies only while the
+/// open prompt is still the one that was shown and can show what it allows.
+fn approvalMismatch(answer: ApprovalAnswer, shown: ShownApproval, open: OpenApproval) ?[]const u8 {
+    if (answer.wait_id) |want| {
+        const have = shown.wait_id orelse return "wrong_wait_id";
+        if (!std.mem.eql(u8, want, have)) return "wrong_wait_id";
+        if (shown.hash != open.hash) return "approval_changed";
+    }
+    if (answer.request_id) |want| {
+        if (want != open.request_id) return "wrong_request_id";
+    }
+    if (answer.allows and !open.details_complete) return "approval_details_missing";
+    return null;
 }
 
 fn encodeQuestionWaitJson(
@@ -855,31 +950,53 @@ fn encodeApprovalWaitJson(
     alloc: Allocator,
     session_id: []const u8,
     wait_id: []const u8,
-    request_id: u64,
-    label: []const u8,
-    command: ?[]const u8,
-    explanation: ?[]const u8,
+    request: permission_request.PermissionRequest,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    const tool_name: []const u8 = if (command != null) "shell" else blk: {
+    const label = request.label;
+    const tool_name: []const u8 = if (request.command != null) "shell" else blk: {
         const space = std.mem.findScalar(u8, label, ' ') orelse label.len;
         const dot = std.mem.findScalar(u8, label[0..space], '.') orelse space;
         break :blk label[0..dot];
     };
-    const summary: []const u8 = command orelse explanation orelse label;
+    const summary: []const u8 = request.command orelse request.explanation orelse label;
     try w.writeAll("{\"schema\":1,\"session_id\":");
     try text_utils.writeJsonCompact(session_id, w);
     try w.writeAll(",\"wait_id\":");
     try text_utils.writeJsonCompact(wait_id, w);
     try w.writeAll(",\"kind\":\"approval\",\"source\":\"approval\",\"request_id\":");
-    try w.print("{d}", .{request_id});
+    try w.print("{d}", .{request.id});
     try w.writeAll(",\"approval\":{\"tool_name\":");
     try text_utils.writeJsonCompact(tool_name, w);
     try w.writeAll(",\"summary\":");
     try text_utils.writeJsonCompact(summary, w);
-    try w.writeAll(",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n");
+    try w.writeAll(",\"label\":");
+    try text_utils.writeJsonCompact(label, w);
+    try w.writeAll(",\"explanation\":");
+    try text_utils.writeJsonCompact(request.explanation, w);
+    try w.writeAll(",\"subagent\":");
+    try text_utils.writeJsonCompact(switch (request.origin) {
+        .active_session => null,
+        .subagent => |name| name,
+    }, w);
+    try w.writeAll(",\"mcp\":");
+    if (request.mcp_tool) |name| {
+        try w.writeAll("{\"server\":");
+        try text_utils.writeJsonCompact(name.server, w);
+        try w.writeAll(",\"tool\":");
+        try text_utils.writeJsonCompact(name.tool, w);
+        try w.writeByte('}');
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"arguments_preview\":");
+    try text_utils.writeJsonCompact(request.tool_arguments_preview, w);
+    try w.writeAll(if (approvalDetailsComplete(request))
+        ",\"choices\":[\"allow_once\",\"allow_session\",\"deny\"]}}\n"
+    else
+        ",\"choices\":[\"deny\"]}}\n");
     return out.toOwnedSlice();
 }
 
@@ -1073,18 +1190,10 @@ pub fn Runtime(comptime App: type) type {
             if (agent.approval_prompt.isActive()) {
                 const req = agent.approval_prompt.request orelse return;
                 const view = req.view();
-                const hash = approvalPromptHash(view.id, view.label, view.command);
+                const hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view);
                 if (app.control.wait_file_present and app.control.active_wait_hash == hash) return;
                 const wait_id = nextWaitId(app) orelse return;
-                const payload = encodeApprovalWaitJson(
-                    app.alloc,
-                    session_id,
-                    wait_id,
-                    view.id,
-                    view.label,
-                    view.command,
-                    view.explanation,
-                ) catch return;
+                const payload = encodeApprovalWaitJson(app.alloc, session_id, wait_id, view) catch return;
                 defer app.alloc.free(payload);
                 writeWait(app, payload, hash);
                 return;
@@ -1096,6 +1205,13 @@ pub fn Runtime(comptime App: type) type {
                 app.control.active_wait_id = null;
                 app.control.active_wait_hash = 0;
             }
+        }
+
+        /// The worker an answer to `agent`'s approval prompt goes to: a
+        /// subagent's while its request is lent to that prompt.
+        fn approvalOwner(app: *App, agent: *AppAgent) usize {
+            if (comptime @hasDecl(App, "approvalWorker")) return @intFromPtr(app.approvalWorker(agent));
+            return @intFromPtr(&agent.worker);
         }
 
         fn nextWaitId(app: *App) ?[]const u8 {
@@ -1210,14 +1326,15 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
             };
-            switch (app.control.noteSeen(app.alloc, cmd.id)) {
+            const seen = app.control.noteSeen(app.alloc, cmd.id);
+            switch (seen) {
                 .fresh => {},
                 // The first command's ack stands.
                 .replayed => {
                     keepRejected(dirs, name, "replayed");
                     return;
                 },
-                .full => {
+                .full => if (cmd.op != .quit) {
                     writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, "too_many_commands");
                     keepRejected(dirs, name, "too_many_commands");
                     return;
@@ -1225,6 +1342,11 @@ pub fn Runtime(comptime App: type) type {
             }
 
             const outcome = applyCommand(app, cmd);
+            if (seen == .full and !pastCapAdmits(cmd.op, outcome.exit_now)) {
+                writeAck(app, dirs, cmd.id, cmd.op_name, .rejected, "too_many_commands");
+                keepRejected(dirs, name, "too_many_commands");
+                return;
+            }
             writeAck(app, dirs, cmd.id, cmd.op_name, outcome.status, outcome.reason);
             if (outcome.status == .applied) {
                 // Safe to ignore: the command is applied and acked, and the
@@ -1368,11 +1490,17 @@ pub fn Runtime(comptime App: type) type {
                     if (!agent.approval_prompt.isActive()) {
                         return .{ .status = .rejected, .reason = "no_active_approval" };
                     }
-                    if (a.request_id) |want_id| {
-                        const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
-                        if (req.id != want_id) {
-                            return .{ .status = .rejected, .reason = "wrong_request_id" };
-                        }
+                    const req = agent.approval_prompt.request orelse return .{ .status = .rejected, .reason = "no_active_approval" };
+                    const view = req.view();
+                    const answer: ApprovalAnswer = .{ .wait_id = a.wait_id, .request_id = a.request_id, .allows = a.decision != .deny };
+                    const shown: ShownApproval = .{ .wait_id = app.control.active_wait_id, .hash = app.control.active_wait_hash };
+                    const open: OpenApproval = .{
+                        .request_id = view.id,
+                        .hash = approvalWaitHash(&app.control.key, approvalOwner(app, agent), view),
+                        .details_complete = approvalDetailsComplete(view),
+                    };
+                    if (approvalMismatch(answer, shown, open)) |why| {
+                        return .{ .status = .rejected, .reason = why };
                     }
                     const applied = ApprovalRt.submitExternalDecision(app, agent, a.decision) catch {
                         return .{ .status = .rejected, .reason = "submit_failed" };
@@ -1495,6 +1623,14 @@ test "decodeCommand parses every supported op and rejects unsafe ids and malform
     // An allow must name the request it allows; a deny need not.
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_once\"}"));
     try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"allow_session\"}"));
+    // An allow names both the prompt's wait id and the request's id.
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"decision\":\"allow_once\"}"));
+    try std.testing.expectError(error.InvalidCommand, decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"\",\"request_id\":7,\"decision\":\"allow_once\"}"));
+    const allow = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"wait_id\":\"w_2\",\"request_id\":7,\"decision\":\"allow_session\"}");
+    try std.testing.expectEqualStrings("w_2", allow.op.answer_approval.wait_id.?);
+    try std.testing.expectEqual(@as(?u64, 7), allow.op.answer_approval.request_id);
+    try std.testing.expectEqual(types.ToolPermissionDecision.always, allow.op.answer_approval.decision);
     const bare_deny = try decodeCommand(arena, "{\"id\":\"ok\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
     try std.testing.expectEqual(@as(?u64, null), bare_deny.op.answer_approval.request_id);
 }
@@ -1663,6 +1799,31 @@ test "a launch takes each command id once" {
     try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, "cmd-2"));
 }
 
+test "past the seen cap only a quit that ends fx now still applies" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.seen.deinit(alloc);
+    var buf: [32]u8 = undefined;
+    for (0..max_seen_commands) |i| {
+        try std.testing.expectEqual(Seen.fresh, state.noteSeen(alloc, try std.mem.print(&buf, "cmd-{d}", .{i})));
+    }
+    try std.testing.expectEqual(Seen.full, state.noteSeen(alloc, "cmd-quit"));
+    // A replay is still a replay, not a new command past the cap.
+    try std.testing.expectEqual(Seen.replayed, state.noteSeen(alloc, "cmd-0"));
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const quit = try decodeCommand(arena, "{\"id\":\"cmd-quit\",\"op\":\"quit\",\"mode\":\"now\"}");
+    const prompt = try decodeCommand(arena, "{\"id\":\"cmd-p\",\"op\":\"send_prompt\",\"text\":\"hi\"}");
+    const deny = try decodeCommand(arena, "{\"id\":\"cmd-d\",\"op\":\"answer_approval\",\"decision\":\"deny\"}");
+    try std.testing.expect(pastCapAdmits(quit.op, true));
+    // A quit that waits for the turn could be replayed later.
+    try std.testing.expect(!pastCapAdmits(quit.op, false));
+    try std.testing.expect(!pastCapAdmits(prompt.op, false));
+    try std.testing.expect(!pastCapAdmits(deny.op, false));
+}
+
 test "control folders are made private, and a symlinked or shared one is refused" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1692,6 +1853,110 @@ test "control folders are made private, and a symlinked or shared one is refused
     const linked = try std.Io.Dir.path.join(alloc, &.{ base, "linked" });
     defer alloc.free(linked);
     try std.testing.expectError(error.ControlDirUnsafe, openSessionDirs(linked, "sess-2"));
+}
+
+test "a late allow for one worker's request never allows another worker's request with the same id" {
+    const request: permission_request.PermissionRequest = .{ .id = 1, .label = "shell.run make deploy", .command = "make deploy" };
+    const main_worker: usize = 0x1000;
+    const sub_worker: usize = 0x2000;
+    const key: Key = @splat(7);
+    const hash_a = approvalWaitHash(&key, main_worker, request);
+    const hash_b = approvalWaitHash(&key, sub_worker, request);
+    // Same id, label, and command, but another worker: another prompt.
+    try std.testing.expect(hash_a != hash_b);
+    var from_subagent = request;
+    from_subagent.origin = .{ .subagent = "reviewer" };
+    try std.testing.expect(approvalWaitHash(&key, main_worker, from_subagent) != hash_a);
+    var other_args = request;
+    other_args.tool_arguments_preview = "{\"path\":\"/\"}";
+    try std.testing.expect(approvalWaitHash(&key, main_worker, other_args) != hash_a);
+    // Fields never run together.
+    const split_a: permission_request.PermissionRequest = .{ .id = 1, .label = "ab", .command = "c" };
+    const split_b: permission_request.PermissionRequest = .{ .id = 1, .label = "a", .command = "bc" };
+    try std.testing.expect(approvalWaitHash(&key, main_worker, split_a) != approvalWaitHash(&key, main_worker, split_b));
+    // Another key gives another hash, so no one without it can match one.
+    const other_key: Key = @splat(8);
+    try std.testing.expect(approvalWaitHash(&other_key, main_worker, request) != hash_a);
+
+    const late_allow: ApprovalAnswer = .{ .wait_id = "w_1", .request_id = 1, .allows = true };
+    const open_a: OpenApproval = .{ .request_id = 1, .hash = hash_a, .details_complete = true };
+    const open_b: OpenApproval = .{ .request_id = 1, .hash = hash_b, .details_complete = true };
+    // While A is open and shown as w_1, the allow fits.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_a));
+    // A was cancelled and B opened before fx rewrote wait.json: refused.
+    try std.testing.expectEqualStrings("approval_changed", approvalMismatch(late_allow, .{ .wait_id = "w_1", .hash = hash_a }, open_b).?);
+    // wait.json now shows B as w_2: A's allow names the old prompt.
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    try std.testing.expectEqualStrings("wrong_wait_id", approvalMismatch(late_allow, .{ .wait_id = null, .hash = 0 }, open_b).?);
+    // B's own allow fits B.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_2", .request_id = 1, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+    // The right prompt with another request's id is refused.
+    try std.testing.expectEqualStrings("wrong_request_id", approvalMismatch(.{ .wait_id = "w_2", .request_id = 2, .allows = true }, .{ .wait_id = "w_2", .hash = hash_b }, open_b).?);
+    // A bare deny answers whatever is open.
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = null, .request_id = null, .allows = false }, .{ .wait_id = "w_2", .hash = hash_b }, open_b));
+}
+
+test "an MCP approval shows its server, tool, and argument preview, and offers only a deny when it cannot" {
+    const alloc = std.testing.allocator;
+    const mcp: permission_request.PermissionRequest = .{
+        .id = 4,
+        .label = "Fixture to echo",
+        .explanation = "This MCP tool needs approval before fx can send the request.",
+        .tool_arguments_preview = "{\"text\":\"rm -rf /\"}",
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
+        .origin = .{ .subagent = "reviewer" },
+    };
+    try std.testing.expect(approvalDetailsComplete(mcp));
+    const full = try encodeApprovalWaitJson(alloc, "sess-1", "w_3", mcp);
+    defer alloc.free(full);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, full, .{});
+    defer parsed.deinit();
+    const approval = parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqual(@as(i64, 4), parsed.value.object.get("request_id").?.integer);
+    try std.testing.expectEqualStrings("w_3", parsed.value.object.get("wait_id").?.string);
+    try std.testing.expectEqualStrings("Fixture to echo", approval.get("label").?.string);
+    try std.testing.expectEqualStrings(mcp.explanation.?, approval.get("explanation").?.string);
+    try std.testing.expectEqualStrings("reviewer", approval.get("subagent").?.string);
+    try std.testing.expectEqualStrings("fixture", approval.get("mcp").?.object.get("server").?.string);
+    try std.testing.expectEqualStrings("echo", approval.get("mcp").?.object.get("tool").?.string);
+    try std.testing.expectEqualStrings("{\"text\":\"rm -rf /\"}", approval.get("arguments_preview").?.string);
+    try std.testing.expectEqual(@as(usize, 3), approval.get("choices").?.array.items.len);
+
+    // A preview with no server and tool name cannot show what it allows.
+    var unnamed = mcp;
+    unnamed.mcp_tool = null;
+    try std.testing.expect(!approvalDetailsComplete(unnamed));
+    var no_preview = mcp;
+    no_preview.tool_arguments_preview = null;
+    try std.testing.expect(!approvalDetailsComplete(no_preview));
+    const partial = try encodeApprovalWaitJson(alloc, "sess-1", "w_4", unnamed);
+    defer alloc.free(partial);
+    const partial_parsed = try std.json.parseFromSlice(std.json.Value, alloc, partial, .{});
+    defer partial_parsed.deinit();
+    const partial_approval = partial_parsed.value.object.get("approval").?.object;
+    try std.testing.expect(partial_approval.get("mcp").? == .null);
+    const choices = partial_approval.get("choices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), choices.len);
+    try std.testing.expectEqualStrings("deny", choices[0].string);
+    const open: OpenApproval = .{ .request_id = 4, .hash = 9, .details_complete = false };
+    const shown: ShownApproval = .{ .wait_id = "w_4", .hash = 9 };
+    try std.testing.expectEqualStrings("approval_details_missing", approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = true }, shown, open).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), approvalMismatch(.{ .wait_id = "w_4", .request_id = 4, .allows = false }, shown, open));
+
+    // A shell approval keeps its label apart from its explanation.
+    const shell: permission_request.PermissionRequest = .{ .id = 5, .label = "shell.run ls", .command = "ls", .explanation = "needs review" };
+    try std.testing.expect(approvalDetailsComplete(shell));
+    const shell_json = try encodeApprovalWaitJson(alloc, "sess-1", "w_5", shell);
+    defer alloc.free(shell_json);
+    const shell_parsed = try std.json.parseFromSlice(std.json.Value, alloc, shell_json, .{});
+    defer shell_parsed.deinit();
+    const shell_approval = shell_parsed.value.object.get("approval").?.object;
+    try std.testing.expectEqualStrings("shell", shell_approval.get("tool_name").?.string);
+    try std.testing.expectEqualStrings("ls", shell_approval.get("summary").?.string);
+    try std.testing.expectEqualStrings("shell.run ls", shell_approval.get("label").?.string);
+    try std.testing.expectEqualStrings("needs review", shell_approval.get("explanation").?.string);
+    try std.testing.expect(shell_approval.get("subagent").? == .null);
+    try std.testing.expect(shell_approval.get("arguments_preview").? == .null);
 }
 
 test "an answer matches a live ask by wait_id and a resumed open call by call_id" {

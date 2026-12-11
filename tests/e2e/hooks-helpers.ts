@@ -1,7 +1,8 @@
-// Event waits for the hook E2E tests. Each wait resolves on the event it names, so a test never sleeps or
-// polls. The test's own timeout is its deadline; the test passes it as its third argument.
+// Waits for the hook E2E tests. The process and pipe waits resolve on the event they name; `untilChange` polls
+// its check with a limit (`waitForCondition`), because Bun's fs.watch can miss a write under load.
 import { type ChildProcess, spawnSync } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, watch } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { FILE_WAIT_TIMEOUT_MS, shownFileState, waitForCondition } from "./fixtures/shared-helpers";
 
 // Resolves true once `child` has exited, and at once when it already has.
 export function childExited(child: ChildProcess): Promise<boolean> {
@@ -27,20 +28,18 @@ export function untilWritersGone(fifo: string): Promise<boolean> {
   });
 }
 
-// Resolves once `ready()` holds. The watch starts before the first check, so a change between the check and
-// the watch is caught by the check, and each later change in `dir` runs the check again.
-export function untilChange(dir: string, ready: () => boolean): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const watcher = watch(dir, () => {
-      if (ready()) done();
-    });
-    watcher.on("error", reject);
-    const done = () => {
-      watcher.close();
-      resolve();
-    };
-    if (ready()) done();
-  });
+// Resolves once `ready()` holds, which it checks every 25 ms, and fails after `timeoutMs` with what `dir`
+// holds and `describe`, what the test waits for. It does not wait on `dir`'s change events: Bun can report a
+// file's creation and not the write right after it, as a hook's `echo $$ > path` makes, so a check that ran
+// between the two would never run again. It reads `dir` only for the failure, and never opens a fifo there.
+export async function untilChange(
+  dir: string,
+  ready: () => boolean,
+  timeoutMs = FILE_WAIT_TIMEOUT_MS,
+  describe = "the state the test waits for",
+): Promise<void> {
+  if (await waitForCondition(ready, timeoutMs)) return;
+  throw new Error(`${dir} did not show ${describe} within ${timeoutMs} ms. It holds:\n${shownFileState(dir)}`);
 }
 
 // Whether a hook's `echo $$ > path` has written its whole pid line, not only created the file.

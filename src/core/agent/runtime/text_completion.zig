@@ -26,6 +26,9 @@ const Allocator = std.mem.Allocator;
 pub const Request = struct {
     observer: ?*observation.Observer = null,
     purpose: observation.ModelPurpose = .auxiliary,
+    /// Sent for the first step of a main turn the person started
+    /// (`agent_stream_provider.ModelRequest.starts_user_turn`).
+    starts_user_turn: bool = false,
     stream_provider: agent_stream_provider.Provider,
     cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     credential: agent_stream_provider.CredentialLease,
@@ -124,6 +127,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
         .{
             .observer = request.observer,
             .purpose = request.purpose,
+            .starts_user_turn = request.starts_user_turn,
             .credential = request.credential,
             .session_id = request.session_id,
             .agent_trace = request.agent_trace,
@@ -273,7 +277,7 @@ fn onEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
             capture.failed = true;
         },
         .tool_started => capture.saw_tool_call = true,
-        .reasoning_delta, .tool_input_delta, .tool_input_progress => {},
+        .reasoning_delta, .reasoning_started, .tool_input_delta, .tool_input_progress, .provider_tool_result => {},
     }
 }
 
@@ -295,6 +299,10 @@ pub const CompactorCaller = struct {
     gateway_team: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     agent_trace: ?agent_stream_provider.AgentTrace = null,
+    /// The compaction makes room for the first step of a main turn the
+    /// person started, so it is part of that turn's first request
+    /// (`agent_stream_provider.ModelRequest.starts_user_turn`).
+    starts_user_turn: bool = false,
     retry_count: usize,
     provider_options: model_capabilities.ResolvedProviderOptions = .{},
     max_output_tokens: ?u32 = null,
@@ -455,6 +463,7 @@ pub const CompactorCaller = struct {
             .{
                 .observer = self.observer,
                 .purpose = .compaction,
+                .starts_user_turn = self.starts_user_turn,
                 .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
                     .secret_bytes = self.api_key,
                     .source = self.credential_source,
@@ -541,6 +550,7 @@ pub const CompactorCaller = struct {
         return complete(alloc, .{
             .observer = self.observer,
             .purpose = .compaction,
+            .starts_user_turn = self.starts_user_turn,
             .stream_provider = self.stream_provider,
             .cooperative_pulse = self.cooperative_transport_pulse,
             .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
@@ -730,6 +740,49 @@ test "a compactor request after the conversation sends it unchanged, then the re
     const other = try caller.vtable.send(caller.context, testing.allocator, call);
     defer testing.allocator.free(other.failed.detail);
     try testing.expect(other.failed.reason == .provider);
+}
+
+test "a compaction for the first step of the person's turn is sent as that turn's request, and any other is not" {
+    const testing = std.testing;
+    const Fake = struct {
+        starts_user_turn: ?bool = null,
+        purpose: ?observation.ModelPurpose = null,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.starts_user_turn = request.starts_user_turn;
+            self.purpose = request.purpose;
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    for ([_]bool{ true, false }) |starts_user_turn| {
+        var fake: Fake = .{};
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "fixture-key",
+            .retry_count = 1,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .starts_user_turn = starts_user_turn,
+        };
+        const caller = summary_model.caller();
+        var cancel = std.atomic.Value(bool).init(false);
+        const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "the compactor's instructions", .user = "write the notes", .after_conversation = false, .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        defer testing.allocator.free(reply.text);
+        try testing.expectEqual(@as(?bool, starts_user_turn), fake.starts_user_turn);
+        try testing.expectEqual(@as(?observation.ModelPurpose, .compaction), fake.purpose);
+    }
 }
 
 test "a compactor reply that came back whole stands after a cancel, and a cut one is cancelled" {

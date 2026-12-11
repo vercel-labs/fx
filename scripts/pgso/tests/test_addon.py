@@ -879,9 +879,21 @@ class AddonRunTests(unittest.TestCase):
 
     def run_measure(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str]:
         """The exit code and what the run printed; its progress goes to stdout."""
+        code, stdout, stderr = self.run_streams(control, candidate)
+        return code, stdout + stderr
+
+    def run_streams(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str, str]:
+        """The exit code, then what the run wrote to stdout and to stderr."""
         process = self.start(control, candidate)
         stdout, stderr = process.communicate(timeout=120)
-        return process.returncode, (stdout + stderr).decode()
+        return process.returncode, stdout.decode(), stderr.decode()
+
+    def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
+        """The run's error, which names `text`, is a diagnostic, so it is on
+        stderr and not on stdout (RULES.md R5.2)."""
+        self.assertIn("[pgso] error: ", stderr, stdout + stderr)
+        self.assertIn(text, stderr)
+        self.assertNotIn("[pgso] error: ", stdout)
 
     def assert_measured(self, code: int, output: str) -> None:
         """The run measured both addons; the gate's verdict on the fake
@@ -924,10 +936,10 @@ class AddonRunTests(unittest.TestCase):
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_missing_candidate_fails_cleanly_and_leaves_the_installed_addon(self) -> None:
-        code, stderr = self.run_measure(self.control, self.root / "missing.node")
-        self.assertEqual(1, code, stderr)
-        self.assertIn("missing or empty", stderr)
-        self.assertNotIn("Traceback", stderr)
+        code, stdout, stderr = self.run_streams(self.control, self.root / "missing.node")
+        self.assertEqual(1, code, stdout + stderr)
+        self.assert_error_on_stderr(stdout, stderr, "missing or empty")
+        self.assertNotIn("Traceback", stdout + stderr)
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_stale_backup_from_another_run_is_never_put_in_place(self) -> None:
@@ -965,7 +977,7 @@ class AddonRunTests(unittest.TestCase):
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
     def test_sigterm_while_the_snapshot_is_written_stops_git_archive_too(self) -> None:
@@ -1016,7 +1028,7 @@ class AddonRunTests(unittest.TestCase):
         self.assertFalse(outlived, f"git archive {archive} outlived the run")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
 

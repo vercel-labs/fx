@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -33,9 +35,9 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 import { savedSessionIds } from "./saved-sessions";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
 
 const SKIP = !tmuxAvailable();
@@ -350,7 +352,8 @@ function sandboxSetupPrompt(options: {
 }
 
 // Starts fx in a fresh profile whose settings set experimental.sandbox_execution
-// to `sandboxExecution`, and points it at the module's `gateway`.
+// to `sandboxExecution`, and points it at the module's `gateway`. `command`
+// starts another fx than the built one.
 async function launchSandboxSession(
   sandboxExecution: boolean,
   extras: {
@@ -358,6 +361,7 @@ async function launchSandboxSession(
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
     workspaceFxJson?: string;
+    command?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -396,6 +400,7 @@ async function launchSandboxSession(
     );
   }
   session = await TmuxSession.create({
+    cmd: extras.command,
     cwd: workspace,
     env: {
       HOME: home,
@@ -416,6 +421,22 @@ async function launchSandboxSession(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
+}
+
+/// How often fx wrote `sequence` to the terminal, from its tape. It reads
+/// whole stdout frames and joins their payloads, so a frame still
+/// half-written, a sequence that two writes split, and the input frames that
+/// `FX_RECORD_INPUT` adds cannot change the count. fx records a write after
+/// the terminal takes it, so while fx runs, the newest write can be missing:
+/// each test that counts this way also checks the whole tape once fx exits.
+async function writtenCount(tapePath: string, sequence: string): Promise<number> {
+  const frames = await readWholeStdoutFrames(tapePath, TIMEOUT);
+  return countOccurrences(Buffer.concat(frames.map((frame) => frame.payload)).toString("latin1"), sequence);
+}
+
+/// `writtenCount` over the tape of a session that ended.
+function writtenCountAfterExit(tapePath: string, sequence: string): number {
+  return countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString("latin1"), sequence);
 }
 
 function fileMarkerCount(path: string, marker: string): number {
@@ -1811,6 +1832,40 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    async () => {
+      const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
+      workDirs.push(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true, { command: shellQuote(installedFx) });
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      const setup = prompt.slice(prompt.indexOf("Help me choose where fx runs remote shell commands"));
+      expect(setup).not.toContain("(deleted)");
+      expect(setup).toContain(sandboxSetupPrompt({ fxBin: installedFx }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
     async () => {
       const fxBin = realpathSync(FX_BIN);
@@ -2144,7 +2199,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(filtered).toMatch(serverRow("context7"));
       expect(filtered).not.toMatch(serverRow("linear"));
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      await session.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers"), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-u");
@@ -2227,6 +2282,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(sessionIds).toHaveLength(1);
 
       // A resumed session keeps its title in the tab, even in a new folder.
+      // A resume goes back to the session's own folder while it exists
+      // (D112), so the session works in the new folder once its own is gone.
+      rmSync(workspace, { recursive: true, force: true });
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
@@ -3492,10 +3550,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         stderrPath: fixture.stderrPath,
       });
       await session.waitForComposer(10_000);
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(tapePath).toString("latin1"), sequence);
-      const entersBeforeSkills = alternateCount("\x1b[?1049h");
-      const leavesBeforeSkills = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(tapePath, sequence);
+      const entersBeforeSkills = await alternateCount("\x1b[?1049h");
+      const leavesBeforeSkills = await alternateCount("\x1b[?1049l");
 
       await session.sendKeys("-l '/sk'");
       await session.waitForText("browse and manage skills", 5_000);
@@ -3507,8 +3564,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
       expect(pane).toContain("skills   < All >");
       expect(pane).not.toContain("Claude");
@@ -3544,15 +3601,15 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
-      const entersBeforeDollar = alternateCount("\x1b[?1049h");
-      const leavesBeforeDollar = alternateCount("\x1b[?1049l");
+      const entersBeforeDollar = await alternateCount("\x1b[?1049h");
+      const leavesBeforeDollar = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("$work");
       grid = await waitForSkillsMenu(session, 1);
       expect(composerContains(grid.join("\n"), "$work")).toBe(true);
       expect(grid.join("\n")).toContain("𝒇x");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-[");
       await session.waitForPane(
         (current) =>
@@ -3561,8 +3618,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           !current.includes("↑↓ navigate"),
         5_000,
       );
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeDollar);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeDollar);
       await session.sendKeys("C-u");
 
       await session.sendLiteralText(" $");
@@ -3733,14 +3790,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-[");
       await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
       grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter open"),
@@ -3750,8 +3807,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/settings");
       grid = await waitForSettingsMenu(session);
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("←→ change"),
@@ -3762,8 +3819,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForText("Sessions 0", 5_000);
       grid = await session.capturePaneGrid();
       expect(grid.join("\n")).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       await session.sendKeys("Escape");
       await session.waitForPane(
         (current) => hasEmptyComposer(current) && !current.includes("enter resume"),
@@ -3773,6 +3830,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049h")).toBe(entersBeforeSkills);
+      expect(writtenCountAfterExit(tapePath, "\x1b[?1049l")).toBe(leavesBeforeSkills);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       session = null;
     },
@@ -3913,10 +3972,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
 
-      const alternateCount = (sequence: string) =>
-        countOccurrences(readFileSync(fixture.tapePath).toString("latin1"), sequence);
-      const entersBeforeModelMenu = alternateCount("\x1b[?1049h");
-      const leavesBeforeModelMenu = alternateCount("\x1b[?1049l");
+      const alternateCount = (sequence: string) => writtenCount(fixture.tapePath, sequence);
+      const entersBeforeModelMenu = await alternateCount("\x1b[?1049h");
+      const leavesBeforeModelMenu = await alternateCount("\x1b[?1049l");
 
       await session.sendLiteralText("/mode");
       await session.sendKeys("Enter");
@@ -3938,8 +3996,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       expect(stagedPane).not.toMatch(/^models\s/m);
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       await session.sendKeys("Escape");
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
@@ -3949,8 +4007,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
-      expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
-      expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       // The title shows only the active provider; Tab cycles the rest.
       expect(pane).toContain("models   < All >");
       expect(pane).not.toContain("OpenAI");
@@ -3958,7 +4016,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("xAI");
       expect(pane).not.toContain("Z.AI");
       expect(pane).toContain(currentModel);
-      expect(pane).toContain("1M context   32K output   Fast mode");
+      expect(pane).toContain("1M context   32K output   ⚡︎");
+      expect(pane).not.toContain("Fast mode");
       expect(pane).toContain("Note: Gateway catalog is authenticated with an API key");
       const headerRow = grid.findIndex((line) => /^models\s/.test(line));
       const firstModelRow = grid.findIndex((line) => line.includes("openai/gpt-5.4"));
@@ -4033,6 +4092,8 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049h")).toBe(entersBeforeModelMenu);
+      expect(writtenCountAfterExit(fixture.tapePath, "\x1b[?1049l")).toBe(leavesBeforeModelMenu);
       session = null;
       expect(existsSync(fixture.tapePath)).toBe(true);
       const replay = JSON.parse(
@@ -4252,6 +4313,86 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "a space typed in the /model columns stays in the text while the model list loads and after it fails",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // The models reply waits for the gate, so the list loads until the
+      // test opens it; then every models request fails.
+      const modelsGate = creditsGate();
+      gateway = startFakeGateway([], {
+        models: async () => {
+          await modelsGate.wait;
+          return new Response("models unavailable", { status: 500 });
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-models-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "anthropic/claude-opus-4.8",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+      // A pane capture drops trailing spaces, so each typed text ends in a
+      // visible character when its spaces matter.
+      const composerIs = (pane: string, text: string) =>
+        pane.split("\n").some((line) => isComposerLine(line) && line.replace(/^[ \t]*(?:┃|❯|>)[ \t]?/, "").trimEnd() === text.trimEnd());
+      const typeFresh = async (text: string) => {
+        await session!.sendKeys("C-e");
+        await session!.sendKeys("C-u");
+        await session!.waitForPane(hasEmptyComposer, 5_000);
+        await session!.sendLiteralText(text);
+        return session!.waitForPane((pane) => composerIs(pane, text), 5_000);
+      };
+
+      const loading = await typeFresh("/model opus high x");
+      expect(loading).toContain("loading models...");
+      // Enter applies a typed model and level as typed: with no model list
+      // read, the level stands.
+      await typeFresh("/model openai/gpt-5.5 high");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to openai/gpt-5.5 (effort: high, speed: normal)", 10_000);
+
+      modelsGate.open();
+      await typeFresh("/model ");
+      await session.waitForText("unable to load models", 10_000);
+      for (const text of ["/model opus high x", "/model anthropic/claude-opus-4.8 high x", "/effort hi x"]) {
+        await typeFresh(text);
+      }
+      // A space typed inside a word splits it where it was typed.
+      await typeFresh("/model ab");
+      await session.sendKeys("Left");
+      await session.sendLiteralText(" ");
+      await session.waitForPane((pane) => composerIs(pane, "/model a b"), 5_000);
+
+      await typeFresh("/model anthropic/claude-opus-4.8 xhigh");
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to anthropic/claude-opus-4.8 (effort: xhigh, speed: normal)", 10_000);
+      await session.waitForPane(hasEmptyComposer, 5_000);
+      const settings = JSON.parse(readFileSync(fixture.settingsPath, "utf8"));
+      expect(settings.models?.gateway).toBe("anthropic/claude-opus-4.8");
+      expect(JSON.stringify(settings)).toContain("xhigh");
+
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendKeys("C-u");
+      await session.waitForPane(hasEmptyComposer, 5_000);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model inline catalog keeps shared-prefix ids distinguishable at narrow widths",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -4370,7 +4511,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const grid = await waitForModelsMenu(session, 3);
       const rows = grid.filter((line) => line.includes(" context"));
       expect(rows.map((line) => line.trim().split(/\s+/)[0])).toEqual([baseModel, plainModel, keptModel]);
-      expect(rows[0]).toContain("Fast mode");
+      expect(rows[0]).toMatch(/⚡︎$/);
       expect(rows[2]).toMatch(/\bFast$/);
       await session.sendKeys("Escape");
       await session.waitForPane(
@@ -4630,7 +4771,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("Keep this model turn active.");
-        await session.waitForText("Thinking", 10_000);
+        await session.waitForText("Working", 10_000);
 
         await session.sendLiteralText("/model");
         await session.sendKeys("Tab");
@@ -4704,14 +4845,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("PLAIN_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
 
-      // The catalog's order, no headings, no tags, and Fast mode.
+      // The catalog's order, no headings, no tags, and the Fast mode ⚡︎.
       await session.sendKeys("C-p");
       const menu = await waitForModelsMenu(session, 4);
       const row = (model: string) => menu.find((line) => !isComposerLine(line) && line.includes(model)) ?? "";
       expect(menu.join("\n")).not.toContain("Token Pass");
       expect(menu.join("\n")).not.toContain("All Models");
-      expect(row("zai/glm-5.3")).toContain("200K context   Fast mode");
-      expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   Fast mode");
+      expect(row("zai/glm-5.3")).toContain("200K context   ⚡︎");
+      expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   ⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
@@ -4797,8 +4938,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(menu.some((line) => /^\s*All Models\s*$/.test(line))).toBe(true);
       expect(row("zai/glm-5.3")).toContain("200K context");
       expect(row("zai/glm-5.3")).not.toContain("Fast");
+      expect(row("zai/glm-5.3")).not.toContain("⚡︎");
       expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("Fast");
-      expect(row("provider/fast-model")).toContain("128K context   Fast mode");
+      expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("⚡︎");
+      expect(row("provider/fast-model")).toContain("128K context   ⚡︎");
       expect(row("zai/glm-5.3").indexOf(" context")).toBe(row("provider/plain-model").indexOf(" context"));
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
@@ -4834,7 +4977,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(plain.join("\n")).not.toContain("All Models");
       // The transcript's Token Pass default line also names the model; read
       // the picker's row.
-      expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("Fast mode");
+      expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
@@ -5398,8 +5541,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // DeepSeek is not marked, so it sits with the other models and keeps
       // Fast mode.
       expect(index("deepseek/deepseek-v4.1-flash")).toBeGreaterThan(allModelsHeading);
-      expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("Fast mode");
+      expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("⚡︎");
       expect(menu[index("zai/glm-5.3")]).not.toContain("Fast");
+      expect(menu[index("zai/glm-5.3")]).not.toContain("⚡︎");
       await session.sendKeys("Escape");
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -5742,18 +5886,19 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // A Token Pass model leaves Fast mode out for a team with Token Pass.
       expect(row(menu, "kimi-k3")).toContain("   1M context   128K output");
       expect(row(menu, "kimi-k3")).not.toContain("Fast");
+      expect(row(menu, "kimi-k3")).not.toContain("⚡︎");
       expect(row(menu, "kimi-k3")).not.toContain("Token Pass");
-      expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   Fast mode");
+      expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   ⚡︎");
       expect(row(menu, "nova-pro")).toContain("300K context     8K output");
       expect(row(menu, "5.5-fast")).toContain("1M context   128K output   Fast");
       expectOneColumn(menu, " context");
       expectOneColumn(menu, " output");
-      expect(new Set([row(menu, "gpt-6.1-terra").indexOf("Fast mode"), row(menu, "5.5-fast").indexOf("Fast", row(menu, "5.5-fast").indexOf(" output"))]).size).toBe(1);
+      expect(new Set([row(menu, "gpt-6.1-terra").indexOf("⚡︎"), row(menu, "5.5-fast").indexOf("Fast", row(menu, "5.5-fast").indexOf(" output"))]).size).toBe(1);
 
       // Narrow: the speed column goes first, then the output column, and the
       // columns that stay still line up.
       await session.resizeWindow(56, 32);
-      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" output") && !pane.includes("Fast mode"), 5_000);
+      await session.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") === 5 && pane.includes(" output") && !row(pane.split("\n"), "gpt-6.1-terra").includes("⚡︎"), 5_000);
       menu = await session.capturePaneGrid();
       expectOneColumn(menu, " context");
       expectOneColumn(menu, " output");
@@ -5961,7 +6106,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("Request the catalog approval fixture.");
-      await session.waitForText("Thinking", 10_000);
+      await session.waitForText("Working", 10_000);
       await session.sendLiteralText("$");
       await waitForSkillsMenu(session, 4);
 
@@ -7442,9 +7587,25 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
     { id: "openai/gpt-5.4", type: "language", released: 300, tags: ["tool-use"], context_window: 400_000 },
   ];
 
-  async function start(withGateway: boolean) {
+  async function start(withGateway: boolean, options: { replies?: string[]; history?: string; skill?: string } = {}) {
     const fixture = createSkillRankingFixture();
     writeFileSync(join(fixture.workspace, "notes-alpha.md"), "alpha\n");
+    if (options.skill !== undefined) {
+      mkdirSync(join(fixture.home, ".fx", "skills", options.skill), { recursive: true });
+      writeFileSync(
+        join(fixture.home, ".fx", "skills", options.skill, "SKILL.md"),
+        `---\nname: ${options.skill}\ndescription: a skill with a UTF-8 name\n---\n\nBody\n`,
+      );
+    }
+    if (options.history !== undefined) {
+      // Prompt history reads only a private profile folder and file.
+      chmodSync(join(fixture.home, ".fx"), 0o700);
+      writeFileSync(
+        join(fixture.home, ".fx", "history.jsonl"),
+        `${JSON.stringify({ schema_version: 1, timestamp_ms: 1, workspace_root: fixture.workspace, text: options.history })}\n`,
+        { mode: 0o600 },
+      );
+    }
     const env: Record<string, string | undefined> = {
       HOME: fixture.home,
       AI_GATEWAY_API_KEY: undefined,
@@ -7452,7 +7613,7 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       FX_AUTO_UPGRADE: "0",
     };
     if (withGateway) {
-      gateway = startFakeGateway([], { models: escModels });
+      gateway = startFakeGateway((options.replies ?? []).map((reply) => fakeGatewayFinalText(reply)), { models: escModels });
       Object.assign(env, {
         AI_GATEWAY_API_KEY: "fake-esc-key",
         FX_GATEWAY_BASE_URL: gateway.baseUrl,
@@ -7595,6 +7756,190 @@ describe.skipIf(SKIP)("tui: Esc hides a picker list until the next edit", () => 
       await open.waitForPane((pane) => composerContains(pane, "ESC_HISTORY_ENTRY"), 5_000);
       await open.sendKeys("Down");
       await open.waitForPane((pane) => composerContains(pane, "$zig") && listRow(pane, "zig-best-practices"), 5_000);
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  const skillNames = ["zig-best-practices", "workflow-helper"];
+
+  // The skill whose row draws in the selected style. tmux carries a style
+  // from one line to the next, so it is read from every SGR since a reset.
+  function highlightedSkill(escapes: string): string {
+    let style = "";
+    for (const line of escapes.split("\n")) {
+      for (const part of line.split(/(\x1b\[[0-9;]*m)/)) {
+        if (part.startsWith("\x1b[")) {
+          style = part === "\x1b[0m" || part === "\x1b[m" ? "" : style + part;
+          continue;
+        }
+        const name = skillNames.find((candidate) => part.trimStart().startsWith(candidate));
+        if (name && style.includes("\x1b[1m") && style.includes("38;5;255")) return name;
+      }
+    }
+    return "";
+  }
+
+  const firstListedSkill = (pane: string) =>
+    pane
+      .split("\n")
+      .filter((line) => !isComposerLine(line))
+      .map((line) => skillNames.find((name) => line.trimStart().startsWith(name)))
+      .find((name) => name !== undefined);
+
+  // The list reorders for its query in the frame that moves the highlight.
+  async function waitForListHighlighting(open: TmuxSession, expected: string) {
+    await open.waitForPane((pane) => firstListedSkill(pane) === expected, 5_000);
+    expect(highlightedSkill(await open.capturePaneEscapes())).toBe(expected);
+  }
+
+  // The prompt the fake gateway was sent, after the turn that answers it ends.
+  async function waitForSentPrompt(open: TmuxSession, reply: string, prompt: string) {
+    await open.waitForReplyAndTurnEnd(reply, 15_000);
+    expect(gateway!.requests.map((request) => gatewayPromptText(request.body)).some((text) => text.includes(prompt))).toBe(true);
+  }
+
+  test(
+    "a history recall shows no $ list until an edit, even while a $ list with no rows is open",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["RECALL_SENT"], history: "$zig" });
+      await open.sendLiteralText("$zzzz");
+      await open.waitForPane((pane) => composerContains(pane, "$zzzz"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendKeys("Up");
+      const recalled = await open.waitForPane((pane) => composerContains(pane, "$zig") && !composerContains(pane, "$zzzz"), 5_000);
+      expect(listRow(recalled, "zig-best-practices")).toBe(false);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "RECALL_SENT", "$zig");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ list typed before text closes once the cursor leaves its word, and Enter sends the text",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["MID_TEXT_SENT"] });
+      await open.sendLiteralText(" fix this");
+      await open.waitForPane((pane) => composerContains(pane, " fix this"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$z");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this") && listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("End");
+      await open.sendLiteralText("!");
+      await open.waitForPane((pane) => composerContains(pane, "$z fix this!") && !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "MID_TEXT_SENT", "$z fix this!");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a cursor move in a $ word moves the list's query with it, so Enter takes the row it highlights",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("s tail");
+      await open.waitForPane((pane) => composerContains(pane, "s tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigs tail"), 5_000);
+      await waitForListHighlighting(open, "zig-best-practices");
+      // `$|zigs tail`: the query is empty, so the list starts at the fx skill.
+      for (let step = 0; step < 3; step += 1) await open.sendKeys("Left");
+      await waitForListHighlighting(open, "workflow-helper");
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane(
+        (pane) => composerContains(pane, "workflow-helper zigs tail") && !listRow(pane, "workflow-helper"),
+        5_000,
+      );
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a cursor move that leaves a $ word's matches closes the list, so Enter sends the text",
+    async () => {
+      const { fixture, open } = await start(true, { replies: ["RIGHT_SENT"] });
+      await open.sendLiteralText("x tail");
+      await open.waitForPane((pane) => composerContains(pane, "x tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => composerContains(pane, "$zigx tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // `$zigx| tail` matches no skill.
+      await open.sendKeys("Right");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Enter");
+      await waitForSentPrompt(open, "RIGHT_SENT", "$zigx tail");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a $ name with UTF-8 letters keeps its list at the cursor, and Enter puts in the whole skill name",
+    async () => {
+      const { fixture, open } = await start(false, { skill: "café-tools" });
+      const composerLine = (pane: string) => pane.split("\n").find(isComposerLine)?.trim() ?? "";
+      await open.sendLiteralText("$caf");
+      await open.waitForPane((pane) => listRow(pane, "café-tools"), 5_000);
+      await open.sendLiteralText("é");
+      await open.waitForPane((pane) => composerContains(pane, "$café") && listRow(pane, "café-tools"), 5_000);
+      // The bound skill draws as its name, without the `$`.
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerLine(pane) === "┃ café-tools" && !listRow(pane, "café-tools"), 5_000);
+      await open.sendKeys("C-u");
+      await open.waitForPane(hasEmptyComposer, 5_000);
+
+      await open.sendLiteralText(" tail");
+      await open.waitForPane((pane) => composerContains(pane, " tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$café");
+      await open.waitForPane((pane) => composerContains(pane, "$café tail") && listRow(pane, "café-tools"), 5_000);
+      await open.sendKeys("Enter");
+      await open.waitForPane((pane) => composerLine(pane) === "┃ café-tools tail" && !listRow(pane, "café-tools"), 5_000);
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
+      await quit(open, fixture);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the $ list follows the cursor as the @ list does, and a list Esc hid stays hidden while the cursor moves",
+    async () => {
+      const { fixture, open } = await start(false);
+      await open.sendLiteralText("x tail");
+      await open.waitForPane((pane) => composerContains(pane, "x tail"), 5_000);
+      await open.sendKeys("Home");
+      await open.sendLiteralText("$zig");
+      await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      for (const [leave, back] of [["Home", "Right"], ["End", "C-a"], ["C-e", "C-a"]] as const) {
+        await open.sendKeys(leave);
+        await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+        await open.sendKeys(back);
+        if (back === "C-a") await open.sendKeys("Right");
+        await open.waitForPane((pane) => listRow(pane, "zig-best-practices"), 5_000);
+      }
+      // `$|zigx tail`
+      const afterDollar = await open.waitForCursor(() => true);
+      await open.sendKeys("Escape");
+      await open.waitForPane((pane) => !listRow(pane, "zig-best-practices"), 5_000);
+      await open.sendKeys("Right");
+      await open.sendKeys("Right");
+      await open.sendKeys("Left");
+      // fx draws the frame before it places the cursor.
+      await open.waitForCursor((at) => at.row === afterDollar.row && at.col === afterDollar.col + 1);
+      expect(listRow(await open.capturePane(), "zig-best-practices")).toBe(false);
+      // `$|igx tail`: the edit shows the list again.
+      await open.sendKeys("BSpace");
+      await open.waitForPane((pane) => composerContains(pane, "$igx tail") && listRow(pane, "zig-best-practices"), 5_000);
+      // Ctrl+U in `quit` clears only the text before the cursor.
+      await open.sendKeys("End");
       await quit(open, fixture);
     },
     TEST_TIMEOUT,

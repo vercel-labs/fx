@@ -137,7 +137,7 @@ pub const Fact = enum {
     /// continues from (`requestCheckpoint`).
     checkpoints,
     /// The saved history, which a read visits turn by turn
-    /// (`visitHistory`). A journal folds its events into the session's
+    /// (`visitHistoryWithHeld`). A journal folds its events into the session's
     /// history when it opens, and keeps no history a read visits.
     saved_history,
     /// Each reply's usage.
@@ -1248,12 +1248,15 @@ pub const SessionSink = union(enum) {
 
     // -- reads --------------------------------------------------------------
 
-    /// Visits the saved history, oldest turn first.
-    pub fn visitHistory(self: SessionSink, alloc: Allocator, visitor: anytype) !void {
-        switch (self) {
-            .none, .snapshot_store, .journal => return error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.visitHistory(alloc, visitor),
-        }
+    /// Visits the saved history, oldest turn first. When a damaged line
+    /// stops the read, the turns of `held`, the history in memory, that come
+    /// after it follow, and it returns true
+    /// (`session_adapter.Session.visitHistoryWithHeld`).
+    pub fn visitHistoryWithHeld(self: SessionSink, alloc: Allocator, held: []const types.HistoryTurn, visitor: anytype) !bool {
+        return switch (self) {
+            .none, .snapshot_store, .journal => error.SessionPersistenceUnavailable,
+            .v2 => |log| try log.visitHistoryWithHeld(alloc, held, visitor),
+        };
     }
 
     // -- history pages (`src/acp/history_pages.zig`) ------------------------
@@ -1268,18 +1271,18 @@ pub const SessionSink = union(enum) {
 
     /// Where the history page that ends before `before`, or at the newest
     /// line when null, begins.
-    pub fn historyPageStart(self: SessionSink, alloc: Allocator, before: ?session_adapter.LogCursor) !Session.PageStart {
+    pub fn historyPageStart(self: SessionSink, before: ?session_adapter.LogCursor) !Session.PageStart {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.historyPageStart(alloc, before),
+            .v2 => |log| try log.historyPageStart(before),
         };
     }
 
     /// Whether `at` is a line a history page can begin at.
-    pub fn isHistoryPageStart(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+    pub fn isHistoryPageStart(self: SessionSink, at: session_adapter.LogCursor) !bool {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.isHistoryPageStart(alloc, at),
+            .v2 => |log| try log.isHistoryPageStart(at),
         };
     }
 
@@ -1295,18 +1298,18 @@ pub const SessionSink = union(enum) {
 
     /// The newest line, where a paged load's pages end: none yet for a new
     /// session no turn has written, or damaged when it can't be read.
-    pub fn historyEnd(self: SessionSink, alloc: Allocator) !Session.HistoryEnd {
+    pub fn historyEnd(self: SessionSink) !Session.HistoryEnd {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.historyEnd(alloc),
+            .v2 => |log| try log.historyEnd(),
         };
     }
 
     /// Whether the line `at` names is still there, with its seq.
-    pub fn hasHistoryLine(self: SessionSink, alloc: Allocator, at: session_adapter.LogCursor) !bool {
+    pub fn hasHistoryLine(self: SessionSink, at: session_adapter.LogCursor) !bool {
         return switch (self) {
             .none, .journal, .snapshot_store => error.SessionPersistenceUnavailable,
-            .v2 => |log| try log.hasHistoryLine(alloc, at),
+            .v2 => |log| try log.hasHistoryLine(at),
         };
     }
 

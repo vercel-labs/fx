@@ -49,7 +49,7 @@ pub const Event = union(enum) {
     attempt_restart: []u8,
     /// The unfinished tail of the answer, shown until the text it follows is
     /// committed. It replaces the tail sent before it.
-    assistant_tail: []Event,
+    assistant_tail: AssistantTail,
 
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
         return switch (self) {
@@ -60,7 +60,10 @@ pub const Event = union(enum) {
             .attempt_start => .attempt_start,
             .operational_text_shown => .operational_text_shown,
             .attempt_restart => |text| .{ .attempt_restart = try alloc.dupe(u8, text) },
-            .assistant_tail => |events| .{ .assistant_tail = try cloneEventSlice(alloc, events) },
+            .assistant_tail => |tail| .{ .assistant_tail = .{
+                .events = try cloneEventSlice(alloc, tail.events),
+                .queued_ns = tail.queued_ns,
+            } },
         };
     }
 
@@ -85,9 +88,9 @@ pub const Event = union(enum) {
             .code_block => |block| block.language.len +| block.code.len,
             .thematic_rule, .attempt_start, .operational_text_shown => 1,
             .attempt_restart => |text| text.len,
-            .assistant_tail => |events| blk: {
+            .assistant_tail => |tail| blk: {
                 var total: usize = 0;
-                for (events) |event| total +|= event.retainedByteCount();
+                for (tail.events) |event| total +|= event.retainedByteCount();
                 break :blk total;
             },
         };
@@ -100,10 +103,18 @@ pub const Event = union(enum) {
             .code_block => |*block| block.deinit(alloc),
             .thematic_rule, .attempt_start, .operational_text_shown => {},
             .attempt_restart => |text| alloc.free(text),
-            .assistant_tail => |events| freeEventSlice(alloc, events),
+            .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
         }
         self.* = undefined;
     }
+};
+
+pub const AssistantTail = struct {
+    events: []Event,
+    /// When fx's worker queued the tail for the screen. The TUI's reveal
+    /// counts its window from here, so a screen that falls behind catches up
+    /// (`tests/tla/assistant_stream/StreamTail.tla` `BoundedStall`).
+    queued_ns: i128,
 };
 
 fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Event {
@@ -117,6 +128,136 @@ fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Ev
         out[cloned] = try source[cloned].clone(alloc);
     }
     return out;
+}
+
+/// The word pieces `events` show, as the TUI reveal counts them: each word of
+/// text with the blanks after it, and each table, code block, or rule as one.
+pub fn wordCount(events: []const Event) usize {
+    var count: usize = 0;
+    for (events) |event| count += eventWordCount(event);
+    return count;
+}
+
+/// The bytes of the text `events` show.
+pub fn textBytes(events: []const Event) usize {
+    var bytes: usize = 0;
+    for (events) |event| switch (event) {
+        .text, .attempt_restart => |text| bytes += text.len,
+        else => {},
+    };
+    return bytes;
+}
+
+fn eventWordCount(event: Event) usize {
+    return switch (event) {
+        .text, .attempt_restart => |text| textWordCount(text),
+        .table, .code_block, .thematic_rule => 1,
+        .attempt_start, .operational_text_shown, .assistant_tail => 0,
+    };
+}
+
+fn textWordCount(text: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < text.len) : (count += 1) pos = display_width.nextWordPieceEnd(text, pos, true);
+    return count;
+}
+
+/// The first `words` pieces of `events`, as `wordCount` counts them, for a
+/// reveal that shows part of a tail. A cut text keeps each escape sequence
+/// whole and closes the styles and the link it leaves open. The caller owns
+/// the result (`freeEventSlice`).
+pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
+    var out: std.ArrayList(Event) = .empty;
+    errdefer {
+        for (out.items) |*event| event.deinit(alloc);
+        out.deinit(alloc);
+    }
+    var left = words;
+    for (events) |event| {
+        const event_words = eventWordCount(event);
+        if (event_words <= left) {
+            try out.append(alloc, try event.clone(alloc));
+            left -= event_words;
+            continue;
+        }
+        if (left > 0) switch (event) {
+            .text => |text| try out.append(alloc, .{ .text = try cutText(alloc, text, left) }),
+            .attempt_restart => |text| try out.append(alloc, .{ .attempt_restart = try cutText(alloc, text, left) }),
+            else => {},
+        };
+        break;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+const sgr_reset = "\x1b[0m";
+const osc8_close = "\x1b]8;;\x1b\\";
+
+fn cutText(alloc: Allocator, text: []const u8, words: usize) Allocator.Error![]u8 {
+    var end: usize = 0;
+    for (0..words) |_| end = display_width.nextWordPieceEnd(text, end, true);
+    const kept = text[0..end];
+    const open = openStylesAndLink(kept);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, kept);
+    if (open.link) try out.appendSlice(alloc, osc8_close);
+    if (open.styles) try out.appendSlice(alloc, sgr_reset);
+    return out.toOwnedSlice(alloc);
+}
+
+const OpenAtEnd = struct { styles: bool = false, link: bool = false };
+
+/// Whether `bytes` ends inside a style or an OSC 8 link. Any SGR other than
+/// a plain reset counts as a style, since closing one more is harmless.
+fn openStylesAndLink(bytes: []const u8) OpenAtEnd {
+    var open: OpenAtEnd = .{};
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+        const end = display_width.ansiSequenceEnd(bytes, index);
+        if (end <= index) {
+            index += 1;
+            continue;
+        }
+        const sequence = bytes[index..end];
+        if (std.mem.startsWith(u8, sequence, "\x1b[") and sequence[sequence.len - 1] == 'm') {
+            open.styles = !(std.mem.eql(u8, sequence, "\x1b[0m") or std.mem.eql(u8, sequence, "\x1b[m"));
+        } else if (std.mem.startsWith(u8, sequence, "\x1b]8;")) {
+            const params_end = std.mem.findScalarPos(u8, sequence, 4, ';') orelse sequence.len;
+            const uri_start = @min(params_end + 1, sequence.len);
+            open.link = uri_start < sequence.len and !std.mem.startsWith(u8, sequence[uri_start..], "\x1b\\") and sequence[uri_start] != 0x07;
+        }
+        index = end;
+    }
+    return open;
+}
+
+test "a tail cut keeps whole word pieces and closes the style and link it leaves open" {
+    const alloc = std.testing.allocator;
+    var bold_text = "plain \x1b[1mbold words\x1b[0m end".*;
+    var link_text = "see \x1b]8;;https://example.com\x1b\\the link\x1b]8;;\x1b\\ now".*;
+    const events = [_]Event{ .{ .text = &bold_text }, .thematic_rule, .{ .text = &link_text } };
+    try std.testing.expectEqual(@as(usize, 4 + 1 + 4), wordCount(&events));
+
+    const bold_cut = try cutToWords(alloc, &events, 2);
+    defer freeEventSlice(alloc, bold_cut);
+    try std.testing.expectEqual(@as(usize, 1), bold_cut.len);
+    try std.testing.expectEqualStrings("plain \x1b[1mbold \x1b[0m", bold_cut[0].text);
+
+    const link_cut = try cutToWords(alloc, &events, 4 + 1 + 2);
+    defer freeEventSlice(alloc, link_cut);
+    try std.testing.expectEqual(@as(usize, 3), link_cut.len);
+    try std.testing.expect(link_cut[1] == .thematic_rule);
+    try std.testing.expectEqualStrings("see \x1b]8;;https://example.com\x1b\\the \x1b]8;;\x1b\\", link_cut[2].text);
+
+    const whole = try cutToWords(alloc, &events, wordCount(&events));
+    defer freeEventSlice(alloc, whole);
+    try std.testing.expectEqualStrings(&link_text, whole[2].text);
 }
 
 /// Frees every event in `events` and the slice itself.
@@ -1730,6 +1871,90 @@ test "non-URL and unsafe inline code stays literal" {
     defer out.deinit(alloc);
     try processor.push(alloc, input, &out);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+}
+
+// FXC-3745: no part of a link's address may turn around or hide from the
+// reader, who sees only its text in the reply.
+test "a link whose address holds a character that draws nothing or turns text around stays text" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    // From U+00AD on, format characters that the escapes' list lacks
+    // (#5443's gate).
+    const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
+    for (hidden_characters) |hidden| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+        try std.testing.expectEqualStrings(input, out.items);
+    };
+}
+
+// #5443's gate: in prose, a control in an address becomes its visible escape
+// before the parser reads the line, so the link it makes holds only text
+// and no control reaches the terminal.
+test "prose shows a control in a link's address as its escape, so the link holds no control" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    const Case = struct { control: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .control = "\x1b", .shown = "\\x1b" },
+        .{ .control = "\x07", .shown = "\\x07" },
+        .{ .control = "\x7f", .shown = "\\x7f" },
+        .{ .control = "\u{9b}", .shown = "\\u{009b" },
+    };
+    for (cases) |case| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", case.control);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        errdefer std.debug.print("out {f}\n", .{std.zig.fmtString(out.items)});
+        const target = try std.mem.concat(alloc, u8, &.{ ";https://a.example/", case.shown });
+        defer alloc.free(target);
+        try std.testing.expect(std.mem.find(u8, out.items, target) != null);
+        // fx's own escapes are the only ones: each opens a style or a link,
+        // or ends a link.
+        for (out.items, 0..) |byte, index| {
+            if (byte == 0x1b) {
+                try std.testing.expect(index + 1 < out.items.len and std.mem.findScalar(u8, "[]\\", out.items[index + 1]) != null);
+            } else {
+                try std.testing.expect(byte >= 0x20 or byte == '\n');
+            }
+            try std.testing.expect(byte != 0x7f);
+        }
+        try std.testing.expect(std.mem.find(u8, out.items, "\u{9b}") == null);
+    };
+}
+
+test "a link whose address holds other UTF-8 text, or whose text holds an emoji sequence, stays a link" {
+    const alloc = std.testing.allocator;
+    const Case = struct { input: []const u8, target: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "See [Zürich](https://例え.jp/Zürich) now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "Zürich" },
+        .{ .input = "See <https://例え.jp/Zürich> now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        .{ .input = "See https://例え.jp/Zürich now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        // The link's text keeps its emoji sequence, joiner and all.
+        .{ .input = "See [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) now.\n", .target = ";https://example.com/dev\x1b\\", .text = "\u{1f469}\u{200d}\u{1f4bb} dev" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(case.input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, case.input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, case.target) != null);
+        try std.testing.expect(std.mem.find(u8, out.items, case.text) != null);
+    }
 }
 
 test "unsafe bare URL renders literally" {

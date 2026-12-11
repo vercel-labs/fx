@@ -59,6 +59,15 @@ const UNREACHED_STATES: Record<string, string> = {
   "hung_up|stdin_prompt|none|openErr=false|catch=true|running|none": "transient internal window between pty close and next read",
 };
 
+// How long the driver waits for fx to exit once it closed fx's terminal,
+// before it kills fx. fx sees a hang-up within one poll of 100 ms or less,
+// and its commands here exit at most about 120 ms after it, also on a fully
+// loaded machine, so only fx that never ends reaches this. A runner that
+// stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
+// keeps each test, with its other work, inside its 30 s test timeout, so a
+// real hang fails here with fx killed and its wait printed.
+const CHILD_EXIT_BOUND_S = 15;
+
 const PTY_DRIVER = [
   "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
   "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
@@ -159,19 +168,21 @@ const PTY_DRIVER = [
   "                break",
   "    else:",
   "        os.close(master)",
-  "try: rc = proc.wait(timeout=3.0)",
+  "closed_at = time.monotonic()",
+  `try: rc = proc.wait(timeout=${CHILD_EXIT_BOUND_S})`,
   "except subprocess.TimeoutExpired:",
   "    try: os.killpg(proc.pid, signal.SIGKILL)",
   "    except (ProcessLookupError, PermissionError):",
   "        try: proc.kill()",
   "        except ProcessLookupError: pass",
   "    rc = proc.wait(timeout=2.0)",
+  "wait_ms = round((time.monotonic() - closed_at) * 1000)",
   "if err_master is not None:",
   "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
   "    os.close(err_master)",
   "else:",
   "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
-  "print(json.dumps({'status': rc, 'stderr': stderr_txt}))",
+  "print(json.dumps({'status': rc, 'stderr': stderr_txt, 'wait_ms': wait_ms}))",
 ].join("\n");
 
 async function loadGraphKeys(): Promise<Set<string>> {
@@ -252,7 +263,9 @@ async function runPty(opts: {
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
     if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
-    const observed = JSON.parse(lines[lines.length - 1]!);
+    const { wait_ms: waitMs, ...observed } = JSON.parse(lines[lines.length - 1]!);
+    const killed = observed.status === -9 ? `, killed: no exit within ${CHILD_EXIT_BOUND_S} s` : "";
+    console.log(`cli_hangup: fx ${opts.argv.join(" ")} (${opts.mode}) ended ${observed.status} ${waitMs} ms after its terminal closed${killed}`);
     if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
     return observed;
   } finally {
@@ -523,8 +536,6 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const issuerRequests: string[] = [];
       const vercelIssuer = Bun.serve({
         hostname: "127.0.0.1",
@@ -831,8 +842,6 @@ describe.skipIf(!PYTHON)("sign-in on a hung-up stdin", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-${signIn.name}-`)));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const browser = fakeBrowserLauncher(root);
       const issuer = Bun.serve({
         hostname: "127.0.0.1",
@@ -914,8 +923,6 @@ describe.skipIf(!PYTHON)("sign-in prints no address on a hung-up stdin", () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-quiet-${signIn.name}-`)));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // The Google provider ships dark; this profile turns it on (`src/core/config/experiments.zig`).
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { google: true } }));
       const browser = fakeBrowserLauncher(root);
       const origin = countingOAuthOrigin();
       try {
@@ -1312,7 +1319,7 @@ describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
         mode: "ask_stream",
         argv: ["ask", "--no-save", "Reply."],
         cwd: workspace,
-        needle: "Thinking",
+        needle: "Working",
         onPtyClosed: () => releaseReply(),
         env: {
           HOME: home,

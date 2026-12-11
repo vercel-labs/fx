@@ -237,6 +237,7 @@ pub const Context = struct {
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
     mcp_tool_name: ?tool_mcp_runtime.ToolNameFn = null,
+    mcp_permission: ?tool_mcp_runtime.PermissionFn = null,
     mcp_access_changed: ?tool_mcp_runtime.AccessChangedFn = null,
     mcp_validate_tool: ?tool_mcp_runtime.ValidateToolFn = null,
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
@@ -1256,9 +1257,12 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
 fn retainNestedAlwaysGrants(
     ctx: Context,
     arena: Allocator,
-    call: ToolCall,
+    asked_call: ToolCall,
     outcome: command_admission.PermissionOutcome,
 ) !void {
+    // The grant names the tool by the permission name admission judged it by.
+    var call = asked_call;
+    if (call.mcp_permission == null) call.mcp_permission = outcome.mcp_permission;
     const prompter = ctx.permission_prompter orelse return;
     if (prompter.retain_grant_fn == null) return;
     const shell_epoch = outcome.human_approval.shell_epoch;
@@ -1328,7 +1332,7 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     if (toolbox.isCall(tool)) return null;
     const spec = state.runtime.tool_registry.lookup(tool) orelse return switch (try lookupToolboxMcpTool(state.runtime, arena, tool)) {
-        .found => |found| .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
+        .found => |found| if (try mcpOpenDenied(state.runtime, arena, tool)) null else .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
         .rejected => |why| .{ .unavailable = .{ .model = why } },
         .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(state.runtime)) stale: {
             const texts = try staleViewRefusalTexts(arena, tool);
@@ -1535,6 +1539,7 @@ const BridgeCallRow = struct {
 };
 
 const bridge_call_cancelled: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "The call was cancelled before it was sent. Nothing ran." };
+const bridge_lookup_cancelled: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "The lookup was cancelled." };
 
 /// The first pause before a call whose MCP server had no room goes again.
 /// Each pause doubles, up to `max_server_room_pause_ms`.
@@ -1573,7 +1578,10 @@ fn callBridgeToolWithin(
     const started_ms = io_mod.awakeMilliTimestamp();
     var pause_ms = server_room_pause_ms;
     const answer = while (true) {
-        // A cancelled call is never sent: the runtime posts a call before it reads the cancel.
+        // The runtime sends no call cancelled before it is queued
+        // (`Runtime.submit`). This check, also after a wait for room, ends
+        // such a call before its binding check and its row, with a reply
+        // that says nothing ran.
         if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
@@ -1645,6 +1653,8 @@ fn lookupBridge(
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
+    // A lookup cancelled before it starts, or between pages, reads no more.
+    if (cancel.load(.acquire)) return bridge_lookup_cancelled;
     var out: std.Io.Writer.Allocating = .init(arena);
     switch (question) {
         .help => |tool| {
@@ -1671,6 +1681,7 @@ fn lookupBridge(
             limits.mcp_search_result_bytes.value = .{ .bytes = bridge_search_page_bytes };
             var cursor: ?[]const u8 = null;
             for (0..max_bridge_list_pages) |_| {
+                if (cancel.load(.acquire)) return bridge_lookup_cancelled;
                 const request: capability_retrieval.Request = .{
                     .query = query,
                     .kind = .mcp,
@@ -2056,6 +2067,23 @@ fn toolExecutionResultFromDispatch(
 /// `fx mcp call`, the per-step refresh, and the dispatch context's field.
 fn mcpRulesOf(ctx: Context) types.PermissionRuleSet {
     return permissions.mcpRules(ctx.permission_mode, ctx.permission_rules);
+}
+
+/// Whether the open rules deny opening MCP tool `alias`, read on the tool
+/// the catalog holds under it now. Admission decided the open on the tool it
+/// found then, and the list may have changed since, so only an open reads
+/// them again here; a run never reads the open rules. A tool gone by now
+/// shows no definition.
+fn mcpOpenDenied(ctx: Context, arena: Allocator, alias: []const u8) !bool {
+    const rules = mcpRulesOf(ctx);
+    if (rules.rules.len == 0) return false;
+    const runtime_context = ctx.mcp_ctx orelse return false;
+    const lookup = ctx.mcp_permission orelse return false;
+    return switch (try lookup(runtime_context, arena, alias, rules, ctx.mcp_access)) {
+        .found => |permission| permissions.mcpRuleDecision(rules, "mcp_select_tool", permissions.McpNames.of(permission, alias)) == .deny,
+        .missing => true,
+        .no_catalog => false,
+    };
 }
 
 pub fn snapshotMcpDefinition(ctx: Context, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
@@ -2806,6 +2834,7 @@ fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
         .context = ctx.mcp_ctx,
         .has_tool = ctx.mcp_has_tool,
         .tool_name = ctx.mcp_tool_name,
+        .permission = ctx.mcp_permission,
         .validate_tool = ctx.mcp_validate_tool,
         .call_tool = ctx.mcp_call_tool,
         .access = ctx.mcp_access,
@@ -8398,6 +8427,40 @@ test "every MCP reader takes the host's rules outside full access and none in it
         _ = try lookupBridge(@ptrCast(&bridge), arena, .{ .search = "read" }, &cancel);
         try std.testing.expectEqual(case.rules, permission_context.search_rule_count);
     }
+}
+
+/// A search whose every page names one tool and a next page, and that sets
+/// the lookup's cancel once it has given `cancel_after` pages.
+const PagingSearch = struct {
+    pages: usize = 0,
+    cancel_after: usize,
+
+    fn search(raw_ctx: *anyopaque, arena: Allocator, _: capability_retrieval.Request, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, cancel: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
+        const self: *PagingSearch = @ptrCast(@alignCast(raw_ctx));
+        self.pages += 1;
+        if (self.pages == self.cancel_after) cancel.?.store(true, .release);
+        return .{ .model_output = try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_read\",\"server\":\"fs\",\"description\":\"Read\",\"input_schema\":{{\"type\":\"object\"}},\"tags\":[\"fs\",\"read\"]}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{self.pages}) };
+    }
+};
+
+test "a bridge lookup cancelled before it starts reads nothing, and one cancelled between pages reads no more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var paging: PagingSearch = .{ .cancel_after = 1 };
+    var rt = TestRuntime{ .mcp_ctx = @ptrCast(&paging), .mcp_search_tools = PagingSearch.search };
+    defer rt.deinit(std.testing.allocator);
+    var bridge = McpCallBridgeState{ .runtime = rt.context() };
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const before = try lookupBridge(@ptrCast(&bridge), arena, .{ .list = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, before.status);
+    try std.testing.expectEqual(@as(usize, 0), paging.pages);
+
+    cancel.store(false, .release);
+    const between = try lookupBridge(@ptrCast(&bridge), arena, .{ .list = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, between.status);
+    try std.testing.expectEqual(@as(usize, 1), paging.pages);
 }
 
 test "MCP dynamic tool cannot execute before it is advertised" {

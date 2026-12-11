@@ -8,7 +8,7 @@ import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 
 // `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
 
@@ -17,12 +17,15 @@ const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.m
 const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
+/** Fixture servers a test started, stopped after it. */
+const fixtureStops: (() => void)[] = [];
 
 afterEach(async () => {
   if (tui) await tui.kill();
   tui = null;
   gateway?.stop();
   gateway = null;
+  for (const stop of fixtureStops.splice(0)) stop();
   for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -1183,6 +1186,113 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("the status line counts the MCP servers fx connects at launch, with no activity row, and goes once they are ready", async () => {
+    // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
+    const root = createRoot({
+      mcpServers: {
+        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000" } }),
+        quick: fixtureServer(),
+      },
+    });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    try {
+      await tui.waitForComposer(15_000);
+      // The status line names the count; no activity row says it.
+      const connecting = await tui.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
+      expect(connecting).not.toMatch(/Connecting \d+ MCP server/);
+      // Once `slow` is ready, nothing is connecting, and the count goes.
+      await tui.waitForPane((pane) => !pane.includes("MCP: connecting"), 15_000);
+      await tui.sendText("/mcp");
+      const menu = await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
+      expect(menu).not.toContain("MCP: connecting");
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
+  // Starts fx with one server, `flaky`, that `script` runs: each start of it adds a line to `starts`.
+  async function startWithFlakyServer(script: string, extra: (home: string) => Record<string, unknown> = () => ({})) {
+    const root = createRoot();
+    const startsPath = join(root.home, "starts");
+    const scriptPath = join(root.home, "flaky.sh");
+    writeFileSync(scriptPath, script);
+    writeFileSync(root.profilePath, JSON.stringify({
+      mcpServers: { flaky: { command: "/bin/sh", args: [scriptPath, startsPath, process.execPath, MODERN_FIXTURE], ...extra(root.home) } },
+    }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    const starts = () => (existsSync(startsPath) ? readFileSync(startsPath, "utf8").split("\n").filter(Boolean).length : 0);
+    return { root, starts };
+  }
+
+  test.skipIf(!tmuxAvailable())("a server whose every attempt fails is counted in its first attempt, then the status line says it keeps failing", async () => {
+    // Each attempt takes 2 s and fails; fx waits 1 s, then 2 s, before the next.
+    const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
+    try {
+      await tui!.waitForComposer(15_000);
+      await tui!.waitForPane((pane) => pane.includes("MCP: connecting 1"), 10_000);
+      // From the first failure on, the note stays through the second attempt and the wait before the third, and
+      // no later attempt is counted.
+      await tui!.waitForPane((pane) => pane.includes("flaky keeps failing · /mcp"), 10_000);
+      let counted = "";
+      let quiet = "";
+      await tui!.waitForPane((pane) => {
+        const attempt = starts();
+        if (attempt === 2 && pane.includes("MCP: connecting")) counted = pane;
+        if (attempt === 2 && !pane.includes("flaky keeps failing")) quiet = pane;
+        return attempt >= 3;
+      }, 20_000);
+      expect(counted).toBe("");
+      expect(quiet).toBe("");
+      await tui!.sendText("/mcp");
+      await tui!.waitForPane((pane) => /flaky\s+(retrying|connecting)/.test(pane), 10_000);
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("a server that connects on its second try is not counted while it tries again", async () => {
+    // The first start fails at once; the second is the fixture, 2 s slow to answer.
+    const { root, starts } = await startWithFlakyServer(
+      'if [ -s "$1" ]; then echo start >> "$1"; exec "$2" "$3"; fi\necho start >> "$1"\nexit 1\n',
+      (home) => ({ env: { FX_MCP_DISCOVER_DELAY_MS: "2000", FX_MCP_WIRE_LOG: join(home, "wire.jsonl") } }),
+    );
+    const wireLog = join(root.home, "wire.jsonl");
+    const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
+    try {
+      await tui!.waitForComposer(15_000);
+      let shown = "";
+      // From the second start until the server answers and fx asks for its tools.
+      await tui!.waitForPane((pane) => {
+        if (starts() >= 2 && pane.includes("MCP: connecting")) shown = pane;
+        return listed();
+      }, 20_000);
+      expect(shown).toBe("");
+      // Ready at last: nothing keeps failing.
+      await tui!.waitForPane((pane) => !pane.includes("keeps failing"), 10_000);
+      await tui!.sendText("/mcp");
+      await tui!.waitForPane((pane) => /flaky\s+ready/.test(pane), 10_000);
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("a server added or removed by fx mcp outside the session reaches the next prompt and /mcp", async () => {
     const root = createRoot({ mcpServers: { fixture: fixtureServer() } });
     gateway = startFakeGateway([fakeGatewayFinalText("first done"), fakeGatewayFinalText("second done")], {
@@ -1374,7 +1484,7 @@ describe("/mcp in the shell", () => {
       // `/mcp list` checks the config files again before it answers.
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured", 10_000);
-      expect(await tui.captureFullScrollback()).toContain(".mcp.json server 'unknown' was skipped: fx can't read it.");
+      expect(await tui.captureFullScrollback()).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file");
       await tui.kill();
       tui = null;
       gateway.stop();
@@ -1453,10 +1563,15 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp alone opens the menu, whose choices run the verbs", async () => {
+    // Every server works, as the menu's order is the subject: a server that keeps failing needs attention and
+    // sorts first, and whether a far address fails at once depends on the network.
+    const web = startModernMcpHttpFixture();
+    fixtureStops.push(() => web.stop());
     const root = createRoot(
-      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: "https://w.example/mcp" } } },
+      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: web.url } } },
       { mcpServers: { proj: { command: "node", args: ["proj.js", "--port", "4100"] } } },
     );
+    writeFileSync(join(root.workspace, "proj.js"), `import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
@@ -1492,7 +1607,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("fix"), 5_000);
 
     // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
@@ -1505,7 +1620,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Right");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
     // A choice that changes something asks first; anything but Enter is no.
@@ -2582,7 +2697,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("the shell's status line counts a misspelled servers key as a config problem, and /mcp list gives the fix", async () => {
-    const root = fresh({ mcpServers: { a: { command: "true" } }, mcp_servers: { b: { command: "true" } } });
+    // `a` works: a server that keeps failing would take the status line first.
+    const root = fresh({ mcpServers: { a: { command: process.execPath, args: [MODERN_FIXTURE] } }, mcp_servers: { b: { command: "true" } } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,

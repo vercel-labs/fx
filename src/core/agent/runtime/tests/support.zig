@@ -204,11 +204,17 @@ pub const FakeCompletion = struct {
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
+    /// How many reasoning blocks start, with no text, before the reasoning chunks.
+    reasoning_starts: usize = 0,
     reasoning_chunks: []const []const u8 = &.{},
     content: ?[]const u8 = null,
     provider_state_json: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
     streamed_tool_starts: []const ToolCall = &.{},
+    /// Provider-run calls whose final results stream in after the starts.
+    streamed_provider_results: []const ToolCall = &.{},
+    /// Text the reply streams after its tool starts and provider results.
+    chunks_after_tool_starts: []const []const u8 = &.{},
     provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     provider_failure_detail: ?[]const u8 = null,
@@ -392,6 +398,7 @@ pub const FakeGateway = struct {
             return .{ .completed = .{} };
         }
 
+        for (0..completion.reasoning_starts) |_| request.events.emit(.reasoning_started);
         for (completion.reasoning_chunks) |chunk| request.events.emit(.{ .reasoning_delta = chunk });
         for (completion.chunks) |chunk| {
             request.events.emit(.{ .content_delta = chunk });
@@ -404,6 +411,8 @@ pub const FakeGateway = struct {
         for (completion.streamed_tool_starts) |call| {
             request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name } });
         }
+        for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
+        for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });
         if (completion.stream_error_after_tool_starts) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;
@@ -551,6 +560,8 @@ pub const FakeAgentRuntimeDeps = struct {
     log: std.ArrayList([]u8) = .empty,
     texts: std.ArrayList([]u8) = .empty,
     assistant_sources: std.ArrayList([]u8) = .empty,
+    /// For each `answer_break`, how many `assistant_sources` came before it.
+    answer_break_at: std.ArrayList(usize) = .empty,
     system_notices: std.ArrayList([]u8) = .empty,
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
@@ -687,6 +698,8 @@ pub const FakeAgentRuntimeDeps = struct {
     diff_count: usize = 0,
     diff_preview: ?[]u8 = null,
     token_updates: std.ArrayList(types.TurnTokenProgress) = .empty,
+    /// Every turn phase the runtime published, in order.
+    turn_phases: std.ArrayList(types.TurnPhase) = .empty,
     lifecycle_events: std.ArrayList(types.ToolLifecycleEvent) = .empty,
     cancel_on_text: ?*std.atomic.Value(bool) = null,
     cancel_on_text_match: ?[]const u8 = null,
@@ -696,6 +709,13 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// With `cancel_on_need_user`: only a wait whose status names this many
+    /// sends so far and whose wording holds `cancel_on_need_user_text`.
+    cancel_on_need_user_attempt: ?usize = null,
+    cancel_on_need_user_text: ?[]const u8 = null,
+    /// What the host's cancel decided the turn's "Cancelled" line asks
+    /// (`AgentRuntimeDeps.cancel_question`); null leaves the hook unset.
+    cancel_question: ?types.CancelQuestion = null,
     /// The host's instrumentation, which sees each step start.
     observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
@@ -714,6 +734,8 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_execute_index: ?usize = null,
     cancel_on_execute_delay_ms: u64 = 0,
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
+    /// A one-thread host's pulse, such as the browser terminal's.
+    cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -905,6 +927,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.log);
         freeStringList(self.alloc, &self.texts);
         freeStringList(self.alloc, &self.assistant_sources);
+        self.answer_break_at.deinit(self.alloc);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
@@ -964,6 +987,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.http_detail) |value| self.alloc.free(value);
         if (self.diff_preview) |value| self.alloc.free(value);
         self.token_updates.deinit(self.alloc);
+        self.turn_phases.deinit(self.alloc);
         for (self.lifecycle_events.items) |event| {
             worker_runtime.freeToolLifecycleEvent(self.alloc, event);
         }
@@ -982,6 +1006,7 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{
             .ctx = self,
             .agent_stream_provider = self.agent_stream_provider,
+            .cooperative_transport_pulse = self.cooperative_transport_pulse,
             .tool_registry = self.tool_registry,
             .live_tool_authority = self.live_tool_authority,
             .tool_activity_recorder = self.tool_activity_recorder,
@@ -995,6 +1020,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .finalize_turn = finalizeTurn,
             .release_agent_terminal_lease = releaseAgentTerminalLease,
             .turn_ends_by_explicit_cancel = if (self.steering_detached_explicit_cancel != null) turnEndsByExplicitCancel else null,
+            .cancel_question = if (self.cancel_question != null) cancelQuestion else null,
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
@@ -1384,6 +1410,11 @@ pub const FakeAgentRuntimeDeps = struct {
         self.finalized_disposition = disposition;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
+    }
+
+    fn cancelQuestion(raw: *anyopaque, _: u64) types.CancelQuestion {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return self.cancel_question.?;
     }
 
     fn turnEndsByExplicitCancel(raw: *anyopaque, _: u64) bool {
@@ -2108,11 +2139,12 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
-                const owned = try types.dupeModelCallRecord(self.alloc, call);
+                const owned = try types.dupeModelCallRecord(self.alloc, call.*);
                 errdefer types.freeModelCallRecordStrings(self.alloc, owned);
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
             },
+            .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
             .clear_route_recovery_status => {
@@ -2174,6 +2206,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .assistant_started => return,
             .answer_break => {
                 try self.record("text:answer_break", .{});
+                try self.answer_break_at.append(self.alloc, self.assistant_sources.items.len);
                 return;
             },
             .assistant_source => |text| {
@@ -2204,7 +2237,7 @@ pub const FakeAgentRuntimeDeps = struct {
         event: types.ToolLifecycleEvent,
     ) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = event });
+        if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, .{ .tool_lifecycle = &event });
         switch (event) {
             .provisional, .authoritative_started => try self.record("status:started", .{}),
             .terminal => |terminal| {
@@ -2271,7 +2304,11 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
-            if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
+            if (self.cancel_on_need_user) |flag| {
+                const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
+                const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;
+                if (attempt_matches and text_matches) flag.store(true, .seq_cst);
+            }
             if (status.need) |need| if (need == .sign_in) {
                 if (self.sign_in_closed_on_sign_in_wait) |flag| flag.store(true, .seq_cst);
             };
@@ -2738,6 +2775,15 @@ pub fn readTraceFile(alloc: Allocator, trace_path: []const u8, max_bytes: usize)
 pub fn textContains(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) bool {
     for (hooks.texts.items) |text| {
         if (std.mem.find(u8, text, needle) != null) return true;
+    }
+    return false;
+}
+
+/// Whether the host was told that later answer text starts a new answer
+/// between two pieces of answer text, not only after the last one.
+pub fn answerBreakBetweenTexts(hooks: *const FakeAgentRuntimeDeps) bool {
+    for (hooks.answer_break_at.items) |at| {
+        if (at > 0 and at < hooks.assistant_sources.items.len) return true;
     }
     return false;
 }

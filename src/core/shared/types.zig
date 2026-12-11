@@ -296,6 +296,24 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
+/// The two names an MCP tool's rules and hooks match, and its exact
+/// identity, which its session grants match
+/// (`src/core/permissions/permissions.zig` `mcpRuleDecision`). A rule or a
+/// hook that denies or asks applies when it matches either name. One that
+/// allows applies when it matches the alias, which names only this tool, or
+/// the permission name when `unique` says no other tool could have it.
+pub const McpPermission = struct {
+    /// `mcp_<server>_<tool>` from the tool's identity
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never cut or hashed.
+    name: []const u8,
+    /// The name the model calls the tool by; empty when the host has no
+    /// catalog, and then `name` is the call's own name.
+    alias: []const u8 = "",
+    /// `{server byte length}:{server}{tool}`; empty when the host does not
+    /// know the server and tool.
+    identity: []const u8 = "",
+};
+
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
@@ -398,6 +416,9 @@ pub const ToolLifecycleEvent = union(enum) {
 };
 
 pub const TurnPhase = enum {
+    /// The turn runs, and its model has not reasoned, written, or called a
+    /// tool in the current request yet.
+    working,
     thinking,
     generating,
     running,
@@ -412,7 +433,7 @@ pub const TurnPhaseUpdate = struct {
 
 pub const StreamState = struct {
     active: bool = false,
-    phase: TurnPhase = .thinking,
+    phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
     chunks: usize = 0,
     read_count: usize = 0,
@@ -798,6 +819,27 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// Set with `retrying` for a send the module made on its own after a
+    /// failure (`recovery.nextAutomaticTry`). Not reported.
+    own_resend: bool = false,
+    /// The status is a safety review's wait to try again
+    /// (`tool_admission.zig` `ReviewWaitLine`), not the model request's.
+    /// Not reported.
+    safety_review: bool = false,
+
+    /// Whether a cancel while this status shows stops a model request that
+    /// failed: fx waits to send it again or for the user, or sends it again
+    /// on its own and no answer came yet. A resend after a relaunch or after
+    /// the user's answer is fx's own work, and so is a safety review. The
+    /// one rule for `CancelQuestion`.
+    pub fn stopsFailedRequest(self: RouteRecoveryStatus) bool {
+        if (self.safety_review) return false;
+        return switch (self.kind) {
+            .waiting, .need_user => true,
+            .retrying => self.own_resend,
+            .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => false,
+        };
+    }
 
     /// Null for `clear`, which hosts receive as the clear event.
     pub fn fromRecovery(status: recovery.Status, attempt: usize) ?RouteRecoveryStatus {
@@ -995,6 +1037,22 @@ pub const RouteRecoveryStatus = struct {
         ) catch "⚠ Model response recovery ended";
     }
 };
+
+test "only a model request that failed makes a cancel ask nothing" {
+    const cases = [_]struct { status: RouteRecoveryStatus, stops: bool }{
+        .{ .status = .{ .kind = .waiting }, .stops = true },
+        .{ .status = .{ .kind = .need_user, .need = .sign_in }, .stops = true },
+        .{ .status = .{ .kind = .retrying, .own_resend = true }, .stops = true },
+        // A resend after a relaunch or after the user's answer.
+        .{ .status = .{ .kind = .retrying }, .stops = false },
+        // A safety review's wait and its resend are fx's own work.
+        .{ .status = .{ .kind = .waiting, .safety_review = true }, .stops = false },
+        .{ .status = .{ .kind = .retrying, .own_resend = true, .safety_review = true }, .stops = false },
+        .{ .status = .{ .kind = .recovered }, .stops = false },
+        .{ .status = .{ .kind = .failed }, .stops = false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.stops, case.status.stopsFailedRequest());
+}
 
 /// Tests build module status text with this. A string longer than
 /// `recovery.Text` holds fails to compile.
@@ -1327,6 +1385,12 @@ pub const ToolCall = struct {
     /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     mcp_tool: ?McpToolName = null,
+    /// The permission name of the MCP tool this call runs or a toolbox open
+    /// opens, set by admission from the catalog's identity of the tool
+    /// (`src/core/tooling/tool_admission.zig` `withMcpPermission`).
+    /// Borrowed only for this action. Copies and durable/provider encodings
+    /// omit it.
+    mcp_permission: ?McpPermission = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
@@ -1871,6 +1935,24 @@ pub const RequestEstimate = struct {
     /// before this count saved the estimate; the call's place in the history
     /// then decides (`Agent.restoreRequestTokenCalibration`).
     compaction_count: ?u64 = null,
+
+    /// An image identity is a hash, which is seldom UTF-8, so `std.json`
+    /// writes it as an array of numbers, which the session log's text-only
+    /// reader refuses. The estimate holds no text, so it reads with
+    /// `std.json` itself, in both forms.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
+        const Wire = struct {
+            serialized_bytes: u64,
+            text_tokens: u64,
+            estimated_input_tokens: u64,
+            image_identity: ?[32]u8 = null,
+            compaction_count: ?u64 = null,
+        };
+        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        var estimate: RequestEstimate = undefined;
+        inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
+        return estimate;
+    }
 };
 
 /// One settled model call, shown in Ctrl+O where it happened and never sent
@@ -2418,6 +2500,10 @@ pub const ImageAttachment = struct {
     /// session store owns the file: fx never writes or deletes through this
     /// path.
     blob_path: ?[]u8 = null,
+    /// Set by the capture that stored a smaller copy because the original
+    /// was larger than a model takes, so the notice can say what fx did.
+    /// Never saved or copied.
+    fitted: ?ImageFit = null,
 
     /// Whether the session no longer holds this image: a libfx session with
     /// an image store keeps only its newest images, and an older one keeps
@@ -2425,6 +2511,16 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+};
+
+/// An image capture replaced with a smaller JPEG copy.
+pub const ImageFit = struct {
+    original_bytes: u64,
+    original_width: u32,
+    original_height: u32,
+    copy_bytes: u64,
+    copy_width: u32,
+    copy_height: u32,
 };
 
 /// Who wrote a message an agent receives. A model frames each message by its
@@ -3298,6 +3394,22 @@ pub const AuthoritativeToolAdmission = union(enum) {
 };
 
 pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeToolAdmission {
+    const before_results = admissionBeforeProviderResults(completion);
+    if (before_results != .admitted) return before_results;
+
+    for (completion.tool_calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result == null) {
+            return .{ .reject_malformed_provider_result = .missing_result };
+        }
+    }
+
+    return .admitted;
+}
+
+/// Every rule of `authoritativeToolAdmission` but that each provider-run
+/// call has its result, so a stream can ask it of the calls it read so far
+/// while results of later calls may still come.
+pub fn admissionBeforeProviderResults(completion: ModelCompletion) AuthoritativeToolAdmission {
     if (completion.provider_result_identity_failure) |failure| {
         return .{ .reject_malformed_provider_result = failure };
     }
@@ -3345,12 +3457,6 @@ pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeTool
             call.argument_integrity == .malformed_json)
         {
             return .reject_malformed_provider_arguments;
-        }
-    }
-
-    for (completion.tool_calls) |call| {
-        if (call.provenance == .provider_executed and call.provider_result == null) {
-            return .{ .reject_malformed_provider_result = .missing_result };
         }
     }
 
@@ -3607,6 +3713,12 @@ pub const CancellationOrigin = enum {
     compaction,
 };
 
+/// Whether a turn's "Cancelled" line asks what fx can do differently. The
+/// TUI decides once, when the person cancels: it asks unless the cancel
+/// stopped a request that failed (`RouteRecoveryStatus.stopsFailedRequest`).
+/// The turn saves that decision, so a resume shows the same line.
+pub const CancelQuestion = enum { ask, none };
+
 pub const InterruptedHistoryTurn = struct {
     user: UserTurn,
     assistant: ?[]u8 = null,
@@ -3618,6 +3730,10 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_wait: ?CancelledWaitPresentation = null,
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// What the turn's "Cancelled" line asked, live and in a replay. A v2
+    /// session saves `none` as a `cancel_question` item right before the
+    /// turn's interruption piece; a turn without one asks.
+    cancel_question: CancelQuestion = .ask,
     /// fx stopped before the turn ended, by a crash or a closed window,
     /// rather than the turn failing or being cancelled. Only a session's
     /// replay sets it, and nothing saves it.
@@ -3648,6 +3764,11 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
+    /// The checkpoint keeps a turn in progress whose text so far only the
+    /// compactor's part records hold, which an fx that knows only the first
+    /// session format would save without (R3.5). Set by the compaction that
+    /// wrote it; never saved.
+    open_turn_in_parts: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -4065,6 +4186,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
+                .open_turn_in_parts = entry.open_turn_in_parts,
             } };
         },
         .assistant => |entry| blk: {
@@ -4128,6 +4250,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .cancelled_wait = cancelled_wait,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,
                 .saved_execution = saved_execution,

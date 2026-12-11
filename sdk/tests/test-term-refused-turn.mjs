@@ -7,7 +7,11 @@
 // turn waits on the model, the input's own clocks must keep running: the
 // "esc again" hint ends after its window, and a stalled paste lands. Two lone
 // Escs must also cancel a turn whose reply is still streaming and give the
-// composer back.
+// composer back. `abort()` while a workspace `shell.run` waits must end the
+// turn with no model request after it, and with no later command or session
+// save either when the step holds a second `shell.run`. A Ctrl+C that a host
+// with its own interrupt key passes on while the first of two `shell.run`
+// calls runs must end the step after that call, which ends normally.
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -19,6 +23,9 @@ const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
 const abortChild = process.argv.includes("--abort-child");
+const abortShellRunChild = process.argv.includes("--abort-shell-run-child");
+const abortTwoShellRunsChild = process.argv.includes("--abort-two-shell-runs-child");
+const abortTwoHeldShellRunsChild = process.argv.includes("--abort-two-held-shell-runs-child");
 const wasmPath = resolve(process.argv.slice(2).find((arg) => !arg.startsWith("--")) || defaultWasm);
 
 if (!supportsJspi()) {
@@ -35,6 +42,8 @@ const clearProbe = "\x1b[1G\x1b[6n\x1b[2G\x1b[6n";
 const clearProbeReply = "\x1b[9;1R\x1b[9;2R";
 const escHint = "esc again to interrupt";
 const exitDeadlineMs = 5000;
+// The program status clear that ends fx's exit restore.
+const exitRestoreEnd = "\x1b]7501;state=clear\x1b\\";
 
 function sseResponse(label) {
   return new Response(new ReadableStream({
@@ -76,6 +85,125 @@ function createHeldGateway() {
     });
   };
   return { fetch, modelBodies };
+}
+
+// The fake model server answers the first request with one workspace
+// `shell.run` call for each of `commands`, in one step, and every later one
+// with text. It logs each request and whether it came after `abort()`.
+function createShellRunGateway(commands = ["hold-command"]) {
+  const requests = [];
+  let aborted = false;
+  const fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname !== "/v4/ai/language-model") return new Response("not found", { status: 404 });
+    requests.push({ index: requests.length + 1, afterAbort: aborted });
+    console.log(`MODEL_REQUEST index=${requests.length} after_abort=${aborted}`);
+    if (requests.length > 1) return sseResponse(`SHELL_RUN_REPLY_${requests.length}`);
+    const events = [
+      ...commands.map((command, index) => ({
+        type: "tool-call",
+        toolCallId: index === 0 ? "held-run" : `run-${index + 1}`,
+        toolName: "shell",
+        input: { action: "run", command },
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ];
+    return new Response(
+      `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+  };
+  return {
+    fetch,
+    requests,
+    markAborted() { aborted = true; },
+  };
+}
+
+// A browser workspace whose `shell.run` holds until fx aborts it.
+function createHeldWorkspace() {
+  let started = false;
+  let abortSeen = false;
+  return {
+    workspace: {
+      info: { version: 1, root: "/workspace", cwd: "/workspace", home: "/home/visitor", gitAvailable: false, ephemeral: true },
+      permission: "allow-sandboxed",
+      exec({ signal }) {
+        started = true;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            abortSeen = true;
+            resolve({ stdout: "", stderr: "", exitCode: 124 });
+          }, { once: true });
+        });
+      },
+    },
+    started: () => started,
+    abortSeen: () => abortSeen,
+  };
+}
+
+// A browser workspace whose `shell.run` holds each command that starts with
+// "hold" until fx aborts it or the test releases it, and runs every other one
+// at once. It logs each call and whether it came after `abort()`.
+function createRecordingWorkspace() {
+  const calls = [];
+  const held = [];
+  let aborted = false;
+  return {
+    workspace: {
+      info: { version: 1, root: "/workspace", cwd: "/workspace", home: "/home/visitor", gitAvailable: false, ephemeral: true },
+      permission: "allow-sandboxed",
+      exec({ command, signal }) {
+        const call = { command, afterAbort: aborted, signalAborted: signal.aborted, abortSeen: false };
+        calls.push(call);
+        if (!command.startsWith("hold")) return Promise.resolve({ stdout: `${command} ran\n`, stderr: "", exitCode: 0 });
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            call.abortSeen = true;
+            resolve({ stdout: "", stderr: "", exitCode: 124 });
+          }, { once: true });
+          held.push(() => resolve({ stdout: `${command} ran\n`, stderr: "", exitCode: 0 }));
+        });
+      },
+    },
+    calls,
+    markAborted() { aborted = true; },
+    // Ends the oldest held command with an ordinary result.
+    release() { held.shift()?.(); },
+  };
+}
+
+// A host session store that logs each commit and whether it came after
+// `abort()`.
+function createRecordingSessionStore() {
+  const records = new Map();
+  const commits = [];
+  let aborted = false;
+  let serial = 0;
+  return {
+    store: {
+      load(id) {
+        const record = records.get(id);
+        return record ? { bytes: record.bytes.slice(), revision: record.revision } : null;
+      },
+      commit(id, bytes, expectedRevision) {
+        commits.push({ bytes: bytes.length, afterAbort: aborted });
+        if (records.get(id)?.revision !== expectedRevision) {
+          const error = new Error("session revision conflict");
+          error.code = "FX_SESSION_REVISION_CONFLICT";
+          throw error;
+        }
+        const revision = `r${++serial}`;
+        records.set(id, { bytes: bytes.slice(), revision, updatedAtMs: Date.now() });
+        return { revision };
+      },
+      list() { return [...records.entries()].map(([id, record]) => ({ id, updatedAtMs: record.updatedAtMs })); },
+      remove(id) { records.delete(id); },
+    },
+    commits,
+    markAborted() { aborted = true; },
+  };
 }
 
 function countOf(text, needle) {
@@ -144,15 +272,15 @@ function createTerminalCapture() {
   };
 }
 
-async function waitFor(predicate, label, diagnostics = () => "") {
-  const deadline = performance.now() + 10000;
+async function waitFor(predicate, label, diagnostics = () => "", limitMs = 10000) {
+  const deadline = performance.now() + limitMs;
   while (!predicate()) {
     if (performance.now() >= deadline) throw new Error(`timed out waiting for ${label}: ${diagnostics()}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
 
-async function start(gateway) {
+async function start(gateway, extraOptions = {}) {
   const capture = createTerminalCapture();
   const runtime = await createFxTerminal({
     backend: "wasm",
@@ -160,6 +288,7 @@ async function start(gateway) {
     terminal: capture.terminal,
     env: { AI_GATEWAY_API_KEY: "term-refused-turn-key", FX_THEME: "dark" },
     fetch: gateway.fetch,
+    ...extraOptions,
   });
   await waitFor(
     () => capture.text().includes("Run /help for commands"),
@@ -170,18 +299,25 @@ async function start(gateway) {
 }
 
 async function expectExit(terminal, label) {
-  const code = await Promise.race([
-    terminal.runtime.exited,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`timed out waiting for exit ${label}`)), exitDeadlineMs)),
-  ]);
-  if (code !== 0) throw new Error(`the terminal exited with ${code} ${label}`);
+  let deadline;
+  try {
+    const code = await Promise.race([
+      terminal.runtime.exited,
+      new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error(`timed out waiting for exit ${label}`)), exitDeadlineMs);
+      }),
+    ]);
+    if (code !== 0) throw new Error(`the terminal exited with ${code} ${label}`);
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 async function holdTurn(gateway, terminal) {
   const beforePrompt = terminal.capture.text().length;
   terminal.runtime.write("FIRST_PROMPT_HELD\r");
   await waitFor(
-    () => gateway.modelBodies.length === 1 && terminal.capture.text().slice(beforePrompt).includes("Thinking"),
+    () => gateway.modelBodies.length === 1 && terminal.capture.text().slice(beforePrompt).includes("Working"),
     "the held request's turn",
     () => `requests=${gateway.modelBodies.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`,
   );
@@ -217,6 +353,97 @@ async function abortScenario() {
   }
   if (gateway.modelBodies.length !== 1) throw new Error(`abort() sent ${gateway.modelBodies.length - 1} more model requests`);
   console.log("AFTER_ABORT_WORK_RAN");
+}
+
+// abort() while a workspace shell.run waits ends the turn: the run's
+// cancelled result must not lead to another model request.
+async function shellRunAbortScenario() {
+  const gateway = createShellRunGateway();
+  const held = createHeldWorkspace();
+  const terminal = await start(gateway, { workspace: held.workspace });
+  const diagnostics = () => `requests=${gateway.requests.length}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  terminal.runtime.write("RUN_HELD_SHELL\r");
+  await waitFor(held.started, "the workspace shell.run to start", diagnostics);
+  gateway.markAborted();
+  const beforeAbort = terminal.capture.text().length;
+  terminal.runtime.abort();
+  const code = await terminal.runtime.exited;
+  if (code !== 130) throw new Error(`the aborted terminal exited with ${code}`);
+  await waitFor(held.abortSeen, "the abort to reach the held shell.run", diagnostics);
+  // fx writes its exit restore only once the turn's stack returned, so any
+  // request the turn sends comes before it.
+  await waitFor(
+    () => terminal.capture.text().slice(beforeAbort).includes(exitRestoreEnd),
+    "fx's exit restore after abort()",
+    diagnostics,
+  );
+  const late = gateway.requests.filter((request) => request.afterAbort);
+  if (late.length) throw new Error(`abort() during a workspace shell.run sent ${late.length} more model requests: ${late.map((request) => `index=${request.index} after_abort=true`).join(", ")}`);
+  console.log("SHELL_RUN_ABORT_SENT_NONE");
+}
+
+// abort() while the first of two workspace `shell.run` calls in one step
+// waits ends the turn there: the second command never starts, nothing is
+// saved after `abort()`, and no model request follows. With `secondHolds`,
+// a second command that did start would wait on a signal that no abort
+// reaches, so fx's exit restore would wait for its deadline.
+async function twoShellRunsAbortScenario(secondHolds) {
+  const second = secondHolds ? "hold-2" : "side-effect-2";
+  const gateway = createShellRunGateway(["hold-1", second]);
+  const workspace = createRecordingWorkspace();
+  const sessions = createRecordingSessionStore();
+  const terminal = await start(gateway, { workspace: workspace.workspace, sessionStore: sessions.store });
+  const diagnostics = () => `requests=${JSON.stringify(gateway.requests)}, exec=${JSON.stringify(workspace.calls)}, commits=${JSON.stringify(sessions.commits)}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  terminal.runtime.write("RUN_TWO_SHELLS\r");
+  await waitFor(() => workspace.calls.length === 1, "the first workspace shell.run to start", diagnostics);
+  gateway.markAborted();
+  workspace.markAborted();
+  sessions.markAborted();
+  const beforeAbort = terminal.capture.text().length;
+  terminal.runtime.abort();
+  const code = await terminal.runtime.exited;
+  if (code !== 130) throw new Error(`the aborted terminal exited with ${code}`);
+  await waitFor(() => workspace.calls[0].abortSeen, "the abort to reach the first shell.run", diagnostics);
+  await waitFor(
+    () => terminal.capture.text().slice(beforeAbort).includes(exitRestoreEnd),
+    "fx's exit restore after abort()",
+    diagnostics,
+    exitDeadlineMs,
+  );
+  const lateExec = workspace.calls.filter((call) => call.afterAbort);
+  if (lateExec.length) throw new Error(`abort() during the first shell.run started ${lateExec.length} more commands: ${diagnostics()}`);
+  const lateCommits = sessions.commits.filter((commit) => commit.afterAbort);
+  if (lateCommits.length) throw new Error(`abort() during the first shell.run saved the session ${lateCommits.length} more times: ${diagnostics()}`);
+  const lateRequests = gateway.requests.filter((request) => request.afterAbort);
+  if (lateRequests.length) throw new Error(`abort() during the first shell.run sent ${lateRequests.length} more model requests: ${diagnostics()}`);
+  console.log(secondHolds ? "TWO_HELD_SHELL_RUNS_ABORT_RAN_ONE" : "TWO_SHELL_RUNS_ABORT_RAN_ONE");
+}
+
+// A host whose interrupt key is not Ctrl+C gives the person's Ctrl+C to fx as
+// input only, so the first of two workspace `shell.run` calls in one step
+// still ends with its ordinary result, and fx reads the Ctrl+C once that call
+// is over. The cancel ends the step there: the second command never starts,
+// and no model request follows.
+async function twoShellRunsCtrlCScenario() {
+  const gateway = createShellRunGateway(["hold-1", "side-effect-2"]);
+  const workspace = createRecordingWorkspace();
+  const terminal = await start(gateway, { workspace: workspace.workspace, interruptKey: "\x1c" });
+  const diagnostics = () => `requests=${JSON.stringify(gateway.requests)}, exec=${JSON.stringify(workspace.calls)}, output=${JSON.stringify(terminal.capture.text().slice(-1500))}`;
+  terminal.runtime.write("RUN_TWO_SHELLS\r");
+  await waitFor(() => workspace.calls.length === 1, "the first workspace shell.run to start", diagnostics);
+  const beforeCancel = terminal.capture.text().length;
+  terminal.runtime.write("\x03");
+  workspace.release();
+  await waitFor(
+    () => terminal.capture.text().slice(beforeCancel).includes("Cancelled"),
+    "Ctrl+C to cancel the turn",
+    diagnostics,
+  );
+  terminal.runtime.write("/exit\r");
+  await expectExit(terminal, `after Ctrl+C: ${diagnostics()}`);
+  if (workspace.calls[0].abortSeen) throw new Error(`the first command was aborted, not ended normally: ${diagnostics()}`);
+  if (workspace.calls.length !== 1) throw new Error(`Ctrl+C during the first shell.run started ${workspace.calls.length - 1} more commands: ${diagnostics()}`);
+  if (gateway.requests.length !== 1) throw new Error(`Ctrl+C during the first shell.run sent ${gateway.requests.length - 1} more model requests: ${diagnostics()}`);
 }
 
 // Esc ends the wait for the person, and the next prompt reaches the model.
@@ -319,7 +546,7 @@ async function heldStreamEscScenario() {
     const beforeEsc = terminal.capture.text().length;
     terminal.runtime.write("\x1b");
     await waitFor(
-      () => terminal.capture.text().slice(beforeEsc).includes("esc again to interrupt"),
+      () => terminal.capture.text().slice(beforeEsc).includes(escHint),
       "the first Esc to arm the interrupt",
       diagnostics,
     );
@@ -341,11 +568,7 @@ async function heldStreamEscScenario() {
       throw new Error("the request after Esc did not carry the next prompt");
     }
     terminal.runtime.write("/exit\r");
-    const code = await Promise.race([
-      terminal.runtime.exited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for exit")), 5000)),
-    ]);
-    if (code !== 0) throw new Error(`the terminal exited with ${code}`);
+    await expectExit(terminal, "after streaming Esc");
   } finally {
     gateway.release();
   }
@@ -354,21 +577,40 @@ async function heldStreamEscScenario() {
 // abort() in the refused state settles `exited`, and the process's own work
 // after it still runs. spawnSync waits without the event loop, so its
 // deadline holds even when the child starves its own.
-function abortScenarioInChild() {
+function runChildScenario(flag, marker, label) {
   const flags = process.execArgv.length ? process.execArgv : ["--experimental-wasm-jspi"];
-  const child = spawnSync(process.execPath, [...flags, scriptPath, "--abort-child", wasmPath], {
+  const child = spawnSync(process.execPath, [...flags, scriptPath, flag, wasmPath], {
     encoding: "utf8",
     timeout: 30000,
     killSignal: "SIGKILL",
   });
-  if (child.error) throw new Error(`the abort scenario did not finish: ${child.error.message}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
-  if (child.status !== 0 || !child.stdout.includes("AFTER_ABORT_WORK_RAN")) {
-    throw new Error(`after abort() the process's later work did not run: status=${child.status} signal=${child.signal}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
+  if (child.error) throw new Error(`the ${label} scenario did not finish: ${child.error.message}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
+  if (child.status !== 0 || !child.stdout.includes(marker)) {
+    throw new Error(`the ${label} scenario failed: status=${child.status} signal=${child.signal}\nstdout=${child.stdout}\nstderr=${child.stderr}`);
   }
+}
+
+function abortScenarioInChild() {
+  runChildScenario("--abort-child", "AFTER_ABORT_WORK_RAN", "abort");
+}
+
+// In a child process too, so a turn that outlives `abort()` cannot starve
+// this process's event loop.
+function shellRunAbortScenarioInChild() {
+  runChildScenario("--abort-shell-run-child", "SHELL_RUN_ABORT_SENT_NONE", "shell.run abort");
+}
+
+function twoShellRunsAbortScenarioInChild(secondHolds) {
+  if (secondHolds) runChildScenario("--abort-two-held-shell-runs-child", "TWO_HELD_SHELL_RUNS_ABORT_RAN_ONE", "two held shell.run abort");
+  else runChildScenario("--abort-two-shell-runs-child", "TWO_SHELL_RUNS_ABORT_RAN_ONE", "two shell.run abort");
 }
 
 if (abortChild) {
   await abortScenario();
+} else if (abortShellRunChild) {
+  await shellRunAbortScenario();
+} else if (abortTwoShellRunsChild || abortTwoHeldShellRunsChild) {
+  await twoShellRunsAbortScenario(abortTwoHeldShellRunsChild);
 } else {
   // Each scenario runs even when the other fails, so a run names every
   // broken behavior. A failed Esc scenario leaves its terminal running, so
@@ -380,9 +622,13 @@ if (abortChild) {
   try { await escHintExpiryScenario(); } catch (error) { failures.push(`esc hint: ${error.message}`); }
   try { await stalledPasteScenario(); } catch (error) { failures.push(`stalled paste: ${error.message}`); }
   try { abortScenarioInChild(); } catch (error) { failures.push(`abort: ${error.message}`); }
+  try { shellRunAbortScenarioInChild(); } catch (error) { failures.push(`shell.run abort: ${error.message}`); }
+  try { twoShellRunsAbortScenarioInChild(false); } catch (error) { failures.push(`two shell.run abort: ${error.message}`); }
+  try { twoShellRunsAbortScenarioInChild(true); } catch (error) { failures.push(`two held shell.run abort: ${error.message}`); }
+  try { await twoShellRunsCtrlCScenario(); } catch (error) { failures.push(`two shell.run Ctrl+C: ${error.message}`); }
   if (failures.length) {
     console.error(`term refused turn failed:\n${failures.join("\n")}`);
     process.exit(1);
   }
-  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true");
+  console.log("term refused turn passed: esc_returns_to_composer=true, stream_esc_returns_to_composer=true, held_exit_ends_fx=true, esc_hint_expires=true, stalled_paste_lands=true, abort_keeps_event_loop=true, shell_run_abort_sends_none=true, two_shell_runs_abort_runs_one=true, two_held_shell_runs_abort_runs_one=true, two_shell_runs_ctrl_c_runs_one=true");
 }

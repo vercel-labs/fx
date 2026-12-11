@@ -369,6 +369,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,
@@ -671,6 +676,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
         .resolve_command_placement = resolveCommandPlacement,
@@ -678,6 +684,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -1111,6 +1118,22 @@ fn requestToolPermission(
     );
 }
 
+/// The agent loop has resolved the child's live authority, mode, and grants
+/// for this read (`InstructionReadCheck`); admission judges it as the child's
+/// own `read_file`.
+fn instructionReadAllowed(
+    raw: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?agent_runtime.LiveToolAuthority,
+) !bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = admissionContext(context, &.{}, null);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live), arena, path, mode, grants);
+}
+
 fn requestPreparedFileMutationPermission(
     raw: *anyopaque,
     arena: Allocator,
@@ -1179,6 +1202,12 @@ fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolC
     if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
@@ -1275,7 +1304,7 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
@@ -1314,7 +1343,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1332,7 +1361,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(

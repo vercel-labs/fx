@@ -51,6 +51,8 @@ CatalogWait catalog-wait-mutant-no-join OneReader
 CatalogWait catalog-wait-mutant-drop-buffered InOrder
 CatalogWait catalog-wait-mutant-any-cancel OnlyItsCancel
 CatalogWait catalog-wait-mutant-reread-after-end deadlock
+CatalogWait catalog-wait-mutant-result-after-flag ResultOnlyWithoutFlag
+CatalogWait catalog-wait-mutant-stop-skips-input StopReadsArrived
 CatalogUpdate catalog-update-design -
 CatalogUpdate catalog-update-current temporal
 CatalogUpdate catalog-update-mutant-load-thread-sends UpdateAfterReply

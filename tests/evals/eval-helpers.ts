@@ -277,7 +277,7 @@ export async function runEval(
     }>((resolvePromise) => {
       const env = buildEvalProcessEnv(home, model);
       const child = nodeSpawn(FX_BIN, args, {
-        env,
+        env: plainEnv(env),
         cwd: workDir,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -557,14 +557,18 @@ function captureFxProcessState(): string {
   try {
     return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
+      timeout: 10_000,
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
       line.includes("mcp-modern-") ||
       line.includes("mcp-legacy-") ||
       line.includes("bun test")
     ).join("\n");
-  } catch {
-    return "process snapshot unavailable";
+  } catch (error) {
+    // A diagnostic for a failure already found, so it names why it has no
+    // snapshot, such as a ps that timed out, and never throws over that failure.
+    const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+    return `process snapshot unavailable: ps ${code === "ETIMEDOUT" ? "did not answer (ETIMEDOUT)" : signal ? `ended by ${signal}` : `failed (${code ?? `exit status ${status}`})`}`;
   }
 }
 
@@ -766,6 +770,39 @@ export function refuseCopiedEnv(
   throw new Error(`${door} env is a copy of process.env: it carries ${RUNNER_CANARY_ENV_KEY}. ${advice}`);
 }
 
+/// The key that marks the object fxChildEnv returns. It is an enumerable
+/// symbol key, so a spread such as `{ ...fxChildEnv(...), NAME: value }` and
+/// Object.assign keep it, while Object.keys, Object.entries, for...in, and
+/// JSON ignore it. It is writable and configurable like any other key, so
+/// Object.assign can copy one marked env onto another. Object.fromEntries and
+/// structuredClone drop it. A child process does not ignore it: Bun.spawn and
+/// Bun.spawnSync, and on some Bun versions node:child_process's spawnSync and
+/// execFileSync, give the child a variable named by the symbol's description,
+/// `fxChildEnv=true`. So each process start that gets fxChildEnv's output
+/// passes `plainEnv(env)`: the fx-spawn.ts doors, TmuxSession's tmux client,
+/// and the tests' other spawns.
+const FX_CHILD_ENV_MARK = Symbol("fxChildEnv");
+
+/// `env` with only its string keys, for a process start: no fxChildEnv mark
+/// reaches the child as a variable.
+export function plainEnv<Env extends Record<string, string | undefined>>(env: Env): Env {
+  return Object.fromEntries(Object.entries(env)) as Env;
+}
+
+/// Whether `env` is fxChildEnv's output, or a spread of it.
+export function isFxChildEnv(env: Record<string, string | undefined>): boolean {
+  return Object.prototype.hasOwnProperty.call(env, FX_CHILD_ENV_MARK);
+}
+
+/// Refuses fxChildEnv's output for `door`, a door that builds the rest of
+/// fx's environment itself: a copy of the whole shell environment there would
+/// replace or keep names that the door decides. `advice` ends the error: what
+/// the caller of `door` should pass instead.
+export function refuseFxChildEnv(door: string, env: Record<string, string | undefined>, advice: string): void {
+  if (!isFxChildEnv(env)) return;
+  throw new Error(`${door} env is fxChildEnv(...) output, a copy of the whole shell environment. ${advice}`);
+}
+
 /// How a test changes the environment it starts fx with: each name of
 /// `DEFAULT_UNSET_ENV_KEYS` removed, `FX_SOUND=0`, then `own` on top, so each
 /// key the caller sets, even one on that list, reaches fx as given, and a key
@@ -790,7 +827,9 @@ function envChanges(
   options: { keepCredentials?: boolean },
   inherited: Record<string, string | undefined>,
 ): { unset: string[]; set: Record<string, string> } {
-  refuseCopiedEnv(door, own, inherited, "Pass only the names the test sets on top of the environment that fx inherits.");
+  const advice = "Pass only the names the test sets on top of the environment that fx inherits.";
+  refuseCopiedEnv(door, own, inherited, advice);
+  refuseFxChildEnv(door, own, advice);
   const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
   const set: Record<string, string> = { FX_SOUND: "0" };
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS.filter((key) => !kept.has(key)));
@@ -816,7 +855,9 @@ export function fxChildEnv(
   const changes = envChanges("fxChildEnv", own, options, inherited);
   for (const key of changes.unset) delete env[key];
   for (const key of Object.keys(own)) if (own[key] === undefined) env[key] = undefined;
-  return { ...env, ...changes.set };
+  const built: Record<string, string | undefined> = { ...env, ...changes.set };
+  Object.defineProperty(built, FX_CHILD_ENV_MARK, { value: true, enumerable: true, writable: true, configurable: true });
+  return built;
 }
 
 /// `fxEnvChanges` as the arguments of `env` before a tmux pane's command,
@@ -849,6 +890,12 @@ export async function runFx(
     processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
+  refuseFxChildEnv(
+    "runFx",
+    opts.env ?? {},
+    "runFx builds fx's environment itself, so the copy would replace its own names, such as NO_COLOR. " +
+      "Pass only the names the test sets; runFx builds the rest.",
+  );
   refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
   if (!existsSync(FX_BIN)) {
     throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
@@ -871,7 +918,7 @@ export async function runFx(
       }
     }
     const child = nodeSpawn(FX_BIN, args, {
-      env,
+      env: plainEnv(env),
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],
     });

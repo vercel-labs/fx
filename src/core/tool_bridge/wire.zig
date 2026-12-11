@@ -15,7 +15,9 @@
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
 //! tool's error), `failed` or `denied` (what went wrong), or `refused`, with
-//! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
+//! `reason` naming the refusal. The format is pure, with no I/O, so it is
+//! tested on bytes. One function here does I/O: `openLiveFile`, the open of
+//! the bridge's live file that the socket sweep and the client share.
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");
@@ -23,13 +25,16 @@ const mcp_call = @import("core.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const child_env = @import("../child_env/child_env.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs.
-pub const socket_env = "FX_MCP_CALL_SOCKET";
+/// The bridge's socket, for commands the session's shell tool runs. `child_env`
+/// owns the name, and removes it from every program the bridge did not register.
+pub const socket_env = child_env.bridge_socket_name;
 /// The token of the command that runs `fx mcp call`, valid until that command ends.
-pub const token_env = "FX_MCP_CALL_TOKEN";
+pub const token_env = child_env.bridge_token_name;
 /// The file beside the socket that the bridge holds an exclusive lock on while
 /// it runs. The system lets the lock go when fx ends, even when it is killed,
 /// so a client that is refused can tell a dead fx from a full listen queue.
@@ -42,6 +47,27 @@ pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
     fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
     return writer.buffered();
+}
+
+/// Opens the live file `sub_path` in `dir` in one step, without following a
+/// link and without waiting, and keeps it only when it is a regular file with
+/// no other name. A FIFO that no process writes would make a plain open wait
+/// forever (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck), and a link or
+/// a second name would lead its reader to the lock of a file outside the
+/// folder (`HostileUntouched`). The kind and the links are read from the open
+/// file itself, so no swap of the name between a check and the open gets past
+/// them. A bridge's own live file has one name, from its create until its
+/// stop removes it.
+pub fn openLiveFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    var flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+    const fd = try io_mod.openat(dir.handle, sub_path, flags, 0);
+    const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer live.close(io);
+    const stat = try live.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    if (stat.nlink != 1) return error.OtherNames;
+    return live;
 }
 
 /// The longest request line the bridge reads.

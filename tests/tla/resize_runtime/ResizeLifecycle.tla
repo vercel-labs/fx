@@ -5,7 +5,8 @@
 \*
 \* A resize signal makes the lifecycle dirty. fx reads the size
 \* (observeDirtyResize): a new size paints a light frame at once and owes a
-\* settled reflow (`pending_settled_width_reflow`); the settle
+\* settled reflow (`pending_settled_width_reflow`), and fx's own size again
+\* owes it too, as BounceRepaint describes; the settle
 \* (settlePendingResize, applyResizeWithLayoutResolved) queues one terminal
 \* reset, which waits for the frame that commits it
 \* (acknowledgeFrameCommit(.reset)). An unreadable size marks the dimensions
@@ -38,14 +39,30 @@
 \*   Drift      the terminal can change size, or stop reporting one, with no
 \*              signal while a read of the size is due, so fx sees it only
 \*              when it reads the size.
-\*   SameSizeRepaint  a signal fx reads at the size it already drew, as a
-\*              terminal that attached again sends (dtach's `winch` redraw),
-\*              queues one reset that paints the screen whole
-\*              (queueRepaintAtSameSize, FXC-3524). Without it fx keeps the
-\*              screen it thinks it drew.
+\*   BounceRepaint  what a read that finds fx's own size again, with no
+\*              settled reflow outstanding, owes the screen: "none" (nothing,
+\*              before the fix), "read" (the settled replay, but not when the
+\*              read recovers from an unreadable size), "every" (the settled
+\*              replay on every such read). A signal means the terminal had
+\*              another size at some moment, and it may have reflowed or
+\*              scrolled the screen at that size: Ghostty moves the top rows
+\*              into history when the rows shrink and adds blank rows at the
+\*              bottom when they grow back. Only a committed reset repaints
+\*              the whole screen at fx's layout.
+\*   ResumeRead how fx reads the size when it continues after Ctrl+Z
+\*              (resumeTerminalAfterJobControl): "read" takes a size fx draws
+\*              as the layout and holds frames at one it cannot
+\*              (adoptResumedLayout); "keep" keeps the dimensions flag as it
+\*              was, and the layout at a size fx cannot draw (before
+\*              FXC-3729); "none" leaves Ctrl+Z out.
+\*
+\* fx draws no frame while the dimensions are invalid
+\* (flushRequestedFrame), and NoFrameAtBad says no frame commits at a size fx
+\* read as one it cannot draw.
 EXTENDS Naturals
 
-CONSTANTS Geo, Bad, Init, MaxSignals, StaleCopy, TwoFlags, NoRebase, CutDrop, Coalesce, Drift, SameSizeRepaint
+CONSTANTS Geo, Bad, Init, MaxSignals, StaleCopy, TwoFlags, NoRebase, CutDrop, Coalesce, Drift,
+          BounceRepaint, ResumeRead
 
 VARIABLES
     term,          \* the terminal's size now (Bad: unreadable)
@@ -65,11 +82,15 @@ VARIABLES
     badResume,     \* a paint resumed past bytes the terminal no longer shows
     painted,       \* the approval screen is whole on the terminal
     unread,        \* a size change no signal announced is not read yet
-    owedRepaint    \* a readable signal came, and no reset painted the screen since
+    screenOff,     \* the terminal had another size since the last reset
+                   \* commit, so its screen may not match fx's frame
+    badFrame,      \* a frame committed at a size fx read as one it cannot draw
+    resumeReset    \* the reset a resume requested; the code keeps it in the
+                   \* same terminal_reset_pending, so the next frame is a reset
 
 vars == <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
           cut, cutStale, signals, requests, lightOverReset, badResume, painted, unread,
-          owedRepaint>>
+          screenOff, badFrame, resumeReset>>
 
 Phases == {"none", "live", "settle_pending", "reset_queued"}
 
@@ -79,14 +100,23 @@ TypeOK ==
     /\ obs \in Phases
     /\ cut \in Geo \cup {"none"}
     /\ {dirty, fresh, owed, resetPending, invalid, cutStale, lightOverReset, badResume, painted, unread,
-        owedRepaint} \subseteq BOOLEAN
+        screenOff, badFrame, resumeReset} \subseteq BOOLEAN
     /\ requests \in Nat /\ signals \in Nat
+    /\ BounceRepaint \in {"none", "read", "every"}
+    /\ ResumeRead \in {"none", "keep", "read"}
 
 \* The one fact "a settled reset is queued" (settledResetQueued).
 Queued == obs = "reset_queued" /\ resetPending
 \* What the code reads for it.
 QueuedRead == IF TwoFlags THEN obs = "reset_queued" ELSE Queued
 Outstanding == IF TwoFlags THEN owed ELSE owed \/ Queued
+OutstandingWith(ow) == IF TwoFlags THEN ow ELSE ow \/ Queued
+
+\* The owed flag after a read that finds fx's own size again
+\* (render_requests.oweSettledReplay in observeDirtyResize). `rec`: the read
+\* recovers from invalid dimensions.
+OwedOnSameSize(rec) ==
+    owed \/ (~Outstanding /\ (BounceRepaint = "every" \/ (BounceRepaint = "read" /\ ~rec)))
 
 Idle == ~dirty /\ ~owed /\ obs = "none" /\ ~invalid
 
@@ -114,11 +144,14 @@ Init_ ==
     /\ lightOverReset = FALSE /\ badResume = FALSE
     /\ painted = FALSE
     /\ unread = FALSE
-    /\ owedRepaint = FALSE
+    /\ screenOff = FALSE
+    /\ badFrame = FALSE /\ resumeReset = FALSE
 
 \* The terminal changes size (or keeps it, for a duplicate signal) and fx's
 \* signal handler marks the lifecycle dirty. Without Coalesce a signal waits
-\* until fx read the last one.
+\* until fx read the last one. A signal at the size the terminal has is also a
+\* bounce to another size and back that fx reads once, so the screen may no
+\* longer match fx's frame.
 Signal ==
     /\ signals < MaxSignals
     /\ Coalesce \/ ~dirty
@@ -128,12 +161,11 @@ Signal ==
         /\ IF DropsOnSignal
            THEN cut' = "none" /\ cutStale' = FALSE
            ELSE cut' = cut /\ cutStale' = (cutStale \/ (cut # "none" /\ g # term))
-        \* A readable size asks fx to paint the screen whole, unless fx
-        \* cannot read its own size, whose recovery paints its band again.
-        /\ owedRepaint' = (owedRepaint \/ (g \in Geo /\ ~invalid))
     /\ signals' = signals + 1
     /\ painted' = FALSE
-    /\ UNCHANGED <<layout, owed, obs, obsGeo, resetPending, invalid, requests, lightOverReset, badResume, unread>>
+    /\ screenOff' = TRUE
+    /\ UNCHANGED <<layout, owed, obs, obsGeo, resetPending, invalid, requests, lightOverReset, badResume, unread,
+                   badFrame, resumeReset>>
 
 \* The terminal changes size, or stops reporting one, with no signal while
 \* a read of the size is due (settlePendingResize or observeDirtyResize).
@@ -144,31 +176,31 @@ DriftStep ==
     /\ \E g \in (Geo \cup {Bad}) \ {term}:
         /\ term' = g
         /\ cutStale' = (cutStale \/ cut # "none")
-    /\ unread' = TRUE /\ painted' = FALSE
+    /\ unread' = TRUE /\ painted' = FALSE /\ screenOff' = TRUE
     /\ signals' = signals + 1
     /\ UNCHANGED <<layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid, cut,
-                   requests, lightOverReset, badResume, owedRepaint>>
+                   requests, lightOverReset, badResume, badFrame, resumeReset>>
 
 \* applyResizeWithLayoutResolved(settled = true) at size g, as a record of
 \* the fields it sets. `rec`: fx recovers from invalid dimensions. `ph`: the
-\* observation's phase.
-Settled(g, rec, ph) ==
+\* observation's phase. `ow`: the owed flag it reads.
+Settled(g, rec, ph, ow) ==
     LET changed == g # layout
         queued == ~NoRebase /\ ~TwoFlags /\ ph = "reset_queued" /\ resetPending
-        replay == Outstanding \/ rec \/ changed
-        request == ~queued /\ (owed \/ changed)
+        replay == OutstandingWith(ow) \/ rec \/ changed
+        request == ~queued /\ (ow \/ changed)
     IN IF ~replay
-       THEN [layout |-> layout, invalid |-> invalid, obs |-> ph, owed |-> owed,
+       THEN [layout |-> layout, invalid |-> invalid, obs |-> ph, owed |-> ow,
              resetPending |-> resetPending, requests |-> requests, cut |-> cut]
        ELSE [layout |-> g, invalid |-> FALSE,
-             obs |-> IF owed \/ queued THEN "reset_queued" ELSE ph,
+             obs |-> IF ow \/ queued THEN "reset_queued" ELSE ph,
              owed |-> FALSE,
              resetPending |-> resetPending \/ request,
              requests |-> IF request THEN requests + 1 ELSE requests,
              cut |-> IF request THEN "none" ELSE cut]
 
-Unchanged(s) ==
-    [layout |-> layout, invalid |-> invalid, obs |-> obs, owed |-> owed,
+Unchanged(ow) ==
+    [layout |-> layout, invalid |-> invalid, obs |-> obs, owed |-> ow,
      resetPending |-> resetPending, requests |-> requests, cut |-> cut]
 
 \* observeDirtyResize.
@@ -185,7 +217,7 @@ Observe ==
                 early == QueuedRead
             IN IF g = layout /\ invalid /\ ~StaleCopy
                THEN \* The recovery settles the resize, and the read ends there.
-                    LET s == Settled(g, TRUE, obs) IN
+                    LET s == Settled(g, TRUE, obs, OwedOnSameSize(TRUE)) IN
                     /\ layout' = s.layout /\ invalid' = s.invalid /\ owed' = s.owed
                     /\ resetPending' = s.resetPending /\ requests' = s.requests
                     /\ obs' = s.obs /\ dirty' = FALSE
@@ -193,26 +225,23 @@ Observe ==
                     /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                     /\ UNCHANGED <<obsGeo, fresh, lightOverReset>>
                ELSE IF g = layout
-               THEN LET s == IF invalid THEN Settled(g, TRUE, obs) ELSE Unchanged(0)
+               THEN LET s == IF invalid THEN Settled(g, TRUE, obs, OwedOnSameSize(TRUE))
+                             ELSE Unchanged(OwedOnSameSize(FALSE))
                         \* The fact, read after the recovery settled.
                         nowQueued == s.obs = "reset_queued" /\ s.resetPending
                         q == IF StaleCopy THEN early
                              ELSE IF TwoFlags THEN s.obs = "reset_queued" ELSE nowQueued
                         out == IF TwoFlags THEN s.owed ELSE s.owed \/ nowQueued
-                        \* queueRepaintAtSameSize: one reset, or the one that waits.
-                        repaint == SameSizeRepaint /\ ~out /\ ~invalid
-                        request == repaint /\ ~s.resetPending
                     IN /\ layout' = s.layout /\ invalid' = s.invalid /\ owed' = s.owed
-                       /\ resetPending' = (s.resetPending \/ repaint)
-                       /\ requests' = IF request THEN s.requests + 1 ELSE s.requests
+                       /\ resetPending' = s.resetPending /\ requests' = s.requests
                        /\ obs' = IF out
                                  THEN IF q THEN "reset_queued"
                                       ELSE IF s.obs = "settle_pending" THEN "settle_pending" ELSE "live"
-                                 ELSE IF repaint THEN "reset_queued" ELSE "none"
-                       /\ obsGeo' = IF out \/ repaint THEN g ELSE obsGeo
+                                 ELSE "none"
+                       /\ obsGeo' = IF out THEN g ELSE obsGeo
                        /\ dirty' = (out /\ q)
                        /\ fresh' = (out /\ q)
-                       /\ cut' = IF s.cut = "none" \/ request THEN "none" ELSE CutAfterRead(g, "observe")
+                       /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(g, "observe")
                        /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                        /\ UNCHANGED lightOverReset
                ELSE /\ obs' = IF early THEN "reset_queued" ELSE "live"
@@ -226,9 +255,8 @@ Observe ==
                             /\ dirty' = FALSE /\ fresh' = TRUE
                             /\ lightOverReset' = (lightOverReset \/ resetPending)
                             /\ UNCHANGED <<resetPending, requests>>
-    /\ owedRepaint' = (owedRepaint /\ term # Bad)
     /\ unread' = FALSE
-    /\ UNCHANGED <<term, signals, badResume, painted>>
+    /\ UNCHANGED <<term, signals, badResume, painted, screenOff, badFrame, resumeReset>>
 
 \* settlePendingResize: once the debounce ends, for a queued observation
 \* taken since the last signal, or for an owed reflow.
@@ -254,33 +282,33 @@ Settle ==
                        /\ dirty' = FALSE /\ fresh' = TRUE
                        /\ lightOverReset' = (lightOverReset \/ resetPending)
                        /\ UNCHANGED <<resetPending, requests>>
-          ELSE LET s == Settled(term, FALSE, ph) IN
+          ELSE LET s == Settled(term, FALSE, ph, owed) IN
                /\ layout' = s.layout /\ invalid' = s.invalid /\ obs' = s.obs /\ owed' = s.owed
                /\ resetPending' = s.resetPending /\ requests' = s.requests
                /\ cut' = IF s.cut = "none" THEN "none" ELSE CutAfterRead(term, "settle")
                /\ cutStale' = IF cut' = "none" THEN FALSE ELSE cutStale
                /\ dirty' = FALSE
                /\ UNCHANGED <<obsGeo, lightOverReset, fresh>>
-    /\ owedRepaint' = (owedRepaint /\ term # Bad)
     /\ unread' = FALSE
-    /\ UNCHANGED <<term, signals, badResume, painted>>
+    /\ UNCHANGED <<term, signals, badResume, painted, screenOff, badFrame, resumeReset>>
 
 \* The light frame commits (pendingFrameCommit .light).
 LightCommit ==
-    /\ ~dirty /\ obs = "live" /\ owed /\ ~resetPending
+    /\ ~dirty /\ ~invalid /\ obs = "live" /\ owed /\ ~resetPending /\ ~resumeReset
     /\ obs' = "settle_pending"
+    /\ badFrame' = (badFrame \/ (term = Bad /\ ~unread))
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obsGeo, resetPending, invalid, cut, cutStale,
-                   signals, requests, lightOverReset, badResume, painted, unread, owedRepaint>>
+                   signals, requests, lightOverReset, badResume, painted, unread, screenOff, resumeReset>>
 
 \* A frame that carries the pending reset commits. A queued reset is
 \* acknowledged (acknowledgeFrameCommit(.reset)); any committed frame clears
-\* terminal_reset_pending.
+\* terminal_reset_pending. The reset repaints every row at fx's layout.
 FrameCommit ==
-    /\ ~dirty /\ resetPending /\ obs # "settle_pending"
-    /\ resetPending' = FALSE /\ requests' = 0
+    /\ ~dirty /\ ~invalid /\ (resetPending \/ resumeReset) /\ obs # "settle_pending"
+    /\ resetPending' = FALSE /\ resumeReset' = FALSE /\ requests' = 0
+    /\ screenOff' = FALSE
+    /\ badFrame' = (badFrame \/ (term = Bad /\ ~unread))
     /\ obs' = IF obs = "reset_queued" THEN "none" ELSE obs
-    \* The reset paints the transcript and the footer whole.
-    /\ owedRepaint' = FALSE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obsGeo, invalid, cut, cutStale,
                    signals, lightOverReset, badResume, painted, unread>>
 
@@ -289,14 +317,16 @@ PaintCut ==
     /\ ~painted /\ cut = "none" /\ ~dirty /\ ~unread /\ term \in Geo /\ term = layout
     /\ cut' = term /\ cutStale' = FALSE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   signals, requests, lightOverReset, badResume, painted, unread, owedRepaint>>
+                   signals, requests, lightOverReset, badResume, painted, unread, screenOff, badFrame,
+                   resumeReset>>
 
 \* The terminal takes the whole approval paint.
 PaintWhole ==
     /\ ~painted /\ cut = "none" /\ ~dirty /\ ~unread /\ term \in Geo /\ term = layout
     /\ painted' = TRUE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   cut, cutStale, signals, requests, lightOverReset, badResume, unread, owedRepaint>>
+                   cut, cutStale, signals, requests, lightOverReset, badResume, unread, screenOff,
+                   badFrame, resumeReset>>
 
 \* The terminal reads again and fx resumes the paint past the kept bytes.
 PaintResume ==
@@ -305,11 +335,28 @@ PaintResume ==
     /\ cut' = "none" /\ cutStale' = FALSE
     /\ painted' = TRUE
     /\ UNCHANGED <<term, layout, dirty, fresh, owed, obs, obsGeo, resetPending, invalid,
-                   signals, requests, lightOverReset, unread, owedRepaint>>
+                   signals, requests, lightOverReset, unread, screenOff, badFrame, resumeReset>>
+
+\* Ctrl+Z stops fx and `fg` continues it. While fx is stopped the shell holds
+\* the terminal, so a resize signals the shell, not fx, and fx reads the size
+\* when it continues. It requests a reset, since the shell drew on the
+\* screen, and the reset drops a kept cut paint.
+Resume ==
+    /\ ResumeRead # "none" /\ signals < MaxSignals
+    /\ \E g \in Geo \cup {Bad}:
+        /\ term' = g
+        /\ layout' = IF g = Bad THEN layout ELSE g
+        /\ invalid' = IF ResumeRead = "read" THEN g = Bad ELSE invalid
+    /\ resumeReset' = TRUE
+    /\ cut' = "none" /\ cutStale' = FALSE
+    /\ unread' = FALSE /\ painted' = FALSE /\ screenOff' = TRUE
+    /\ signals' = signals + 1
+    /\ UNCHANGED <<dirty, fresh, owed, obs, obsGeo, resetPending, requests, lightOverReset, badResume,
+                   badFrame>>
 
 Progress == Observe \/ Settle \/ LightCommit \/ FrameCommit
 
-Next == Signal \/ DriftStep \/ Progress \/ PaintCut \/ PaintResume \/ PaintWhole
+Next == Signal \/ DriftStep \/ Resume \/ Progress \/ PaintCut \/ PaintResume \/ PaintWhole
 
 Spec == Init_ /\ [][Next]_vars
 
@@ -328,12 +375,14 @@ OneReset == requests <= 1
 NoLightOverReset == ~lightOverReset
 \* A paint resumes only past bytes painted at the terminal's size now.
 CutValid == ~badResume
+\* No frame commits at a size fx read as one it cannot draw.
+NoFrameAtBad == ~badFrame
 \* Once the signals stop and the terminal has a readable size, the
 \* lifecycle settles and the approval screen is whole, so it can be
 \* answered.
 SettlesAfterBurst == <>[](term \in Geo => (Idle /\ painted))
-\* Every signal at a readable size, such as a terminal that attached again
-\* at the size fx had, leads to a reset that paints the screen whole, so the
-\* terminal shows the transcript, the footer, and an open prompt again.
-RepaintsAfterSignal == owedRepaint ~> ~owedRepaint
+\* Once the signals stop and the terminal has a readable size, a committed
+\* reset has repainted the whole screen since the terminal last had another
+\* size, even one fx never read, so the footer is on the last row.
+RepaintsAfterBurst == <>[](term \in Geo => ~screenOff)
 =============================================================================

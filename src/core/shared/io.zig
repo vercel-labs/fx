@@ -29,6 +29,16 @@ var global_raw_environ: ?RawEnviron = null;
 // each use and no pointer to it is kept.
 var global_libc_environ: bool = false;
 
+/// The `async_limit` of every process Io: the native binary's and the Node
+/// addon's. std's default, one less than the CPU count, lets only that many
+/// `io.async` calls run on workers, and runs each one past it inline on its
+/// caller. `HostName.connect` starts one `io.async` for each address, so with
+/// a low limit it tries a host's addresses one at a time and waits on an
+/// unreachable address instead of returning the reachable one; on 2 CPUs it
+/// does so with nothing else running. fx's own `io.concurrent` tasks count
+/// against the same limit.
+pub const process_async_limit: std.Io.Limit = .unlimited;
+
 pub fn setIo(zio: std.Io) void {
     real_io = processIo(zio);
 }
@@ -1418,6 +1428,9 @@ pub fn readFileToEndWithReaderErr(
     const zio = getIo();
     var read_buf: [read_chunk_bytes]u8 = undefined;
     var r = file.reader(zio, &read_buf);
+    // The reader's buffer, `read_buf`, keeps file bytes past the last step, and a file can hold a
+    // secret, such as a saved login. A test hook may give the reader a buffer of its own to look at.
+    defer std.crypto.secureZero(u8, r.interface.buffer);
     if (comptime builtin.is_test) {
         if (test_after_reader_init) |hook| hook(&r);
     }
@@ -1492,10 +1505,64 @@ pub noinline fn nanoTimestamp() i128 {
     return @intCast(ts.nanoseconds);
 }
 
+/// A file time in milliseconds on the real clock, held at the ends of `i64`.
+/// A file system can report any time, also one whose milliseconds do not fit
+/// an `i64`, so a time far in the past stays the oldest and one far in the
+/// future stays the newest when files are sorted by it (R3.1).
+pub fn fileTimeMs(time: std.Io.Timestamp) i64 {
+    const ms = @divFloor(time.nanoseconds, std.time.ns_per_ms);
+    return std.math.cast(i64, ms) orelse if (ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file time holds at the ends of i64 on both sides" {
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileTimeMs(at.ns(0)));
+    try std.testing.expectEqual(@as(i64, 1_800_000_000_000), fileTimeMs(at.ns(1_800_000_000_000 * std.time.ns_per_ms + 999_999)));
+    try std.testing.expectEqual(@as(i64, -1), fileTimeMs(at.ns(-1)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileTimeMs(at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.minInt(i64), fileTimeMs(at.ns(std.math.minInt(i96))));
+}
+
 /// The deadline `duration_ms` after `now_ms`, held at the largest time
 /// instead of overflowing.
 pub fn addMillis(now_ms: i64, duration_ms: i64) i64 {
     return std.math.add(i64, now_ms, duration_ms) catch std.math.maxInt(i64);
+}
+
+/// How long before `now_ms`, on the real clock, a file was last changed at
+/// `modified`, in milliseconds, held at the ends of `i64`. A file system can
+/// report any time, also one whose milliseconds do not fit an `i64`, so the
+/// difference is taken in nanoseconds, where it always fits (R3.1). A time
+/// after `now_ms` gives a negative age.
+pub fn fileAgeMs(now_ms: i64, modified: std.Io.Timestamp) i64 {
+    const age_ns = @as(i128, now_ms) * std.time.ns_per_ms - modified.nanoseconds;
+    const age_ms = @divFloor(age_ns, std.time.ns_per_ms);
+    return std.math.cast(i64, age_ms) orelse if (age_ms < 0) std.math.minInt(i64) else std.math.maxInt(i64);
+}
+
+test "a file's age holds at the ends of i64 for any time the file system gives" {
+    const now_ms: i64 = 1_800_000_000_000;
+    const at = struct {
+        fn ns(value: i96) std.Io.Timestamp {
+            return .{ .nanoseconds = value };
+        }
+    };
+    try std.testing.expectEqual(@as(i64, 0), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, 60_000), fileAgeMs(now_ms, at.ns(@as(i96, now_ms - 60_000) * std.time.ns_per_ms)));
+    try std.testing.expectEqual(@as(i64, -1), fileAgeMs(now_ms, at.ns(@as(i96, now_ms) * std.time.ns_per_ms + 1)));
+    try std.testing.expectEqual(now_ms, fileAgeMs(now_ms, at.ns(0)));
+    const far_ns = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(now_ms, at.ns(far_ns)));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(now_ms, at.ns(-far_ns)));
+    try std.testing.expectEqual(std.math.minInt(i64), fileAgeMs(std.math.minInt(i64), at.ns(std.math.maxInt(i96))));
+    try std.testing.expectEqual(std.math.maxInt(i64), fileAgeMs(std.math.maxInt(i64), at.ns(std.math.minInt(i96))));
 }
 
 /// Milliseconds on the awake clock, which every process on the machine shares
@@ -2145,6 +2212,88 @@ fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.p
     return std.posix.errno(std.c.tcsetattr(fd, action, term));
 }
 
+/// Sets terminal `fd` to `term` at once and drops the input it has not read
+/// yet, as TCSAFLUSH does, without TCSAFLUSH's wait for the output already
+/// written to reach the terminal. A terminal that reads nothing, such as a
+/// stalled window or a slow link, holds that wait for as long as it reads
+/// nothing on macOS, whose pty queues the output, and with it fx's exit
+/// (FXC-3566). The output stays queued, in order, for when it reads again.
+/// Every change of fx's own terminal mode that drops unread input goes
+/// through here.
+pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.TermiosSetError!void {
+    // A descriptor that cannot drop its input cannot take the mode either,
+    // and `tcsetattr` reports that.
+    while (dropUnreadInputErrno(fd) == .INTR) {}
+    return tcsetattr(fd, .NOW, term);
+}
+
+/// The queue selector of `tcflush(3)` that drops received input not read yet.
+const tciflush: c_int = if (builtin.target.os.tag == .linux) 0 else 1;
+extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
+
+fn dropUnreadInputErrno(fd: std.posix.fd_t) std.posix.E {
+    if (builtin.target.os.tag == .linux) return std.os.linux.errno(std.os.linux.ioctl(fd, std.os.linux.T.CFLSH, @intCast(tciflush)));
+    return std.posix.errno(tcflush(fd, tciflush));
+}
+
+test "setting the terminal mode drops the input not read yet, as TCSAFLUSH did" {
+    const test_pty = @import("test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var raw = try tcgetattr(pty.slave);
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    try tcsetattr(pty.slave, .NOW, raw);
+    try std.testing.expectEqual(@as(isize, 3), std.c.write(pty.master, "abc", 3));
+    var fds = [_]std.posix.pollfd{.{ .fd = pty.slave, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 5000));
+
+    try setTerminalMode(pty.slave, raw);
+    fds[0].revents = 0;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+}
+
+test "setting the terminal mode never waits for output the terminal has not read, and keeps it" {
+    const test_pty = @import("test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const original = try tcgetattr(pty.slave);
+    var raw = original;
+    raw.oflag.OPOST = false;
+    try tcsetattr(pty.slave, .NOW, raw);
+    // Nothing reads the master: write until the terminal takes no more.
+    const nonblocking = @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }));
+    for ([_]std.posix.fd_t{ pty.slave, pty.master }) |fd| {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        try std.testing.expect(flags >= 0);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(fd, std.c.F.SETFL, flags | nonblocking));
+    }
+    const chunk: [512]u8 = @splat('x');
+    var queued: usize = 0;
+    while (true) {
+        const n = std.c.write(pty.slave, &chunk, chunk.len);
+        if (n <= 0) break;
+        queued += @intCast(n);
+    }
+    try std.testing.expect(queued > 0);
+
+    // TCSAFLUSH waited here until something read all of it.
+    try setTerminalMode(pty.slave, original);
+
+    var buf: [4096]u8 = undefined;
+    var read_back: usize = 0;
+    while (read_back < queued) {
+        var fds = [_]std.posix.pollfd{.{ .fd = pty.master, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 5000) == 0) break;
+        const n = std.c.read(pty.master, &buf, buf.len);
+        if (n <= 0) break;
+        read_back += @intCast(n);
+    }
+    try std.testing.expectEqual(queued, read_back);
+}
+
 test "terminal attributes of a regular file report not a terminal" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2153,7 +2302,7 @@ test "terminal attributes of a regular file report not a terminal" {
     try std.testing.expectError(error.NotATerminal, tcgetattr(file.handle));
     try std.testing.expectError(
         error.NotATerminal,
-        tcsetattr(file.handle, .FLUSH, std.mem.zeroes(std.posix.termios)),
+        tcsetattr(file.handle, .NOW, std.mem.zeroes(std.posix.termios)),
     );
 }
 
@@ -2172,7 +2321,7 @@ test "terminal attributes of a closed descriptor are an error, not a panic" {
     try std.testing.expectError(error.NotATerminal, tcgetattr(closed));
     try std.testing.expectError(
         error.NotATerminal,
-        tcsetattr(closed, .FLUSH, std.mem.zeroes(std.posix.termios)),
+        tcsetattr(closed, .NOW, std.mem.zeroes(std.posix.termios)),
     );
 }
 
@@ -3255,6 +3404,58 @@ test "FXC-2317: readFileToEnd reads a file that grows between size check and dat
     try std.testing.expectEqual(@as(?anyerror, null), HookState.err);
 }
 
+/// Tests only: the file reader's own buffer is a stack array that no test can see once
+/// `readFileToEnd` returns, so this hook gives the reader this one instead.
+const SeenReadBuffer = struct {
+    var buffer: [read_chunk_bytes]u8 = undefined;
+
+    /// Starts each read with an empty buffer, so one read's bytes never count against the next.
+    fn swap(r: *std.Io.File.Reader) void {
+        @memset(&buffer, 0);
+        r.interface.buffer = &buffer;
+    }
+
+    fn holds(needle: []const u8) bool {
+        return std.mem.find(u8, &buffer, needle) != null;
+    }
+};
+
+// A read fills the caller's slice first and the reader's buffer with the rest of what the file
+// gives, so the needle lands in the buffer only when it starts past the slice.
+const read_buffer_needle = "SECRET_MARK_read_buffer";
+const read_buffer_filler: [read_chunk_bytes]u8 = @splat('x');
+
+test "readFileToEnd leaves no byte past its limit in the reader's buffer when the file is too long (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "login.json", "8 bytes " ++ read_buffer_needle ++ "\n");
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    // The one step asks for 8 bytes, so the needle after them goes to the reader's buffer.
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    try std.testing.expectError(error.StreamTooLong, readFileToEnd(std.testing.allocator, &file, 8));
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
+}
+
+test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a whole read (R4.8)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The first step takes the filler, so the needle after it goes to the reader's buffer.
+    const content = read_buffer_filler ++ read_buffer_needle ++ "\n";
+    try writeTempFile(tmp.dir, "login.json", content);
+    test_after_reader_init = SeenReadBuffer.swap;
+    defer test_after_reader_init = null;
+
+    var file = try tmp.dir.openFile(getIo(), "login.json", .{});
+    defer file.close(getIo());
+    const data = try readFileToEnd(std.testing.allocator, &file, 1024 * 1024);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualStrings(content, data);
+    try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
+}
+
 test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same handle" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3412,4 +3613,38 @@ pub fn reserveClosedStandardStreams() void {
             _ = std.c.close(held);
         }
     }
+}
+
+test "an async call on a process Io runs on a worker while fx's own tasks hold every CPU" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = process_async_limit });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // As many held tasks as the CPU count, past std's default limit of one
+    // less, as fx's helper tasks can be while a request connects.
+    var release: std.Io.Event = .unset;
+    const Hold = struct {
+        fn run(gate: *std.Io.Event, held_io: std.Io) void {
+            gate.wait(held_io) catch {};
+        }
+    };
+    var held: [64]std.Io.Future(void) = undefined;
+    const count = @min(std.Thread.getCpuCount() catch 1, held.len);
+    var started: usize = 0;
+    defer {
+        release.set(io);
+        for (held[0..started]) |*future| future.await(io);
+    }
+    while (started < count) : (started += 1) {
+        held[started] = try io.concurrent(Hold.run, .{ &release, io });
+    }
+
+    const Probe = struct {
+        fn run() std.Thread.Id {
+            return std.Thread.getCurrentId();
+        }
+    };
+    var probe = io.async(Probe.run, .{});
+    try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
 }

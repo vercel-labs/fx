@@ -154,6 +154,31 @@ pub fn echoingErrorBody(alloc: std.mem.Allocator, secret: []const u8, pad: usize
     return alloc.print("{{\"error\":{{\"message\":\"refused {s}\",\"code\":\"\\u{x:0>4}{s}\",\"detail\":\"{s}\"}}}}", .{ secret, secret[0], secret[1..], filler });
 }
 
+/// The message of an error event that quotes `secret` from byte `at` of the
+/// message: `x` filler, a space, the secret, a space, and `trailing` bytes of
+/// `y`. With `escaped`, the secret's first byte is a JSON `\u` escape, so
+/// only a parse decodes the secret. Ready to go inside a JSON string. The
+/// caller frees it.
+pub fn messageQuotingAt(alloc: std.mem.Allocator, secret: []const u8, at: usize, escaped: bool, trailing: usize) ![]u8 {
+    const filler = try alloc.alloc(u8, at - 1);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    const after = try alloc.alloc(u8, trailing);
+    defer alloc.free(after);
+    @memset(after, 'y');
+    if (escaped) return alloc.print("{s} \\u{x:0>4}{s} {s}", .{ filler, secret[0], secret[1..], after });
+    return alloc.print("{s} {s} {s}", .{ filler, secret, after });
+}
+
+/// A Responses stream that ends on an error event whose detail reads
+/// `invalid_api_key: <message>`, with the message of `messageQuotingAt`. The
+/// caller frees it.
+pub fn responsesErrorQuotingAt(alloc: std.mem.Allocator, secret: []const u8, at: usize, escaped: bool, trailing: usize) ![]u8 {
+    const message = try messageQuotingAt(alloc, secret, at, escaped, trailing);
+    defer alloc.free(message);
+    return alloc.print("data: {{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}\n\n", .{message});
+}
+
 /// A whole HTTP answer with `status_line`, such as `401 Unauthorized`, and
 /// `body`. The caller frees it.
 pub fn httpAnswer(alloc: std.mem.Allocator, status_line: []const u8, body: []const u8) ![]u8 {

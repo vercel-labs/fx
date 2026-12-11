@@ -96,6 +96,7 @@ pub const FrameError = error{ OutOfMemory, TooLarge };
 pub fn appendLine(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    v: u32,
     seq: u64,
     ts_ms: u64,
     kind: schema.Kind,
@@ -104,7 +105,7 @@ pub fn appendLine(
     std.debug.assert(body.len == 0 or body[0] == ',');
     const start = out.items.len;
     errdefer out.shrinkRetainingCapacity(start);
-    try schema.appendHeader(gpa, out, seq, ts_ms, kind);
+    try schema.appendHeader(gpa, out, v, seq, ts_ms, kind);
     try out.appendSlice(gpa, body);
     try sealFrame(gpa, out, start);
 }
@@ -194,6 +195,11 @@ const Scanner = struct {
     /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
     good_lines: u64 = 0,
+    /// The highest `v` of the good lines.
+    newest_version: u32 = 0,
+    /// The newest version this reader understands; a test sets an older
+    /// one to read as an older fx does.
+    known_version: u32 = schema.version,
     /// A complete line that failed its checks: torn if nothing follows it.
     suspect: ?u64 = null,
     stopped: ?Verdict = null,
@@ -213,7 +219,7 @@ const Scanner = struct {
             sc.suspect = offset;
             return true;
         };
-        if (header.v > schema.version) {
+        if (header.v > sc.known_version) {
             sc.stopped = .{ .newer_version = .{ .at = offset, .v = header.v } };
             return false;
         }
@@ -224,6 +230,7 @@ const Scanner = struct {
         sc.next_seq = header.seq + 1;
         sc.last_seq = header.seq;
         sc.good_lines += 1;
+        sc.newest_version = @max(sc.newest_version, header.v);
         sc.good_end = offset + bytes.len;
         return true;
     }
@@ -273,6 +280,10 @@ const Opened = struct {
     cut_bytes: u64,
 };
 
+/// More than the longest header `schema.appendHeader` writes: `v`, two
+/// 20-digit numbers, and a kind name of up to 32 letters.
+const max_header_bytes = 128;
+
 pub const Log = struct {
     s: storage.Storage,
     file: storage.File,
@@ -286,6 +297,18 @@ pub const Log = struct {
     synced_lines: u64,
     status: Status,
     hook: Hook = .{},
+    /// The highest `v` of the last lines an open checked, or the first
+    /// version for a new log: the version the session writes with.
+    tail_version: u32 = schema.first_version,
+
+    /// The `v` of the line at `offset`, from its header alone; the first
+    /// version when no header that this fx reads is there.
+    pub fn versionAt(log: *const Log, offset: u64) storage.Error!u32 {
+        var buffer: [max_header_bytes]u8 = undefined;
+        const read = try log.s.readAt(log.file, &buffer, offset);
+        const header = schema.parseHeader(buffer[0..read]) catch return schema.first_version;
+        return @min(header.v, schema.version);
+    }
 
     /// Creates an empty log. Nothing is synced until the caller syncs.
     pub fn create(s: storage.Storage, dir: storage.Dir, name: []const u8, hook: Hook) storage.Error!Log {
@@ -339,6 +362,7 @@ pub const Log = struct {
             .synced_lines = if (effective == .read_write) tail.scanner.last_seq else 0,
             .status = .open,
             .hook = hook,
+            .tail_version = @max(schema.first_version, tail.scanner.newest_version),
         };
         if (effective == .read_write) log.emit("Recover");
         return .{ .log = log, .verdict = tail.verdict, .cut_bytes = cut_bytes };
@@ -365,6 +389,17 @@ pub const Log = struct {
         }
         log.end += batch.len;
         log.next_seq = next_seq;
+    }
+
+    /// After a failed `append`: cuts the file back to the log's end, where the
+    /// batch began, so no torn bytes stay for the next line to land before,
+    /// and opens the log again. False, with the log still down, when the cut
+    /// fails too (D114).
+    pub fn cutBack(log: *Log) bool {
+        if (log.status != .down) return false;
+        log.s.setLength(log.file, log.end) catch return false;
+        log.status = .open;
+        return true;
     }
 
     /// A durability point: every line appended so far survives a crash. Kept
@@ -692,7 +727,7 @@ const testing = std.testing;
 const Fault = storage.Fault;
 
 fn frameOne(out: *std.ArrayList(u8), seq: u64, kind: schema.Kind, body: []const u8) !void {
-    try appendLine(testing.allocator, out, seq, 1000 + seq, kind, body);
+    try appendLine(testing.allocator, out, schema.first_version, seq, 1000 + seq, kind, body);
 }
 
 fn validLog(out: *std.ArrayList(u8), lines: u64) !void {
@@ -740,7 +775,7 @@ test "a line over the cap is refused when framed" {
     defer testing.allocator.free(big);
     @memset(big, 'a');
     big[0] = ',';
-    try testing.expectError(error.TooLarge, appendLine(testing.allocator, &out, 1, 0, .item, big));
+    try testing.expectError(error.TooLarge, appendLine(testing.allocator, &out, schema.first_version, 1, 0, .item, big));
     try testing.expectEqual(@as(usize, 0), out.items.len);
 }
 
@@ -781,6 +816,25 @@ test "scanner verdicts" {
     try frameOne(&gap, 1, .item, "");
     try frameOne(&gap, 3, .item, "");
     try testing.expect(scanBytes(gap.items, 0, 1).verdict == .corrupt);
+}
+
+test "a raised line makes a reader of the first version stop there, and this one reads on (R3.5)" {
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    try validLog(&bytes, 2);
+    try appendLine(testing.allocator, &bytes, schema.open_turn_version, 3, 1003, .item, ",\"turn\":1,\"data\":{}");
+    // This version reads every line and writes on with the raised version.
+    const now = scanBytes(bytes.items, 0, 1);
+    try testing.expect(now.verdict == .clean);
+    try testing.expectEqual(schema.open_turn_version, now.scanner.newest_version);
+    // A reader that knows only the first version opens it read-only.
+    var older: Scanner = .init(0, 1);
+    older.known_version = schema.first_version;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes.items, at, '\n')) |nl| : (at = nl + 1) {
+        if (!older.line(bytes.items[at .. nl + 1], at)) break;
+    }
+    try testing.expect(older.finish(0) == .newer_version);
 }
 
 test "any prefix of a valid log scans to its last complete line" {
@@ -868,7 +922,7 @@ test "append refuses a line past the largest seq a reader accepts, and does not 
             var batch: std.ArrayList(u8) = .empty;
             defer batch.deinit(testing.allocator);
             var i: u64 = 0;
-            while (i < count) : (i += 1) try appendLine(testing.allocator, &batch, l.next_seq +| i, 1000, .item, ",\"turn\":1");
+            while (i < count) : (i += 1) try appendLine(testing.allocator, &batch, schema.first_version, l.next_seq +| i, 1000, .item, ",\"turn\":1");
             try l.append(batch.items, count);
         }
     };
@@ -1067,7 +1121,7 @@ const log_model_tests = struct {
             defer batch.deinit(gpa);
             var i: u64 = 0;
             while (i < count) : (i += 1) {
-                try log_mod.appendLine(gpa, &batch, log.next_seq + i, 1, .item, ",\"turn\":1,\"data\":{}");
+                try log_mod.appendLine(gpa, &batch, schema.first_version, log.next_seq + i, 1, .item, ",\"turn\":1,\"data\":{}");
             }
             // Recorded first: after a death part of the batch may be on disk,
             // and recovery checks the file against a prefix of the history.

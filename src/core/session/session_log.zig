@@ -1247,6 +1247,9 @@ pub const ConversationTurnBuilder = struct {
     cancelled_command_call_id: ?[]u8 = null,
     /// The wait a `cancelled_wait` item names (D102).
     cancelled_wait: ?CancelledWaitNote = null,
+    /// A `cancel_question` item said the turn's "Cancelled" line asked
+    /// nothing.
+    cancel_asks_nothing: bool = false,
 
     const CancelledWaitNote = struct {
         /// Owned.
@@ -1326,6 +1329,20 @@ pub const ConversationTurnBuilder = struct {
         self.cancelled_wait = .{ .call_id = owned_id, .waited_for = owned_names };
     }
 
+    /// Notes that the turn's "Cancelled" line asked nothing
+    /// (`types.CancelQuestion`). One before the turn's user message is left
+    /// out.
+    pub fn noteCancelAskedNothing(self: *ConversationTurnBuilder) void {
+        if (self.user == null) return;
+        self.cancel_asks_nothing = true;
+    }
+
+    /// Takes the noted cancel question.
+    fn takeCancelQuestion(self: *ConversationTurnBuilder) types.CancelQuestion {
+        defer self.cancel_asks_nothing = false;
+        return if (self.cancel_asks_nothing) .none else .ask;
+    }
+
     /// Takes the noted cancelled wait; the caller owns it.
     fn takeCancelledWaitNote(self: *ConversationTurnBuilder) ?CancelledWaitNote {
         const noted = self.cancelled_wait;
@@ -1334,11 +1351,17 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Keeps a settled call's record with the turn. A record before the
-    /// turn's user message has no turn to show with and is left out.
+    /// turn's user message has no turn to show with and is left out. Its
+    /// place among the turn's steps and steering is where the log holds it,
+    /// as a steering message's is: the counts it was saved with are the
+    /// saving process's, which a continuation's process counts from its own
+    /// view of the turn (D96).
     pub fn appendModelCall(self: *ConversationTurnBuilder, record: types.ModelCallRecord) !void {
         if (self.user == null) return;
-        const owned = try types.dupeModelCallRecord(self.alloc, record);
+        var owned = try types.dupeModelCallRecord(self.alloc, record);
         errdefer types.freeModelCallRecordStrings(self.alloc, owned);
+        owned.after_tool_step_count = self.steps.items.len;
+        owned.after_steering_count = self.steering.items.len;
         try self.model_calls.append(self.alloc, owned);
     }
 
@@ -1659,6 +1682,7 @@ pub const ConversationTurnBuilder = struct {
         // Only an interrupted turn keeps a cancelled command's or wait's row.
         if (self.takeCancelledCommandNote()) |id| self.alloc.free(id);
         if (self.takeCancelledWaitNote()) |note| note.deinit(self.alloc);
+        _ = self.takeCancelQuestion();
         const execution = try self.takeExecution(
             completed.files,
             completed.turn_summary,
@@ -1760,6 +1784,7 @@ pub const ConversationTurnBuilder = struct {
             .cancelled_wait = cancelled_wait,
             .terminal_reason = value.reason,
             .cancellation_origin = value.cancellation_origin,
+            .cancel_question = self.takeCancelQuestion(),
         } };
     }
 
@@ -1928,6 +1953,36 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     const with_output = try builder.finishInterrupted(.{ .reason = .cancelled, .command_artifact_ref = "fx-command-out.log" });
     defer types.freeHistoryTurn(alloc, with_output);
     try std.testing.expectEqualStrings("fx-command-out.log", with_output.interrupted.cancelled_command.?.command_artifact_handle.?);
+}
+
+test "a note that a cancel asked nothing keeps only for the turn it was noted in" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    // A note before the turn's user message is left out.
+    builder.noteCancelAskedNothing();
+    try builder.begin(.{ .text = "go" });
+    const unnoted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, unnoted);
+    try std.testing.expectEqual(types.CancelQuestion.ask, unnoted.interrupted.cancel_question);
+
+    // The turn's own note keeps.
+    try builder.begin(.{ .text = "go again" });
+    builder.noteCancelAskedNothing();
+    const noted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, noted);
+    try std.testing.expectEqual(types.CancelQuestion.none, noted.interrupted.cancel_question);
+
+    // A turn that finished keeps no note for the next one.
+    try builder.begin(.{ .text = "finish" });
+    builder.noteCancelAskedNothing();
+    try builder.appendAssistant(.{ .text = "done" });
+    const finished = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, finished);
+    try builder.begin(.{ .text = "then stop" });
+    const plain = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, plain);
+    try std.testing.expectEqual(types.CancelQuestion.ask, plain.interrupted.cancel_question);
 }
 
 test "review rows attach once, only to a turn's edit with no full-diff source" {
@@ -2662,6 +2717,28 @@ test "legacy import file projection cleans up allocation failures" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "a call record takes its place among the steps and steering from where the log holds it" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "request" });
+    // Saved by a process that counted from a later view of the turn.
+    try builder.appendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 7, .after_steering_count = 3 });
+    for ([_][]const u8{ "call-1", "call-2" }) |id| {
+        try builder.appendToolCall(.{ .call_id = id, .tool_name = "read_file", .arguments_json = "{}" });
+        try builder.appendToolResult(.{ .call_id = id, .tool_name = "read_file", .status = .success, .artifact_ref = "result.txt", .stored_bytes = 0, .completeness = .complete });
+    }
+    try builder.appendSteering("human update");
+    try builder.appendModelCall(.{ .at_ms = 2, .provider = "gateway", .model = "m", .after_tool_step_count = 0, .after_steering_count = 0 });
+    const execution = try builder.takeExecution(&.{}, null);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_steering_count);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 1), execution.model_calls[1].after_steering_count);
 }
 
 test "legacy steering prefix records retain their original boundary" {

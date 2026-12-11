@@ -40,6 +40,7 @@ const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
 const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -365,6 +366,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -642,6 +645,7 @@ const LoginProviderChoice = union(enum) {
 };
 const PickLoginProviderFn = *const fn (?*anyopaque, Allocator) anyerror!LoginProviderChoice;
 const StoreGeminiInteractiveFn = *const fn (?*anyopaque) host.SecretStoreWriteError!bool;
+const StoreGeminiKeyFn = *const fn (?*anyopaque, Allocator, []const u8) host.SecretStoreWriteError!void;
 const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
     stderr_ctx: ?*anyopaque = null,
@@ -666,6 +670,7 @@ const RunDeps = struct {
     stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
+    store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
     stdout_is_tty: ?bool = null,
 };
 
@@ -2849,6 +2854,24 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
             const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
             defer if (rules.rules.len > 0) alloc.free(rules.rules);
+            // An exact allow of an MCP tool is checked against the trusted configured servers; an MCP config fx
+            // can't read costs only that warning.
+            const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+                break :blk &.{};
+            } else &.{};
+            defer {
+                for (mcp_servers) |name| alloc.free(name);
+                if (mcp_servers.len > 0) alloc.free(mcp_servers);
+            }
+            const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
+            defer alloc.free(exact_allows);
+            var permission_only_names: std.ArrayList([]const u8) = .empty;
+            defer permission_only_names.deinit(alloc);
+            for (exact_allows) |name| {
+                if (mcp_tool_names.namesNoAlias(name, mcp_servers)) try permission_only_names.append(alloc, name);
+            }
 
             const text = try (output_contracts.PermissionsSnapshot{
                 .workspace_root = startup.workspace_root,
@@ -2856,6 +2879,7 @@ fn runNonInteractiveWithDeps(
                 .grants = &.{},
                 .rules = rules,
                 .runtime_grants_available = false,
+                .mcp_permission_only_names = permission_only_names.items,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -3272,7 +3296,7 @@ fn runNonInteractiveWithDeps(
                 if (usage_host.fromCredential(c, &label_buf)) |credential| {
                     dashboard.open(credential);
                 } else {
-                    dashboard.openUnavailable(.unsupported_provider);
+                    dashboard.openUnavailable(usage_host.unavailableFor(c.source));
                 }
             } else {
                 dashboard.openUnavailable(.no_gateway_sign_in);
@@ -3403,7 +3427,7 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
         },
@@ -3412,6 +3436,7 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
                 return usage_failure;
             };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
             return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
@@ -3577,7 +3602,15 @@ fn runPasteSetup(
         try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gateway_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
             return false;
         };
     }
@@ -3728,6 +3761,10 @@ fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool
     return gemini_api_key.storeInteractive();
 }
 
+fn storeGeminiKeyDefault(_: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    return gemini_api_key.save(alloc, value);
+}
+
 /// Reads a Gemini API key with the same choice as the AI Gateway paste: the
 /// Keychain prompt when it stores the key, otherwise the hidden input here.
 fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
@@ -3757,9 +3794,17 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
         };
         defer secret.zeroAndFree(alloc, key);
         try writeStderr(deps, "\n");
-        gemini_api_key.save(alloc, key) catch |err| {
+        deps.store_gemini_key(deps.setup_ctx, alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gemini_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
             return false;
         };
     }
@@ -3933,14 +3978,14 @@ const MaskedKeyRawMode = struct {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
-        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(stdin_fd, raw);
         self.active = true;
         return self;
     }
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
-        io_mod.tcsetattr(self.stdin_fd, .FLUSH, self.original) catch {};
+        io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
 };
@@ -4949,12 +4994,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -5067,10 +5107,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
@@ -6396,35 +6443,40 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
 
-    var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
+    var patch = planned.patch;
+    patch.from_fx_config = true;
+    var outcome = config_runtime.setUserPreferences(alloc, patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -6441,7 +6493,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     try writeFormattedOutput(deps, text, opts.format);
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
         defer alloc.free(warning);
-        try writeStderrLine(alloc, deps, "fx config: {s}\n", warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
     }
     return .handled_success;
 }
@@ -6860,6 +6912,57 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
+/// The lines doctor adds to its MCP area beside the ones its checks gave. Each
+/// one stands on its own, whatever other MCP lines the area has:
+/// - an MCP config fx could not read fails, unless the profile's own line
+///   already says it could not be loaded;
+/// - servers that are configured but that doctor did not check, as with no
+///   HOME or a config fx could not read, where fx starts no MCP server, are
+///   counted with the reason;
+/// - an area with no server, nothing unread, and no other line says that no
+///   server is configured.
+/// Each detail it prints is allocated in `details`.
+fn appendMcpAreaChecks(
+    alloc: Allocator,
+    details: Allocator,
+    checks: *std.ArrayList(doctor_runtime.Check),
+    inspection: *const mcp_health.LocalConfigInspection,
+    servers_checked: bool,
+) !void {
+    if (inspection.inspection_error) |reason| if (inspection.profile_diagnostic != .failed) {
+        try checks.append(alloc, .{
+            .name = .mcp_config,
+            .status = .fail,
+            .detail = try details.print("the MCP config could not be read: {s}", .{reason}),
+            .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+        });
+    };
+    const configured = inspection.snapshot.servers.len;
+    if (configured > 0 and !servers_checked) {
+        const Why = struct { reason: []const u8, fix: []const u8 };
+        const why: Why = if (io_mod.homeDir() == null)
+            .{ .reason = io_mod.no_home_dir_reason, .fix = "set HOME, then " ++ doctor_areas.Area.again(.mcp) }
+        else if (inspection.inspection_error != null)
+            .{ .reason = "the MCP config could not be read", .fix = "fix the MCP config, then " ++ doctor_areas.Area.again(.mcp) }
+        else
+            .{ .reason = "fx could not load them", .fix = "fx mcp list" };
+        try checks.append(alloc, .{
+            .name = .mcp,
+            .status = .warn,
+            .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                why.reason,
+            }),
+            .fix = why.fix,
+        });
+        return;
+    }
+    if (configured > 0 or inspection.inspection_error != null) return;
+    for (checks.items) |entry| if (entry.name.area() == .mcp) return;
+    try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+}
+
 /// `fx doctor <area>...`: the local checks of the areas named, then their
 /// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
 /// area the person did not name starts nothing. Exits 1 when a check fails.
@@ -6956,32 +7059,10 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
-    // An area the person named always gets a line, so the report says it was
-    // checked. MCP has none of its own when no server is configured, or when
-    // the configured servers were never checked, as with no HOME, where fx
-    // starts no MCP server.
-    var unchecked_mcp: ?[]u8 = null;
-    defer if (unchecked_mcp) |detail| alloc.free(detail);
+    var mcp_details = std.heap.ArenaAllocator.init(alloc);
+    defer mcp_details.deinit();
     if (opts.areas.contains(.mcp)) {
-        var mcp_lines = false;
-        for (checks.items) |entry| mcp_lines = mcp_lines or entry.name.area() == .mcp;
-        const configured = mcp_inspection.snapshot.servers.len;
-        if (!mcp_lines and configured == 0) {
-            try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
-        } else if (!mcp_lines) {
-            const no_home = io_mod.homeDir() == null;
-            unchecked_mcp = try alloc.print("{d} MCP server{s} not checked: {s}", .{
-                configured,
-                if (configured == 1) " was" else "s were",
-                if (no_home) io_mod.no_home_dir_reason else "fx could not load them",
-            });
-            try checks.append(alloc, .{
-                .name = .mcp,
-                .status = .warn,
-                .detail = unchecked_mcp.?,
-                .fix = if (no_home) "set HOME, then " ++ doctor_areas.Area.again(.mcp) else "fx mcp list",
-            });
-        }
+        try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
     }
 
     var failed = false;
@@ -9307,6 +9388,56 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
+test "fx login vercel and google --api-key explain Keychain value refusal without echoing the key" {
+    const alloc = std.testing.allocator;
+    const prefix = "vck_fxsentinel-k4-cli-too-long-";
+    var sentinel_buf: [prefix.len + 120]u8 = @splat('x');
+    @memcpy(sentinel_buf[0..prefix.len], prefix);
+    const sentinel: []const u8 = &sentinel_buf;
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.setup_store_err = error.StoredKeyUnsupportedForKeychain;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("vercel"), @constCast("--api-key") },
+            cfg,
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gateway_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.gemini_store_err = error.StoredKeyUnsupportedForKeychain;
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("google"), @constCast("--api-key") },
+            testConfig(),
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.gemini_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gemini_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+}
+
 test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -10341,8 +10472,12 @@ const CaptureOutput = struct {
     setup_interactive_store: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
+    setup_key_override: ?[]const u8 = null,
+    setup_store_err: ?host.SecretStoreWriteError = null,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
+    gemini_store_calls: usize = 0,
+    gemini_store_err: ?host.SecretStoreWriteError = null,
     login_choice: LoginProviderChoice = .no_terminal,
     login_pick_calls: usize = 0,
 
@@ -10371,6 +10506,7 @@ const CaptureOutput = struct {
             .setup_terminal_available = captureSetupTerminalAvailable,
             .pick_login_provider = capturePickLoginProvider,
             .store_gemini_interactive = captureStoreGeminiInteractive,
+            .store_gemini_key = captureStoreGeminiKey,
         };
     }
 
@@ -10413,6 +10549,13 @@ fn captureStoreGeminiInteractive(ctx: ?*anyopaque) host.SecretStoreWriteError!bo
     return capture.gemini_interactive;
 }
 
+fn captureStoreGeminiKey(ctx: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    capture.gemini_store_calls += 1;
+    if (capture.gemini_store_err) |err| return err;
+    return gemini_api_key.save(alloc, value);
+}
+
 fn captureReadMaskedKey(
     ctx: ?*anyopaque,
     alloc: Allocator,
@@ -10421,7 +10564,7 @@ fn captureReadMaskedKey(
 ) ![]u8 {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
-    return alloc.dupe(u8, "paste-only-test-key");
+    return alloc.dupe(u8, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreLoad(
@@ -10438,7 +10581,8 @@ fn captureSecretStoreWrite(
 ) host.SecretStoreWriteError!void {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_store_calls += 1;
-    capture.setup_value_matched = std.mem.eql(u8, value, "paste-only-test-key");
+    if (capture.setup_store_err) |err| return err;
+    capture.setup_value_matched = std.mem.eql(u8, value, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreInteractiveWrite(
@@ -10502,6 +10646,124 @@ test "doctor mcp warns that configured servers were not checked when the MCP hos
         capture.stdout.written(),
         "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
     ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    const out = run.out;
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: AccessDenied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+test "doctor mcp fails on a config it could not read beside a profile warning" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideProfileWarningForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "mcp.json warning: ignored_mcp_servers_alias") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+}
+
+test "doctor mcp fails on a config it could not read beside servers from the other file" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideOneServerForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: the MCP config could not be read\",\"fix\":\"fix the MCP config, then run fx doctor mcp again\"") != null);
+}
+
+test "doctor mcp gives a profile it could not read one line, not a second read error" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, failingMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "failed to load") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "the MCP config could not be read") == null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+/// No server listed, because the project's MCP config could not be read, and
+/// a profile warning, which gives the area a line of its own.
+fn unreadableWorkspaceBesideProfileWarningForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try unreadableWorkspaceMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.profile_diagnostic = .{ .warning = .init(.ignored_mcp_servers_alias, "mcpServers", 0) };
+    return inspection;
+}
+
+/// The profile's server `docs`, beside a project MCP config fx could not read.
+fn unreadableWorkspaceBesideOneServerForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees `out`, the stdout.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) !struct { result: RunResult, out: []u8 } {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return .{ .result = result, .out = try alloc.dupe(u8, capture.stdout.written()) };
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
 }
 
 /// One configured server, `docs`, and nothing wrong with the config.

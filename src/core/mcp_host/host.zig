@@ -23,6 +23,7 @@ pub const Notify = runtime_mod.Notify;
 pub const Notice = runtime_mod.Notice;
 pub const Status = runtime_mod.Status;
 pub const signalServersForExit = runtime_mod.signalServersForExit;
+pub const serversLeftForExit = runtime_mod.serversLeftForExit;
 pub const waitRetired = runtime_mod.waitRetired;
 pub const retiredGoneWithin = runtime_mod.retiredGoneWithin;
 pub const menu = @import("menu.zig");
@@ -39,6 +40,20 @@ pub const Extras = struct {
     /// The host the config changed under: it takes the new config in place
     /// (`Host.reload`) and is returned, unless no server is left.
     reuse: ?*Host = null,
+    /// Called after the config was read, right before the load changes a host
+    /// or builds one. A reload off the UI thread waits there until it may
+    /// change the host, and fails with `error.Canceled` once fx closes; the
+    /// load then returns that error and has changed no host.
+    before_change: ?BeforeChange = null,
+    /// Where the load writes the stamp of the config it read (`config_stamp.zig`), once it read it, also when it
+    /// then fails. The caller keeps it as the stamp of what its host serves, never one it reads again later, so a
+    /// change after the read reads as a change at the next check.
+    read_stamp: ?*?u64 = null,
+};
+
+pub const BeforeChange = struct {
+    context: *anyopaque,
+    wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
 
 /// Loads the host for a workspace, or null when there is no home folder or no
@@ -49,6 +64,10 @@ pub const LoadFn = *const fn (
     builtins: tool_dispatch.Registry,
     extras: Extras,
 ) anyerror!?*Host;
+
+/// The names of the trusted servers a workspace configures, read from their
+/// files without starting any. Each name and the slice are owned by `gpa`.
+pub const ServerNamesFn = *const fn (gpa: Allocator, workspace_root: []const u8) anyerror![][]u8;
 
 /// Test only: `destroy` of `host` waits on `release` after its runtime is torn down and before it frees the host, and
 /// sets `reached` when it gets there. It sets `done` as its last step, so a test that owns the hold can wait for the
@@ -68,8 +87,9 @@ pub const Host = struct {
     runtime: Runtime,
     catalog: Catalog,
     /// What loading the config skipped and why, one sentence each; owned by
-    /// `gpa`. A reload replaces them under `notes_mutex`, which a thread other
-    /// than the reloading one holds while it reads them.
+    /// `gpa`. A reload replaces them under `notes_mutex`, so a thread other
+    /// than the reloading one reads them only through `notesCount` and
+    /// `notesCopy`.
     notes: []const []const u8 = &.{},
     notes_mutex: std.Io.Mutex = .init,
     /// For an owner that replaces the host while others still use it: the
@@ -146,6 +166,23 @@ pub const Host = struct {
         try h.catalog.reload(try h.runtime.reloadWithPins(configs, inherited, mod_pins, mods_root));
     }
 
+    /// How many notes the host has now. Any thread may call it while a reload replaces them.
+    pub fn notesCount(h: *Host) usize {
+        h.notes_mutex.lockUncancelable(h.runtime.io);
+        defer h.notes_mutex.unlock(h.runtime.io);
+        return h.notes.len;
+    }
+
+    /// The notes the host has now, copied into `arena`, which owns them. Any thread may call it while a reload
+    /// replaces them; the caller writes them out without the lock, so a slow writer never holds up a reload.
+    pub fn notesCopy(h: *Host, arena: Allocator) Allocator.Error![]const []const u8 {
+        h.notes_mutex.lockUncancelable(h.runtime.io);
+        defer h.notes_mutex.unlock(h.runtime.io);
+        const out = try arena.alloc([]const u8, h.notes.len);
+        for (h.notes, out) |note, *copy| copy.* = try arena.dupe(u8, note);
+        return out;
+    }
+
     fn freeNotes(gpa: Allocator, notes: []const []const u8) void {
         for (notes) |note| gpa.free(note);
         gpa.free(notes);
@@ -175,6 +212,81 @@ pub const Host = struct {
 test {
     _ = model;
     _ = runtime_mod;
+}
+
+test "another thread reads the notes whole while reloads replace them" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    const h = try Host.create(alloc, io, &.{}, &env, .{ .client_version = "test", .credentials = .{ .detect = "" } }, .{});
+    defer {
+        h.retire();
+        h.destroy();
+    }
+
+    // As the `/mcp` menu and the status line read them on the terminal's thread while the reload task replaces them
+    // (`app_mcp_reload_job.zig`). Each reload's notes all say how many there are, so a copy torn between two
+    // reloads shows.
+    const Reader = struct {
+        host: *Host,
+        stop: std.atomic.Value(bool) = .init(false),
+        reads: usize = 0,
+        torn: bool = false,
+
+        fn run(r: *@This()) void {
+            while (true) {
+                r.read() catch {
+                    r.torn = true;
+                    return;
+                };
+                r.reads += 1;
+                if (r.stop.load(.acquire)) return;
+            }
+        }
+
+        fn read(r: *@This()) !void {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const count = r.host.notesCount();
+            const notes = try r.host.notesCopy(arena.allocator());
+            if (count > 3 or notes.len > 3) r.torn = true;
+            for (notes) |note| if (note.len != 1 or note[0] != '0' + notes.len) {
+                r.torn = true;
+            };
+        }
+
+        /// Notes for one reload, in `gpa` as the host holds them: `len` of them, each the digit `len`.
+        fn notesOf(gpa: Allocator, len: u8) ![]const []const u8 {
+            const notes = try gpa.alloc([]const u8, len);
+            var made: usize = 0;
+            errdefer {
+                for (notes[0..made]) |note| gpa.free(note);
+                gpa.free(notes);
+            }
+            for (notes) |*note| {
+                note.* = try gpa.dupe(u8, &.{'0' + len});
+                made += 1;
+            }
+            return notes;
+        }
+    };
+    var reader: Reader = .{ .host = h };
+    var future = try io.concurrent(Reader.run, .{&reader});
+    var stopped = false;
+    defer if (!stopped) {
+        reader.stop.store(true, .release);
+        future.await(io);
+    };
+
+    // The host owns each reload's notes, also when it fails.
+    for (0..200) |i| try h.reload(&.{}, &env, try Reader.notesOf(alloc, @intCast(i % 3 + 1)));
+    reader.stop.store(true, .release);
+    future.await(io);
+    stopped = true;
+    try std.testing.expect(!reader.torn);
+    try std.testing.expect(reader.reads > 0);
+    try std.testing.expectEqual(@as(usize, 2), h.notesCount());
 }
 
 test "a retired host is counted as gone only after it is freed" {

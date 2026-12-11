@@ -514,9 +514,10 @@ def validate_temporal_link_map(
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
     objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
+    candidate = resolved(object_path, "candidate object")
     indexes = [
         int(index) for index, path in objects
-        if pathlib.Path(path).resolve() == object_path.resolve()
+        if resolved(pathlib.Path(path), "linker map object") == candidate
     ]
     if len(indexes) != 1:
         raise PgsoError("linker map must identify the candidate object exactly once")
@@ -966,7 +967,9 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 def public_api_flags(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
     """The symbols the outlined-IR cleanup keeps external."""
-    return ("-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro",)
+    return (
+        "-internalize-public-api-list=main,_mh_execute_header,__pgso_inflate_once,__pgso_inflate_once_ro,__pgso_patch_ptrs",
+    )
 
 
 def link_candidate_binary(toolchain: Toolchain, paths: PipelinePaths) -> None:

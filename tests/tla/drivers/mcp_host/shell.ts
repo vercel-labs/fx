@@ -14,8 +14,10 @@ export function parseStatus(pane: string): Line | null {
   if ((m = /Signing in to (\S+) · \/mcp/.exec(tail))) return { k: "signing", who: m[1]!, why: "", r: 0, e: 0 };
   if ((m = /(\S+) waiting for approval · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "waiting", r: 0, e: 0 };
   if ((m = /(\S+) needs login(?: · [^·\n]+)? · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "login", r: 0, e: 0 };
-  if ((m = /(\S+) failed · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "failed", r: 0, e: 0 };
+  // The model folds a server that keeps failing (it backs off, and no attempt made it ready) into failed.
+  if ((m = /(\S+) (?:failed|keeps failing) · \/mcp/.exec(tail))) return { k: "attn", who: m[1]!, why: "failed", r: 0, e: 0 };
   if ((m = /(\d+) MCP need attention · \/mcp/.exec(tail))) return { k: "many", who: "", why: "", r: Number(m[1]), e: 0 };
+  if ((m = /MCP: connecting (\d+)/.exec(tail))) return { k: "conn", who: "", why: "", r: Number(m[1]), e: 0 };
   return null;
 }
 
@@ -81,6 +83,10 @@ export class Shell {
   }
 
   async stop() {
+    // The empty catch: stop runs at the end of every test, also one that
+    // failed, and the TUI's pane can be gone by then (quit ended fx, or tmux
+    // already closed it); a failed capture or kill must not hide the test's
+    // own result, and the files below are still saved.
     try { if (this.tui) { save(join(this.f.base, "final-pane.txt"), await this.tui.capturePane().catch(() => "")); await this.tui.kill(); } } catch {}
     this.gateway?.stop();
     save(join(this.f.base, "panes.json"), this.panes);

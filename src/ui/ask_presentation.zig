@@ -18,6 +18,9 @@ const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const signal_disposition = @import("../core/shared/signal_disposition.zig");
+const job_stop = @import("../core/shared/job_stop.zig");
+const activity_status = @import("../core/output/activity_status.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -25,7 +28,9 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
-const thinking_activity_label = "• Thinking";
+/// The transient row under the answer: hidden, or the turn's word while its
+/// model works or thinks, as the TUI says it (R1.4).
+const ActivityRow = enum { hidden, working, thinking };
 /// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
 const outside_prompt_terminal_sequence = "\x1b[?7h";
 
@@ -39,8 +44,16 @@ const giveback = struct {
     var colors = std.atomic.Value(u8).init(0);
     /// A SIGCONT ended a suspend; the next push starts a new live area.
     var resumed = std.atomic.Value(bool).init(false);
-    var suspend_installed = false;
-    var old_suspend_action: std.posix.Sigaction = undefined;
+    /// While `suspendHandler` is installed: the action it replaced, and the
+    /// forecast for the stop it raises. The forecast is read at the install,
+    /// before any raise; the handler cannot trace, so `restartAfterResume`
+    /// traces it after the resume. Install and uninstall set and clear it
+    /// whole.
+    const SuspendInstall = struct {
+        old_action: std.posix.Sigaction,
+        stop_forecast: ?job_stop.StopDiscard,
+    };
+    var suspend_install: ?SuspendInstall = null;
 
     const foreground_bit: u8 = 1;
     const background_bit: u8 = 2;
@@ -61,17 +74,26 @@ const giveback = struct {
 
     fn installSuspend() void {
         if (comptime !handles_suspend) return;
-        if (suspend_installed) return;
+        if (suspend_install != null) return;
+        // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
+        // does, expects fx not to stop.
         const action = actionOf(suspendHandler);
-        std.posix.sigaction(std.posix.SIG.TSTP, &action, &old_suspend_action);
-        suspend_installed = true;
+        const old_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
+        suspend_install = .{ .old_action = old_action, .stop_forecast = job_stop.forecastAtDefaultStop() };
     }
 
     fn uninstallSuspend() void {
         if (comptime !handles_suspend) return;
-        if (!suspend_installed) return;
-        std.posix.sigaction(std.posix.SIG.TSTP, &old_suspend_action, null);
-        suspend_installed = false;
+        const install = suspend_install orelse return;
+        std.posix.sigaction(std.posix.SIG.TSTP, &install.old_action, null);
+        suspend_install = null;
+    }
+
+    /// The forecast for the stop the installed handler raises; null when it
+    /// is not installed.
+    fn stopForecast() ?job_stop.StopDiscard {
+        const install = suspend_install orelse return null;
+        return install.stop_forecast;
     }
 
     /// Gives the terminal back, stops fx as SIGTSTP does, and after SIGCONT
@@ -110,12 +132,18 @@ pub const CommandRows = struct {
     sessions: tooling_presentation.LiveSessions,
 };
 
+/// The theme colors a terminal holds, as OSC 10 and 11 gave them.
+const HeldColors = struct {
+    foreground: ?u24 = null,
+    background: ?u24 = null,
+};
+
 pub const Runtime = struct {
     alloc: Allocator,
     shell: TranscriptRuntime,
     metrics: Metrics = .{},
     no_color: bool,
-    thinking: bool = true,
+    activity_row: ActivityRow = .working,
     terminal_prepared: bool = false,
     finished: bool = false,
     /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
@@ -186,9 +214,9 @@ pub const Runtime = struct {
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
     ) !Runtime {
-        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled);
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
         errdefer self.deinit();
-        self.thinking = true;
+        self.activity_row = .working;
 
         const banner = try ui_render.askHeaderMessage(alloc, header);
         defer alloc.free(banner);
@@ -203,7 +231,8 @@ pub const Runtime = struct {
         return self;
     }
 
-    /// A presentation whose live area starts at `cursor`, with no transcript yet.
+    /// A presentation whose live area starts at `cursor`, with no transcript
+    /// yet, on a terminal that holds `held`.
     fn initBare(
         alloc: Allocator,
         no_color: bool,
@@ -211,6 +240,7 @@ pub const Runtime = struct {
         layout: types.Layout,
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
+        held: HeldColors,
     ) !Runtime {
         var self = Runtime{
             .alloc = alloc,
@@ -222,12 +252,16 @@ pub const Runtime = struct {
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
             },
             .no_color = no_color,
-            .thinking = false,
+            .activity_row = .hidden,
         };
         errdefer self.deinit();
 
         try self.shell.initBacking(alloc);
         try self.shell.enableShadowVt(alloc);
+        // Before the first write, which publishes the shadow's colors to the
+        // signal paths (`tests/tla/theme/TerminalColors.tla` GivesBack).
+        self.shell.shadow_vt.?.default_foreground = held.foreground;
+        self.shell.shadow_vt.?.default_background = held.background;
         self.shell.setCommandOutputRenderPolicy(.{
             .code_highlight_theme = if (ui_render.is_light) .light else .dark,
         });
@@ -249,8 +283,8 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         if (!self.finished) {
-            if (self.thinking and self.pending_error == null) {
-                self.thinking = false;
+            if (self.activity_row != .hidden and self.pending_error == null) {
+                self.activity_row = .hidden;
                 // Best-effort clear on teardown; stdout may already be closed.
                 self.render() catch {};
             }
@@ -272,13 +306,20 @@ pub const Runtime = struct {
         };
     }
 
-    pub fn setThinking(self: *Runtime, active: bool) !void {
+    /// Shows the turn's word while its model works or thinks. Text and tool
+    /// rows show themselves, so the row hides for them.
+    pub fn showTurnPhase(self: *Runtime, phase: types.TurnPhase) !void {
+        const row: ActivityRow = switch (phase) {
+            .working => .working,
+            .thinking => .thinking,
+            .generating, .running, .waiting_for_subagent => .hidden,
+        };
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
-        if (self.thinking == active) return;
-        self.thinking = active;
+        if (self.activity_row == row) return;
+        self.activity_row = row;
         self.render() catch |err| return self.failWith(err);
     }
 
@@ -298,7 +339,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        if (text.len > 0) self.thinking = false;
+        if (text.len > 0) self.activity_row = .hidden;
         _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -307,7 +348,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.applyToolLifecycle(self.alloc, event) catch |err| {
             if (err != error.UnknownToolLifecycleIdentity or !self.restarted_below_prompt) return self.failWith(err);
             debug_trace.logf("ask", "tool event for a call that started above the prompt has no row here", .{});
@@ -330,9 +371,8 @@ pub const Runtime = struct {
     fn markTurnEnd(self: *Runtime) !void {
         const bytes = try self.alloc.dupe(u8, "\n");
         errdefer self.alloc.free(bytes);
-        _ = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
-        const entries = self.shell.notebook.entries.items;
-        entries[entries.len - 1].hideInline();
+        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
+        _ = self.shell.hideEntryInline(entry_id);
     }
 
     pub fn pushDiffBlock(self: *Runtime, payload: diff_mod.DiffEntryPayload) !void {
@@ -340,7 +380,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendRawTranscriptEntryClassified(
             self.alloc,
             payload.preview,
@@ -353,7 +393,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        if (notice.visibility != .full_only) self.thinking = false;
+        if (notice.visibility != .full_only) self.activity_row = .hidden;
         _ = self.shell.appendSemanticNotice(self.alloc, notice) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -363,7 +403,7 @@ pub const Runtime = struct {
         defer self.unlock();
         try self.checkPendingError();
         if (self.finished) return;
-        self.thinking = false;
+        self.activity_row = .hidden;
         self.markTurnEnd() catch |err| return self.failWith(err);
         try self.render();
         try self.restoreTerminal();
@@ -375,7 +415,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantTableOwned(self.alloc, table) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -387,7 +427,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantCodeBlockOwned(self.alloc, block) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -399,7 +439,7 @@ pub const Runtime = struct {
         self.lock();
         defer self.unlock();
         try self.checkPendingError();
-        self.thinking = false;
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantThematicRule(self.alloc) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
@@ -418,13 +458,16 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
         debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
-        self.restartBelow(layout, cursor) catch |err| return self.rememberFailure(err);
-        if (self.shell.shadow_vt) |shadow| {
-            shadow.default_foreground = null;
-            shadow.default_background = null;
-        }
-        self.publishColors(false);
+        self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
+    }
+
+    /// The default text color and background the shadow says the terminal
+    /// holds.
+    fn heldColors(self: *const Runtime) HeldColors {
+        const shadow = self.shell.shadow_vt orelse return .{};
+        return .{ .foreground = shadow.default_foreground, .background = shadow.default_background };
     }
 
     /// Records for the signal paths what the terminal may hold: what the
@@ -484,7 +527,7 @@ pub const Runtime = struct {
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
 
-        const activity_state: render_engine.frame_layout.ActivityState = if (self.thinking)
+        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
             .{ .thinking = .{
                 .gap_above_activity = self.shell.transientAssistantGapRows(),
             } }
@@ -515,7 +558,7 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
-        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.thinking)
+        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
             if (fixed.layout.activity_row) |row|
                 .{ .transient_row = .{
                     .row = row,
@@ -536,7 +579,7 @@ pub const Runtime = struct {
             .cursor_target = .{
                 .row = activity_placement.row() orelse target.cursorRow(),
                 .col = if (activity_placement.row() != null) 1 else target.cursorCol(),
-                .visible = !self.thinking,
+                .visible = self.activity_row == .hidden,
             },
             .preserve_scrollback = !self.shell.pending_scroll_compact,
             .reset_terminal = false,
@@ -565,6 +608,7 @@ pub const Runtime = struct {
                 .transcript_body = transcript_body,
                 .scroll_plan = fixed.scroll_plan,
                 .document_append = transition.document_append,
+                .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
                 .activity_painter = if (activity_placement != .none)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
@@ -620,8 +664,8 @@ pub const Runtime = struct {
         errdefer self.unlock();
         try self.checkPendingError();
         if (self.finished or !self.terminal_prepared) return;
-        if (self.thinking) {
-            self.thinking = false;
+        if (self.activity_row != .hidden) {
+            self.activity_row = .hidden;
             self.render() catch |err| return self.failWith(err);
         } else {
             self.renderPending() catch |err| return self.failWith(err);
@@ -645,24 +689,18 @@ pub const Runtime = struct {
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
         debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
-        self.restartBelow(layout, cursor) catch |err| self.rememberFailure(err);
+        // The terminal keeps the text color and background the old area gave
+        // it, so the new area gives them back at fx ask's end and on a signal.
+        self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
     }
 
-    /// Replaces the finished live area with an empty one at `cursor`. The old
-    /// transcript is dropped, not repainted: its rows are already on screen above.
-    /// Only the live area changes. The lock, the pending error and the shared
-    /// flags stay as they are, so the caller's lock still covers the new area.
-    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition) !void {
-        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled);
-        // The terminal keeps the text color and background the old area gave
-        // it, so the new shadow starts with them and the end of fx ask still
-        // gives them back.
-        if (self.shell.shadow_vt) |old| {
-            if (next.shell.shadow_vt) |new| {
-                new.default_foreground = old.default_foreground;
-                new.default_background = old.default_background;
-            }
-        }
+    /// Replaces the finished live area with an empty one at `cursor`, on a
+    /// terminal that holds `held`. The old transcript is dropped, not
+    /// repainted: its rows are already on screen above. Only the live area
+    /// changes. The lock, the pending error and the shared flags stay as they
+    /// are, so the caller's lock still covers the new area.
+    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
         self.shell.deinit(self.alloc);
         self.shell = next.shell;
         self.metrics = next.metrics;
@@ -758,10 +796,16 @@ const PaintContext = struct {
         );
     }
 
-    fn paintActivity(_: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
+    fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
+        const self: *PaintContext = @ptrCast(@alignCast(raw));
         if (surface.plan.activity_band.isEmpty()) return;
+        const phase: types.TurnPhase = switch (self.runtime.activity_row) {
+            .hidden => return,
+            .working => .working,
+            .thinking => .thinking,
+        };
         _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-            .label = thinking_activity_label,
+            .label = activity_status.markedTurnPhaseLabel(phase),
             .shimmer_pos = 0,
             .style = .live,
             .thinking_blink = .lit,
@@ -797,7 +841,7 @@ fn probeTerminal(
     defer terminal.disableRawMode();
 
     if (sets_theme and !no_color and !theme_locked) {
-        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
+        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal, null);
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
@@ -980,6 +1024,54 @@ test "a close signal or a suspend gives back what the presentation's normal end 
     }
 }
 
+test "a SIGTSTP that fx ask's parent ignored stays ignored" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const ignore = giveback.actionOf(std.posix.SIG.IGN);
+    var inherited: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &inherited);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &inherited, null);
+
+    giveback.installSuspend();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, null, &current);
+    giveback.uninstallSuspend();
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
+test "an install that returns early under an ignored SIGTSTP keeps no forecast from the install before it" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        // The child leads a session of its own, so the first install
+        // forecasts a discarded stop. It calls only sigaction(2), setsid(2),
+        // getpgrp(2), getsid(2), and _exit(2).
+        if (std.c.setsid() < 0) std.c._exit(3);
+        const default_stop = giveback.actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
+        giveback.installSuspend();
+        const first = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        // The uninstall leaves no install state behind, not even part of it.
+        if (giveback.suspend_install != null) std.c._exit(4);
+        const ignore = giveback.actionOf(std.posix.SIG.IGN);
+        std.posix.sigaction(std.posix.SIG.TSTP, &ignore, null);
+        giveback.installSuspend();
+        const second = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        if (first != .process_group_leads_session) std.c._exit(2);
+        std.c._exit(if (second == null) 0 else 1);
+    }
+    var status: c_int = undefined;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1) break;
+        if (std.posix.errno(waited) != .INTR) return error.WaitFailed;
+    }
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
+}
+
 test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
     const alloc = std.testing.allocator;
     const saved = shared_theme.current();
@@ -1006,7 +1098,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
         try runtime.pushText("answer\n");
         if (outside_prompt) {
             try runtime.beginOutsidePrompt();
-            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
             runtime.unlock();
             try runtime.restoreTerminal();
         } else {
@@ -1048,7 +1140,7 @@ test "fx ask gives the terminal its own text color back after an outside prompt"
     try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
     // The prompt's rows stay, and a new live area starts below them. fx ask
     // can end before it draws there.
-    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 });
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
     runtime.unlock();
     try runtime.restoreTerminal();
 
@@ -1239,7 +1331,8 @@ fn readTmpFile(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
     return io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
 }
 
-test "ask presentation shows transient thinking row on init and clears it on text" {
+test "ask presentation shows the Working row on init and clears it on text" {
+    const working_row = "• Working";
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1265,21 +1358,23 @@ test "ask presentation shows transient thinking row on init and clears it on tex
     );
     defer runtime.deinit();
 
-    // First frame shows transient thinking below the header.
+    // The first frame says Working below the header: no model has reasoned yet.
     try std.testing.expect(try testShadowContains(alloc, &runtime, "𝒇x v"));
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
 
-    // Streaming text clears the transient thinking row completely.
+    // Streaming text clears the transient row completely.
     try runtime.pushText("Final answer.\n");
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
     try std.testing.expect(!try testShadowContains(alloc, &runtime, "•"));
     try std.testing.expect(try testShadowContains(alloc, &runtime, "Final answer."));
 
     try runtime.finish();
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 }
 
-test "ask presentation restores thinking after tool lifecycle and clears on setThinking(false) and finish without screen clears" {
+test "ask presentation says Working after a tool, Thinking when the model thinks, and clears for text and on finish without screen clears" {
+    const working_row = "• Working";
+    const thinking_row = "• Thinking";
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1305,7 +1400,7 @@ test "ask presentation restores thinking after tool lifecycle and clears on setT
     );
     defer runtime.deinit();
 
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
 
     const call_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_1" };
     try runtime.pushToolLifecycle(.{ .authoritative_started = .{
@@ -1314,22 +1409,27 @@ test "ask presentation restores thinking after tool lifecycle and clears on setT
         .tool_name = "read_file",
         .activity_kind = .read,
     } });
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 
     try runtime.pushToolLifecycle(.{ .terminal = .{
         .id = call_id,
         .outcome = .{ .kind = .completed, .summary = "Reading README.md" },
     } });
-    try runtime.setThinking(true);
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    // The next request's admission says Working; the model's reasoning says Thinking.
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 
-    try runtime.setThinking(false);
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try runtime.showTurnPhase(.generating);
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
 
-    try runtime.setThinking(true);
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
     try runtime.finish();
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
 
     const bytes = try readTmpFile(alloc, tmp.dir, "ask-tool-thinking.log");
     defer alloc.free(bytes);
@@ -1370,7 +1470,7 @@ test "ask presentation restarts below an outside prompt without repainting earli
     try runtime.beginOutsidePrompt();
     try runtime.writeTerminalBytes("\nEnter a value: local-value\r\n");
     const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
-    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 });
+    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors());
     runtime.unlock();
     try runtime.pushText("gamma line\n");
     try runtime.finish();
@@ -1412,7 +1512,7 @@ test "ask presentation neutralizes thinking row styling under no_color" {
     );
     defer runtime.deinit();
 
-    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_activity_label));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, "• Working"));
     try runtime.finish();
 
     const bytes = try readTmpFile(alloc, tmp.dir, "ask-nocolor-thinking.log");

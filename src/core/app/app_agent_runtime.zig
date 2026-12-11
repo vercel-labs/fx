@@ -51,6 +51,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
 const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
@@ -413,7 +414,12 @@ pub fn Runtime(comptime App: type) type {
         /// A subagent turn's live tool authority: every tool call is decided
         /// against the child's admission, resolved fresh for each call.
         fn childLiveToolAuthority(run: *agents.ChildRun) runtime_deps.LiveToolAuthorityProvider {
-            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction };
+            return .{ .context = run, .resolve_fn = resolveChildLiveToolAction, .permission_mode_fn = childLivePermissionMode };
+        }
+
+        fn childLivePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+            const run: *agents.ChildRun = @ptrCast(@alignCast(raw));
+            return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
         }
 
         /// The permission mode a turn on the child decides its tools with when
@@ -1017,6 +1023,32 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
+        pub fn instructionReadAllowed(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            path: []const u8,
+            permission_mode: PermissionMode,
+            local_grants: []const PermissionGrant,
+            live_authority: ?agent_runtime.LiveToolAuthority,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !bool {
+            const ctx = toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const admission = ctx.admissionInputWithLiveAuthority(live_authority);
+            // The answer holds nothing of the list, so the copy ends with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
+            return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
+        }
+
         pub fn requestPreparedFileMutationPermissionSync(
             app: *App,
             agent: *AppAgent,
@@ -1138,6 +1170,25 @@ pub fn Runtime(comptime App: type) type {
             gateway_chat_url: []const u8,
         ) !?[]const u8 {
             return tool_runtime.checkToolAvailability(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+        }
+
+        pub fn mcpPermissionForCall(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            advertised_dynamic_tool_names: []const []const u8,
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !?types.McpPermission {
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            return tool_admission.mcpPermissionForCall(ctx.admissionInput(), arena, call);
         }
 
         pub fn permissionTargetForCall(
@@ -1572,7 +1623,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
             deps.cache_warmer = cacheWarmerFor(app, agent);
             deps.compaction_failure = failure_provenance;
-            watchPersonCancel(agent, &deps);
+            watchPersonCancel(agent, &deps, job.turn_id);
             // Hiding a tool does not stop a call to it: a subagent's calls are
             // decided against its admission, so `subagent` and any tool or
             // integration outside it are refused.
@@ -1647,12 +1698,13 @@ pub fn Runtime(comptime App: type) type {
         /// the worker once it is synced, and gives the turn's request the
         /// same flag, so a close saves no clean record for it (D108). Main's
         /// agent and each subagent's have a worker and a session of their
-        /// own, so a child's mark goes in the child's own log.
-        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps) void {
+        /// own, so a child's mark goes in the child's own log. The mark names
+        /// turn `turn_id`, so it settles that turn's cancel and no other.
+        fn watchPersonCancel(agent: *AppAgent, deps: *runtime_deps.AgentRuntimeDeps, turn_id: u64) void {
             if (comptime !agents.hasAgentField(App, "session_persistence") or
                 !@hasField(@TypeOf(agent.worker), "cancel_intent")) return;
             const v2 = agent.session_persistence.v2 orelse return;
-            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced);
+            v2.watchCancelSynced(&agent.worker.cancel_intent, &agent.worker.cancel_mark_synced, turn_id);
             deps.cancel_intent = &agent.worker.cancel_intent;
         }
 
@@ -1732,7 +1784,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            const capabilities = deps.available_model_capabilities(deps.ctx, job.model);
+            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
@@ -1760,12 +1812,14 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // A hosted child's hooks report its own live mode, as its turns' do.
+            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
             if (comptime !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
-            user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -1794,7 +1848,7 @@ pub fn Runtime(comptime App: type) type {
                 .compactor = .{
                     .history = job.history,
                     .append_messages = session_runtime.appendHistoryChatMessages,
-                    .size = agent_runtime.compactionSize(&agent.session.agent, capabilities, settings.auto_compact_percent, job.model),
+                    .size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model),
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
@@ -1912,7 +1966,7 @@ pub fn Runtime(comptime App: type) type {
                 error.Failed => error.ProviderFailed,
                 error.ReceiverRestarting => error.ReceiverRestarting,
             };
-            return switch (app_agents_runtime.waitForCompletion(&completion, cancel, turn.workerRuntime())) {
+            return switch (app_agents_runtime.waitForCompletion(&completion)) {
                 .completed => .completed,
                 .cancelled => error.Cancelled,
                 .failed => error.ProviderFailed,
@@ -2175,7 +2229,6 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .yield_flag = agent.worker.restartFlag(),
-                .review_enabled = false,
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -2231,9 +2284,7 @@ fn formatToolAction(
             activity.detail,
         );
     }
-    if (std.mem.eql(u8, call.name, "write_file") or
-        std.mem.eql(u8, call.name, "edit_file"))
-    {
+    if (file_mutation_contract.isToolName(call.name)) {
         return formatToolActionValue(
             arena,
             specLabel(spec, state, denied_label),
@@ -4014,7 +4065,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
     try std.testing.expectEqual(@as(usize, 2), app.agent().session.historyLen());
     try std.testing.expect(app.agent().session.agent.requested_compaction != null);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;
@@ -4146,7 +4197,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // Without the repair the window finds nothing to compact.
     if (events.items.len == 0) if (worker.failure) |err| return err;
     try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
-    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction, &app, Worker.commit);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
     thread.join();
     joined = true;
     if (worker.failure) |err| return err;

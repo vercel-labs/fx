@@ -209,8 +209,8 @@ pub const Stream = struct {
         self.watch.stop();
         alloc.destroy(self.watch);
         self.opened.deinit();
-        alloc.free(self.line_buffer);
-        // It holds the answer's last bytes, and a refusal can quote the token the request sent.
+        // Both hold the answer's last bytes, and an answer can quote the token the request sent.
+        secret.zeroAndFree(alloc, self.line_buffer);
         secret.zeroAndFree(alloc, self.transfer);
         alloc.destroy(self);
     }
@@ -399,6 +399,7 @@ pub fn callBuffered(
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(wiped);
     var chunk: [read_chunk_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &chunk);
     while (true) {
         const count = try stream.read(&chunk);
         if (count == 0) break;

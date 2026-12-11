@@ -155,6 +155,47 @@
 # "a wait that starts as a subagent's work ends with nothing to report still
 # returns" in tests/e2e/gateway-stream-lifecycle.test.ts hold fx in the gap.
 #
+# The TurnStop configs:
+#
+# TurnStop models every cancel of a subagent's turns on the child's own
+# agent, whose one worker runs the parent's works' turns among the person's
+# turns and its own child's reports: the work's start (hostedTurnBegins and
+# hostedPromptNamed in managed_owner.zig), the parent's stop and close
+# (stopHostedTurn, stopTurnWorkLocked in tool_host.zig), the slot's wait for
+# the run (waitForCompletion in app_agents_runtime.zig), the person's Esc, the
+# worker's take and end (cancelRunningTurn and stopTurn in
+# src/core/agent/worker_runtime.zig), the loop's commit, the session's cancel
+# marker and log turn (Session.watchCancelSynced), the screen's "Cancelled"
+# (finishCancelNotice in app_worker_runtime.zig), and a crash.
+# turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
+# it at random. Each turn-stop-current-*.cfg is fx before a fix of #5089's
+# review, and each turn-stop-mutation-*.cfg plants one defect; the rule each
+# names must catch it:
+#
+#   current-untargeted-poll  the slot's wait cancels whatever turn runs while
+#                            the work's stop flag is set                    StopOnlyItsTurn
+#   current-split-stop       the stop reads that its turn runs, lets go of
+#                            the lock, then cancels the turn that runs then  StopOnlyItsTurn
+#   current-stale-label      the next turn continues a log turn a failed
+#                            commit left open, so its mark names the turn
+#                            before                                          SyncedMarkNamesItsTurn
+#   mutation-counted         fx in #4922: a stop latches "the next turn" by a
+#                            count of turns begun, which a failed start
+#                            leaves armed                                    StopOnlyItsTurn
+#   mutation-counted-skips   the same: a turn queued ahead moves the count,
+#                            so the stop cancels it and the work's own runs  StopReachesItsTurn
+#   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
+#                            mark settles an earlier turn whose end failed
+#                            to save                                         ShownCancelKept
+#   mutation-supersede-earlier-host  the first fix of current-stale-label: a
+#                            later host turn supersedes the open log turn
+#                            even when its writes match, so a crashed
+#                            turn's continuation is dropped                  MatchingTurnContinues
+#
+# No trace driver runs fx along it: the tests that name it in
+# managed_owner.zig, tool_host.zig, worker_runtime.zig and
+# app_worker_runtime.zig hold fx at each step.
+#
 # The ParentApproval configs:
 #
 # ParentApproval models a subagent's approval request reaching main and main
@@ -286,6 +327,15 @@ QuietRelay quiet-relay-mutation-relay-after-close NoRelayAfterClose
 QuietRelay quiet-relay-mutation-silent-drop EveryCrossingAccounted
 QuietRelay quiet-relay-mutation-no-cap MailboxBounded
 QuietRelay quiet-relay-mutation-check-first NoSleepOnMail
+TurnStop turn-stop -
+TurnStop turn-stop-simulate simulate -simulate num=20000 -depth 20 -seed 1
+TurnStop turn-stop-current-untargeted-poll StopOnlyItsTurn
+TurnStop turn-stop-current-split-stop StopOnlyItsTurn
+TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
+TurnStop turn-stop-mutation-counted StopOnlyItsTurn
+TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
+TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
+TurnStop turn-stop-mutation-supersede-earlier-host MatchingTurnContinues
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock

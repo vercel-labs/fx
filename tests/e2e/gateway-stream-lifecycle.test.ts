@@ -54,7 +54,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { collectFiles, ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 
 const MODEL = "openai/gpt-5.5";
@@ -2444,6 +2444,11 @@ describe("gateway stream lifecycle", () => {
       expect(limitedJson.output).toContain("CONTEXT_LIMIT_ASK_COMPLETE");
       expect(limited.stderr).toContain("project instruction file");
       expect(limited.stderr).toContain("skill description");
+      // A context notice ends its line once, on stderr and in the JSON notices.
+      expect(limited.stderr).not.toMatch(/skill descriptions shortened[^\n]*\n\n/);
+      for (const notice of (limitedJson as { notices?: Array<{ text: string }> }).notices ?? []) {
+        expect(notice.text).not.toMatch(/\n$/);
+      }
       expect(limited.stderr).toContain('name="skill_chunk_bytes" action="blocked"');
       expect(limited.stderr).toContain("source=workspace settings");
       expect(gateway.requestCount()).toBe(1);
@@ -4461,6 +4466,133 @@ describe("gateway stream lifecycle", () => {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("a write in another repository waits until that repository's rules are visible", async () => {
+    const root = createFixtureRoot("other-repo-rules");
+    const tracePath = join(root.root, "trace.log");
+    // fx starts in one checkout and works in a sibling one, both under home.
+    const workspace = join(root.home, "code", "api");
+    const front = join(root.home, "code", "front");
+    const siteDir = join(front, "site");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(front, ".git"), { recursive: true });
+    mkdirSync(siteDir, { recursive: true });
+    mkdirSync(join(front, "lib"), { recursive: true });
+    const workspaceRule = "OTHER_REPO_WORKSPACE_RULE";
+    const frontRule = "OTHER_REPO_FRONT_ROOT_RULE";
+    const siteRule = "OTHER_REPO_FRONT_SITE_RULE";
+    const libRule = "OTHER_REPO_FRONT_LIB_RULE_MUST_BE_ABSENT";
+    writeFileSync(join(workspace, "AGENTS.md"), `${workspaceRule}\n`);
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(front, "AGENTS.md"), `${frontRule}\n`);
+    writeFileSync(join(siteDir, "AGENTS.md"), `${siteRule}\n`);
+    writeFileSync(join(front, "lib", "AGENTS.md"), `${libRule}\n`);
+    const targetPath = join(siteDir, "proof.txt");
+    const writtenContent = "written in the other repository";
+
+    const firstCallId = "other_repo_write_a";
+    const secondCallId = "other_repo_write_b";
+    const fileExistsAtRequest: boolean[] = [];
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      fileExistsAtRequest.push(existsSync(targetPath));
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(firstCallId, "write_file", { path: targetPath, content: writtenContent });
+        case 1:
+          return fakeGatewayToolCall(secondCallId, "write_file", { path: targetPath, content: writtenContent });
+        case 2:
+          return fakeGatewayFinalText("other repository write complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--full-access", "--no-save", "Write the proof file in the front checkout."],
+        { cwd: workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("other repository write complete");
+      expect(gateway.requests).toHaveLength(3);
+      expect(fileExistsAtRequest).toEqual([false, false, true]);
+
+      const initialBody = gateway.requests[0]!.body;
+      expect(initialBody).toContain(workspaceRule);
+      expect(initialBody).not.toContain(frontRule);
+      expect(initialBody).not.toContain(siteRule);
+
+      const deferredResult = toolResultOutput(gateway.requests[1]!.body, firstCallId);
+      expect(deferredResult.startsWith(
+        "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate.\n\n",
+      )).toBe(true);
+      expect(deferredResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
+      expect(deferredResult).toContain(`<scoped-rules from="${siteDir}/AGENTS.md" scope="${siteDir}">\n${siteRule}\n</scoped-rules>`);
+      expect(deferredResult.indexOf(frontRule)).toBeLessThan(deferredResult.indexOf(siteRule));
+      expect(gateway.requests[1]!.body).not.toContain(libRule);
+
+      expect(toolResultOutput(gateway.requests[2]!.body, secondCallId)).not.toContain("Not executed");
+      expect(readFileSync(targetPath, "utf8")).toBe(writtenContent);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("another repository's rule file that the read rules deny never reaches the model", async () => {
+    const root = createFixtureRoot("other-repo-denied-rules");
+    const tracePath = join(root.root, "trace.log");
+    const workspace = join(root.home, "code", "api");
+    const front = join(root.home, "code", "front");
+    const siteDir = join(front, "site");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(join(front, ".git"), { recursive: true });
+    mkdirSync(siteDir, { recursive: true });
+    const frontRule = "DENIED_RULES_FRONT_ROOT_RULE";
+    const siteRule = "DENIED_RULES_FRONT_SITE_RULE_MUST_BE_ABSENT";
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(front, "AGENTS.md"), `${frontRule}\n`);
+    writeFileSync(join(siteDir, "AGENTS.md"), `${siteRule}\n`);
+    writeFileSync(join(siteDir, "app.ts"), "export const app = 1;\n");
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { read: { [join(siteDir, "AGENTS.md")]: "deny" } } }),
+    );
+
+    const readCallId = "denied_rules_read";
+    let responseIndex = 0;
+    const gateway = startGateway(() => {
+      switch (responseIndex++) {
+        case 0:
+          return fakeGatewayToolCall(readCallId, "read_file", { path: join(siteDir, "app.ts") });
+        case 1:
+          return fakeGatewayFinalText("denied rules read complete");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read the app file in the front checkout."],
+        { cwd: workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 },
+      );
+
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+      const readResult = toolResultOutput(gateway.requests[1]!.body, readCallId);
+      expect(readResult).toContain("export const app = 1;");
+      expect(readResult).toContain(`<scoped-rules from="${front}/AGENTS.md" scope="${front}">\n${frontRule}\n</scoped-rules>`);
+      expect(readResult).not.toContain(`${siteDir}/AGENTS.md`);
+      expect(readResult).not.toContain("project-rules-omitted");
+      for (const request of gateway.requests) expect(request.body).not.toContain(siteRule);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
     }
   });
 
@@ -13727,11 +13859,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // one, and the note follows the request alone, without the reasoning.
     expect(bodies).toHaveLength(2);
     expect(bodies[0]!.maxOutputTokens).toBeUndefined();
-    expect(bodies[1]!.maxOutputTokens).toBe(32_768);
+    expect(bodies[1]!.maxOutputTokens).toBe(65_536);
     expect(lastPromptOf(bodies[1]!)).toContain(EMPTY_CUT_NOTE);
     expect(JSON.stringify(bodies[1]!.prompt)).not.toContain("thinking until the provider stops");
     expect(`${result.stdout}\n${result.stderr}`).toContain(
-      "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step. The next requests allow 32768 output tokens.",
+      "The reply reached its output limit before any text or tool call. Asking the model to take a smaller step. The next requests allow 65536 output tokens.",
     );
     expect(trace).toContain("event=output_limit_cut");
     expect(trace).toContain("action=act_now");
@@ -13829,7 +13961,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     // The cut text goes back to the model, then the note to go on from it.
     expect(JSON.stringify(bodies[1]!.prompt.at(-2))).toContain("The first half of the answer");
     expect(lastPromptOf(bodies[1]!)).toContain("Continue exactly where it stopped, without repeating it.");
-    expect(bodies[1]!.maxOutputTokens).toBe(32_768);
+    expect(bodies[1]!.maxOutputTokens).toBe(65_536);
     expect(result.stderr).toContain("Asking the model to continue from where it stopped.");
     expect(trace).toContain("action=continue_text");
   }, 40_000);
@@ -13858,9 +13990,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(result.code).toBe(0);
     expect(json.final_output).toBe("wrote it in parts");
     expect(bodies).toHaveLength(2);
-    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 32768 tokens before its tool call was complete, so fx did not run it.");
+    expect(lastPromptOf(bodies[1]!)).toContain("Your last reply reached the output limit of 65536 tokens before its tool call was complete, so fx did not run it.");
     expect(lastPromptOf(bodies[1]!)).not.toContain("Continue exactly where it stopped");
-    expect(result.stderr).toContain("The reply reached the output limit of 32768 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
+    expect(result.stderr).toContain("The reply reached the output limit of 65536 tokens before its tool call was complete. Asking the model to do it in smaller steps.");
     expect(trace).toContain("action=ask_smaller_steps");
     expect(trace).toContain("cut reply dropped a tool call");
   }, 40_000);
@@ -13921,7 +14053,20 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       () => fakeGatewayFinalText(", and the second half."),
     ], { context_window: 1_000_000 });
     expect(continued.stdout).toContain("The first half of the answer, and the second half.");
-  }, 80_000);
+
+    // An empty cut between the parts asks the model to act now; the answer it
+    // was continuing stays open, so it stays joined on stdout and in --json.
+    const emptyBetween = [
+      cutTextReply("The first half of the answer"),
+      emptyLengthLimitedReply,
+      () => fakeGatewayFinalText(", and the second half."),
+    ];
+    const piped = await askPipedWithReplies("piped-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(piped.stdout).toContain("The first half of the answer, and the second half.");
+    const { json } = await askWithReplies("json-cut-empty-continued", emptyBetween, { context_window: 1_000_000 });
+    expect(json.output).toContain("The first half of the answer, and the second half.");
+    expect(json.final_output).toContain("The first half of the answer, and the second half.");
+  }, 120_000);
 
   test("piped fx ask starts the notice of a third cut reply on its own line after the answer's open line", async () => {
     const { merged } = await askPipedWithReplies("piped-third-cut-notice", [
@@ -16342,6 +16487,43 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test.each([
+    ["plain", "SECRET_GW_42"],
+    ["as a JSON escape", "\\u0053ECRET_GW_42"],
+  ])("a key that a gateway error event quotes %s reaches no output, trace, or saved session", async (_form, quoted) => {
+    const key = "SECRET_GW_42";
+    const root = createFixtureRoot("gateway-error-key");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: {"type":"error","error":{"code":"invalid_api_key","message":"refused ${quoted}"}}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error","raw":"provider_error"}}\n\n' +
+          "data: [DONE]\n\n",
+      ),
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Return the fixture response."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, tracePath), AI_GATEWAY_API_KEY: key },
+        timeoutMs: 15_000,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      const saved = collectFiles(join(root.home, ".fx")).map(path => readFileSync(path, "utf8")).join("\n");
+
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      // The provider's own words still reach every place, without the key.
+      expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
+      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(trace).toContain("event=route_failure");
+      expect(trace).toContain("detail=invalid_api_key: refused");
+      for (const place of [result.stdout, result.stderr, trace, saved]) expect(place).not.toContain(key);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("an unreadable provider finish is resent without running its tool", async () => {
     const root = createFixtureRoot("empty-finish-reason");
     const tracePath = join(root.root, "trace.log");
@@ -16565,6 +16747,40 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("a restarted answer's line on stderr has no blank line around it in --json, --quiet and --stream-events", async () => {
+    for (const mode of ["--json", "--quiet", "--stream-events"]) {
+      const root = createFixtureRoot(`restart-line${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      let requestIndex = 0;
+      // The first reply streams text, then ends with no finish, so fx sends the request again and
+      // restarts the answer.
+      const gateway = startGateway(() =>
+        requestIndex++ === 0
+          ? sse('data: {"type":"text-delta","id":"answer","delta":"visible partial text"}\n\n')
+          : fakeGatewayFinalText("A complete replacement response.")
+      );
+      try {
+        const result = await runFx(["ask", mode, "--auto", "--no-save", "Return the fixture response."], {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        });
+
+        expect(result.code, mode).toBe(0);
+        expect(result.stderr, mode).toContain("↻ Restarted the answer\n");
+        // The answer is not on stderr here, so the line breaks that end open answer text show
+        // nothing on it.
+        expect(result.stderr, mode).not.toContain("\n\n↻ Restarted the answer");
+        // In --quiet the restarted line is stderr's first line.
+        expect(result.stderr, mode).not.toMatch(/^\n/);
+        expect(result.stderr, mode).not.toContain("↻ Restarted the answer\n\n");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
 
   test("missing provider finish recovers across framing and content variants", async () => {
     const cases = [

@@ -123,6 +123,10 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
     // A test's fake Keychain stands in for the login item alone. The other
@@ -1382,6 +1386,20 @@ test "OAuth source resolution covers every file and Keychain state" {
 
 const alternate_test_session_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"keychain-access\",\"refresh_token\":\"keychain-refresh\",\"expires_at_ms\":2,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
 
+/// Tests only: a saved fx login that `FakeOAuthKeychain` can hold, for the
+/// token `keychain-access` and the team `team_fixture`, which does not
+/// expire before 2100.
+pub const test_keychain_login_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+    "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+
+/// Tests only: whether a test put `FakeOAuthKeychain` in place of the macOS
+/// Keychain.
+pub fn testKeychainInstalled() bool {
+    comptime std.debug.assert(builtin.is_test);
+    return test_keychain != null;
+}
+
 /// An in-memory Keychain for tests, which counts the calls that reach it.
 pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
@@ -1392,6 +1410,32 @@ pub const FakeOAuthKeychain = struct {
     fail_store: bool = false,
     fail_delete: bool = false,
     unavailable: bool = false,
+    /// The error each load gives, as from an item the Keychain holds but
+    /// does not hand over.
+    fail_load: ?native_keychain.Error = null,
+    /// Each load waits for `release`, as a slow Keychain helper does, for
+    /// `hold_limit_ms` at most.
+    hold_loads: bool = false,
+    released: std.Io.Event = .unset,
+    load_started: std.Io.Event = .unset,
+    /// Set when a load gave up waiting before the test released it.
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    /// Long enough that no load outwaits a test that releases it.
+    pub const hold_limit_ms: i64 = 5_000;
+
+    pub fn release(self: *FakeOAuthKeychain) void {
+        self.released.set(io_mod.getIo());
+    }
+
+    /// Waits until a load reached this Keychain, for `hold_limit_ms` at most.
+    pub fn awaitLoadStarted(self: *FakeOAuthKeychain) error{LoadNeverStarted}!void {
+        self.load_started.waitTimeout(io_mod.getIo(), holdTimeout()) catch return error.LoadNeverStarted;
+    }
+
+    fn holdTimeout() std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(hold_limit_ms), .clock = .awake } };
+    }
 
     pub fn deinit(self: *FakeOAuthKeychain) void {
         if (self.value) |value| secret.zeroAndFree(self.alloc, value);
@@ -1428,6 +1472,11 @@ pub const FakeOAuthKeychain = struct {
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
+        self.load_started.set(io_mod.getIo());
+        if (self.hold_loads) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+            self.timed_out.store(true, .release);
+        };
+        if (self.fail_load) |err| return err;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
     }

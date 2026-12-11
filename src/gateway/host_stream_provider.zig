@@ -237,18 +237,28 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         stream_provider.EventSink.onContentChunk,
         stream_provider.EventSink.onToolStart,
         stream_provider.EventSink.onReasoningChunk,
+        stream_provider.EventSink.onReasoningStart,
+        stream_provider.EventSink.onProviderToolResult,
         request.cancel_flag,
         request.content_capture_limit,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        request.credential.secret(),
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
     };
-    signalConsumed(transport, opened.handle, request, completion);
-    return .{ .completed = .{
+    var completed: stream_provider.Result = .{ .completed = .{
         .completion = completion,
         .ownership = .owned,
     } };
+    // An error event can quote the key this request sent, as an error body
+    // can. A host-managed request carries no key here; the host masks its own.
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    signalConsumed(transport, opened.handle, request, completed.completed.completion);
+    return completed;
 }
 
 pub const OpenedPost = struct {
@@ -275,6 +285,7 @@ pub fn openPost(
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
+    try refuseOnceCancelled(request.cancel_flag, request.cooperative_pulse);
     try request.admission.admit();
     request.delivery.markPossiblySent();
     const handle = try transport.open("POST", endpoint, headers_json.writer.buffered(), payload);
@@ -328,7 +339,7 @@ pub fn getBounded(
     defer headers_json.deinit();
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
-    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    try refuseOnceCancelled(cancel_flag, cooperative_pulse);
     const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
     if (handle < 0) return error.HostStreamFailed;
     defer transport.close(handle);
@@ -392,6 +403,100 @@ test "a refusal's detail masks the credential its body quotes, and the raw body 
         result.deinit(alloc);
         try scan.expectWiped();
     }
+}
+
+/// Streams that end on an error event quoting `SECRET_MARK`, plain and as a
+/// JSON escape that only the parse decodes.
+const test_quoting_error_streams = [_][]const u8{
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ test_error_finish,
+    "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ test_error_finish,
+};
+const test_error_finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+
+fn refuseTestBuild(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+    return error.UnexpectedRequest;
+}
+
+test "a completed reply's detail masks the credential its error event quotes, and the unmasked copy goes back wiped" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    for (test_quoting_error_streams) |wire| {
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = wire }} };
+        defer fake.deinit();
+        var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } }));
+        const completion = result.completed.completion;
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "invalid_api_key: refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(alloc);
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "a host-managed completed reply keeps the detail its error event sent, which the host masks" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = test_quoting_error_streams[0] }} };
+    defer fake.deinit();
+    var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+    var result = try stream(&context, std.testing.allocator, fake.request(.host_managed));
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@import("../core/shared/types.zig").ProviderFinishReason.provider_error, result.completed.completion.finish_reason.?);
+    try std.testing.expectEqualStrings("invalid_api_key: refused SECRET_MARK", result.completed.completion.provider_failure_detail.?);
+}
+
+/// The Gateway client's cut of a failure detail (`client.zig`
+/// `provider_failure_detail_max_bytes`); the tests below check that it stays.
+const test_gateway_detail_cut = 600;
+const test_cut_key = "SECRET_MARK_0123456789";
+
+/// The detail of a completed reply whose error event's message is `message`,
+/// from a request that sent `test_cut_key`. The caller frees it.
+fn testCompletedDetail(alloc: Allocator, message: []const u8) ![]u8 {
+    const wire = try alloc.print("data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n{s}", .{ message, test_error_finish });
+    defer alloc.free(wire);
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = wire }} };
+    defer fake.deinit();
+    var context = initContext(refuseTestBuild, .{ .fixed = "https://example.invalid" }, fake.transport());
+    var result = try stream(&context, alloc, fake.request(.{ .direct = .{ .secret_bytes = test_cut_key, .source = .ai_gateway_api_key } }));
+    defer result.deinit(alloc);
+    return alloc.dupe(u8, result.completed.completion.provider_failure_detail.?);
+}
+
+test "a completed reply's detail cut inside the key it quotes shows none of the key's bytes" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const stars: [test_cut_key.len]u8 = @splat('*');
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, test_cut_key.len - 1 }) |before_cut| {
+        // The detail reads `invalid_api_key: <message>`, and the key starts
+        // `before_cut` bytes before the cut.
+        const at = test_gateway_detail_cut - before_cut - "invalid_api_key: ".len;
+        const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, at, escaped, 40);
+        defer alloc.free(message);
+        const detail = try testCompletedDetail(alloc, message);
+        defer alloc.free(detail);
+        try std.testing.expectEqual(@as(usize, test_gateway_detail_cut), detail.len);
+        // The cut keeps the key's first bytes as asterisks, as a whole key's mask shows them.
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[detail.len - before_cut ..]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[detail.len - before_cut - 1]);
+    };
+}
+
+test "a completed reply's detail with no key near its cut keeps every byte it showed before" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    // The key sits near the start and the cut falls in the trailing words.
+    const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, 40, false, 2000);
+    defer alloc.free(message);
+    const detail = try testCompletedDetail(alloc, message);
+    defer alloc.free(detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [test_cut_key.len]u8 = @splat('*');
+    const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
+    const tail: [test_gateway_detail_cut - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail, detail);
 }
 
 test "a 429 refusal that names a quota wipes every copy its parse decoded from the body" {
@@ -560,7 +665,7 @@ test "host provider signals logical consumption only after valid uncancelled com
             .read_error = case.read_error,
             .cancel_on_content = case.cancel_on_content,
         };
-        errdefer std.debug.print("host consumption case={d} consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
+        errdefer std.debug.print("failed case: {d}, consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
             .open_fn = FakeTransport.open,
@@ -604,6 +709,80 @@ test "host provider signals logical consumption only after valid uncancelled com
     }
 }
 
+test "AI Gateway reasoning start: an encrypted or redacted reasoning-start with no text says so before the answer" {
+    const FakeTransport = struct {
+        body: []const u8,
+        offset: usize = 0,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        kinds: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 7;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 200;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const len = @min(out.len, self.body.len - self.offset);
+            @memcpy(out[0..len], self.body[self.offset..][0..len]);
+            self.offset += len;
+            return @intCast(len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.kinds.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+        fn admit(_: *anyopaque) !void {}
+    };
+    const body =
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"openai\":{\"itemId\":\"rs_1\",\"reasoningEncryptedContent\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r1\"}\n\n" ++
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r2\",\"providerMetadata\":{\"anthropic\":{\"redactedData\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r2\"}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n";
+    var fake: FakeTransport = .{ .body = body };
+    defer fake.kinds.deinit(std.testing.allocator);
+    var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+        .context = &fake,
+        .open_fn = FakeTransport.open,
+        .status_fn = FakeTransport.status,
+        .next_fn = FakeTransport.next,
+        .close_fn = FakeTransport.close,
+        .consumed_fn = null,
+    });
+    var delivery: stream_provider.DeliveryCertainty = .init();
+    var attempt: stream_provider.AttemptEvidence = .{};
+    var result = try stream(&context, std.testing.allocator, .{
+        .credential = .host_managed,
+        .model = "fixture-model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &attempt,
+        .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+        .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+        .cancel_flag = &fake.cancel_flag,
+    });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!fake.failed);
+    try std.testing.expectEqualStrings("reasoning_started;reasoning_started;content_delta;", fake.kinds.items);
+}
+
 fn buildRequest(
     raw: ?*anyopaque,
     alloc: Allocator,
@@ -611,6 +790,14 @@ fn buildRequest(
 ) anyerror![]u8 {
     const context: *ProviderContext = @ptrCast(@alignCast(raw.?));
     return context.build_fn(alloc, request);
+}
+
+/// The check every request through the host makes before it opens, so no
+/// request leaves after a cancel the pulse learns of, as `net_proxy.open`
+/// holds every request once a close saved the turns
+/// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+fn refuseOnceCancelled(cancel_flag: *std.atomic.Value(bool), cooperative_pulse: ?stream_provider.CooperativePulse) !void {
+    if (try stream_provider.cancelledAfterPulse(cancel_flag, cooperative_pulse)) return error.Cancelled;
 }
 
 fn pulse(value: ?stream_provider.CooperativePulse) !void {
@@ -846,6 +1033,20 @@ test "an error body read through the host is wiped as it grows, over the limit t
     }
 }
 
+test "a host stream reader wipes the chunk it read, which quotes the key, at deinit" {
+    const chunk = "data: {\"error\":{\"message\":\"refused SECRET_MARK\"}}\n\n";
+    var fake = ErrorBodyTransport{ .body = chunk };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var reader: HostStreamReader = undefined;
+    reader.init(fake.transport(), 1, &cancel_flag, null, null);
+    const read = try reader.interface.peek(chunk.len);
+    // The chunk landed in the reader's own buffer, so only deinit can wipe it.
+    try std.testing.expect(std.mem.find(u8, &reader.buffer, "SECRET_MARK") != null);
+    try std.testing.expectEqualStrings(chunk, read);
+    reader.deinit();
+    try std.testing.expect(std.mem.allEqual(u8, &reader.buffer, 0));
+}
+
 /// A host that answers one GET as a test scripts it.
 const ScriptedGet = struct {
     pending_statuses: usize = 0,
@@ -903,14 +1104,17 @@ const ScriptedGet = struct {
     }
 };
 
-/// Counts pulses, and sets `cancel_flag` on the first when one is given.
+/// Counts pulses, and sets `cancel_flag` on pulse number `cancel_at` when a
+/// flag is given.
 const CountingPulse = struct {
     count: usize = 0,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    cancel_at: usize = 1,
 
     fn run(raw: *anyopaque) anyerror!void {
         const self: *CountingPulse = @ptrCast(@alignCast(raw));
         self.count += 1;
+        if (self.count != self.cancel_at) return;
         if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
     }
 
@@ -940,8 +1144,8 @@ test "a host GET waits for its status and body while pulsing, then closes" {
     try std.testing.expectEqualStrings("GET", host.method);
     try std.testing.expectEqualStrings("[{\"name\":\"authorization\",\"value\":\"Bearer test-key\"}]", host.headers);
     try std.testing.expectEqual(@as(usize, 0), host.body_len);
-    // Two pending statuses and one read with nothing ready.
-    try std.testing.expectEqual(@as(usize, 3), pulses.count);
+    // One before the open, two pending statuses, and one read with nothing ready.
+    try std.testing.expectEqual(@as(usize, 4), pulses.count);
     try std.testing.expectEqual(@as(usize, 1), host.closes);
 }
 
@@ -951,13 +1155,19 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         name: []const u8,
         host: ScriptedGet,
         cancelled_before: bool = false,
-        cancel_on_pulse: bool = false,
+        /// The pulse that cancels, counted from 1; 0 for none.
+        cancel_on_pulse: usize = 0,
         expired: bool = false,
         expected: anyerror,
+
+        fn opens(self: @This()) usize {
+            return if (self.cancelled_before or self.cancel_on_pulse == 1) 0 else 1;
+        }
     };
     const cases = [_]Case{
         .{ .name = "cancelled before the request", .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
-        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .name = "cancelled in the pulse before the request", .host = .{}, .cancel_on_pulse = 1, .expected = error.Cancelled },
+        .{ .name = "cancelled while it waits", .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = 2, .expected = error.Cancelled },
         .{ .name = "a failed status", .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
         .{ .name = "a status the host cancelled", .host = .{ .status_result = -2 }, .expected = error.Cancelled },
         .{ .name = "past its deadline", .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
@@ -966,7 +1176,7 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var host = case.host;
         var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
-        var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
+        var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse > 0) &cancel_flag else null, .cancel_at = case.cancel_on_pulse };
         const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
         try std.testing.expectError(case.expected, getBounded(
             std.testing.allocator,
@@ -980,8 +1190,82 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
         ));
         // A request that was sent is always closed, once.
         try std.testing.expectEqual(host.opens, host.closes);
-        try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
+        try std.testing.expectEqual(case.opens(), host.opens);
     }
+}
+
+test "FXC-3457: a model request through the host pulses first and never opens once that pulse cancelled" {
+    for ([_]bool{ false, true }) |cancel_in_pulse| {
+        errdefer std.debug.print("failed case: cancel_in_pulse={}\n", .{cancel_in_pulse});
+        var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+        defer fake.deinit();
+        // The browser terminal's pulse is where it learns of `abort()`.
+        var pulses: CountingPulse = .{ .cancel_flag = if (cancel_in_pulse) &fake.cancel_flag else null };
+        var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+        request.cooperative_pulse = pulses.callback();
+        const opened = openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}");
+        if (cancel_in_pulse) {
+            try std.testing.expectError(error.Cancelled, opened);
+            try std.testing.expectEqual(@as(usize, 0), fake.calls);
+            try std.testing.expect(fake.delivery.load() != .possibly_sent);
+        } else {
+            const value = try opened;
+            fake.transport().close(value.handle);
+            try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        }
+        try std.testing.expectEqual(@as(usize, 1), pulses.count);
+    }
+}
+
+/// A pulse whose host loop failed, such as a terminal that hung up.
+const FailingPulse = struct {
+    count: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingPulse = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        return error.TestPulseFailed;
+    }
+
+    fn callback(self: *FailingPulse) stream_provider.CooperativePulse {
+        return .{ .ctx = self, .run = run };
+    }
+};
+
+test "FXC-3608: a request through the host that is cancelled already, with no pulse, opens nothing and marks nothing sent" {
+    // The Node addon has no pulse: its cancel comes from another thread.
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+    defer fake.deinit();
+    fake.cancel_flag.store(true, .seq_cst);
+    var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+    request.cooperative_pulse = null;
+    try std.testing.expectError(error.Cancelled, openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(fake.delivery.load() != .possibly_sent);
+
+    var host: ScriptedGet = .{};
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, getBounded(std.testing.allocator, host.transport(), "https://usage.example.test/v1/report", &.{}, 64, &cancel_flag, null, null));
+    try std.testing.expectEqual(@as(usize, 0), host.opens);
+}
+
+test "FXC-3608: a pulse that fails before a request through the host opens stops it with that error and opens nothing" {
+    var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
+    defer fake.deinit();
+    var pulses: FailingPulse = .{};
+    var request = fake.request(.{ .direct = .{ .secret_bytes = "test-key" } });
+    request.cooperative_pulse = pulses.callback();
+    try std.testing.expectError(error.TestPulseFailed, openPost(std.testing.allocator, fake.transport(), request, "https://example.invalid", &.{}, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(fake.delivery.load() != .possibly_sent);
+    try std.testing.expectEqual(@as(usize, 1), pulses.count);
+
+    var host: ScriptedGet = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var get_pulses: FailingPulse = .{};
+    try std.testing.expectError(error.TestPulseFailed, getBounded(std.testing.allocator, host.transport(), "https://usage.example.test/v1/report", &.{}, 64, &cancel_flag, null, get_pulses.callback()));
+    try std.testing.expectEqual(@as(usize, 0), host.opens);
+    try std.testing.expectEqual(@as(usize, 1), get_pulses.count);
 }
 
 test "a host GET over its limit reports ResponseTooLarge" {
@@ -1086,6 +1370,7 @@ test "a key quoted in a gateway error never reaches the failure detail" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: expected {s}\n", .{case.expected});
         var fake: FakeTransport = .{ .body = case.body };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
@@ -1240,14 +1525,15 @@ test "a host's Retry-After and status reach the failure, and a host without one 
             self.admitted += 1;
         }
     };
-    const cases = [_]struct { retry_after: i32, callback: bool, expected: ?u64 }{
-        .{ .retry_after = 7, .callback = true, .expected = 7 },
-        .{ .retry_after = 0, .callback = true, .expected = 0 },
-        .{ .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
-        .{ .retry_after = -1, .callback = true, .expected = null },
-        .{ .retry_after = 7, .callback = false, .expected = null },
+    const cases = [_]struct { name: []const u8, retry_after: i32, callback: bool, expected: ?u64 }{
+        .{ .name = "a wait of 7 seconds", .retry_after = 7, .callback = true, .expected = 7 },
+        .{ .name = "a wait of 0 seconds", .retry_after = 0, .callback = true, .expected = 0 },
+        .{ .name = "the largest wait", .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
+        .{ .name = "a negative wait", .retry_after = -1, .callback = true, .expected = null },
+        .{ .name = "a host with no Retry-After callback", .retry_after = 7, .callback = false, .expected = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var fake: FakeTransport = .{ .retry_after = case.retry_after };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
@@ -1345,6 +1631,7 @@ test "host provider sends AI Gateway's agent trace headers" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {?s}\n", .{case.session_id});
         var fake: FakeTransport = .{};
         defer if (fake.headers) |headers| std.testing.allocator.free(headers);
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{

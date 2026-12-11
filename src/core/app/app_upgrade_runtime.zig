@@ -1010,7 +1010,13 @@ const TestApp = struct {
             return self.active;
         }
     } = .{},
-    mcp: struct { host_menu: struct { active: bool = false } = .{} } = .{},
+    mcp: struct {
+        host_menu: struct { active: bool = false } = .{},
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.host_menu.active;
+        }
+    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
@@ -2612,23 +2618,13 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
 
 test "app_upgrade_runtime auto-restart holds while any stashed or off-screen draft is non-empty" {
     const alloc = std.testing.allocator;
-    {
+    // Every model picker's set-aside draft holds it: Ctrl+P's, a card's, and
+    // a worker's Gemini API key prompt's.
+    for (std.enums.values(core_input_runtime.ModelPicker)) |picker| {
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .ctrl_p, .draft = try captureStashText(alloc, "ctrl+p draft") };
-        try expectAutoRestartHeldUntilCleared(&app, struct {
-            fn clear(a: *TestApp) void {
-                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
-                a.input_runtime.model_picker_draft = null;
-            }
-        }.clear);
-    }
-    {
-        var app = TestApp{ .alloc = alloc };
-        defer app.deinit();
-        app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashText(alloc, "card picker draft") };
+        app.input_runtime.model_picker_draft = .{ .picker = picker, .draft = try captureStashText(alloc, "picker draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
                 if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);

@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const link_rows = @import("../render_engine/link_rows.zig");
 const types = @import("../../core/shared/types.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
@@ -577,19 +578,51 @@ fn clipSummary(
     text: []const u8,
     cols: u16,
 ) ![]u8 {
-    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
-    if (cols == 0) return try alloc.dupe(u8, "");
-    if (cols == 1) return try alloc.dupe(u8, "…");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    // The row leaves out a close that closes nothing and an opener after its
+    // last cell (`link_rows.appendRowText`, #5352's deep review).
+    var held: ?[]const u8 = null;
+    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) {
+        try link_rows.appendRowText(alloc, &out, text, &held);
+        return out.toOwnedSlice(alloc);
+    }
+    if (cols == 0) return out.toOwnedSlice(alloc);
+    if (cols == 1) {
+        try out.appendSlice(alloc, "…");
+        return out.toOwnedSlice(alloc);
+    }
     const prefix = display_width.cutPrefixIgnoringAnsi(text, cols - 1);
+    try link_rows.appendRowText(alloc, &out, prefix, &held);
+    // The cut takes the sequences off the text's end; the ones that end a
+    // style stay, so the marker draws outside it.
+    try transcript_blocks.appendStyleEnds(alloc, &out, prefix, text[prefix.len..]);
     // A cut inside a file link closes it, so the rest of the screen does not
     // link to the file.
-    const clipped = try std.mem.concat(alloc, u8, &.{ prefix, if (transcript_blocks.linkOpenAfter(prefix)) link_close else "", "…" });
+    if (held != null) try out.appendSlice(alloc, link_close);
+    try out.appendSlice(alloc, "…");
     // A cut inside a styled run can leave the final SGR open; close it so the
     // accent cannot bleed into whatever the terminal paints next.
-    if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
-        return clipped;
-    defer alloc.free(clipped);
-    return try std.mem.concat(alloc, u8, &.{ clipped, "\x1b[0m" });
+    if (std.mem.findScalar(u8, out.items, 0x1b) != null and !std.mem.endsWith(u8, out.items, "\x1b[0m")) {
+        try out.appendSlice(alloc, "\x1b[0m");
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "a clipped tool group summary closes only a link it holds, at every width" {
+    // From #5352's deep review: the summary wrote a close with no link open.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts) |case| {
+        // A summary is one line.
+        if (std.mem.findAny(u8, case.text, "\r\n") != null) continue;
+        for (0..33) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            const row = try clipSummary(alloc, case.text, cols);
+            defer alloc.free(row);
+            errdefer std.debug.print("{d} columns: text {any}\nrow: {any}\n", .{ cols, case.text, row });
+            try link_rows.expectRowsLinkTheirOwnText(row);
+        }
+    }
 }
 
 const StatToken = struct {
@@ -3372,7 +3405,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
         // "Subagent working · inspect auth", is its own row's.
         const phrase = std.mem.trim(u8, try entryStatus(scratch, entry) orelse "", " ");
         if (std.mem.findScalar(u8, phrase, ' ') != null) return null;
-    } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "write_file")) {
+    } else if (file_mutation_contract.isToolName(name)) {
         // A status that already names its file, such as "Editing main.zig",
         // waits only in that file's row, so it shows which file it changes.
         const phrase = try entryStatus(scratch, entry) orelse "";
@@ -6322,8 +6355,9 @@ test "MCP rows name the server and tool core named for the call, in every state"
         .{ .alias = "mcp___n___echo", .phrase = "● Used ünï to echo\n", .server = "ünï", .tool = "echo", .outcome = .completed, .row = "● Used ünï to echo" },
         // The tool's own name, not the alias's spelling of it.
         .{ .alias = "mcp_fixture_caf___list", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "café_list", .outcome = .completed, .row = "● Used Fixture to café list" },
-        // An alias cut at 64 bytes, and one with the "_2" of a name another
-        // tool had first.
+        // A hashed alias, and from an older fx, an alias cut at 64 bytes and
+        // one with the "_2" of a name another tool had first.
+        .{ .alias = "mcp_alias-cut-repro-server-name-that-is-longer-_9b9218b0a64d282f", .phrase = "● Used an MCP tool\n", .server = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx", .tool = "alpha", .outcome = .completed, .row = "● Used Alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx to alpha" },
         .{ .alias = "mcp_fixture_a_very_long_tool_name_that_goes_well_beyond_the_sixt", .phrase = "● Used an MCP tool\n", .server = "fixture", .tool = "a_very_long_tool_name_that_goes_well_beyond_the_sixty_four_byte_alias_limit", .outcome = .completed, .row = "● Used Fixture to a very long tool name that goes well beyond the sixty four byte alias limit" },
         .{ .alias = "mcp_a_b_c_2", .phrase = "● Used an MCP tool\n", .server = "a", .tool = "b_c", .outcome = .completed, .row = "● Used A to b c" },
         // A name the terminal would act on shows escaped.
@@ -11642,6 +11676,60 @@ test "clipSummary clips styled text by visible width and closes open SGR" {
     defer alloc.free(inside_style);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(inside_style) <= 13);
     try std.testing.expect(std.mem.endsWith(u8, inside_style, "\x1b[0m"));
+}
+
+test "clipSummary keeps the style ends right before its cut" {
+    // From #5108's deep review: the cut took every sequence off the end of
+    // the text before it, so a 22, a 23, or a 39 that ended a style there
+    // was lost, and the marker drew bold, italic, or in the text's color.
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, plain: bool };
+    for ([_]Case{
+        .{ .text = "\x1b[1mabcde\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[3mabcde\x1b[23mfghij", .plain = true },
+        .{ .text = "\x1b[38;5;252mabcde\x1b[39m fghij", .plain = true },
+        .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij", .plain = true },
+        // A cut inside a styled run still draws the marker in its style.
+        .{ .text = "\x1b[1mabcdefghij\x1b[22m", .plain = false },
+        // From #5168's deep review (FXC-3631): each style a cell draws, and a
+        // link, ends before the marker too, and an opener for the text the
+        // cut leaves out, right before the end, stays out with that text.
+        .{ .text = "\x1b[2mabcde\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[4mabcde\x1b[24mfghij", .plain = true },
+        .{ .text = "\x1b[7mabcde\x1b[27mfghij", .plain = true },
+        .{ .text = "\x1b[9mabcde\x1b[29mfghij", .plain = true },
+        .{ .text = "\x1b[48;5;75mabcde\x1b[49mfghij", .plain = true },
+        .{ .text = "\x1b]8;;file:///x\x1b\\abcde\x1b]8;;\x1b\\fghij", .plain = true },
+        .{ .text = "\x1b[1mabcde\x1b[38;5;75m\x1b[22mfghij", .plain = true },
+        .{ .text = "\x1b[2;4;7;9;48;5;1mabcde\x1b]8;;file:///x\x1b\\\x1b[0mfghij\x1b]8;;\x1b\\", .plain = true },
+        // From #5258's deep review (FXC-3631): a line break or a tab moves
+        // the cursor as a character does, so the end after it is for the
+        // text after it, and the marker keeps the style.
+        .{ .text = "\x1b[1mabcde\x1b[4m\n\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\r\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\t\x1b[22mfghij", .plain = false },
+        .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\t\x1b[22mfghij", .plain = false },
+    }) |case| {
+        errdefer std.debug.print("text {any}\n", .{case.text});
+        const clipped = try clipSummary(alloc, case.text, 6);
+        defer alloc.free(clipped);
+        var grid = try vt_emulator.Grid.init(alloc, 6, 1);
+        defer grid.deinit();
+        try grid.feed(clipped);
+        const marker = grid.cellAt(1, 6).?;
+        try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
+        try std.testing.expectEqual(case.plain, marker.style.eql(.{}));
+    }
+}
+
+test "clipSummary keeps no style end of its text when its cut draws nothing" {
+    // From #5168's deep review (FXC-3631): with no column drawn, the text
+    // opened no style for the reset to end, so it ended the row's own style,
+    // and the marker drew outside it.
+    const alloc = std.testing.allocator;
+    const clipped = try clipSummary(alloc, "\x1b[0m\u{6f22}ab", 2);
+    defer alloc.free(clipped);
+    try std.testing.expectEqualStrings("\u{2026}", clipped);
 }
 
 test "minimal tool groups keep instruction refresh neutral and denials visible" {

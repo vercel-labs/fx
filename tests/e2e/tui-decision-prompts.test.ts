@@ -33,7 +33,7 @@ import {
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { PtySession } from "./pty-session";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { logLines, onlySessionId } from "./saved-sessions";
@@ -1405,6 +1405,12 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
+function expectNoC1Drawn(grid: string[]) {
+  const drawn = grid.join("\n");
+  expect(drawn).not.toContain("\u0085");
+  expect(drawn).not.toContain("\u009b");
+}
+
 function hasApprovalSelection(pane: string, ordinal: number, selectedLabel: string) {
   return visibleText(pane).includes(visibleText(`❯ ${ordinal}. ${selectedLabel}`));
 }
@@ -1919,7 +1925,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("generic approval denied handled", TIMEOUT);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const mouseTrackingEnter = Buffer.from("\x1b[?1000h\x1b[?1006h");
       const mouseTrackingLeave = Buffer.from("\x1b[?1000l\x1b[?1006l");
@@ -2054,7 +2060,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(initialRows[initialChoiceThreeRow + 2]!.trim()).toMatch(/^─+$/);
       expect(initialControlsRow).toBe(initialChoiceThreeRow + 3);
       await sleep(250);
-      const initialFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const initialFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(initialFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
 
       await ctx.session.sendHexBytes(completeWheel);
@@ -2077,7 +2083,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const fragmentedScrollback = await ctx.session.captureFullScrollbackEscapes();
       expect(fragmentedScrollback).not.toContain("Cancelled");
       expect(fragmentedScrollback).not.toContain("4;79;12M");
-      const approvalFrames = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("discard pending mouse report");
 
@@ -2132,7 +2138,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
       await resolveApprovalWithDeny(ctx.session);
       await ctx.session.waitForText("fitting command approval denied handled", TIMEOUT);
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       expect(await ctx.session.capturePane()).not.toContain(APPROVAL_PROMPT);
       await assertProcessAliveAndClean(ctx);
@@ -2170,7 +2176,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(recovered).not.toContain(APPROVAL_PROMPT);
       expect(ctx.gateway.requests).toHaveLength(2);
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
       await assertProcessAliveAndClean(ctx);
@@ -2205,7 +2211,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       );
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(true);
       expect(stdout.includes(Buffer.from("\x1b[?1049l"))).toBe(true);
       await assertProcessAliveAndClean(ctx);
@@ -2316,7 +2322,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         expect(afterApproval.split(marker).length - 1).toBe(1);
       }
 
-      const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+      const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(stdout.includes(Buffer.from("\x1b[?1049h"))).toBe(false);
       const replay = await runFx(["replay", tapePath, "--frames"], {
         cwd: ctx.root.workspace,
@@ -2669,7 +2675,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForPaneState(ctx.session, "approval alt-d alias", (value) =>
         hasApprovalSelection(value, 3, "No, beta"),
       );
-      await ctx.session.sendHexBytes(["05", "1b", "7f"]);
+      await ctx.session.sendHexBytes(["05", "1b", "7f", "1b", "7f"]);
       await waitForPaneState(ctx.session, "approval alt-backspace alias", (value) =>
         hasApprovalSelection(value, 3, "No"),
       );
@@ -3154,6 +3160,120 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a pasted question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control paste");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      await ctx.session.pasteText(answer);
+      await waitForQuestionPane(ctx.session, "question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control paste handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed question answer draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openQuestionPrompt("question control typing");
+      await ctx.session.sendLiteralText("3");
+      const answer = "qpre\u0085qpost\u009b31m";
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(answer)) await ctx.session.sendLiteralText(key);
+      await waitForQuestionPane(ctx.session, "typed question answer drawn without controls", (value) =>
+        hasQuestionSelection(value, 3, "qpreqpost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, answer)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a typed approval amendment draws no C1 control and still sends it",
+    async () => {
+      const ctx = await openApprovalPrompt("approval control typing");
+      const amendment = "apre\u0085apost\u009b31m";
+      await ctx.session.sendKeys("Tab");
+      // One key at a time, as a person types, so no key reaches fx as a paste.
+      for (const key of Array.from(amendment)) await ctx.session.sendLiteralText(key);
+      await waitForPaneState(ctx.session, "typed approval amendment drawn without controls", (value) =>
+        hasApprovalSelection(value, 1, "Yes, apreapost31m"),
+      );
+      expectNoC1Drawn(await ctx.session.capturePaneGrid());
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("approval control typing handled", TIMEOUT);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, amendment)).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the answer cursor shows on a pasted control right after a full row",
+    async () => {
+      const ctx = await openQuestionPrompt("question full row cursor");
+      await ctx.session.resizeWindow(40, 20);
+      await ctx.session.sendLiteralText("3");
+      const fullRow = "a".repeat(33);
+      const cases: { answer: string; leftMoves: number; cell: RegExp }[] = [
+        { answer: `${fullRow}\u0085hello`, leftMoves: 6, cell: /\x1b\[[0-9;]*7mh/ },
+        { answer: `${fullRow}\u009b`, leftMoves: 1, cell: /\x1b\[[0-9;]*7m / },
+      ];
+      for (const { answer, leftMoves, cell } of cases) {
+        await ctx.session.sendKeys("End");
+        await ctx.session.sendHexBytes(["15"]);
+        await waitForQuestionPane(ctx.session, "question full row cleared", (value) => {
+          const text = stripAnsi(value);
+          return !text.includes("aaaa") && !text.includes("hello");
+        });
+        await ctx.session.pasteText(answer);
+        await waitForQuestionPane(ctx.session, "question full row pasted", (value) =>
+          stripAnsi(value).includes(fullRow),
+        );
+        for (let move = 0; move < leftMoves; move++) await ctx.session.sendKeys("Left");
+        await waitForQuestionPane(ctx.session, "question cursor on the control", (value) => cell.test(value));
+      }
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question full row cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the answer cursor shows on the first letter after a pasted leading C1 control",
+    async () => {
+      const ctx = await openQuestionPrompt("question control cursor");
+      await ctx.session.sendLiteralText("3");
+      await ctx.session.pasteText("\u0085hello");
+      await waitForQuestionPane(ctx.session, "question answer pasted", (value) =>
+        hasQuestionSelection(value, 3, "hello"),
+      );
+      await ctx.session.sendHexBytes(["01"]);
+      await waitForQuestionPane(ctx.session, "question cursor on the first letter", (value) =>
+        /\x1b\[[0-9;]*7mh/.test(value),
+      );
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("question control cursor handled", TIMEOUT);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "question freeform supports focused editor shortcut alias parity",
     async () => {
       const ctx = await openQuestionPrompt("question shortcut alias parity");
@@ -3186,7 +3306,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForQuestionPane(ctx.session, "question alt-d alias", (value) =>
         hasQuestionSelection(value, 3, "beta"),
       );
-      await ctx.session.sendHexBytes(["05", "1b", "7f"]);
+      await ctx.session.sendHexBytes(["05", "1b", "7f", "1b", "7f"]);
       await waitForQuestionPane(ctx.session, "question alt-backspace alias", (value) =>
         hasQuestionSelection(value, 3, ""),
       );

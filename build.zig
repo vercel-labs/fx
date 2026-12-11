@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
-    const app_version = readAppVersion(b);
+    const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
 
     const build_options = b.addOptions();
@@ -111,6 +111,29 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, exe.root_module);
     b.installArtifact(exe);
+
+    // A single-threaded build that reaches the gateway's cancel watcher must
+    // not compile, because the watcher runs beside its request
+    // (`spawn_gateway_cancel_watcher` in src/gateway/client.zig). This step
+    // builds one that reaches it and expects that refusal, so a change that
+    // drops the refusal fails the step.
+    const watcher_check = b.addObject(.{
+        .name = "single-threaded-watcher-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/single_threaded_watcher_check.zig"),
+            .target = target,
+            .optimize = .debug,
+            .single_threaded = true,
+        }),
+    });
+    watcher_check.root_module.addImport("build_options", build_options.createModule());
+    watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
+    watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
+    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    attachColdBlobs(b, watcher_check.root_module);
+    watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
+    const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
+    watcher_check_step.dependOn(&watcher_check.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
@@ -197,9 +220,13 @@ pub fn build(b: *std.Build) void {
 
     const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
+    // The unit tests run threaded, so they cannot see the refusal; each unit
+    // test run builds the check beside them.
+    test_fx_step.dependOn(&watcher_check.step);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&watcher_check.step);
     test_step.dependOn(&run_session_manager_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
     test_step.dependOn(&run_session_manager_hook_surface_tests.step);
@@ -299,6 +326,17 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
+
+    const file_index_bench_tests = b.addTest(.{
+        .root_module = file_index_bench.root_module,
+    });
+    const run_file_index_bench_tests = runTests(b, file_index_bench_tests);
+    test_step.dependOn(&run_file_index_bench_tests.step);
+    const test_file_index_bench_step = b.step(
+        "test-bench-file-index",
+        "Run the file_index search benchmark's tests",
+    );
+    test_file_index_bench_step.dependOn(&run_file_index_bench_tests.step);
 
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
@@ -735,22 +773,6 @@ fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
         error.FileNotFound => "",
         else => std.debug.panic("could not read .google-oauth-client-secret: {t}", .{err}),
     };
-}
-
-fn readAppVersion(b: *std.Build) []const u8 {
-    b.dependOnFileContents(b.path("src/main.zig"));
-    const main_path = b.pathJoin(&.{ b.root.sub_path, "src/main.zig" });
-    const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, main_path, b.allocator, .limited(1024 * 1024)) catch
-        @panic("could not read src/main.zig to resolve app version");
-    defer b.allocator.free(bytes);
-
-    const prefix = "pub const version = \"";
-    const start = (std.mem.find(u8, bytes, prefix) orelse
-        @panic("could not find pub const version in src/main.zig")) + prefix.len;
-    const end_rel = std.mem.findScalar(u8, bytes[start..], '"') orelse
-        @panic("could not parse pub const version in src/main.zig");
-    return b.allocator.dupe(u8, bytes[start .. start + end_rel]) catch
-        @panic("could not allocate app version");
 }
 
 const fuzz_registry_path = "tests/fuzz/targets.json";

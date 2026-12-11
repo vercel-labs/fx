@@ -77,6 +77,31 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
+test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access to the outer chat.
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    try environment.put("PATH", "/usr/bin");
+
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
+    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+
+    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
+    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
+    };
+    try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+}
+
 pub const CallbackProjection = enum {
     model_safe,
     raw,
@@ -621,6 +646,9 @@ fn waitForForegroundTarget(
     const target_pid = target.id orelse return error.ForegroundTargetMissing;
     var descendants = try process_tree.Tracker.init(std.heap.page_allocator);
     defer descendants.deinit();
+    // A tracked orphan can die after the last refresh, so reap once more
+    // before the supervisor exits and leaves its zombies to another parent.
+    defer _ = descendants.reapExitedChildren(target_pid);
     if (process_witness) |witness| {
         descendants.bindProcessWitness(witness);
     }
@@ -779,6 +807,14 @@ fn refreshForegroundTargetTreeWithAdditionalRoot(
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
         try descendants.refreshAdditionalRoot(additional_root_pid);
+        // The supervisor is the child subreaper of the command's tree, so each
+        // orphan in it is now the supervisor's child, and a killed one stays a
+        // zombie, which `kill -0` counts as alive, until the supervisor reaps
+        // it. Reap before the prune below drops the zombies from the list.
+        // Only a process's own children can be reaped.
+        if (additional_root_pid == std.c.getpid()) {
+            _ = descendants.reapExitedChildren(target_pid);
+        }
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {
@@ -1003,21 +1039,35 @@ pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
         std.mem.findScalar(u8, command, 0) == null;
 }
 
+/// What a command whose approval predates a shell refresh prints instead of
+/// running.
+const approval_reset_text = "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n";
+
 /// The result for a command whose remembered approval predates a shell
-/// refresh. Nothing ran; requesting the command again asks for approval.
+/// refresh. Nothing ran; requesting the command again asks for approval. The
+/// refusal is the command's only output, so it reaches the live output and
+/// the accepted output, which a running command's result shows as its
+/// `output_delta`, as a command's own stderr would.
 fn approvalResetResult(
     arena: Allocator,
+    cfg: Config,
     command: []const u8,
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
     debug_trace.logf("core", "command runner rejected stale shell approval", .{});
+    try emitAcceptedOutputChunk(cfg, .stderr, approval_reset_text);
+    if (cfg.output_chunk_ctx) |ctx| if (cfg.on_output_chunk) |callback| {
+        emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, .stderr, approval_reset_text, cfg.callback_projection) catch |err| {
+            debug_trace.logf("core", "command runner dropped the live stale approval notice err={s}", .{@errorName(err)});
+        };
+    };
     return formatOutputWithStatus(
         arena,
         command,
         cwd,
         .{ .exit_code = 126 },
         "",
-        "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n",
+        approval_reset_text,
         null,
         false,
     );
@@ -1046,7 +1096,7 @@ fn executeWithSnapshot(
         .snapshot => |value| value,
         .full_startup => {
             if (cfg.shell_grant_epoch) |epoch| {
-                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, command, cwd);
+                if (epoch != owner.approvalEpoch()) return try approvalResetResult(arena, cfg, command, cwd);
             }
             return null;
         },
@@ -1054,7 +1104,7 @@ fn executeWithSnapshot(
     defer lease.release();
     const generation = lease.generation;
     if (cfg.shell_grant_epoch) |epoch| {
-        if (epoch != generation.epoch) return try approvalResetResult(arena, command, cwd);
+        if (epoch != generation.epoch) return try approvalResetResult(arena, cfg, command, cwd);
     }
 
     var nonce_raw: [foreground_session_failure_nonce_bytes]u8 = undefined;
@@ -2783,8 +2833,19 @@ test "user profile command with an approval from an earlier shell epoch does not
 
     // The grant was checked under epoch 0; a refresh moved the shell to 1.
     shell_snapshot.processOwner().markDirty(.user_reload);
+    var live: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer live.deinit();
+    var accepted: StreamCapture = .{ .alloc = std.testing.allocator };
+    defer accepted.deinit();
     const stale = try executeCommandInEnvironment(
-        .{ .max_command_output_bytes = 16 * 1024, .shell_grant_epoch = 0 },
+        .{
+            .max_command_output_bytes = 16 * 1024,
+            .shell_grant_epoch = 0,
+            .output_chunk_ctx = &live,
+            .on_output_chunk = StreamCapture.onChunk,
+            .accepted_output_chunk_ctx = &accepted,
+            .on_accepted_output_chunk = StreamCapture.onChunk,
+        },
         arena,
         command,
         paths.workspace,
@@ -2792,6 +2853,10 @@ test "user profile command with an approval from an earlier shell epoch does not
     );
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
+    // The agent and the person see why nothing ran, as they see a command's
+    // own stderr (the #4550 deep review).
+    try std.testing.expect(live.contains(.stderr, approval_reset_text));
+    try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
         try std.testing.expectEqual(error.FileNotFound, err);
     };
@@ -6322,6 +6387,58 @@ test "timeout terminates foreground process group descendants" {
             return error.TestUnexpectedResult;
         }
         io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+}
+
+test "a command that stops a daemon it started sees the daemon gone" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // The inner shell exits at once, so the daemon is an orphan, and on Linux
+    // the supervisor adopts it. A killed process answers `kill -0` until its
+    // parent reaps it, so the wait ends only if the supervisor reaps what it
+    // adopts. The command names its file relative to `workspace`.
+    const command =
+        "sh -c 'sleep 30 </dev/null >/dev/null 2>&1 & echo $! > daemon.pid'; " ++
+        "pid=$(cat daemon.pid); kill \"$pid\"; " ++
+        "while kill -0 \"$pid\" 2>/dev/null; do sleep 0.01; done; echo stopped";
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = 10_000,
+    }, alloc, command, workspace);
+    defer alloc.free(result.output);
+
+    try std.testing.expectEqual(@as(?i64, 0), result.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, result.output, "stopped") != null);
+}
+
+test "a command's exit code stays its own while the supervisor reaps orphans that exit with it" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    // Each orphan exits with 3 as the command exits with 7, so the supervisor
+    // reaps orphans while its wait for the command runs. Only the command's
+    // own wait may take the command's exit status.
+    const command =
+        "i=0; while [ \"$i\" -lt 16 ]; do sh -c '(sleep 0.05; exit 3) &'; i=$((i+1)); done; " ++
+        "sleep 0.05; exit 7";
+
+    for (0..8) |_| {
+        const result = try executeCommand(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = 10_000,
+        }, alloc, command, workspace);
+        defer alloc.free(result.output);
+        try std.testing.expectEqual(@as(?i64, 7), result.command_result.?.exit_code);
     }
 }
 

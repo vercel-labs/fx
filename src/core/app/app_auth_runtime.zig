@@ -46,6 +46,7 @@ const ProviderSwitchDecision = auth_transition.ProviderSwitchDecision;
 const ProviderSwitchIntent = auth_transition.ProviderSwitchIntent;
 const decideProviderSwitch = auth_transition.decideProviderSwitch;
 const provider_busy_message = "Provider switching is unavailable until active and queued work finishes.";
+const credential_busy_message = "Credential switching is unavailable until active and queued work finishes.";
 
 fn providerFailureMessage(
     intent: ProviderSwitchIntent,
@@ -405,27 +406,55 @@ pub const PendingPromptCredentialReadiness = union(enum) {
     rejected,
 };
 
-/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds a credential from
-/// `source`. The worker gets that credential when the prompt is queued, and another agent's check can have chosen
-/// one for another provider since, so it must still serve the prompt's own `provider` (R4.8). A configured
-/// connection's credential does not say which connection it is for, so that check holds only on screen, and a
-/// tick off screen clears it.
-fn credentialCheckHolds(provider: model_provider.ProviderId, source: ?credentials.Source, view: submission_state.PromptView) bool {
-    if (provider == .configured) return view == .on_screen;
-    return model_provider.authorizesCredential(provider, source);
+/// The credential `app.auth` holds now, as a waiting prompt's check reads it.
+const HeldCredential = struct {
+    source: ?credentials.Source,
+    /// The configured connection it was resolved for (`AuthRuntime.configuredCredentialFor`), or null.
+    configured_for: ?model_provider.ProviderId = null,
+};
+
+/// Whether a waiting prompt's passed credential check still holds while `app.auth` holds `held`. The worker gets
+/// that credential when the prompt is queued, and since the check another agent's check can have chosen one for
+/// another provider, or a source choice or a credential adoption on screen can have replaced it, so it must still
+/// serve the prompt's own `provider` (R4.8). Every configured connection's credential has the source
+/// `.configured`, so a configured check also needs the credential to be the one resolved for this connection, and
+/// it holds only on screen: a tick off screen clears it, and the check runs again when the agent shows.
+fn credentialCheckHolds(provider: model_provider.ProviderId, held: HeldCredential, view: submission_state.PromptView) bool {
+    if (!model_provider.authorizesCredential(provider, held.source)) return false;
+    if (provider != .configured) return true;
+    if (view == .off_screen) return false;
+    if (held.source == .host_managed) return true;
+    const resolved_for = held.configured_for orelse return false;
+    return resolved_for.eql(provider);
+}
+
+test "a configured prompt's credential check on screen holds only while the credential is its own connection's" {
+    const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
+    var other: model_provider.ProviderId = .{ .configured = .{ .len = 1 } };
+    other.configured.bytes[0] = 'b';
+    // A source choice or `/auth` Automatic on the same screen replaced the credential under the waiting prompt.
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = null }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .ai_gateway_api_key }, .on_screen));
+    // Another configured connection's credential has the same source.
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .configured, .configured_for = other }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .configured }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(connection, .{ .source = .configured, .configured_for = connection }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(connection, .{ .source = .host_managed }, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .host_managed }, .off_screen));
 }
 
 test "a waiting prompt's credential check holds only while the credential serves its provider" {
-    try std.testing.expect(credentialCheckHolds(.gateway, .fx_login, .on_screen));
-    try std.testing.expect(credentialCheckHolds(.gateway, .ai_gateway_api_key, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.gateway, .chatgpt_subscription, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.gateway, null, .on_screen));
-    try std.testing.expect(credentialCheckHolds(.codex, .chatgpt_subscription, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(.codex, .ai_gateway_api_key, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .{ .source = .fx_login }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.gateway, .{ .source = .ai_gateway_api_key }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .{ .source = .chatgpt_subscription }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.gateway, .{ .source = null }, .on_screen));
+    try std.testing.expect(credentialCheckHolds(.codex, .{ .source = .chatgpt_subscription }, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(.codex, .{ .source = .ai_gateway_api_key }, .on_screen));
     const connection: model_provider.ProviderId = .{ .configured = .{ .len = 0 } };
-    try std.testing.expect(credentialCheckHolds(connection, .configured, .on_screen));
-    try std.testing.expect(!credentialCheckHolds(connection, .configured, .off_screen));
-    try std.testing.expect(!credentialCheckHolds(connection, .host_managed, .off_screen));
+    const own: HeldCredential = .{ .source = .configured, .configured_for = connection };
+    try std.testing.expect(credentialCheckHolds(connection, own, .on_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, own, .off_screen));
+    try std.testing.expect(!credentialCheckHolds(connection, .{ .source = .host_managed }, .off_screen));
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -437,7 +466,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
         pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
-            return credentialCheckHolds(provider_runtime.providerOf(app, agent), app.auth.credentialSource(), view);
+            const held: HeldCredential = .{
+                .source = app.auth.credentialSource(),
+                .configured_for = if (comptime @hasDecl(@TypeOf(app.auth), "configuredCredentialFor")) app.auth.configuredCredentialFor() else null,
+            };
+            return credentialCheckHolds(provider_runtime.providerOf(app, agent), held, view);
         }
 
         fn ensurePromptCredential(app: *App, agent: *AppAgent) !bool {
@@ -1160,7 +1193,7 @@ pub fn Runtime(comptime App: type) type {
                     if (action.destination != .auth_picker and try reject_provider_picker_if_busy(app, agent)) {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
-                            if (app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null) {
+                            if (app.input_runtime.picker.activeProviderCommand(&app.input_runtime.edit_state) != null) {
                                 app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                             }
                         }
@@ -1184,7 +1217,7 @@ pub fn Runtime(comptime App: type) type {
                 .failed => |action| {
                     if (comptime @hasField(App, "input_runtime")) {
                         if (action.destination != .auth_picker and
-                            app.input_runtime.picker.activeProviderPickerQuery(&app.input_runtime.edit_state) != null)
+                            app.input_runtime.picker.activeProviderCommand(&app.input_runtime.edit_state) != null)
                         {
                             app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .provider);
                         }
@@ -1234,6 +1267,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyPickerChoice(app: *App, agent: *AppAgent, choice: auth_runtime.Choice) !void {
+            noteProviderChoice(app);
             if (try rejectPendingPreparation(app)) return;
             if (comptime !oauthAuthEnabled(App)) {
                 try app.writeDomainNotice(.{
@@ -1600,8 +1634,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn submitApiKeyEntry(app: *App) !void {
-            if (app.auth.pickerView().api_key_mask_count == 0) return;
-            switch (app.auth.beginApiKeySave(app.alloc)) {
+            const view = app.auth.pickerView();
+            if (view.api_key_mask_count == 0) return;
+            switch (app.auth.beginApiKeySave(app.alloc, keySaveTicket(app, view.api_key_target))) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},
                 .busy => try app.writeDomainNotice(.{
@@ -1612,21 +1647,63 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// The provider choice generation when the person pressed Enter on a
+        /// key, so the save makes the key live and switches only while no
+        /// newer choice came (`noteProviderChoice`). A Gemini key always
+        /// switches to Google. A Gateway key switches only from the inline
+        /// `/provider vercel api-key` field: the person named the provider on
+        /// the way in, and adding a key in the staged hub is not a request to
+        /// switch.
+        fn keySaveTicket(app: *App, target: auth_runtime.ApiKeyTarget) ?auth_runtime.ApiKeySaveTicket {
+            if (comptime !@hasField(App, "provider_selection")) return null;
+            const switch_provider = switch (target) {
+                .google => true,
+                .gateway => if (comptime provider_picker_runtime.supported(App)) app.input_runtime.picker.key_field_open else false,
+            };
+            return .{ .choice_generation = app.provider_selection.choice_generation, .switch_provider = switch_provider };
+        }
+
+        fn choiceGeneration(app: *App) ?u64 {
+            if (comptime !@hasField(App, "provider_selection")) return null;
+            return app.provider_selection.choice_generation;
+        }
+
+        /// Every choice of a provider, a credential, a team, or a sign-in
+        /// advances the generation, even one fx refuses: a key save that was
+        /// started before it only stores its key (`keySaveTicket`).
+        fn noteProviderChoice(app: *App) void {
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
+        }
+
+        fn keySaveSwitchesTo(app: *App, agent: *AppAgent, saved: auth_runtime.SavedApiKey, target: model_provider.ProviderId) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            return saved.switch_provider and !provider_runtime.providerOf(app, agent).eql(target);
+        }
+
+        /// A key save that a newer provider choice replaced: the key is
+        /// stored, and that choice keeps its provider and credential.
+        fn writeKeyStoredOnlyNotice(app: *App, comptime saved_where: []const u8, backend: []const u8) !void {
+            const body = try app.alloc.print(saved_where ++ " Your later choice stays in use.", .{backend});
+            defer app.alloc.free(body);
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = body }, true);
+        }
+
         /// Polled from the event loop so a save that blocks on a locked key store
         /// or a slow gateway never stalls rendering.
         pub fn collectApiKeySaveFacts(app: *App, agent: *AppAgent) !void {
             // Runs every tick: the key column has to retire whenever its entry
             // ended, whether it was saved, cancelled, or replaced.
-            defer provider_picker_runtime.Runtime(App).closeKeyColumn(app);
-            const result = app.auth.takeApiKeySaveResult(app.alloc) orelse return;
+            defer provider_picker_runtime.Runtime(App).settleKeyColumn(app);
+            const result = app.auth.takeApiKeySaveResult(app.alloc, choiceGeneration(app)) orelse return;
             try applyApiKeySaveResult(app, agent, result);
         }
 
         fn applyApiKeySaveResult(app: *App, agent: *AppAgent, result: auth_runtime.ApiKeySaveResult) !void {
             switch (result) {
                 .empty => return,
-                .saved => |changed| {
-                    applyCredentialChange(app, changed);
+                .saved => |saved| {
+                    if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the API key to {s}.", credentials.storedKeyBackendLabel());
+                    applyCredentialChange(app, saved.changed);
                     rememberCredentialSource(app, .stored_key);
                     const body = try app.alloc.print(
                         "Saved the API key to {s} and made it active.",
@@ -1638,16 +1715,8 @@ pub fn Runtime(comptime App: type) type {
                         .tone = .neutral,
                         .body = body,
                     }, true);
-                    // Only the inline `/provider vercel api-key` path implies
-                    // "use the gateway now": the user named the provider on the
-                    // way in. The staged hub also reaches this save, and there
-                    // adding a key is not a request to switch.
-                    if (comptime provider_runtime.supported(App) and provider_picker_runtime.supported(App)) {
-                        if (app.input_runtime.picker.provider_picker_stage == .api_key and
-                            provider_runtime.providerOf(app, agent) != .gateway)
-                        {
-                            try switchProvider(app, agent, .gateway, false, .manual);
-                        }
+                    if (keySaveSwitchesTo(app, agent, saved, .gateway)) {
+                        try switchProvider(app, agent, .gateway, false, .manual);
                     }
                 },
                 .gateway_refused => try app.writeDomainNotice(.{
@@ -1659,6 +1728,11 @@ pub fn Runtime(comptime App: type) type {
                     .topic = "auth",
                     .tone = .@"error",
                     .body = "Could not verify that API key with AI Gateway. Nothing was stored.",
+                }, true),
+                .store_unsupported_for_keychain => try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = credentials.keychain_gateway_key_unsupported_message,
                 }, true),
                 .store_failed => {
                     const body = try app.alloc.print(
@@ -1684,23 +1758,25 @@ pub fn Runtime(comptime App: type) type {
                         .body = body,
                     }, true);
                 },
-                .gemini_saved => |changed| {
+                .gemini_saved => |saved| {
+                    if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the Gemini API key to {s}.", gemini_api_key.backendLabel());
                     try app.writeDomainNotice(.{
                         .topic = "auth",
                         .tone = .neutral,
                         .body = "Gemini API key saved.",
                     }, true);
                     rememberCredentialSource(app, .gemini_api_key);
-                    if (comptime provider_runtime.supported(App)) {
-                        if (provider_runtime.providerOf(app, agent) != .google) {
-                            try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
-                        } else {
-                            applyCredentialChange(app, changed);
-                        }
+                    if (keySaveSwitchesTo(app, agent, saved, .google)) {
+                        try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
                     } else {
-                        applyCredentialChange(app, changed);
+                        applyCredentialChange(app, saved.changed);
                     }
                 },
+                .gemini_store_unsupported_for_keychain => try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = credentials.keychain_gemini_key_unsupported_message,
+                }, true),
                 .gemini_store_failed => {
                     const body = try app.alloc.print(
                         "Could not save the Gemini API key to {s}. Nothing was stored.",
@@ -1731,6 +1807,7 @@ pub fn Runtime(comptime App: type) type {
         /// Clearing the remembered choice must also re-resolve, otherwise the
         /// session would keep running on a source precedence no longer selects.
         fn applyAutomaticCredential(app: *App, agent: *AppAgent) !void {
+            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return;
             forgetCredentialSource(app);
             app.auth.closePicker(app.alloc);
             applyCredentialChange(app, try app.auth.reselectByPrecedence(app.alloc));
@@ -1758,11 +1835,24 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Reports whether the credential actually switched, so callers that
-        /// chain further work (the inline picker's provider switch) can stop
-        /// when it did not. Failure is already explained to the user here.
-        pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !bool {
-            if (try rejectPendingPreparation(app)) return false;
+        /// How a source choice ended, so callers that chain further work (the
+        /// inline picker's provider switch, or its sign-in for a Google plan)
+        /// go on only when that work fits. Each outcome but `switched` is
+        /// already explained to the user.
+        pub const SourceChoice = enum {
+            switched,
+            /// Waiting work refused it: a prompt that passed its credential
+            /// check, or a provider's preparation. Nothing else may change the
+            /// credential now either, a sign-in included (R4.8).
+            busy,
+            /// The credential is gone; the current one stays.
+            unavailable,
+        };
+
+        pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !SourceChoice {
+            noteProviderChoice(app);
+            if (try rejectCredentialChangeForWaitingPrompt(app, agent)) return .busy;
+            if (try rejectPendingPreparation(app)) return .busy;
             const body = try app.alloc.print(
                 "Switched credential to {s}.",
                 .{credentials.sourceLabel(source)},
@@ -1775,7 +1865,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = "That credential is no longer available. The current source is unchanged.",
                 }, true);
-                return false;
+                return .unavailable;
             }
 
             rememberCredentialSource(app, source);
@@ -1786,7 +1876,7 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
             }, true);
             try resumePromptAfterAuth(app, agent);
-            return true;
+            return .switched;
         }
 
         /// An explicit source choice outlives the session. Failing to persist
@@ -1824,7 +1914,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .codex,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1858,7 +1950,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .grok,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1920,7 +2014,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .google,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -1947,6 +2043,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             if (comptime provider_runtime.supported(App)) {
                 if (!renewsWaitingRequest(app, agent, .google)) {
                     const decision = decideProviderSwitch(.{
@@ -1954,7 +2051,9 @@ pub fn Runtime(comptime App: type) type {
                         .target = .google,
                         .target_credential_ready = false,
                         .intent = .post_oauth,
-                        .stream_active = agent.stream.active,
+                        // A prompt that passed its credential check keeps that credential until it starts, as a
+                        // provider switch waits for it (`startProviderSwitch`).
+                        .stream_active = agent.stream.active or pendingPromptBlocksPreparation(app, agent),
                         .queued_prompts = agent.worker.queuedPromptCount(),
                     });
                     if (decision == .busy) {
@@ -2010,6 +2109,7 @@ pub fn Runtime(comptime App: type) type {
             fallback: ?model_provider.ProviderId,
             explicit_preferred_source: ?credentials.Source,
         ) !void {
+            noteProviderChoice(app);
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
                 !@hasDecl(@TypeOf(app.auth), "beginProviderPreparation") or host_target.is_wasm)
@@ -2252,6 +2352,14 @@ pub fn Runtime(comptime App: type) type {
             return alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
         }
 
+        /// A prompt that waits after its credential check keeps the credential the check chose until it is queued,
+        /// as a provider switch does (`switchProvider`), so a source choice or `/auth` Automatic waits too (R4.8).
+        fn rejectCredentialChangeForWaitingPrompt(app: *App, agent: *AppAgent) !bool {
+            if (!pendingPromptBlocksPreparation(app, agent)) return false;
+            try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = credential_busy_message }, true);
+            return true;
+        }
+
         fn pendingPromptBlocksPreparation(_: *const App, agent: *const AppAgent) bool {
             if (comptime !agents.hasAgentField(App, "submission")) return false;
             const pending = agent.submission.pending orelse return false;
@@ -2356,6 +2464,7 @@ pub fn Runtime(comptime App: type) type {
             target: model_provider.ProviderId,
             model: []const u8,
         ) !void {
+            if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
                 if (agent.role == .subagent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
             }
@@ -2641,6 +2750,7 @@ pub fn Runtime(comptime App: type) type {
         /// its own sign-in starts it (`tests/tla/team_readiness/TeamPick.tla`
         /// RefusedNeverCommitted, SsoPickStartsSignIn).
         pub fn chooseTeam(app: *App, agent: *AppAgent, index: usize) !TeamPickOutcome {
+            noteProviderChoice(app);
             const plan = teamPickPlan(app, index) orelse return .not_switched;
             switch (plan) {
                 .switch_now, .switch_with_warning, .check_first => {
@@ -2726,6 +2836,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyTeamChoice(app: *App, agent: *AppAgent, index: usize) !bool {
+            noteProviderChoice(app);
             if (pendingPromptBlocksPreparation(app, agent)) {
                 try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = provider_busy_message }, true);
                 return false;
@@ -2958,6 +3069,7 @@ pub fn Runtime(comptime App: type) type {
         /// the sign-in surface entirely; the legacy staged hub is not the
         /// screen the user came from.
         pub fn beginSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            noteProviderChoice(app);
             try beginSignIn(app, agent, false);
         }
 
@@ -3820,6 +3932,7 @@ const BusySignInApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     auth: BusySignInAuth = .{},
     main_agent: struct {
+        submission: @import("input_submit_runtime.zig").State = .{},
         stream: struct { active: bool = false } = .{},
         worker: struct {
             queued_prompts: usize = 0,
@@ -3885,6 +3998,45 @@ test "interactive subscription sign-in rejects active and queued work before OAu
             try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
             try std.testing.expectEqual(@as(usize, 0), app.flush_count);
             try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+        }
+    }
+}
+
+test "a sign-in waits while a prompt that passed its credential check waits to start, but not for one that waits for the sign-in" {
+    const Start = enum { codex, grok, google, google_picker };
+    const Waiting = enum { admitted, queued, awaiting_auth };
+    for (std.enums.values(Waiting)) |waiting| {
+        for (std.enums.values(Start)) |start| {
+            var app: BusySignInApp = .{};
+            defer app.deinit();
+            app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+            defer app.agent().submission.pending = null;
+            switch (waiting) {
+                .admitted => {
+                    app.agent().submission.pending.?.phase = .adopted;
+                    app.agent().submission.pending.?.credential_admitted = true;
+                },
+                .queued => app.agent().submission.pending.?.phase = .queued,
+                .awaiting_auth => app.agent().submission.pending.?.phase = .awaiting_auth,
+            }
+
+            switch (start) {
+                .codex => try Runtime(BusySignInApp).beginChatGptSignIn(&app, (&app).agent()),
+                .grok => try Runtime(BusySignInApp).beginGrokSignIn(&app, (&app).agent()),
+                .google => try Runtime(BusySignInApp).beginGoogleSignIn(&app, (&app).agent()),
+                .google_picker => try Runtime(BusySignInApp).beginGoogleSignInForProviderPicker(&app, (&app).agent()),
+            }
+
+            if (waiting == .awaiting_auth) {
+                // The prompt waits for this sign-in, so the sign-in starts.
+                try std.testing.expectEqual(@as(usize, 1), app.auth.start_count);
+                try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+            } else {
+                // Its credential stays until it starts: one refusal, and no sign-in.
+                try std.testing.expectEqual(@as(usize, 0), app.auth.start_count);
+                try std.testing.expectEqual(@as(usize, 0), app.flush_count);
+                try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+            }
         }
     }
 }
@@ -3985,6 +4137,7 @@ const TestAuth = struct {
     team_selection: TestTeamSelection = .{},
     sign_in_url: ?[]const u8 = null,
     picker_pop_count: usize = 0,
+    reselect_count: usize = 0,
     sign_in_entry_active: bool = false,
     sign_in_start_count: usize = 0,
     sign_in_code_entry_active: bool = false,
@@ -4170,7 +4323,7 @@ const TestAuth = struct {
         };
     }
 
-    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator, _: ?auth_runtime.ApiKeySaveTicket) auth_runtime.ApiKeySaveStart {
         self.api_key_save_count += 1;
         return .empty;
     }
@@ -4293,6 +4446,11 @@ const TestAuth = struct {
     fn loadedTeamSelection(self: *TestAuth) ?*TestTeamSelection {
         self.team_selection.teams.items = &self.team_selection.rows;
         return &self.team_selection;
+    }
+
+    fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
+        self.reselect_count += 1;
+        return true;
     }
 
     fn closePicker(self: *TestAuth, _: std.mem.Allocator) void {
@@ -4863,7 +5021,7 @@ test "VT-4 unavailable picker source preserves active source and reports unavail
     defer app.deinit();
     app.auth.select_result = null;
 
-    try std.testing.expect(!try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.unavailable, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
 
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
@@ -4873,12 +5031,32 @@ test "VT-4 unavailable picker source preserves active source and reports unavail
     );
 }
 
+test "a source choice and /auth Automatic wait while a prompt that passed its credential check waits to start" {
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.select_result = true;
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    app.agent().submission.pending.?.phase = .adopted;
+    app.agent().submission.pending.?.credential_admitted = true;
+    defer app.agent().submission.pending = null;
+
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.busy, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
+    try std.testing.expectEqualStrings(credential_busy_message ++ "\n", app.transcript.items);
+
+    try Runtime(TestApp).applyAutomaticCredential(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 0), app.auth.reselect_count);
+    try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+    try std.testing.expectEqualStrings(credential_busy_message ++ "\n" ++ credential_busy_message ++ "\n", app.transcript.items);
+}
+
 test "completed credential switch emits exactly one transcript line" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.select_result = true;
 
-    try std.testing.expect(try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
+    try std.testing.expectEqual(Runtime(TestApp).SourceChoice.switched, try Runtime(TestApp).applySourceChoice(&app, (&app).agent(), .stored_key));
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
@@ -4958,7 +5136,7 @@ test "successful API key save persists even when the live credential is unchange
     defer app.deinit();
     app.auth.active_source = .stored_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = false });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = .{ .changed = false } });
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
@@ -4970,7 +5148,7 @@ test "successful API key save remembers the newly active stored key" {
     defer app.deinit();
     app.auth.active_source = .stored_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = true });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .saved = .{ .changed = true } });
 
     try std.testing.expectEqual(credentials.Source.stored_key, app.auth.active_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
@@ -4996,7 +5174,7 @@ test "gemini API key save writes notice, remembers gemini_api_key preference, an
     defer app.deinit();
     app.auth.active_source = .gemini_api_key;
 
-    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = true });
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = .{ .changed = true } });
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
     try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.last_preference_source);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
@@ -5004,6 +5182,12 @@ test "gemini API key save writes notice, remembers gemini_api_key preference, an
 
     try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .gemini_store_failed);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not save the Gemini API key") != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .store_unsupported_for_keychain);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.keychain_gateway_key_unsupported_message) != null);
+
+    try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .gemini_store_unsupported_for_keychain);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, credentials.keychain_gemini_key_unsupported_message) != null);
 }
 
 test "logout google removes the stored Gemini key and prints a one-line notice" {
@@ -5634,6 +5818,7 @@ const StartupCredentialTestEnv = struct {
 const StartupCredentialApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     auth: auth_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime = .{ .alloc = std.testing.allocator, .active_provider = .gateway },
     main_agent: struct {
         submission: @import("input_submit_runtime.zig").State = .{},
     } = .{},
@@ -5660,9 +5845,18 @@ const StartupCredentialApp = struct {
     } = .{},
     warmups: usize = 0,
     notices: usize = 0,
+    notice_buf: [512]u8 = undefined,
+    notice_len: usize = 0,
 
-    fn writeDomainNotice(self: *@This(), _: types.SemanticNotice, _: bool) !void {
+    fn lastNotice(self: *const @This()) []const u8 {
+        return self.notice_buf[0..self.notice_len];
+    }
+
+    fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
+        const n = @min(notice.body.len, self.notice_buf.len);
+        @memcpy(self.notice_buf[0..n], notice.body[0..n]);
+        self.notice_len = n;
     }
 
     pub fn startModelCacheWarmup(self: *@This()) void {
@@ -5806,6 +6000,139 @@ test "quitting during the launch lookup waits for its worker" {
     try std.testing.expect(auth.beginStartupCredentialLoad(.{ .provider = .gateway, .preferred = .ai_gateway_api_key }));
     auth.deinit(alloc);
     try std.testing.expect(!auth.startupCredentialPending());
+}
+
+test "a deferred Google launch resolves plan login, Gemini API key, and surfaces Google failures" {
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    const runtime = Runtime(StartupCredentialApp);
+
+    // 1. Google AI Ultra plan login from injected Keychain is adopted after the first frame.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .value = try google_session.testKeychainLoginJsonAlloc(alloc, "ya29.fxsentinel-p1-tui-plan"),
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = null }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expectEqual(@as(?credentials.Source, .google_subscription), app.auth.credentialSource());
+        try std.testing.expectEqualStrings("ya29.fxsentinel-p1-tui-plan", app.auth.selected_credential.?.token);
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqual(@as(usize, 0), app.notices);
+        try std.testing.expectEqual(@as(usize, 1), app.model_cache.resets);
+        try std.testing.expectEqual(@as(usize, 1), app.warmups);
+    }
+
+    // 2. Stored Gemini API key is adopted after the first frame when no Google plan login exists.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+        try gemini_api_key.save(alloc, "AIza-fxsentinel-p1-tui-stored-key");
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = .gemini_api_key }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.auth.credentialSource());
+        try std.testing.expectEqualStrings("AIza-fxsentinel-p1-tui-stored-key", app.auth.selected_credential.?.token);
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqual(@as(usize, 0), app.notices);
+        try std.testing.expectEqual(@as(usize, 1), app.model_cache.resets);
+    }
+
+    // 3. Damaged Google session surfaces today's Google damaged-session message without leaking secrets.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .value = try alloc.dupe(u8, "{corrupt-fxsentinel-p1-damaged"),
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = null }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expect(app.auth.credentialSource() == null);
+        try std.testing.expectEqual(@as(usize, 1), app.notices);
+        try std.testing.expectEqualStrings(credentials.google_session_damaged_message, app.lastNotice());
+        try std.testing.expect(std.mem.find(u8, app.lastNotice(), "fxsentinel-p1-damaged") == null);
+    }
+
+    // 4. Keychain read failure for Google surfaces Google's failure notice.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .load_err = error.KeychainReadFailed,
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = .google_subscription }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expect(app.auth.credentialSource() == null);
+        try std.testing.expectEqual(@as(usize, 1), app.notices);
+        try std.testing.expect(std.mem.startsWith(u8, app.lastNotice(), "Google: "));
+    }
 }
 
 test "parseLogoutCommandArgs parses google --disconnect and rejects invalid flags" {
@@ -6023,7 +6350,10 @@ test "gemini API key save switches to Google and persists preference despite dam
     defer app.deinit();
     try app.provider_selection.replaceSelection(.gateway, "grok-4.7");
 
-    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = true });
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{
+        .changed = true,
+        .switch_provider = true,
+    } });
     var waited_ms: usize = 0;
     while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -6092,7 +6422,10 @@ test "gemini API key save switches to Google and persists preference despite dam
     };
     defer app2.deinit();
     try app2.provider_selection.replaceSelection(.gateway, "grok-4.7");
-    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = true });
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = .{
+        .changed = true,
+        .switch_provider = true,
+    } });
     var waited2_ms: usize = 0;
     while (app2.auth.provider_preparation) |task| : (waited2_ms += 1) {
         if (task.done.load(.acquire)) break;
@@ -6243,6 +6576,89 @@ test "a configured switch with a gateway credential leaves the configured creden
     try std.testing.expect(app.provider_selection.selection().provider.eql(local));
     try std.testing.expectEqualStrings("local-model", app.provider_selection.selection().model);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Switched to local with local-model.") != null);
+}
+
+test "every provider, credential, team, and sign-in choice advances the provider choice generation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+        .{ "AI_GATEWAY_API_KEY", "gateway-test-key" },
+        .{ "FX_NO_OPEN_BROWSER", "1" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const rt = Runtime(ConfiguredSwitchApp);
+    const local = try bindConfiguredTest(&app, "local");
+
+    // A key save started before any of these only stores its key
+    // (`auth_runtime.Runtime.takeApiKeySaveResult`).
+    const Choice = enum { provider, same_provider, source, team, team_apply, gateway_sign_in, google_sign_in, selection };
+    var missed: usize = 0;
+    for (std.enums.values(Choice)) |choice| {
+        const before = app.provider_selection.choice_generation;
+        switch (choice) {
+            .provider, .same_provider => try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local }),
+            .source => _ = try rt.applySourceChoice(&app, app.agent(), .ai_gateway_api_key),
+            .team => _ = try rt.chooseTeam(&app, app.agent(), 0),
+            .team_apply => _ = try rt.applyTeamChoice(&app, app.agent(), 0),
+            .gateway_sign_in => try rt.beginSignInForProviderPicker(&app, app.agent()),
+            .google_sign_in => try rt.beginGoogleSignInForProviderPicker(&app, app.agent()),
+            .selection => try app.provider_selection.replaceSelection(local, "local-model"),
+        }
+        if (app.provider_selection.choice_generation == before) {
+            std.debug.print("choice {t} left the generation at {d}\n", .{ choice, before });
+            missed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), missed);
+    // The pick of the provider already in use is refused with a notice, and still counts.
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Already using local.") != null);
+}
+
+test "a key save that a newer choice replaced keeps the provider, credential, and preferences, and says so" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+    var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+    defer app.deinit();
+    const rt = Runtime(ConfiguredSwitchApp);
+    const local = try bindConfiguredTest(&app, "local");
+    try rt.applyPickerChoice(&app, app.agent(), .{ .provider = local });
+    const source_before = app.auth.credentialSource();
+    const resets_before = app.model_cache.resets;
+    // The test app has no Gateway catalog, so a switch to it says so.
+    const switch_attempt = "The target provider catalog is unavailable.";
+
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .adopted = false } });
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = .{ .adopted = false } });
+
+    try std.testing.expect(app.provider_selection.selection().provider.eql(local));
+    try std.testing.expectEqual(source_before, app.auth.credentialSource());
+    try std.testing.expectEqual(resets_before, app.model_cache.resets);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "made it active") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Saved the API key to profile file. Your later choice stays in use.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Saved the Gemini API key to") != null);
+    var settings = try config_runtime.loadMergedSettings(alloc, home);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(@as(?credentials.Source, null), settings.credential_source);
+
+    // A save no newer choice replaced still switches.
+    try rt.applyApiKeySaveResult(&app, app.agent(), .{ .saved = .{ .changed = true, .switch_provider = true } });
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, switch_attempt) != null);
 }
 
 test "a configured switch draws escapes in the model id as text" {

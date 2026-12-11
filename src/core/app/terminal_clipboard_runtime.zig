@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
-const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
@@ -27,7 +26,7 @@ pub fn Runtime(comptime App: type) type {
         /// Writes the request, unless one is still outstanding.
         pub fn request(app: *App) !void {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
-            reader.begin(io_mod.milliTimestamp(), image_attachments.max_image_bytes) catch {
+            reader.begin(io_mod.milliTimestamp(), image_attachments.max_source_image_bytes) catch {
                 debug_trace.logf("clipboard", "clipboard request skipped reason=request_pending", .{});
                 try app.writeDomainNotice(.{
                     .topic = "images",
@@ -226,10 +225,8 @@ pub fn Runtime(comptime App: type) type {
             event: *clipboard_protocol.PasteEvent,
             now_ms: i64,
         ) !void {
-            if (comptime @hasDecl(App, "openAgentsMenu")) {
-                _ = app_agents_runtime.Runtime(App).closeMenu(app);
-            }
             const input_rt = app_input_runtime.Runtime(App);
+            input_rt.closeAgentsMenuForPaste(app);
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
             // As with a bracketed paste, a sign-in that takes a code opens its
@@ -277,7 +274,7 @@ pub fn Runtime(comptime App: type) type {
 
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             if (mime == .png) {
-                reader.beginPasteImage(now_ms, image_attachments.max_image_bytes) catch {
+                reader.beginPasteImage(now_ms, image_attachments.max_source_image_bytes) catch {
                     debug_trace.logf("clipboard", "paste event read skipped reason=request_pending", .{});
                     try writeClipboardBusyNotice(app);
                     return;

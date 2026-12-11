@@ -40,8 +40,11 @@ const ImageBlocks = kill_ring.ImageBlocks;
 /// A model picker that borrows the composer as its query box: Ctrl+P, whose
 /// flow runs through the catalog and its inline effort and fast stages, or
 /// the `/model` picker opened for one agent's model, from a card's "Change
-/// model" or that agent's worker (`model_choice_target`).
-pub const ModelPicker = enum { ctrl_p, agent_choice };
+/// model" or that agent's worker (`model_choice_target`). The Gemini API key
+/// prompt a worker opens once its Google plan's allowance runs out borrows it
+/// the same way for its `/provider google api-key` line
+/// (`provider_picker_runtime.openGoogleApiKeyPrompt`).
+pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
 
 /// The person's draft a model picker set aside, and that picker.
 pub const ModelPickerDraft = struct {
@@ -89,6 +92,10 @@ pub const Runtime = struct {
     /// them keeps, and borrows the composer as its query box
     /// (`setDraftAsideForQueryMenu`).
     query_menu_draft: ?composer_stash.State = null,
+    /// Set when one of the menus above gives the person's draft back
+    /// (`giveBack`), until the app takes it to make the `$` list follow that
+    /// draft as if it were typed (`app_input_runtime.syncSkillListToGivenBackDraft`).
+    draft_given_back: bool = false,
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -144,7 +151,7 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.help_menu_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.help_menu_draft = null;
         }
         return true;
@@ -183,7 +190,7 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.effort_menu_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.effort_menu_draft = null;
         }
         return true;
@@ -218,7 +225,7 @@ pub const Runtime = struct {
         var set_aside = self.model_picker_draft orelse return false;
         self.model_picker_draft = null;
         self.inputResetState().clearCurrent(alloc);
-        set_aside.draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &set_aside.draft);
         return true;
     }
 
@@ -236,7 +243,7 @@ pub const Runtime = struct {
         var draft = self.query_menu_draft orelse return false;
         self.query_menu_draft = null;
         self.inputResetState().clearCurrent(alloc);
-        draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &draft);
         return true;
     }
 
@@ -256,7 +263,7 @@ pub const Runtime = struct {
     pub fn restoreUsageDraft(self: *Runtime, alloc: Allocator) bool {
         var draft = self.usage_draft orelse return false;
         self.usage_draft = null;
-        draft.restore(alloc, self.composerStashView());
+        self.giveBack(alloc, &draft);
         return true;
     }
 
@@ -273,20 +280,23 @@ pub const Runtime = struct {
         self.inputResetState().clearCurrent(alloc);
         pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
         if (self.usage_draft) |*draft| {
-            draft.restore(alloc, self.composerStashView());
+            self.giveBack(alloc, draft);
             self.usage_draft = null;
         }
         return true;
     }
 
-    pub fn hasActiveMenu(self: *const Runtime) bool {
-        return self.help_menu.active or
-            self.settings_menu.active or
-            self.statusline_menu.active or
-            self.info_panel.active or
-            self.effort_menu.active or
-            self.usage_menu.active or
-            self.workspace_menu.active;
+    /// Moves a draft a menu set aside back into the composer, and records
+    /// that it came back. Every menu above gives its draft back here.
+    fn giveBack(self: *Runtime, alloc: Allocator, draft: *composer_stash.State) void {
+        draft.restore(alloc, self.composerStashView());
+        self.draft_given_back = true;
+    }
+
+    /// Whether a menu gave a draft back since the last call.
+    pub fn takeDraftGivenBack(self: *Runtime) bool {
+        defer self.draft_given_back = false;
+        return self.draft_given_back;
     }
 
     pub fn hasStashedDraft(self: *const Runtime) bool {
@@ -321,6 +331,7 @@ pub const Runtime = struct {
             .edit_history = &self.edit_history,
             .vertical_navigation = &self.vertical_navigation,
             .composer_history = &self.composer_history,
+            .picker = &self.picker,
         };
     }
 
@@ -472,14 +483,50 @@ test "closing /usage gives back a draft that history browsing set aside behind t
     try std.testing.expectEqualStrings("kept draft", browsed.?.text);
 }
 
+test "every menu that gives a draft back records it once, and a close with no draft records nothing" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, effort, model_picker, query_menu, usage_close, usage_error };
+    for (std.enums.values(Menu)) |menu| {
+        for ([_]bool{ true, false }) |had_draft| {
+            var runtime: Runtime = .{};
+            defer runtime.deinit(alloc);
+            if (had_draft) try runtime.insertionState().insertSlice(alloc, "use $de");
+            switch (menu) {
+                .help => runtime.openHelpMenu(),
+                .effort => try runtime.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+                .model_picker => runtime.setDraftAsideForModelPicker(.ctrl_p),
+                .query_menu => runtime.setDraftAsideForQueryMenu(),
+                .usage_close, .usage_error => {
+                    runtime.stashUsageDraft();
+                    runtime.usage_menu.active = true;
+                },
+            }
+            try std.testing.expect(!runtime.takeDraftGivenBack());
+            switch (menu) {
+                .help => _ = runtime.closeHelpMenu(alloc, "test"),
+                .effort => _ = runtime.cancelEffortMenu(alloc, "test"),
+                .model_picker => _ = runtime.giveBackModelPickerDraft(alloc),
+                .query_menu => _ = runtime.giveBackQueryMenuDraft(alloc),
+                .usage_close => _ = runtime.closeUsageMenuClearingQuery(alloc, "test"),
+                .usage_error => _ = runtime.restoreUsageDraft(alloc),
+            }
+            if (had_draft) try std.testing.expectEqualStrings("use $de", runtime.edit_state.input.items);
+            // `/effort` and the model picker set aside an empty composer too.
+            const set_aside = had_draft or menu == .effort or menu == .model_picker;
+            try std.testing.expectEqual(set_aside, runtime.takeDraftGivenBack());
+            try std.testing.expect(!runtime.takeDraftGivenBack());
+        }
+    }
+}
+
 test "runtime initInto preserves defaults without copying file picker scratch buffers" {
     var actual: Runtime = undefined;
     @memset(std.mem.asBytes(&actual), 0xa5);
     actual.initInto();
 
     var expected: Runtime = .{};
-    @memset(expected.picker.file_completion.raw_query[0..], 0xa5);
-    @memset(expected.picker.file_completion.lookup_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.raw_query[0..], 0xa5);
+    @memset(expected.picker.draft.file_completion.lookup_query[0..], 0xa5);
     // The effort menu's options are undefined past `option_count`, so both
     // get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);

@@ -1,9 +1,58 @@
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const experiments = @import("experiments.zig");
 
 const configured_provider = @import("configured_provider.zig");
+const durable_model = @import("../shared/durable_model.zig");
+
+/// The most bytes `routeKey` makes for a model id fx keeps
+/// (`durable_model.max_bytes`).
+pub const max_route_key_bytes = configured_provider.max_id_bytes + 1 + durable_model.max_bytes;
+
+/// One provider and model fx sends to, as a key: the provider's label, a
+/// zero byte, and the model. Two providers that name the same model get two
+/// keys. Allocated in `alloc`, which owns the result.
+pub fn routeKey(alloc: std.mem.Allocator, provider: ProviderId, model: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.mem.concat(alloc, u8, &.{ provider.label(), "\x00", model });
+}
+
+/// Whether `route` is the key `routeKey` makes for the provider labeled
+/// `provider_label` and `model`, as a saved model call names them.
+pub fn routeKeyMatches(route: []const u8, provider_label: []const u8, model: []const u8) bool {
+    return route.len == provider_label.len + 1 + model.len and
+        std.mem.startsWith(u8, route, provider_label) and
+        route[provider_label.len] == 0 and
+        std.mem.endsWith(u8, route, model);
+}
+
+test "a route key matches only its own provider and model" {
+    const alloc = std.testing.allocator;
+    const route = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(route);
+    try std.testing.expect(routeKeyMatches(route, "gateway", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "codex", "openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches(route, "gateway", "openai/gpt-5"));
+    try std.testing.expect(!routeKeyMatches(route, "gate", "way\x00openai/gpt-5.5"));
+    try std.testing.expect(!routeKeyMatches("", "", ""));
+}
+
+test "a route key tells providers that name the same model apart" {
+    const alloc = std.testing.allocator;
+    const gateway = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(gateway);
+    const codex = try routeKey(alloc, .codex, "openai/gpt-5.5");
+    defer alloc.free(codex);
+    const again = try routeKey(alloc, .gateway, "openai/gpt-5.5");
+    defer alloc.free(again);
+    try std.testing.expect(!std.mem.eql(u8, gateway, codex));
+    try std.testing.expectEqualStrings(gateway, again);
+    var longest: ProviderId = .{ .configured = .{ .len = configured_provider.max_id_bytes } };
+    @memset(&longest.configured.bytes, 'p');
+    const model: [durable_model.max_bytes]u8 = @splat('m');
+    const widest = try routeKey(alloc, longest, &model);
+    defer alloc.free(widest);
+    try std.testing.expectEqual(max_route_key_bytes, widest.len);
+}
 
 pub const ProviderId = union(enum) {
     gateway,
@@ -134,22 +183,17 @@ fn configured_with_name(value: []const u8) ProviderId {
     return result;
 }
 
-/// While `experimental.google` is off, "google" names no built-in provider: it
-/// reads as a connection name that no definition matches, as any unknown name
-/// does, on every surface that takes a provider name.
 pub fn parse(value: []const u8) ?ProviderId {
     if (std.ascii.eqlIgnoreCase(value, "gateway")) return .gateway;
     if (std.ascii.eqlIgnoreCase(value, "codex")) return .codex;
     if (std.ascii.eqlIgnoreCase(value, "grok")) return .grok;
-    if (std.ascii.eqlIgnoreCase(value, "google") and experiments.on(.google)) return .google;
+    if (std.ascii.eqlIgnoreCase(value, "google")) return .google;
     configured_provider.validate_id(value) catch return null;
     return configured_with_name(value);
 }
 
 pub fn parse_saved(value: std.json.Value) error{InvalidProviderBinding}!ProviderId {
     if (value == .string) {
-        // A saved Google session stays readable while the experiment is off.
-        if (std.ascii.eqlIgnoreCase(value.string, "google")) return .google;
         const provider = parse(value.string) orelse return error.InvalidProviderBinding;
         if (provider == .configured) return error.InvalidProviderBinding;
         return provider;
@@ -294,15 +338,4 @@ test "provider parsing recognizes builtins and validated configured names" {
     try std.testing.expect(parse("openai-codex").? == .configured);
     try std.testing.expect(parse("bad/name") == null);
     try std.testing.expect(parse("") == null);
-}
-
-test "with experimental.google off, google reads as an unknown connection name but saved sessions still decode" {
-    experiments.forceForTest(.google, false);
-    defer experiments.forceForTest(.google, true);
-    const parsed = parse("google").?;
-    try std.testing.expect(parsed == .configured);
-    try std.testing.expectEqualStrings("google", parsed.label());
-    try std.testing.expectError(error.UnknownConfiguredProvider, parsed.bind(.{}));
-    try std.testing.expectEqual(ProviderId.google, try parse_saved(.{ .string = "google" }));
-    try std.testing.expectEqual(ProviderId.gateway, parse("gateway").?);
 }

@@ -2,7 +2,7 @@
 // guard, in the spec or in the code, and must make its named property fail.
 //
 // A spec bug is checked twice, on its config (MCMcpCall.cfg unless it names
-// MCQueue.cfg or MCDrained.cfg): TLC on the mutated model with only the named
+// MCQueue.cfg, MCDrained.cfg, or MCContext.cfg): TLC on the mutated model with only the named
 // property, which must report exactly that property violated, and with the
 // whole config, which must fail. A code bug is planted in a copy of
 // src/core/tool_bridge/core.zig, the harness is rebuilt from the copy, and

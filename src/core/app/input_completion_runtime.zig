@@ -6,6 +6,8 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const recent_files = @import("../input/recent_files.zig");
+const change_tracker = @import("../workspace/change_tracker.zig");
 const picker_columns = @import("../input/picker_columns.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -22,6 +24,8 @@ const file_index = @import("../workspace/file_index.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_commands = @import("app_commands.zig");
+const composer_menu = @import("composer_menu.zig");
+const ComposerMenu = composer_menu.ComposerMenu;
 const copy_targets = @import("copy_targets.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const provider_picker_runtime = @import("provider_picker_runtime.zig");
@@ -142,10 +146,12 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn dismissVisibleInlinePicker(app: *App, agent: *AppAgent) bool {
             const kind = visibleInlinePickerKind(app, agent) orelse return false;
-            // Escaping the picker abandons the columns it had opened, so the
-            // next `/provider` starts from the provider column again.
-            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, kind);
+            // Escaping the picker abandons the columns it had opened, so the
+            // next `/provider` starts from the provider column again. After
+            // the hide: a key column that closes gives back the draft a
+            // worker's key prompt set aside, and that draft's list shows.
+            if (kind == .provider) provider_picker_runtime.Runtime(App).abandon(app);
             return true;
         }
 
@@ -182,7 +188,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
             const rows = try slashCompletionVisibleRows(app, agent, count);
-            list_window.advanceSelectionWithin(&app.input_runtime.picker.slash_completion_index, &app.input_runtime.picker.slash_completion_window_start, count, delta, rows);
+            list_window.advanceSelectionWithin(&app.input_runtime.picker.draft.slash_completion_index, &app.input_runtime.picker.draft.slash_completion_window_start, count, delta, rows);
         }
 
         /// The rows the footer shows slash completions in now, so the window
@@ -400,25 +406,21 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn routeNonSlashPickerMove(app: *App, agent: *AppAgent, delta: i32) !bool {
-            if (try routeAgentsMenuMove(app, agent, delta)) return true;
-            if (try routeMcpHostMenuMove(app, agent, delta)) return true;
-            if (try routeSettingsMenuMove(app, agent, delta)) return true;
-            if (try routeHelpMenuMove(app, agent, delta)) return true;
-            if (try routeModelMenuMove(app, agent, delta)) return true;
-            if (try routeEffortMenuMove(app, agent, delta)) return true;
-            if (try routeUsageMenuMove(app, agent, delta)) return true;
+            if (composer_menu.Menus(App).keyMenu(app, agent)) |menu| {
+                if (try routeComposerMenuMove(app, agent, menu, delta)) return true;
+            }
             if (routeAuthPickerMove(app, agent, delta)) return true;
+            // A `$` skill list, which searches with part of the draft.
             if (try routeSkillsMenuMove(app, agent, delta)) return true;
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
-                if (try routeSessionPickerMove(app, agent, delta)) return true;
                 if (try routeForkMenuMove(app, agent, delta)) return true;
             }
             if (hasCopyQuery(app)) {
                 const labels = try copyPickerCompletions(app, agent);
-                app.input_runtime.picker.copy_completion_index = copyPickerIndex(app, labels);
-                app.input_runtime.picker.copy_completion_window_start = copyPickerWindowStart(app, labels.len, app.input_runtime.picker.copy_completion_index);
-                app.input_runtime.picker.copy_completion_moved = true;
-                navigatePickerOptions(&app.input_runtime.picker.copy_completion_index, &app.input_runtime.picker.copy_completion_window_start, labels.len, delta, try listPickerVisibleRows(app, agent));
+                app.input_runtime.picker.draft.copy_completion_index = copyPickerIndex(app, labels);
+                app.input_runtime.picker.draft.copy_completion_window_start = copyPickerWindowStart(app, labels.len, app.input_runtime.picker.draft.copy_completion_index);
+                app.input_runtime.picker.draft.copy_completion_moved = true;
+                navigatePickerOptions(&app.input_runtime.picker.draft.copy_completion_index, &app.input_runtime.picker.draft.copy_completion_window_start, labels.len, delta, try listPickerVisibleRows(app, agent));
                 return true;
             }
             if (hasFileQuery(app)) {
@@ -436,6 +438,26 @@ pub fn CompletionRuntime(comptime App: type) type {
             // Mid-turn bare `/model`: consume arrows without slash/skill navigation.
             if (agent.stream.active and picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state)) return true;
             return false;
+        }
+
+        /// ↑ and ↓ in `menu`, which holds the composer, move its selection.
+        /// A session picker moves none while a response streams, so the arrow
+        /// goes on to the composer.
+        pub fn routeComposerMenuMove(app: *App, agent: *AppAgent, menu: ComposerMenu, delta: i32) !bool {
+            return switch (menu) {
+                .agents => try routeAgentsMenuMove(app, agent, delta),
+                .settings => try routeSettingsMenuMove(app, agent, delta),
+                .model => try routeModelMenuMove(app, agent, delta),
+                .help => try routeHelpMenuMove(app, agent, delta),
+                .effort => try routeEffortMenuMove(app, agent, delta),
+                .usage => try routeUsageMenuMove(app, agent, delta),
+                .mcp => try routeMcpHostMenuMove(app, agent, delta),
+                .skills => try routeSkillsMenuMove(app, agent, delta),
+                .sessions => if (comptime runtime_profile.allows(App, .durable_sessions))
+                    try routeSessionPickerMove(app, agent, delta)
+                else
+                    false,
+            };
         }
 
         fn routeMcpHostMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {
@@ -590,7 +612,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn routeAuthPickerMove(app: *App, agent: *AppAgent, delta: i32) bool {
             if (comptime !@hasField(App, "auth")) return false;
-            if (agent.stream.active) return false;
+            if (!composer_menu.Menus(App).signInOnTop(app, agent)) return false;
             return app.auth.movePicker(delta);
         }
 
@@ -600,7 +622,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             // footer, and its keys go to the composer: a `$` mention can
             // keep the menu open with nothing drawn.
             if (!app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return false;
-            return app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
+            const moved = app.skills.moveMenuSelectionVisibleRows(app.input_runtime.edit_state.input.items, delta, try skillsMenuVisibleRows(app, agent));
+            // A `$` list's highlight is its draft's.
+            if (comptime @hasDecl(App, "keepSkillHighlightWithDraft")) app.keepSkillHighlightWithDraft();
+            return moved;
         }
 
         fn skillsMenuVisibleRows(app: *App, agent: *AppAgent) !u16 {
@@ -706,7 +731,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         pub fn copyPickerStale(app: *App, agent: *AppAgent) bool {
             const picker = &app.input_runtime.picker;
-            if (picker.copy_snapshot_count == null) return false;
+            if (picker.draft.copy_snapshot_count == null) return false;
             var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             return !picker.reconcileCopySnapshot(@intFromPtr(agent), copyReplies(agent, &buffer));
         }
@@ -755,21 +780,21 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn copyPickerIndex(app: *App, labels: []const []const u8) usize {
             if (labels.len == 0) return 0;
             const picker = &app.input_runtime.picker;
-            if (!picker.copy_completion_moved) {
+            if (!picker.draft.copy_completion_moved) {
                 const query = picker.activeCopyPickerQuery(&app.input_runtime.edit_state).?;
                 const text = std.mem.trim(u8, query.query, " \t");
                 for (labels, 0..) |label, i| {
                     if (std.ascii.eqlIgnoreCase(text, label)) return i;
                 }
             }
-            return picker.copy_completion_index % labels.len;
+            return picker.draft.copy_completion_index % labels.len;
         }
 
         pub fn copyPickerWindowStart(app: *App, count: usize, index: usize) usize {
-            if (!app.input_runtime.picker.copy_completion_moved) {
+            if (!app.input_runtime.picker.draft.copy_completion_moved) {
                 return list_window.updateEdgeStart(0, count, index, list_window.default_max_picker_rows);
             }
-            return app.input_runtime.picker.copy_completion_window_start;
+            return app.input_runtime.picker.draft.copy_completion_window_start;
         }
 
         pub fn autocompleteCopyPickerSelection(app: *App, agent: *AppAgent) !bool {
@@ -778,9 +803,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             const name = labels[copyPickerIndex(app, labels)];
             const text = try app.alloc.print("/copy {s}", .{name});
             defer app.alloc.free(text);
-            const snapshot_count = app.input_runtime.picker.copy_snapshot_count;
+            const snapshot_count = app.input_runtime.picker.draft.copy_snapshot_count;
             try app.input_runtime.textReplacementState().replace(app.alloc, text);
-            app.input_runtime.picker.copy_snapshot_count = snapshot_count;
+            app.input_runtime.picker.draft.copy_snapshot_count = snapshot_count;
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -969,30 +994,14 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
+        /// A menu that holds the composer, or a `$` skill list on screen,
+        /// draws in the footer where an inline completion would.
         fn catalogMenuOwnsSurface(app: *App, agent: *AppAgent) bool {
-            if (app.input_runtime.help_menu.active or app.input_runtime.settings_menu.active) return true;
-            if (comptime @hasField(App, "instances")) {
-                if (app.instances.agents_menu.open) return true;
-            }
+            if (composer_menu.Menus(App).active(app, agent) != null) return true;
             if (comptime @hasField(App, "skills")) {
                 if (comptime @hasField(@TypeOf(app.skills), "menu")) {
                     if (app.skills.menuVisible(app.input_runtime.edit_state.input.items)) return true;
                 }
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) return true;
-            }
-            if (comptime @hasField(App, "mcp")) {
-                if (comptime @hasDecl(@TypeOf(app.mcp), "hostMenuActive")) {
-                    if (app.mcp.hostMenuActive()) return true;
-                }
-            }
-            if (app.input_runtime.effort_menu.active) return true;
-            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
-                if (app.input_runtime.usage_menu.active) return true;
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                if (agent.session_persistence.session_picker.active) return true;
             }
             return false;
         }
@@ -1024,16 +1033,16 @@ pub fn CompletionRuntime(comptime App: type) type {
                 const decoded = q.decoded_query(&decoded_storage) catch break :blk true;
                 break :blk fileCompletionsDependOnIndex(app, decoded);
             } else true;
-            if (picker.file_completion.reconcile(query, fileScopeEpoch(app), indexed)) picker.resetFilePickerIndex();
+            if (picker.draft.file_completion.reconcile(query, fileScopeEpoch(app), indexed)) picker.resetFilePickerIndex();
             const eligible = filePickerEligible(app, agent);
-            if (!eligible) picker.file_completion.distrust();
+            if (!eligible) picker.draft.file_completion.distrust();
             if (comptime @hasDecl(App, "reconcileDirectoryCompletion")) app.reconcileDirectoryCompletion(eligible);
             if (comptime @hasField(App, "shell")) {
                 if (comptime @hasField(@TypeOf(app.shell), "render_requests")) {
-                    if (app.shell.render_requests.resizeLifecyclePending()) picker.file_completion.distrust();
+                    if (app.shell.render_requests.resizeLifecyclePending()) picker.draft.file_completion.distrust();
                 }
                 if (comptime @hasField(@TypeOf(app.shell), "terminal_reset_pending")) {
-                    if (app.shell.terminal_reset_pending or app.shell.terminal_dimensions_invalid) picker.file_completion.distrust();
+                    if (app.shell.terminal_reset_pending or app.shell.terminal_dimensions_invalid) picker.draft.file_completion.distrust();
                 }
             }
         }
@@ -1050,7 +1059,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .file_index)) return false;
             app.harvestDirectoryCompletion(filePickerEligible(app, agent));
             const picker = &app.input_runtime.picker;
-            const state = &picker.file_completion;
+            const state = &picker.draft.file_completion;
+            // A lookup that found no folder goes to the index now, so this
+            // frame paints the index rows and not a loading row.
+            if (state.folder_missing and state.lookup_dirty) prepareFilePicker(app, agent);
             if (!state.active) {
                 picker.file_listing_wait = .{};
                 return false;
@@ -1079,23 +1091,25 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
             reconcileFilePicker(app, agent);
             const picker = &app.input_runtime.picker;
-            const state = &picker.file_completion;
+            const state = &picker.draft.file_completion;
             if (!state.active or !filePickerEligible(app, agent)) return;
-            if (state.refresh_requested) {
+            // A folder lookup leaves the request pending, so an index search
+            // that follows a missing folder refreshes as an index query does.
+            if (state.refresh_requested and state.searchesIndex()) {
                 state.refresh_requested = false;
-                if (state.indexed) {
-                    var refresh = true;
-                    if (!picker.file_picker_episode_seen) {
-                        picker.file_picker_episode_seen = true;
-                        if (comptime @hasDecl(App, "isFileIndexLoading")) refresh = !app.isFileIndexLoading();
-                    }
-                    if (refresh) {
-                        if (comptime @hasDecl(App, "refreshFileIndex")) app.refreshFileIndex();
-                    }
+                const recent = recentFiles(app, agent);
+                picker.setRecentFiles(app.alloc, &recent);
+                var refresh = true;
+                if (!picker.file_picker_episode_seen) {
+                    picker.file_picker_episode_seen = true;
+                    if (comptime @hasDecl(App, "isFileIndexLoading")) refresh = !app.isFileIndexLoading();
+                }
+                if (refresh) {
+                    if (comptime @hasDecl(App, "refreshFileIndex")) app.refreshFileIndex();
                 }
             }
             var source: file_index.ReadableRevision = .{ .scope_epoch = fileScopeEpoch(app), .state = .ready };
-            if (state.indexed) {
+            if (state.searchesIndex()) {
                 if (comptime @hasDecl(App, "fileCompletionRevision")) {
                     source = app.fileCompletionRevision();
                 } else {
@@ -1118,7 +1132,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             }
-            if (!state.indexed) {
+            if (!state.searchesIndex()) {
                 app.prepareDirectoryCompletion();
                 return;
             }
@@ -1145,32 +1159,55 @@ pub fn CompletionRuntime(comptime App: type) type {
                 return;
             };
             state.stage(app.alloc, source, status, rows);
-            debug_trace.logf("input", "file picker prepared revision={d} count={d} indexed={}", .{ state.next_revision -% 1, count, state.indexed });
+            debug_trace.logf("input", "file picker prepared revision={d} count={d} indexed={}", .{ state.next_revision -% 1, count, state.searchesIndex() });
             app.shell.render_requests.request(.footer);
+        }
+
+        /// The files fx edited in this chat and the ones the latest prompts
+        /// mention, which the picker lists first until it closes.
+        fn recentFiles(app: *App, agent: *AppAgent) recent_files.RecentFiles {
+            if (comptime !@hasField(App, "workspace_root")) return .{};
+            var prompt_storage: [recent_files.max_recent_prompts][]const u8 = undefined;
+            const prompts = recentPrompts(app, &prompt_storage);
+            if (comptime !agents.hasAgentField(App, "change_tracker")) return recent_files.collect(app.workspace_root, prompts, &.{});
+            var edit_storage: [change_tracker.ChangeTracker.max_listed_paths][]const u8 = undefined;
+            const edits = agent.change_tracker.lockPaths(&edit_storage);
+            defer agent.change_tracker.unlockPaths();
+            return recent_files.collect(app.workspace_root, prompts, edits);
+        }
+
+        /// The newest prompts in the composer history, oldest first.
+        fn recentPrompts(app: *App, storage: *[recent_files.max_recent_prompts][]const u8) []const []const u8 {
+            if (comptime !@hasField(@TypeOf(app.input_runtime), "composer_history")) return &.{};
+            const history = &app.input_runtime.composer_history;
+            const count = history.count();
+            const first = count -| storage.len;
+            for (first..count, storage[0 .. count - first]) |entry_index, *prompt| prompt.* = history.entryText(entry_index) orelse "";
+            return storage[0 .. count - first];
         }
 
         pub fn filePickerView(app: *App) file_completion_state.View {
             if (comptime !runtime_profile.allows(App, .file_index)) return .{};
             const picker = &app.input_runtime.picker;
-            return picker.file_completion.view(picker.file_completion_index, picker.file_completion_window_start);
+            return picker.draft.file_completion.view(picker.draft.file_completion_index, picker.draft.file_completion_window_start);
         }
 
         pub fn acknowledgeFilePicker(app: *App, agent: *AppAgent, receipt: FilePickerReceipt) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
             if (!filePickerEligible(app, agent)) return;
             const picker = &app.input_runtime.picker;
-            picker.file_completion.acknowledge(app.alloc, receipt, &picker.file_completion_index, &picker.file_completion_window_start);
+            picker.draft.file_completion.acknowledge(app.alloc, receipt, &picker.draft.file_completion_index, &picker.draft.file_completion_window_start);
         }
 
         pub fn distrustFilePicker(app: *App) void {
-            if (comptime runtime_profile.allows(App, .file_index)) app.input_runtime.picker.file_completion.distrust();
+            if (comptime runtime_profile.allows(App, .file_index)) app.input_runtime.picker.draft.file_completion.distrust();
         }
 
         fn navigateFilePicker(app: *App, agent: *AppAgent, delta: i32) void {
             reconcileFilePicker(app, agent);
             if (!filePickerEligible(app, agent)) return;
             const picker = &app.input_runtime.picker;
-            picker.file_completion.navigate(&picker.file_completion_index, &picker.file_completion_window_start, delta);
+            picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
         }
 
         pub fn autocompleteFilePickerSelection(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
@@ -1180,7 +1217,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const selection = resolveFilePickerSelection(app) orelse {
                 const picker = &app.input_runtime.picker;
                 const status = filePickerView(app).status;
-                if (status != .loading and (status == .unavailable or status == .stale or picker.file_completion.selection_missing)) picker.file_completion.retry();
+                if (status != .loading and (status == .unavailable or status == .stale or picker.draft.file_completion.selection_missing)) picker.draft.file_completion.retry();
                 app.shell.render_requests.request(.footer);
                 return .inactive;
             };
@@ -1190,7 +1227,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn resolveFilePickerSelection(app: *App) ?FilePickerSelection {
             const picker = &app.input_runtime.picker;
             const query = picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return null;
-            const choice = picker.file_completion.selected(picker.file_completion_index) orelse return null;
+            const choice = picker.draft.file_completion.selected(picker.draft.file_completion_index) orelse return null;
             return .{ .query = query, .choice = choice };
         }
 
@@ -1206,12 +1243,10 @@ pub fn CompletionRuntime(comptime App: type) type {
                 app.input_runtime.picker.resetFilePickerIndex();
                 return .inactive;
             }
-            var query_storage: [file_index.max_path_len]u8 = undefined;
-            const decoded_query = try selection.query.decoded_query(&query_storage);
-            const indexed = fileCompletionsDependOnIndex(app, decoded_query);
-            if (!isCurrentFileCompletion(app, decoded_query, selection.choice.path, selection.choice.kind)) {
+            const indexed = app.input_runtime.picker.draft.file_completion.searchesIndex();
+            if (!isCurrentFileCompletion(app, indexed, selection.choice.path, selection.choice.kind)) {
                 debug_trace.logf("input", "file picker rejected stale selection bytes={d} kind={s}", .{ selection.choice.path.len, @tagName(selection.choice.kind) });
-                app.input_runtime.picker.file_completion.rejectSelection();
+                app.input_runtime.picker.draft.file_completion.rejectSelection();
                 return .inactive;
             }
 
@@ -1267,7 +1302,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             reconcileFilePicker(app, agent);
             if (!filePickerOwnsSurface(app, agent)) return null;
             const selection = resolveFilePickerSelection(app) orelse {
-                if (app.input_runtime.picker.file_completion.acceptedEmpty()) return null;
+                if (app.input_runtime.picker.draft.file_completion.acceptedEmpty()) return null;
                 return .inactive;
             };
             const result = try applyFilePickerSelection(app, agent, selection, max_input_len, .select);
@@ -1286,9 +1321,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             return filePickerEligible(app, agent) and hasFileQuery(app);
         }
 
-        fn isCurrentFileCompletion(app: *App, query: []const u8, path: []const u8, kind: file_index.CandidateKind) bool {
+        fn isCurrentFileCompletion(app: *App, indexed: bool, path: []const u8, kind: file_index.CandidateKind) bool {
             if (comptime @hasDecl(App, "isCurrentFileCompletion")) {
-                return app.isCurrentFileCompletion(query, path, kind);
+                return app.isCurrentFileCompletion(indexed, path, kind);
             }
             return true;
         }
@@ -1311,25 +1346,25 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const column = modelColumn(app, query.query, &buf);
                     if (column.rows.len == 0) return;
                     var index = column.index;
-                    picker.model_completion_window_start = column.window_start;
-                    navigatePickerOptions(&index, &picker.model_completion_window_start, column.rows.len, delta, rows);
+                    picker.draft.model_completion_window_start = column.window_start;
+                    navigatePickerOptions(&index, &picker.draft.model_completion_window_start, column.rows.len, delta, rows);
                     try picker.highlightModel(app.alloc, column.rows[index]);
                 },
                 .effort => {
                     const column = effortColumn(app, query);
                     if (column.count == 0) return;
                     var index = column.index;
-                    picker.model_picker_effort_window_start = column.window_start;
-                    navigatePickerOptions(&index, &picker.model_picker_effort_window_start, column.count, delta, rows);
-                    picker.effort_highlight = column.values[index];
+                    picker.draft.model_picker_effort_window_start = column.window_start;
+                    navigatePickerOptions(&index, &picker.draft.model_picker_effort_window_start, column.count, delta, rows);
+                    picker.draft.effort_highlight = column.values[index];
                 },
                 .fast => {
                     const column = speedColumn(app, query, query.capabilities);
                     if (column.count == 0) return;
                     var index = column.index;
-                    picker.model_picker_fast_window_start = column.window_start;
-                    navigatePickerOptions(&index, &picker.model_picker_fast_window_start, column.count, delta, rows);
-                    picker.speed_highlight = column.labels[index];
+                    picker.draft.model_picker_fast_window_start = column.window_start;
+                    navigatePickerOptions(&index, &picker.draft.model_picker_fast_window_start, column.count, delta, rows);
+                    picker.draft.speed_highlight = column.labels[index];
                 },
             }
         }
@@ -1355,7 +1390,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             return .{
                 .rows = rows,
                 .index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0),
-                .window_start = app.input_runtime.picker.model_completion_window_start,
+                .window_start = app.input_runtime.picker.draft.model_completion_window_start,
                 .follows_arrows = highlighted != null,
             };
         }
@@ -1423,7 +1458,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // writes the highlighted model after `/model`.
                 const effort = selectedEffortCompletion(app, query) orelse return;
                 try setModelComposerText(app, "{s}{s}", .{ picker_state.effort_prefix, effort.displayLabel() });
-                app.input_runtime.picker.effort_highlight = effort;
+                app.input_runtime.picker.draft.effort_highlight = effort;
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -1441,30 +1476,33 @@ pub fn CompletionRuntime(comptime App: type) type {
                     defer app.alloc.free(model);
                     const effort = selectedEffortCompletionFrom(app, query, query.capabilities) orelse return;
                     try setModelComposerText(app, "/model {s} {s}", .{ model, effort.displayLabel() });
-                    app.input_runtime.picker.effort_highlight = effort;
+                    app.input_runtime.picker.draft.effort_highlight = effort;
                 },
                 .fast => {
                     const model = try app.alloc.dupe(u8, query.model);
                     defer app.alloc.free(model);
                     const speed = selectedSpeedCompletion(app, query, query.capabilities) orelse return;
-                    const untouched = app.input_runtime.picker.untouched_effort;
+                    const untouched = app.input_runtime.picker.draft.untouched_effort;
                     try setModelComposerText(app, "/model {s} {s} {s}", .{ model, query.effort.displayLabel(), speed.label });
-                    app.input_runtime.picker.speed_highlight = speed.label;
-                    app.input_runtime.picker.untouched_effort = untouched;
+                    app.input_runtime.picker.draft.speed_highlight = speed.label;
+                    app.input_runtime.picker.draft.untouched_effort = untouched;
                 },
             }
             app.shell.render_requests.request(.footer);
         }
 
-        pub fn advanceModelPickerOnSpace(app: *App, agent: *AppAgent) !bool {
+        /// Space at the end of a `/model` model or level the catalog names
+        /// writes the text that opens the next column. Returns false, with the
+        /// text unchanged, when it opens none, so the caller types the space.
+        /// Space never picks: a model with nothing more to pick waits for Enter.
+        pub fn advanceModelPickerOnSpace(app: *App) !bool {
             const query = modelPickerQuery(app) orelse return false;
             if (app.input_runtime.edit_state.cursor != app.input_runtime.edit_state.input.items.len) return false;
 
             switch (query.stage) {
                 .model => {
                     const model = exactModelCompletion(app, query.query) orelse return false;
-                    try beginModelPickerOptions(app, agent, model);
-                    return true;
+                    return openModelOptionColumn(app, model, model_capabilities.resolveForApp(App, app, model));
                 },
                 .effort => {
                     if (query.command == .effort) return false;
@@ -1520,11 +1558,11 @@ pub fn CompletionRuntime(comptime App: type) type {
                     const capabilities = pickerCapabilitiesFrom(model, raw);
                     // Read before the composer changes: a level the person
                     // moved to or typed is their own.
-                    const untouched = app.input_runtime.picker.effort_highlight == null and isBlank(query.query);
+                    const untouched = app.input_runtime.picker.draft.effort_highlight == null and isBlank(query.query);
                     if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                         // The speed column starts on the speed in use.
                         try setModelComposerText(app, "/model {s} {s} ", .{ model, effort.displayLabel() });
-                        if (untouched) app.input_runtime.picker.untouched_effort = .of(effort, app.input_runtime.edit_state.input.items);
+                        if (untouched) app.input_runtime.picker.draft.untouched_effort = .of(effort, app.input_runtime.edit_state.input.items);
                     } else {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         const saved = if (untouched) pickedEffort(app, agent, raw, effort) else effort;
@@ -1582,8 +1620,9 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         /// Opens the model picker for `agent`: the choice changes that
         /// agent's model, not the one on screen (`app.model_choice_target`).
+        /// Null picks the model of the agent on screen, for main's worker.
         /// `reason` names the opener in the traces of what it closes.
-        pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
+        pub fn openModelPickerForAgent(app: *App, agent: ?*AppAgent, reason: []const u8) !void {
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
@@ -1596,62 +1635,76 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             // After the close, which lets go of an earlier picker's agent.
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
+            // A picker that cannot open closes as Esc closes it: it lets go
+            // of its agent, so the card comes back, and gives the draft back.
+            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraft(app, reason);
             try openCurrentModelPicker(app);
         }
 
         /// A model picker or key prompt that a worker or a card opens takes
         /// the composer, so every menu that holds the composer or the footer
         /// closes first: one left open would hide it or take Enter, Esc, and
-        /// Ctrl+C ahead of it. `/effort`, `/usage`, help, and the agent list
-        /// give back the draft they set aside. A menu that searches with the
-        /// composer has its query cleared (`closeQueryMenus`), so the picker
+        /// Ctrl+C ahead of it. Each gives back the draft it set aside and
+        /// drops its query (`app_commands.closeComposerMenu`), so the picker
         /// never sets the query aside as the draft. The panels set nothing
         /// aside and hold no query, so the composer keeps its text: a shortcut
         /// bound to `/status` opens one over the person's draft. A `$` skill
         /// list reads its query from the draft, so that text stays too.
         pub fn closeComposerMenusForPicker(app: *App, reason: []const u8) void {
-            const InputRuntime = @TypeOf(app.input_runtime);
-            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasDecl(InputRuntime, "closeHelpMenu")) {
-                _ = app.input_runtime.closeHelpMenu(app.alloc, reason);
-            } else if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
             const composer_agent = if (comptime agents.hasAgentField(App, "session_persistence")) composerAgentOf(app) else {};
-            _ = app_commands.Handlers(App).closeQueryMenus(app, composer_agent, reason);
-            if (comptime @hasField(InputRuntime, "statusline_menu")) app.input_runtime.statusline_menu.close();
-            if (comptime @hasField(InputRuntime, "info_panel")) app.input_runtime.info_panel.close();
-            if (comptime @hasField(InputRuntime, "workspace_menu")) app.input_runtime.workspace_menu.close();
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView")) {
-                const auth_picker = app.auth.pickerView();
-                if (auth_picker.active) {
-                    // As Esc on it does, closing it ends a sign-in in progress
-                    // and clears a half-typed code or key, and a prompt that
-                    // waited for the sign-in is not sent; Up brings it back.
-                    debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
-                    if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
-                    app.auth.closePicker(app.alloc);
-                    // An inline key entry keeps its `/login vercel api-key`
-                    // line in the composer until the next tick retires the
-                    // key column. Retire it now, as that tick does after Esc,
-                    // so the picker does not set the line aside as the draft.
-                    provider_picker_runtime.Runtime(App).closeKeyColumn(app);
-                }
-            }
+            const commands = app_commands.Handlers(App);
+            _ = commands.closeComposerMenus(app, composer_agent, reason, composer_menu.ComposerMenuSet.initOne(.agents));
+            commands.closePanelsIfPresent(app);
+            closeAuthPicker(app, reason);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (composer_agent.session_persistence.fork_menu.active()) {
                     composer_agent.session_persistence.fork_menu.close(app.alloc);
                 }
             }
-            // After the query is cleared: the agent list gives back the draft
-            // it set aside.
-            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
+            // After the other queries are cleared and the sign-in picker's
+            // key line is gone: the agent list gives back the draft it set
+            // aside.
+            if (composer_menu.Menus(App).isOpen(app, composer_agent, .agents)) {
+                _ = commands.closeComposerMenu(app, composer_agent, .agents, reason);
+            }
+            // After the agent list, whose draft comes back with the `$` list
+            // of its `$` word, as `closeFooterMenus` closes it.
+            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
         }
 
-        /// The agent whose composer is on screen. The session picker, `/fork`,
-        /// and a prompt that waits for a sign-in are its own. A hidden
-        /// subagent's events run with that subagent as the screen's owner
-        /// (`visitScreen`), so `screenAgentOf` would name it.
+        /// Closes the sign-in picker as Esc on it does: a sign-in in progress
+        /// ends, a half-typed code, team search, or key is cleared, and a
+        /// prompt that waited for the sign-in is not sent; Up brings it back.
+        /// The `/provider ... api-key` key column closes with it, now and not
+        /// at the next tick, since the surface that takes the composer next
+        /// would set its line aside: the line goes, and a worker's key prompt
+        /// gives back the draft it set aside. A column whose key saves has
+        /// left the picker, and closes too; the save goes on.
+        fn closeAuthPicker(app: *App, reason: []const u8) void {
+            if (comptime !(@hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "pickerView"))) return;
+            const auth_picker = app.auth.pickerView();
+            if (auth_picker.active) {
+                debug_trace.logf("input", "auth picker closed reason={s} stage={s}", .{ reason, @tagName(auth_picker.stage) });
+                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuth")) app.cancelPromptRetryAfterAuth(composerAgentOf(app));
+                app.auth.closePicker(app.alloc);
+            }
+            _ = provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+        }
+
+        /// The screen is about to show another agent. The sign-in picker,
+        /// with its code entry, team search, and key field, is the app's,
+        /// not the agent's, and takes every key typed on screen, so it
+        /// closes here as Esc closes it (`closeAuthPicker`): nothing typed on
+        /// the next agent's screen reaches a field opened on this one (R4.8).
+        /// The key column's line leaves the draft that leaves, even while its
+        /// key saves: the save goes on, and its end touches no composer. The
+        /// `/provider` picker's team list goes too
+        /// (`provider_picker_runtime.abandon`).
+        pub fn closeAuthForScreenChange(app: *App) void {
+            closeAuthPicker(app, "agent_switched");
+            provider_picker_runtime.Runtime(App).abandon(app);
+        }
+
         fn composerAgentOf(app: *App) *AppAgent {
             if (comptime @hasField(App, "agent_on_screen")) {
                 return if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
@@ -1667,31 +1720,31 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn beginModelPickerOptions(app: *App, agent: *AppAgent, model: []const u8) !void {
             const raw = model_capabilities.resolveForApp(App, app, model);
+            if (try openModelOptionColumn(app, model, raw)) return;
+
+            // The query text leaves the composer first, so the choice can
+            // give the person's draft back in its place.
+            app.input_runtime.inputResetState().clearCurrent(app.alloc);
+            try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickerTarget(app, agent).effort, pickerFastMode(app, agent, model), false);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Writes the text that opens `model`'s first column after the model
+        /// column, from `raw`, the model's capabilities. Returns false, and
+        /// writes nothing, when the model has no level and no speed to pick.
+        fn openModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !bool {
             const capabilities = pickerCapabilitiesFrom(model, raw);
-            const supports_effort = capabilities.reasoning_efforts.len > 0;
-            const supports_fast = capabilities.supports_fast_mode;
-            const supports_ultrafast = capabilities.supports_ultrafast_mode;
-            const supports_speed = supports_fast or supports_ultrafast;
-
-            if (!supports_effort and !supports_speed) {
-                // The query text leaves the composer first, so the choice can
-                // give the person's draft back in its place.
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                try session_commands.Commands(App).selectModelFromPickerFrom(app, agent, model, raw, pickerTarget(app, agent).effort, pickerFastMode(app, agent, model), false);
-                app.shell.render_requests.request(.footer);
-                return;
-            }
-
-            if (supports_effort) {
+            if (capabilities.reasoning_efforts.len > 0) {
                 try setModelComposerText(app, "/model {s} ", .{model});
-            } else {
+            } else if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                 // A model without levels runs at its default, so the text
                 // names it and the speed column opens at once.
                 const default_level: types.ReasoningEffort = .auto;
                 try setModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
-            }
+            } else return false;
             // The next column starts on the level or speed in use, so Enter keeps it.
             app.shell.render_requests.request(.footer);
+            return true;
         }
 
         /// The capabilities the model picker offers for `model`, from
@@ -1707,7 +1760,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// Whether the level the speed column's text holds is the one an
         /// untouched Enter in the effort column wrote, in text not edited since.
         fn untouchedEffortPick(app: *App, query: picker_state.ModelPickerQuery) bool {
-            const untouched = app.input_runtime.picker.untouched_effort orelse return false;
+            const untouched = app.input_runtime.picker.draft.untouched_effort orelse return false;
             return untouched.level.eql(query.effort) and untouched.holds(app.input_runtime.edit_state.input.items);
         }
 
@@ -1763,7 +1816,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                         // starts on it as the level in use.
                         const untouched = untouchedEffortPick(app, query);
                         try setModelComposerText(app, "/model {s} ", .{model});
-                        if (!untouched) app.input_runtime.picker.effort_highlight = query.effort;
+                        if (!untouched) app.input_runtime.picker.draft.effort_highlight = query.effort;
                     } else {
                         try restoreModelPickerModelStage(app, model);
                     }
@@ -1818,11 +1871,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             const typed = std.mem.trim(u8, query.query, " \t");
             column.count = effortCompletionValuesFrom(query.command, capabilities, typed, &column.values);
             const rows = column.values[0..column.count];
-            const highlighted = if (app.input_runtime.picker.effort_highlight) |level| effortRow(rows, level) else null;
+            const highlighted = if (app.input_runtime.picker.draft.effort_highlight) |level| effortRow(rows, level) else null;
             const exact = if (exactEffortCompletionFrom(query.command, capabilities, typed)) |level| effortRow(rows, level) else null;
             const current = if (effortInUse(app, query.command, capabilities)) |level| effortRow(rows, level) else null;
             column.index = picker_columns.highlightRow(highlighted, exact, current, typed.len == 0);
-            column.window_start = app.input_runtime.picker.model_picker_effort_window_start;
+            column.window_start = app.input_runtime.picker.draft.model_picker_effort_window_start;
             column.follows_arrows = highlighted != null;
             return column;
         }
@@ -1964,10 +2017,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             const typed = std.mem.trim(u8, query.query, " \t");
             column.count = speedPickerLabelsFrom(capabilities, typed, &column.labels);
             const rows = column.labels[0..column.count];
-            const highlighted = if (app.input_runtime.picker.speed_highlight) |label| speedRow(rows, label) else null;
+            const highlighted = if (app.input_runtime.picker.draft.speed_highlight) |label| speedRow(rows, label) else null;
             const exact = if (speedSelection(typed)) |speed| speedRow(rows, speed.label) else null;
             column.index = picker_columns.highlightRow(highlighted, exact, speedRow(rows, speedInUse(app)), typed.len == 0);
-            column.window_start = app.input_runtime.picker.model_picker_fast_window_start;
+            column.window_start = app.input_runtime.picker.draft.model_picker_fast_window_start;
             return column;
         }
 
@@ -2136,7 +2189,7 @@ test "copy picker lists and filters the selected agent replies" {
     try app.input_runtime.edit_state.setText(app.alloc, "/copy target");
     const ambiguous = [_][]const u8{ "target_long", "target" };
     try std.testing.expectEqual(@as(usize, 1), rt.copyPickerIndex(&app, &ambiguous));
-    app.input_runtime.picker.copy_completion_moved = true;
+    app.input_runtime.picker.draft.copy_completion_moved = true;
     try std.testing.expectEqual(@as(usize, 0), rt.copyPickerIndex(&app, &ambiguous));
     const many: [100]copy_targets.Target = @splat(.{ .name = "quote_once_upon_a_very_long_time", .text = "" });
     labels = try rt.storeCopyPickerLabels(&app, &many, "");
@@ -2150,7 +2203,7 @@ test "copy picker lists and filters the selected agent replies" {
     labels = try rt.copyPickerCompletions(&app, &app.main_agent);
     try std.testing.expectEqualStrings("code_same_2", labels[0]);
     try std.testing.expect(try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
-    try std.testing.expect(app.input_runtime.picker.copy_snapshot_count != null);
+    try std.testing.expect(app.input_runtime.picker.draft.copy_snapshot_count != null);
     app.main_agent.session.replies = &.{ "```\nsame\nalt\n```", "```\nsame\nnew\n```", "```\nsame\nold\n```" };
     try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
     try std.testing.expect(!try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
@@ -2174,7 +2227,7 @@ const FilePickerTestApp = struct {
     pub fn prepareDirectoryCompletion(self: *FilePickerTestApp) void {
         var results: [file_picker_completion_cap]file_index.SearchResult = undefined;
         for (self.file_completion_values, 0..) |value, i| results[i] = .{ .path = value.path, .kind = value.kind, .matched_spans = &.{} };
-        const state = &self.input_runtime.picker.file_completion;
+        const state = &self.input_runtime.picker.draft.file_completion;
         const rows = file_completion_state.Rows.copy(self.alloc, results[0..self.file_completion_values.len]) catch {
             state.stage(self.alloc, .{ .state = .ready }, .unavailable, null);
             return;
@@ -2219,7 +2272,7 @@ const FilePickerTestApp = struct {
         return count;
     }
 
-    pub fn isCurrentFileCompletion(_: *const FilePickerTestApp, _: []const u8, _: []const u8, _: file_index.CandidateKind) bool {
+    pub fn isCurrentFileCompletion(_: *const FilePickerTestApp, _: bool, _: []const u8, _: file_index.CandidateKind) bool {
         return true;
     }
 
@@ -2237,7 +2290,13 @@ const FilesystemFilePickerTestApp = struct {
     input_runtime: core_input_runtime.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        change_tracker: change_tracker.ChangeTracker = .{},
     } = .{},
+    file_index_refreshes: usize = 0,
+
+    pub fn refreshFileIndex(self: *FilesystemFilePickerTestApp) void {
+        self.file_index_refreshes += 1;
+    }
 
     pub fn reconcileDirectoryCompletion(self: *FilesystemFilePickerTestApp, eligible: bool) void {
         app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).reconcileDirectoryCompletion(self, eligible);
@@ -2256,6 +2315,7 @@ const FilesystemFilePickerTestApp = struct {
         self.file_index.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
+        self.agent().change_tracker.deinit(self.alloc);
     }
 
     pub fn fileCompletions(
@@ -2280,13 +2340,13 @@ const FilesystemFilePickerTestApp = struct {
 
     pub fn isCurrentFileCompletion(
         self: *const FilesystemFilePickerTestApp,
-        query: []const u8,
+        indexed: bool,
         path: []const u8,
         kind: file_index.CandidateKind,
     ) bool {
         return app_workspace_runtime.Runtime(FilesystemFilePickerTestApp).isCurrentFileCompletion(
             self,
-            query,
+            indexed,
             path,
             kind,
         );
@@ -2443,8 +2503,9 @@ test "model picker effort completion labels survive capability resolution" {
 }
 
 /// Applies one edit the person can make to the composer, through the same
-/// composer state the keys use, with text from `pieces`.
-fn applyRandomComposerEditForTest(app: *ModelPickerCompletionTestApp, random: std.Random, pieces: []const []const u8) !void {
+/// composer state the keys use, with text from `pieces`. `app` holds an
+/// `alloc` and an `input_runtime`.
+pub fn applyRandomComposerEditForTest(app: anytype, random: std.Random, pieces: []const []const u8) !void {
     const alloc = app.alloc;
     const input = &app.input_runtime;
     const piece = pieces[random.uintLessThan(usize, pieces.len)];
@@ -2725,7 +2786,7 @@ test "an effort highlight keeps its level while a filter shows it, then goes bac
     try std.testing.expectEqualStrings("future-tier", effortHighlightForTest(rt, &app));
     try rt.navigateModelPicker(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expect(try app.input_runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expect(app.input_runtime.picker.effort_highlight == null);
+    try std.testing.expect(app.input_runtime.picker.draft.effort_highlight == null);
 }
 
 test "a pick of the level a model runs at keeps the saved effort" {
@@ -3045,7 +3106,7 @@ test "file picker disabled profile never claims literal input or prepares rows" 
     try std.testing.expect(!rt.filePickerOwnsSurface(&app, (&app).agent()));
     try std.testing.expectEqual(@as(?edit_contract.InsertResult, null), try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096));
     try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteFilePickerSelection(&app, (&app).agent(), 4096));
-    try std.testing.expect(!app.input_runtime.picker.file_completion.active);
+    try std.testing.expect(!app.input_runtime.picker.draft.file_completion.active);
     try std.testing.expectEqualStrings("@./file", app.input_runtime.edit_state.input.items);
 }
 
@@ -3061,7 +3122,7 @@ test "file picker defers bare at refresh until the settled query mode" {
     rt.reconcileFilePicker(&app, (&app).agent());
     rt.prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 0), app.file_index_refreshes);
-    try std.testing.expect(!app.input_runtime.picker.file_completion.indexed);
+    try std.testing.expect(!app.input_runtime.picker.draft.file_completion.indexed);
     // A mode change inside the same occurrence must still refresh the index.
     try app.input_runtime.edit_state.insertSlice(alloc, "notes");
     rt.reconcileFilePicker(&app, (&app).agent());
@@ -3115,12 +3176,59 @@ fn presentFilePickerForTest(app: anytype) !void {
     const rt = CompletionRuntime(@TypeOf(app.*));
     rt.prepareFilePicker(app, agents.screenAgentOf(app));
     if (comptime @TypeOf(app.*) == FilesystemFilePickerTestApp) {
-        while (app.input_runtime.picker.file_completion.directory_request != null) {
+        while (app.input_runtime.picker.draft.file_completion.directory_request != null) {
             rt.collectFilePickerFacts(app, agents.screenAgentOf(app));
             try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
+        // As in the event loop, each frame prepares the picker again before it paints.
+        rt.prepareFilePicker(app, agents.screenAgentOf(app));
     }
     if (rt.filePickerView(app).receipt) |receipt| rt.acknowledgeFilePicker(app, agents.screenAgentOf(app), receipt);
+}
+
+test "a folder list without its highlighted path takes no row on Enter or Tab until an arrow moves the highlight" {
+    const alloc = std.testing.allocator;
+    const rt = CompletionRuntime(FilePickerTestApp);
+    const listed = [_]file_index.Candidate{
+        .{ .path = "./a.txt", .kind = .file },
+        .{ .path = "./b.txt", .kind = .file },
+        .{ .path = "./c.txt", .kind = .file },
+    };
+    var app = FilePickerTestApp{ .alloc = alloc, .file_completion_values = &listed };
+    defer app.deinit();
+    const state = &app.input_runtime.picker.draft.file_completion;
+    try app.input_runtime.textReplacementState().replace(alloc, "@./");
+    try presentFilePickerForTest(&app);
+    try std.testing.expect(!state.searchesIndex());
+    rt.navigateFilePicker(&app, (&app).agent(), 2);
+    // The folder lists again, and a frame shows it still listing.
+    state.stage(alloc, .{ .state = .ready }, .loading, null);
+    try presentFilePickerForTest(&app);
+    app.file_completion_values = listed[0..2];
+    state.retry();
+    rt.prepareFilePicker(&app, (&app).agent());
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.stale, view.status);
+    try std.testing.expect(view.receipt.?.selected == null);
+    rt.acknowledgeFilePicker(&app, (&app).agent(), view.receipt.?);
+
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, try rt.autocompleteFilePickerSelection(&app, (&app).agent(), 4096));
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+    // Tab asks for the folder again, the next frame lists it, and its rows
+    // still lack the path.
+    try std.testing.expect(state.lookup_dirty);
+    const listings = app.file_completion_calls;
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(listings + 1, app.file_completion_calls);
+    try std.testing.expectEqual(file_completion_state.Status.stale, rt.filePickerView(&app).status);
+    try std.testing.expectEqual(edit_contract.InsertResult.inactive, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./", app.input_runtime.edit_state.input.items);
+
+    rt.navigateFilePicker(&app, (&app).agent(), 1);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@./a.txt ", app.input_runtime.edit_state.input.items);
 }
 
 test "streaming file selection commits the selected path" {
@@ -3223,6 +3331,30 @@ test "filesystem file picker pipeline drills into a directory and selects a file
     try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) == null);
 }
 
+test "an opened @ picker lists mentioned and edited files first and keeps them while typing" {
+    const alloc = std.testing.allocator;
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = "/w" };
+    defer app.deinit();
+    try app.file_index.buildFromRaw(alloc, "AGENTS.md\na.txt\nb.txt\nc.txt\nd.txt\nsrc/data.txt\n");
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{ "old @b.txt", "see @c.txt" });
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/d.txt"), .previous_content = null, .timestamp_ms = 1 });
+
+    try app.input_runtime.textReplacementState().replace(alloc, "fix @");
+    try presentFilePickerForTest(&app);
+    const view = CompletionRuntime(FilesystemFilePickerTestApp).filePickerView(&app);
+    const expected = [_][]const u8{ "c.txt", "d.txt", "b.txt", "AGENTS.md", "a.txt", "src/data.txt" };
+    try std.testing.expectEqual(expected.len, view.items.len);
+    for (expected, view.items) |want, got| try std.testing.expectEqualStrings(want, got.path);
+
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/a.txt"), .previous_content = null, .timestamp_ms = 2 });
+    try app.input_runtime.edit_state.insertSlice(alloc, "txt");
+    try presentFilePickerForTest(&app);
+    const typed = CompletionRuntime(FilesystemFilePickerTestApp).filePickerView(&app);
+    const expected_typed = [_][]const u8{ "b.txt", "c.txt", "d.txt", "a.txt", "src/data.txt" };
+    try std.testing.expectEqual(expected_typed.len, typed.items.len);
+    for (expected_typed, typed.items) |want, got| try std.testing.expectEqualStrings(want, got.path);
+}
+
 test "filesystem file picker lists an opened folder first and Enter selects it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3250,10 +3382,10 @@ test "filesystem file picker lists an opened folder first and Enter selects it" 
     try std.testing.expectEqualStrings("@\"./space dir/", app.input_runtime.edit_state.input.items);
 
     try presentFilePickerForTest(&app);
-    const folder = app.input_runtime.picker.file_completion.selected(0).?;
+    const folder = app.input_runtime.picker.draft.file_completion.selected(0).?;
     try std.testing.expectEqualStrings("./space dir", folder.path);
     try std.testing.expectEqual(file_index.CandidateKind.directory, folder.kind);
-    try std.testing.expectEqualStrings("./space dir/item.txt", app.input_runtime.picker.file_completion.selected(1).?.path);
+    try std.testing.expectEqualStrings("./space dir/item.txt", app.input_runtime.picker.draft.file_completion.selected(1).?.path);
 
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
     try std.testing.expectEqualStrings("@\"./space dir/\" ", app.input_runtime.edit_state.input.items);
@@ -3295,6 +3427,167 @@ test "filesystem file picker releases a held folder frame only with its rows" {
     try std.testing.expect(!rt.fileListingHoldPending(&app, now_ms));
 }
 
+fn indexedTestWorkspace(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, candidates: []const file_index.Candidate) ![]u8 {
+    for (candidates) |candidate| {
+        const path = try std.mem.concat(alloc, u8, &.{ "workspace/", candidate.path });
+        defer alloc.free(path);
+        switch (candidate.kind) {
+            .directory => try tmp.dir.createDirPath(std.testing.io, path),
+            .file => {
+                try tmp.dir.createDirPath(std.testing.io, std.Io.Dir.path.dirname(path).?);
+                try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = "x" });
+            },
+        }
+    }
+    return @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "workspace");
+}
+
+/// Indexes `candidates` with the workspace as the index's only root, as a scope would.
+fn indexTestCandidates(app: *FilesystemFilePickerTestApp, candidates: []const file_index.Candidate) !void {
+    try app.file_index.buildFromCandidates(app.alloc, candidates);
+    const roots = try app.alloc.alloc([]u8, 1);
+    errdefer app.alloc.free(roots);
+    roots[0] = try app.alloc.dupe(u8, app.workspace_root);
+    app.file_index.roots = roots;
+}
+
+fn submittedFilePickerText(app: *FilesystemFilePickerTestApp, text: []const u8) ![]const u8 {
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    try app.input_runtime.textReplacementState().replace(app.alloc, text);
+    try presentFilePickerForTest(app);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(app, app.agent(), 4096)).?);
+    return app.input_runtime.edit_state.input.items;
+}
+
+test "filesystem file picker searches the index when a relative folder does not exist" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/core", .kind = .directory },
+        .{ .path = "src/core/workspace", .kind = .directory },
+        .{ .path = "src/core/workspace/file_index.zig", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/workspace/file");
+    try presentFilePickerForTest(&app);
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", view.items[0].path);
+    try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
+    try std.testing.expectEqualStrings("@src/core/workspace/file_index.zig ", app.input_runtime.edit_state.input.items);
+
+    // A folder named from the workspace root, home, or `/` stays exact.
+    try app.input_runtime.textReplacementState().replace(alloc, "@./core/workspace/file");
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(file_completion_state.Status.unavailable, rt.filePickerView(&app).status);
+}
+
+test "filesystem file picker inserts an index row for a missing folder as an index query does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "docs dir/core/notes.txt", .kind = .file },
+        .{ .path = "~notes/core/plan.txt", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    for ([_][2][]const u8{ .{ "@core/notes", "@notes.txt" }, .{ "@core/plan", "@plan.txt" } }) |queries| {
+        const from_missing_folder = try alloc.dupe(u8, try submittedFilePickerText(&app, queries[0]));
+        defer alloc.free(from_missing_folder);
+        try std.testing.expectEqualStrings(try submittedFilePickerText(&app, queries[1]), from_missing_folder);
+    }
+    try std.testing.expectEqualStrings("@./~notes/core/plan.txt ", app.input_runtime.edit_state.input.items);
+}
+
+test "filesystem file picker releases a held missing-folder frame with index rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{.{ .path = "src/core/workspace/file_index.zig", .kind = .file }};
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/workspace/file");
+    rt.prepareFilePicker(&app, (&app).agent());
+    // The lookup ends before the frame asks, so the frame harvests the missing
+    // folder itself and must paint the index rows, not hold or show loading.
+    app.workspace.directory_completion.waitForPublished();
+    // The thread is joined, so the job's own cleanup must not join it again.
+    try std.testing.expect(app.workspace.directory_completion.task.?.thread == null);
+    try std.testing.expect(!rt.holdFrameForFileListing(&app, (&app).agent(), 1_000));
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqualStrings("src/core/workspace/file_index.zig", view.items[0].path);
+}
+
+test "filesystem file picker refreshes the index for a missing folder as for an index query" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{.{ .path = "src/core/workspace/file_index.zig", .kind = .file }};
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    for ([_][]const u8{ "@file_ind", "@core/workspace/fil" }) |query| {
+        var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+        defer app.deinit();
+        try indexTestCandidates(&app, &candidates);
+        try app.input_runtime.textReplacementState().replace(alloc, query);
+        try presentFilePickerForTest(&app);
+        // A picker that opens refreshes its index once, so a moved folder's
+        // old rows go away.
+        try std.testing.expectEqual(@as(usize, 1), app.file_index_refreshes);
+        try presentFilePickerForTest(&app);
+        try std.testing.expectEqual(@as(usize, 1), app.file_index_refreshes);
+    }
+}
+
+test "filesystem file picker drops a missing-folder index search when the query names a real folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const candidates = [_]file_index.Candidate{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/core", .kind = .directory },
+        .{ .path = "src/core/x.txt", .kind = .file },
+    };
+    const workspace_root = try indexedTestWorkspace(alloc, &tmp, &candidates);
+    defer alloc.free(workspace_root);
+    const rt = CompletionRuntime(FilesystemFilePickerTestApp);
+    var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = workspace_root };
+    defer app.deinit();
+    try indexTestCandidates(&app, &candidates);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@core/x");
+    try presentFilePickerForTest(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, rt.filePickerView(&app).status);
+    try std.testing.expectEqualStrings("src/core/x.txt", rt.filePickerView(&app).items[0].path);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "@src/");
+    try presentFilePickerForTest(&app);
+    const view = rt.filePickerView(&app);
+    try std.testing.expectEqual(file_completion_state.Status.ready, view.status);
+    try std.testing.expectEqual(@as(usize, 2), view.items.len);
+    try std.testing.expectEqualStrings("src", view.items[0].path);
+    try std.testing.expectEqualStrings("src/core", view.items[1].path);
+}
+
 test "file picker keeps watching a listing after a slow folder so waiting can turn back on" {
     const rt = CompletionRuntime(FilePickerTestApp);
     var app: FilePickerTestApp = .{ .alloc = std.testing.allocator };
@@ -3314,7 +3607,7 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "@./pending/");
     rt.reconcileFilePicker(&app, (&app).agent());
-    const state = &app.input_runtime.picker.file_completion;
+    const state = &app.input_runtime.picker.draft.file_completion;
     state.stage(alloc, .{ .state = .ready }, .loading, null);
     state.directory_request = 71;
     state.rejectSelection(); // A retry of stale rows must also stay loading.

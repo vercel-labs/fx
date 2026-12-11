@@ -206,15 +206,16 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !st
 }
 
 /// Parses a successful streamed Chat Completions reply from `reader`,
-/// telling `progress` about each event when it is set.
-pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+/// telling `progress` about each event when it is set. Its failures carry no
+/// detail, so it masks no secret.
+pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: codec.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return codec.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
 }
 
 /// The same for an Anthropic Messages reply.
-fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress) !streams.Result {
+fn consume_messages(alloc: Allocator, reader: *std.Io.Reader, request: streams.ModelRequest, progress: ?sse.Progress, _: []const []const u8) !streams.Result {
     var limits: anthropic_messages.Limits = .{};
     if (request.content_capture_limit) |limit| limits.content_bytes = @min(limit, limits.content_bytes);
     return anthropic_messages.consume_stream(alloc, reader, request.data(), limits, request.events, request.cancel_flag, progress);
@@ -415,7 +416,7 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     // A thinking endpoint such as DeepSeek's refuses an earlier assistant tool
     // call without its reasoning_content, or restores the reasoning from the
     // call ID, and the reviewer must never see that reasoning. So the pending
-    // call stays out of the request; the instruction carries the exact action
+    // call stays out of the request; the user message carries the exact action
     // and its call ID as text (`tests/tla/auto_classifier/ReviewPacket.tla`
     // ReviewNeverRejected, NoReasoningToReviewer).
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
@@ -433,9 +434,9 @@ test "chat completions review request sends only the instruction and the user co
     var state = Review{ .definition = registry.get("local").?, .input = .{} };
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(1000) });
-    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action.\ntarget_tool_call_id: \"call_ds_1\"" }};
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending action." }};
     const messages = [_]types.ChatMessage{
-        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .user, .content = "review_context_kind: normal\n\n<review_data encoding=\"xml-escaped-text\">target_tool_call_id: \"call_ds_1\"</review_data>\n" },
         .{ .role = .assistant, .tool_calls = &.{.{ .id = "call_ds_1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"rm victim.txt\"}}" }} },
     };
     const body = try build_review(&state, alloc, "model", "", &instructions, &messages, &.{}, "call_ds_1", deadline, &cancel);
@@ -446,7 +447,7 @@ test "chat completions review request sends only the instruction and the user co
     // A thinking endpoint such as DeepSeek's refuses an assistant tool call
     // without its reasoning, or restores that reasoning from the call ID, so
     // neither the call nor its ID goes out natively. The ID stays only as text
-    // in the instruction, and the call's arguments not at all.
+    // in the user message, and the call's arguments not at all.
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_calls\"") == null);
@@ -531,28 +532,30 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         }
     }.with;
     const cases = [_]struct {
+        name: []const u8,
         sent: anyerror!streams.Result,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
     }{
-        .{ .sent = error.Cancelled, .outcome = .cancelled },
+        .{ .name = "a cancel", .sent = error.Cancelled, .outcome = .cancelled },
         // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
-        .{ .sent = error.Canceled, .outcome = .cancelled },
+        .{ .name = "a cancel spelled Canceled", .sent = error.Canceled, .outcome = .cancelled },
         // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
-        .{ .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
-        .{ .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
+        .{ .name = "an Esc while a proxy refuses", .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },
+        .{ .name = "an Esc after a finished reply", .sent = finished(.tool_calls), .cancelled = true, .outcome = .cancelled },
         // A filter refuses the same review again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
-        .{ .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
-        .{ .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
-        .{ .sent = finished(.length), .outcome = .failed, .kind = .rejected },
-        .{ .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
-        .{ .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
-        .{ .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
-        .{ .sent = finished(.tool_calls), .outcome = .completion },
-        .{ .sent = finished(null), .outcome = .completion },
+        .{ .name = "a content filter", .sent = finished(.content_filter), .outcome = .failed, .kind = .content_filter },
+        .{ .name = "a provider error", .sent = finished(.provider_error), .outcome = .failed, .kind = .server },
+        .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
+        .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
+        .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
+        .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
+        .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
