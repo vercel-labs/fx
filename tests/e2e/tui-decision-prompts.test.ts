@@ -41,6 +41,7 @@ import { logLines, onlySessionId } from "./saved-sessions";
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
 const OUTER_MODEL = "openai/gpt-5";
+const EVALUATION_MODEL = { id: "test/choice-reviewer", type: "evaluation" };
 const APPROVAL_PROMPT = "Would you like to run the following command?";
 const DEFAULT_COMMAND_APPROVAL_REASON =
   "Reason: fx needs your approval before running this shell command.";
@@ -614,6 +615,7 @@ function startFakeGateway(
 ) {
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
+  const evaluationRequests: GatewayRequest[] = [];
   // The replies still out; the stop below ends them, so a held reply never stays parked.
   const pending = new Set<() => void>();
   const server = Bun.serve({
@@ -625,8 +627,18 @@ function startFakeGateway(
           data: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }],
         });
       }
+      if (req.method === "GET" && url.pathname === `/v1/models/${EVALUATION_MODEL.id}`) {
+        return Response.json(EVALUATION_MODEL);
+      }
+      if (req.method === "GET" && url.pathname === "/v1/models") {
+        return Response.json({ data: [EVALUATION_MODEL] });
+      }
       if (req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.text();
+      if (url.pathname === "/v4/ai/evaluation-model") {
+        evaluationRequests.push({ body, headers: req.headers });
+        return Response.json({ answers: { decision: { type: "choice", choice: "clear" } } });
+      }
       // A review offers permission_decision, or read_prior_result alone while stored answers are unread.
       if (body.includes('"permission_decision"') || body.includes('"read_prior_result"')) {
         classifierRequests.push({ body, headers: req.headers });
@@ -649,6 +661,7 @@ function startFakeGateway(
     baseUrl: `http://127.0.0.1:${server.port}`,
     requests,
     classifierRequests,
+    evaluationRequests,
     stop() {
       server.stop(true);
       endPending(pending);
@@ -1165,12 +1178,13 @@ async function runStoredAnswersScenario(
   /// The review gives no decision, so fx asks the person at the terminal;
   /// answer "3. No".
   rejectUnavailableReview = false,
+  env: Record<string, string> = {},
 ) {
   const ctx = await launchScenario([
     outerToolCalls([{ id: "stored_batch_1", name: "ask_user_question", input: { questions } }]),
     outerToolCalls([{ id: "stored_action_1", name: "shell", input: { request: { action: "run", command } } }]),
     outerText(STORED_ANSWERS_DONE),
-  ], traceScopes, {}, "auto", classifier);
+  ], traceScopes, env, "auto", classifier);
   writeFileSync(join(ctx.root.workspace, STALE_FIXTURE), "stale\n");
   await ctx.session.sendText("Ask me the batch, then run the action.");
   await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
@@ -4793,6 +4807,32 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       expect(readFileSync(ctx.tracePath, "utf8")).toMatch(
         /event=auto_review_answers_unread call_id=\S+ handle=\S+ read_bytes=\d+ stored_bytes=\d+ reads=0 reason=not_read/,
       );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an evaluation reviewer holds a clear when the user's full answers are stored behind a preview",
+    async () => {
+      const ctx = await runStoredAnswersScenario(
+        storedAnswerBatch(BIG_BATCH_QUESTION_BYTES),
+        STALE_COMMAND,
+        () => "clear",
+        "input,permission",
+        true,
+        { FX_REVIEW_MODEL: EVALUATION_MODEL.id },
+      );
+      expect(ctx.gateway.evaluationRequests.map(({ body }) => JSON.parse(body))).toContainEqual(
+        expect.objectContaining({
+          model: EVALUATION_MODEL.id,
+          state: expect.objectContaining({ pending_action_call_id: "stored_action_1" }),
+        }),
+      );
+      expect(ctx.gateway.classifierRequests).toHaveLength(0);
+      const result = toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1");
+      expect(result).toContain("denied");
+      expect(result).not.toContain("exit_code");
+      expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
     },
     TIMEOUT * 2,
   );

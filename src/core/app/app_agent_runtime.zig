@@ -398,6 +398,7 @@ pub fn Runtime(comptime App: type) type {
                 ctx.provider_capabilities = bundle.capabilities;
                 ctx.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 ctx.permission_reviewer_provider = bundle.permission_reviewer;
+                ctx.decision_model_provider = bundle.decision_model;
             }
             if (run.credential) |credential| {
                 ctx.api_key = credential.token;
@@ -611,6 +612,7 @@ pub fn Runtime(comptime App: type) type {
                     .prompt => .prompt,
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
+                .decision_model_provider = if (comptime @hasDecl(App, "decisionModelProvider")) app.decisionModelProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,

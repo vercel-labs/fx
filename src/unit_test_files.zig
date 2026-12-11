@@ -24,7 +24,9 @@ test {
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway.zig");
+    _ = @import("builtins/gateway/decision_provider.zig");
     _ = @import("builtins/gateway/permission_reviewer.zig");
+    _ = @import("builtins/gateway/review_model_catalog.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("builtins/hooks/herdr.zig");
@@ -228,6 +230,10 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/decision/decision.zig");
+    _ = @import("core/decision/mock.zig");
+    _ = @import("core/decision/types.zig");
+    _ = @import("core/decision/validate.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");

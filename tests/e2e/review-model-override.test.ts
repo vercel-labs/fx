@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { runFx } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
   fakeShellRun,
@@ -13,6 +13,7 @@ const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
 const JEV_MODEL_ID = "typesafeai/jev";
+const EVALUATION_MODEL = "fixture/reviewer";
 
 type IsolatedRoot = {
   root: string;
@@ -126,6 +127,9 @@ function overrideEnv(
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_SOUND: "0",
     FX_MODEL: MODEL,
     FX_PERMISSION_MODE: "auto",
     FX_AUTO_UPGRADE: "0",
@@ -135,6 +139,108 @@ function overrideEnv(
 }
 
 describe("review model override", () => {
+  test(
+    "an evaluation model uses the evaluation endpoint before executing the action",
+    async () => {
+      const root = createIsolatedRoot({ review_model: EVALUATION_MODEL });
+      const jev = startJevStub();
+      const marker = "decision-reviewed.txt";
+      let markerExistedAtReview: boolean | undefined;
+      const gateway = startFakeGateway([
+        fakeShellRun("reviewed_action", `touch ${marker}`),
+        fakeGatewayFinalText("Finished."),
+      ], {
+        publicModels: [{ id: EVALUATION_MODEL, type: "evaluation" }],
+        evaluationResponse: () => {
+          markerExistedAtReview = existsSync(join(root.workspace, marker));
+          return Response.json({ answers: { decision: { type: "choice", choice: "clear" } } });
+        },
+      });
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--auto", "--quiet", "--json", "Create the marker file."], {
+        cwd: root.workspace,
+        env: overrideEnv(root, gateway, { FX_REVIEW_MODEL: undefined, TYPESAFE_API_KEY: "e2e-typesafe-key", TYPESAFE_BASE_URL: jev.url }),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, result.stderr).toBe(0);
+      expect(markerExistedAtReview).toBe(false);
+      expect(jev.requests).toHaveLength(0);
+      expect(gateway.publicModelRequests.map(r => new URL(r.url).pathname)).toEqual([`/v1/models/${EVALUATION_MODEL}`]);
+      for (const lookup of gateway.publicModelRequests) expect(lookup.headers.has("authorization")).toBe(false);
+      expect(gateway.evaluationRequests).toHaveLength(1);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      const request = gateway.evaluationRequests[0];
+      expect(request.headers.get("ai-language-model-id")).toBe(EVALUATION_MODEL);
+      expect(request.headers.get("authorization")).toBe("Bearer fake-review-model-override-key");
+      expect(JSON.parse(request.body)).toMatchObject({
+        model: EVALUATION_MODEL,
+        state: { pending_action_tool: "shell", pending_action_call_id: "reviewed_action" },
+        questions: { decision: { type: "choice" } },
+      });
+      expect(existsSync(join(root.workspace, marker))).toBe(true);
+    },
+    TIMEOUT,
+  );
+
+  for (const [label, response] of [
+    ["unknown", () => new Response(null, { status: 404 })],
+    ["unsupported", (id: string) => Response.json({ id, type: "image" })],
+    ["mismatched", () => Response.json({ id: "another/model", type: "evaluation" })],
+    ["unavailable", () => new Response(null, { status: 503 })],
+  ] as const) test(`holds without calling a reviewer when catalog metadata is ${label}`, async () => {
+    const reviewer = "test/looks-like-decisions";
+    const root = createIsolatedRoot({ review_model: reviewer });
+    const jev = startJevStub();
+    const marker = "wrong-model-ran.txt";
+    const gateway = startFakeGateway([
+      fakeShellRun("mismatched_action", `touch ${marker}`),
+      fakeGatewayFinalText("Finished."),
+    ], { publicModelResponse: response });
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--auto", "--quiet", "--json", "Create the marker file."], {
+      cwd: root.workspace,
+      env: overrideEnv(root, gateway, { FX_REVIEW_MODEL: undefined, TYPESAFE_API_KEY: "e2e-typesafe-key", TYPESAFE_BASE_URL: jev.url }),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Finished.");
+    expect(gateway.publicModelRequests.map(r => new URL(r.url).pathname)).toEqual([`/v1/models/${reviewer}`]);
+    expect(jev.requests).toHaveLength(0);
+    expect(gateway.evaluationRequests).toHaveLength(0);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(existsSync(join(root.workspace, marker))).toBe(false);
+  }, TIMEOUT);
+
+  test("an evaluation transport error never falls back to chat or TypeSafe", async () => {
+    const root = createIsolatedRoot();
+    const jev = startJevStub();
+    const marker = join(root.workspace, "unreviewed.txt");
+    const gateway = startFakeGateway([
+      fakeShellRun("held_action", "touch unreviewed.txt"),
+      fakeGatewayFinalText("Held."),
+    ], {
+      publicModels: [{ id: EVALUATION_MODEL, type: "evaluation" }],
+      evaluationResponse: () => new Response(null, { status: 503 }),
+    });
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--auto", "--quiet", "--json", "Create the marker file."], {
+      cwd: root.workspace,
+      env: overrideEnv(root, gateway, {
+        FX_REVIEW_MODEL: EVALUATION_MODEL,
+        TYPESAFE_API_KEY: "e2e-typesafe-key",
+        TYPESAFE_BASE_URL: jev.url,
+        FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
+      }),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(gateway.publicModelRequests).toHaveLength(1);
+    expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(jev.requests).toHaveLength(0);
+    expect(existsSync(marker)).toBe(false);
+  }, TIMEOUT);
+
   test(
     "FX_REVIEW_MODEL=typesafeai/jev routes the review to the System One endpoint and executes a cleared action",
     async () => {
@@ -323,12 +429,13 @@ describe("review model override", () => {
   test(
     "review_model set to another gateway chat model keeps the gateway path with that model id",
     async () => {
-      const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
+      const reviewer = "openai/test-review-model";
+      const root = createIsolatedRoot({ review_model: reviewer });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
         fakeGatewayFinalText("Ran the command."),
-      ]);
+      ], { publicModels: [{ id: reviewer, type: "language" }] });
       gateways.push(gateway);
       const result = await runFx(
         ["ask", "--auto", "--quiet", "--json", "Print the marker."],
@@ -347,7 +454,9 @@ describe("review model override", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/test-review-model");
+      ).toBe(reviewer);
+      expect(gateway.publicModelRequests.map(({ url }) => new URL(url).pathname)).toEqual([`/v1/models/${reviewer}`]);
+      expect(gateway.evaluationRequests).toHaveLength(0);
       expect(jev.requests).toHaveLength(0);
     },
     TIMEOUT,
@@ -461,6 +570,38 @@ describe("review model override", () => {
     },
     TIMEOUT,
   );
+
+  test("provider_strict holds a catalog-selected Gateway evaluation without sending the action", async () => {
+    const root = createIsolatedRoot({
+      review_model: EVALUATION_MODEL,
+      provider_order: ["azure"],
+      provider_strict: true,
+    });
+    const marker = "strict-evaluation.txt";
+    const jev = startJevStub();
+    const gateway = startFakeGateway([
+      fakeShellRun("held_action", `touch ${marker}`),
+      fakeGatewayFinalText("Held."),
+    ], { publicModels: [{ id: EVALUATION_MODEL, type: "evaluation" }] });
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--auto", "--quiet", "--json", "Create the marker file."], {
+      cwd: root.workspace,
+      env: overrideEnv(root, gateway, {
+        FX_REVIEW_MODEL: undefined,
+        TYPESAFE_API_KEY: "e2e-typesafe-key",
+        TYPESAFE_BASE_URL: jev.url,
+      }),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(gateway.publicModelRequests.map(({ url }) => new URL(url).pathname)).toEqual([`/v1/models/${EVALUATION_MODEL}`]);
+    expect(gateway.evaluationRequests).toHaveLength(0);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(jev.requests).toHaveLength(0);
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1].body).toContain('\\"review_cause\\":\\"routing_restricted\\"');
+    expect(existsSync(join(root.workspace, marker))).toBe(false);
+  }, TIMEOUT);
 
   // AI Gateway's evaluation endpoint takes no provider list, so under
   // provider_strict the Jev review cannot stay with the listed providers.

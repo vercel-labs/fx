@@ -1414,9 +1414,10 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
-        const reviewer = self.cfg.provider_set.select(self.provider).permission_reviewer orelse
+        const bundle = self.cfg.provider_set.select(self.provider);
+        const reviewer = bundle.permission_reviewer orelse
             return permission_auto_classifier.Classifier.disabled();
-        return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
+        return permission_auto_classifier.Classifier.withProviders(self.provider, reviewer, bundle.decision_model, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
             .account_id = self.account_id,
@@ -2245,6 +2246,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
+    if (cfg.auth_mode == .host_managed) cfg.provider_set.gateway.decision_model = null;
     // Bind gateway chat traffic to a per-process connection pool whatever
     // provider the run starts on, as the terminal does: a resumed session can
     // still be on AI Gateway. Warm one connection in the background only when

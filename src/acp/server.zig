@@ -4299,6 +4299,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.configured_providers = startup.configured_providers;
     startup.configured_providers = .{};
     state.cfg.provider_set.definitions = state.configured_providers.definitions;
+    // Host authentication supports chat, not the Gateway evaluation endpoint.
+    if (state.cfg.auth_mode == .host_managed) state.cfg.provider_set.gateway.decision_model = null;
     if (state.cfg.minimalKernel()) if (state.cfg.provider_override) |override| {
         // A session saves only a bound connection (`session_codec.validateSessionMetadata`).
         state.provider = override.bind(state.configured_providers) catch

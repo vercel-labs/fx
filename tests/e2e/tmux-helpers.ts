@@ -756,6 +756,9 @@ export type FakeGatewayModelRequest = {
 };
 
 export type FakeGatewayOptions = {
+  // Public /v1/models catalog, distinct from the coding-agent model picker.
+  publicModels?: Array<{ id: string; type: string }>;
+  publicModelResponse?: (id: string) => Response;
   models?:
     | FakeGatewayModel[]
     | ((request: Request) =>
@@ -815,6 +818,7 @@ function serveFakeGateway(
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
+  const publicModelRequests: FakeGatewayModelRequest[] = [];
   // The client port of each completion request. Requests on one TCP
   // connection share its port, so the distinct ports count the connections
   // that carried completions.
@@ -824,7 +828,19 @@ function serveFakeGateway(
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
   const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {
-    if (new URL(req.url).pathname === "/coding-agent/v1/models") {
+    const pathname = new URL(req.url).pathname;
+    if (req.method === "GET" && pathname.startsWith("/v1/models/")) {
+      publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      const modelId = pathname.slice("/v1/models/".length);
+      if (options.publicModelResponse) return options.publicModelResponse(modelId);
+      const match = options.publicModels?.find((entry) => entry.id === modelId);
+      return match ? Response.json(match) : new Response("not found", { status: 404 });
+    }
+    if (req.method === "GET" && pathname === "/v1/models" && options.publicModels) {
+      publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
+      return Response.json({ data: options.publicModels });
+    }
+    if (pathname === "/coding-agent/v1/models") {
       modelRequests.push({ headers: new Headers(req.headers), url: req.url });
       const models = typeof options.models === "function"
         ? await options.models(req)
@@ -850,27 +866,27 @@ function serveFakeGateway(
         body: await req.text(),
         headers: new Headers(req.headers),
       });
+      const evaluationResponse = options.evaluationResponse;
+      if (typeof evaluationResponse === "function") {
+        return evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body);
+      }
       // Mirrors the real AI Gateway evaluation-model envelope: camelCase
       // usage and confidence under providerMetadata.typesafe.
-      const evaluationResponse = options.evaluationResponse ??
-        Response.json({
-          answers: {
-            decision: {
-              type: "choice",
-              choice: "clear",
-              probabilities: { clear: 0.99, caution: 0.01 },
-            },
+      return evaluationResponse?.clone() ?? Response.json({
+        answers: {
+          decision: {
+            type: "choice",
+            choice: "clear",
+            probabilities: { clear: 0.99, caution: 0.01 },
           },
-          rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-          usage: { inputTokens: 100, outputTokens: 10 },
-          warnings: [],
-          providerMetadata: {
-            typesafe: { confidence: { decision: 0.97 } },
-          },
-        });
-      return typeof evaluationResponse === "function"
-        ? await evaluationResponse(evaluationRequests[evaluationRequests.length - 1].body)
-        : evaluationResponse;
+        },
+        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
+        usage: { inputTokens: 100, outputTokens: 10 },
+        warnings: [],
+        providerMetadata: {
+          typesafe: { confidence: { decision: 0.97 } },
+        },
+      });
     }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
@@ -915,6 +931,7 @@ function serveFakeGateway(
     evaluationRequests,
     titleRequests,
     modelRequests,
+    publicModelRequests,
     requestCount() {
       return requests.length;
     },

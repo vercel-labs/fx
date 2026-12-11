@@ -7,6 +7,7 @@ const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
+const review_model_catalog = @import("review_model_catalog.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
@@ -43,7 +44,26 @@ const GatewayConfig = struct {
     stream_fn: StreamFn = streamGatewayReviewer,
 };
 
-pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway };
+pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway, .resolve_route_fn = resolveReviewRoute };
+
+fn resolveReviewRoute(alloc: Allocator, input: permission_auto_classifier.ProviderInput, deadline: std.Io.Clock.Timestamp) !permission_auto_classifier.Provider.Route {
+    if (typesafe_permission_reviewer.isJevModelId(input.reviewer_model)) return .reviewer;
+    var fallback_cancel = std.atomic.Value(bool).init(false);
+    const kind = try review_model_catalog.lookup(alloc, input.endpoint, input.reviewer_model, input.cancel_flag orelse &fallback_cancel, deadline);
+    return switch (kind orelse return .unsupported) {
+        .language => .reviewer,
+        .evaluation => .evaluation,
+        .other => .unsupported,
+    };
+}
+
+test "both Jev aliases select the reviewer without a catalog endpoint" {
+    const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    for ([_][]const u8{ "typesafeai/jev", "typesafe-ai/jev" }) |model| {
+        const route = try provider.resolve_route_fn.?(std.testing.allocator, .{ .reviewer_model = model }, deadline);
+        try std.testing.expectEqual(permission_auto_classifier.Provider.Route.reviewer, route);
+    }
+}
 
 fn reviewGateway(
     _: ?*anyopaque,
