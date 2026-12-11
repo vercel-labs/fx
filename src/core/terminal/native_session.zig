@@ -1670,13 +1670,16 @@ const Session = struct {
     /// `exit_mutex`.
     exit_tree: ?process_tree.Tracker = null,
     /// Held by each step of ending this terminal with its owner
-    /// (`hangUpForExit`, `exitTreeAlive`, `killForExit`) for the whole step.
+    /// (`hangUpForExit`, `exitTreeAlive`, `killForExit`) for the whole step,
+    /// and by `reapLauncher` while it collects the launcher.
     /// Two closers can end one terminal at once: a start that raced
     /// `closeAllForExit`, and two exit closes, such as `closeEveryTerminal`
     /// while `closeOwnedTerminals` runs. So one closer at a time uses
-    /// `exit_tree` and sweeps the launcher's session, and each step is one
-    /// step, as `tests/tla/terminal/TerminalLifecycle.tla` ExitHangup and
-    /// ExitKill take it. Taken before `mutex`, never while `mutex` is held.
+    /// `exit_tree` and sweeps the launcher's session, no collect frees the
+    /// launcher's pid while a sweep relies on it, and each step is one step,
+    /// as `tests/tla/terminal/TerminalLifecycle.tla` ExitHangup, ExitKill and
+    /// ExitSweep take it. No step waits for the control thread, which takes it
+    /// to collect. Taken before `mutex`, never while `mutex` is held.
     exit_mutex: std.Io.Mutex = .init,
     /// The launcher, as it was when it started. It leads the terminal's
     /// session, and the exit path ends what is left in that session only
@@ -1961,8 +1964,7 @@ const Session = struct {
 
         self.master_fd = pty.master;
         master_open = false;
-        self.launcher = child;
-        self.launcher_slot = spawned.slot;
+        self.publishLauncher(child, spawned.slot);
         child_owned = false;
         self.control_file = control;
         control_open = false;
@@ -1987,6 +1989,17 @@ const Session = struct {
         input_open = false;
         try input.writeStreamingAll(io_mod.getIo(), &.{1});
         self.child_released = true;
+    }
+
+    /// Stores the started launcher's entry. The session is listed before it
+    /// launches, so an exit close that raced the start can read the entry
+    /// already (`holdsUncollectedLauncher`), which it does under `mutex`.
+    fn publishLauncher(self: *Session, child: std.process.Child, slot: ?process_group.Slot) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        self.launcher = child;
+        self.launcher_slot = slot;
     }
 
     /// Keeps the launcher's identity while it still waits for its
@@ -2251,7 +2264,7 @@ const Session = struct {
         self.mutex.lockUncancelable(zio);
         self.exit_swept = true;
         self.mutex.unlock(zio);
-        self.reapLauncher();
+        self.reapLauncherLocked();
     }
 
     fn launcherTarget(self: *Session) ?SignalTarget {
@@ -2302,6 +2315,10 @@ const Session = struct {
     /// A launcher whose identity cannot be read, or names another process,
     /// leaves the session alone, and the trace says why. A launcher that is
     /// gone and collected left nothing to end, so it says nothing.
+    /// The caller holds `exit_mutex`, which `reapLauncher` also takes, so the
+    /// launcher is not collected between the check and the end of its session
+    /// (`tests/tla/terminal/TerminalLifecycle.tla` ExitKill, ExitSweep,
+    /// NoStrangerSwept).
     fn endLauncherSession(self: *Session) void {
         const target = self.launcherTarget() orelse return;
         const launcher_is_ours = switch (self.signalTargetMatch(target)) {
@@ -2312,6 +2329,7 @@ const Session = struct {
             .unavailable => return self.traceExitSweepSkipped("launcher_identity_unavailable"),
         };
         if (!launcher_is_ours) return;
+        if (builtin.is_test) if (test_after_launcher_decision) |hook| hook(self, target.pid);
         const summary = process_tree.endSession(self.alloc, target.pid) catch |err| {
             debug_trace.logf(
                 "terminal",
@@ -2428,8 +2446,21 @@ const Session = struct {
     }
 
     /// The only place that collects an ended launcher: it does nothing before
-    /// the launcher has ended, and it collects at most once.
+    /// the launcher has ended, and it collects at most once. It waits for an
+    /// exit step that holds `exit_mutex`, because `endLauncherSession` decides
+    /// that the launcher's pid still names its session and then ends that
+    /// session: a collect in between frees the pid. The wait is short, since
+    /// no step that holds `exit_mutex` waits for the control thread, and the
+    /// collect never blocks: the launcher has ended (`launcher_ended`).
     fn reapLauncher(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.exit_mutex.lockUncancelable(zio);
+        defer self.exit_mutex.unlock(zio);
+        self.reapLauncherLocked();
+    }
+
+    /// `reapLauncher` for an exit step, which holds `exit_mutex` already.
+    fn reapLauncherLocked(self: *Session) void {
         var child = self.takeEndedLauncher() orelse return;
         const pid = child.id orelse return;
         _ = child.wait(io_mod.getIo()) catch |err| {
@@ -4539,6 +4570,12 @@ pub var test_after_exit_record: if (builtin.is_test) ?*const fn (
 /// a terminal's recorded processes and before it ends what is left in the
 /// terminal's session. It gets the terminal's id.
 pub var test_before_session_end: if (builtin.is_test) ?*const fn (session_id: []const u8) void else void =
+    if (builtin.is_test) null else {};
+
+/// Test builds only: a test sets it to run code once the exit close has
+/// decided to end the launcher's session and before it does. It gets the
+/// session and the launcher's pid.
+var test_after_launcher_decision: if (builtin.is_test) ?*const fn (session: *Session, pid: std.posix.pid_t) void else void =
     if (builtin.is_test) null else {};
 
 /// What happens to a terminal's launcher on the host's side.
@@ -6740,6 +6777,203 @@ test "the exit close leaves another program's session alone when the launcher's 
             return error.TestWrongSessionEnded;
         }
     }
+}
+
+/// Reads the launcher's entry on a thread of its own, as an exit close that
+/// raced a start does, until told to stop. Its counter is relaxed, so a wait
+/// on it orders nothing: under ThreadSanitizer only the entry's own lock can
+/// order the reads with the start's store.
+const LauncherEntryReader = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var reads: std.atomic.Value(usize) = .init(0);
+
+    fn run(session: *Session, pid: std.posix.pid_t) void {
+        while (!stop.load(.monotonic)) {
+            _ = session.holdsUncollectedLauncher(pid);
+            _ = reads.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn waitForReads(count: usize) void {
+        while (reads.load(.monotonic) < count) {
+            // A yield that fails only makes the next look come sooner.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a start stores the launcher's entry under the lock an exit close reads it by" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-store");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    // `cat` ends when its input does.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{"cat"},
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    var entry = child;
+    entry.stdin = null;
+    defer session.launcher = null;
+
+    LauncherEntryReader.stop.store(false, .monotonic);
+    LauncherEntryReader.reads.store(0, .monotonic);
+    const reader = try std.Thread.spawn(.{}, LauncherEntryReader.run, .{ &session, child.id.? });
+    LauncherEntryReader.waitForReads(1);
+    session.publishLauncher(entry, null);
+    LauncherEntryReader.waitForReads(LauncherEntryReader.reads.load(.monotonic) + 100);
+    LauncherEntryReader.stop.store(true, .monotonic);
+    reader.join();
+    try std.testing.expect(session.holdsUncollectedLauncher(child.id.?));
+}
+
+/// The control thread's collect of the launcher, which the exit close's hook
+/// lets go between the close's decision and its sweep. It records whether the
+/// collect waited for the close, or freed the pid while the close relied on it.
+const SweepCollect = struct {
+    var go: std.Io.Event = .unset;
+    var waited = false;
+    var collected_in_window = false;
+
+    fn collect(session: *Session) void {
+        go.waitUncancelable(io_mod.getIo());
+        session.reapLauncher();
+    }
+
+    fn afterDecision(session: *Session, pid: std.posix.pid_t) void {
+        go.set(io_mod.getIo());
+        // A collect that waits leaves the lock contended. One that does not
+        // collects the child, which the kernel then no longer keeps.
+        const deadline = io_mod.milliTimestamp() + 5_000;
+        while (io_mod.milliTimestamp() < deadline) {
+            if (session.exit_mutex.state.load(.acquire) == .contended) {
+                waited = true;
+                break;
+            }
+            if (!process_tree.childHeldUntilCollected(pid)) break;
+            // A yield that fails only makes the next look come sooner.
+            std.Thread.yield() catch {};
+        }
+        collected_in_window = !process_tree.childHeldUntilCollected(pid);
+    }
+};
+
+test "the exit close's sweep of a launcher's session and the launcher's collect never interleave" {
+    if (!isSupported()) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-launcher-sweep-collect");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+    session.markLive();
+    session.lifecycle = .running;
+    session.liveness_file = try std.Io.Dir.createFileAbsolute(io, "/dev/null", .{ .truncate = false });
+
+    // A launcher that leads a session with one member and ends at once, as a
+    // terminal's launcher ends while a late child stays. The member holds the
+    // pipe the test reads and reads the test's input, so it outlives the
+    // launcher until the sweep, or the test, ends it.
+    const script =
+        \\import os, sys
+        \\os.setsid()
+        \\member = os.fork()
+        \\if member == 0:
+        \\    sys.stdin.buffer.read()
+        \\    os._exit(0)
+        \\sys.stdout.write("%d\n" % member); sys.stdout.flush()
+        \\os._exit(0)
+    ;
+    const launcher = try std.process.spawn(io, .{
+        .argv = &.{ "python3", "-c", script },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    const pid = launcher.id.?;
+    const feed = launcher.stdin.?;
+    defer feed.close(io);
+    const reports = launcher.stdout.?;
+    defer reports.close(io);
+    var entry = launcher;
+    entry.stdin = null;
+    entry.stdout = null;
+    // If the session never collected it, the test does.
+    defer if (session.launcher) |*held| held.kill(io);
+    var fds = [_]std.posix.pollfd{.{ .fd = reports.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    var line: [32]u8 = undefined;
+    _ = try std.posix.read(reports.handle, &line);
+    _ = try process_tree.waitUntilExitedUncollected(pid);
+
+    // The control thread saw the launcher end. The identity lookup misses it,
+    // as macOS's does while a launcher exits, so the close relies on the
+    // kernel keeping it.
+    session.publishLauncher(entry, null);
+    session.launcher_ended = true;
+    session.launcher_target = .{
+        .pid = pid,
+        .token = try process_identity.ProcessInstanceToken.parse(
+            "linux:00112233445566778899aabbccddeeff:1",
+        ),
+    };
+    process_identity.process_token_match_for_test = &LauncherIdentity.match;
+    defer process_identity.process_token_match_for_test = null;
+    LauncherIdentity.answer = .missing;
+    SweepCollect.go = .unset;
+    SweepCollect.waited = false;
+    SweepCollect.collected_in_window = false;
+    test_after_launcher_decision = &SweepCollect.afterDecision;
+    defer test_after_launcher_decision = null;
+    const collector = try std.Thread.spawn(.{}, SweepCollect.collect, .{&session});
+
+    session.killForExit();
+    // The collector goes on even if the close never reached its decision.
+    SweepCollect.go.set(io);
+    collector.join();
+    if (SweepCollect.collected_in_window or !SweepCollect.waited) {
+        std.debug.print("the launcher was collected between the exit close's decision and its sweep (waited={any})\n", .{SweepCollect.waited});
+        return error.TestCollectedDuringSweep;
+    }
+    // The sweep ended the member, and the launcher was collected once.
+    fds[0].revents = 0;
+    try std.testing.expect(try std.posix.poll(&fds, 15_000) != 0);
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(reports.handle, &line));
+    try std.testing.expect(session.launcher == null);
+    try std.testing.expect(!process_tree.childHeldUntilCollected(pid));
 }
 
 test "the exit close traces why it did not end a launcher's session" {

@@ -10,9 +10,10 @@
 # what holds the PTY meanwhile, and a start whose caller has not indexed the
 # terminal yet, which the other calls of its process must not see.
 # CI runs only the design config TerminalLifecycle.cfg, which has one terminal
-# (about 8,000 states, a few seconds). TerminalLifecycle-full.cfg has two
-# (about 486,000 states, a few minutes) and runs here, with the planted
-# mutants, which keep two terminals and are rejected with one as well.
+# (about 14,000 states, a few seconds). TerminalLifecycle-full.cfg has two
+# (about 1.6 million states, about 10 minutes on 8 CPUs) and runs here, with
+# the planted mutants, which keep two terminals and are rejected with one as
+# well.
 #
 # Each design config must pass every invariant and liveness property with
 # deadlock checking on. Each <Model>-<mutation>.cfg enables one broken rule,
@@ -65,4 +66,5 @@ TerminalLifecycle TerminalLifecycle-record_once NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-no_relist NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-launcher_wait NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-early_reap NoHolderAfterCleanExit -deadlock
+TerminalLifecycle TerminalLifecycle-reap_in_sweep NoStrangerSwept -deadlock
 EOF
