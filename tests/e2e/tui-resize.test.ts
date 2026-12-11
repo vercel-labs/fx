@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -5924,6 +5924,32 @@ describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
       await active.sendText("fg");
       await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
       await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  // From #5419's review: a tape of a session resized while fx was stopped
+  // replayed the frames after `fg` at the old size.
+  test(
+    "fx continued after Ctrl+Z in a terminal resized while it was stopped records the new size on its tape",
+    async () => {
+      const base = pastCapRoot("resume-tape");
+      const tapePath = join(dirname(base.tracePath), "resume.fxtape");
+      const root = { ...base, env: { ...base.env, FX_RECORD: tapePath } };
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      setTtySize(tty, 100, 40);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
+      const sizes = (await readWholeTape(tapePath, TIMEOUT))
+        .filter((frame) => frame.kind === 3)
+        .map((frame) => [frame.payload.readUInt16LE(0), frame.payload.readUInt16LE(2)]);
+      expect(sizes.at(-1)).toEqual([100, 40]);
       expect(readFileSync(root.stderrPath, "utf8")).toBe("");
       expect(root.crashReport()).toBe(false);
     },

@@ -1873,6 +1873,90 @@ test "non-URL and unsafe inline code stays literal" {
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
 }
 
+// FXC-3745: no part of a link's address may turn around or hide from the
+// reader, who sees only its text in the reply.
+test "a link whose address holds a character that draws nothing or turns text around stays text" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    // From U+00AD on, format characters that the escapes' list lacks
+    // (#5443's gate).
+    const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
+    for (hidden_characters) |hidden| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+        try std.testing.expectEqualStrings(input, out.items);
+    };
+}
+
+// #5443's gate: in prose, a control in an address becomes its visible escape
+// before the parser reads the line, so the link it makes holds only text
+// and no control reaches the terminal.
+test "prose shows a control in a link's address as its escape, so the link holds no control" {
+    const alloc = std.testing.allocator;
+    const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
+    const Case = struct { control: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .control = "\x1b", .shown = "\\x1b" },
+        .{ .control = "\x07", .shown = "\\x07" },
+        .{ .control = "\x7f", .shown = "\\x7f" },
+        .{ .control = "\u{9b}", .shown = "\\u{009b" },
+    };
+    for (cases) |case| for (forms) |form| {
+        const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", case.control);
+        defer alloc.free(input);
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, input, &out);
+        errdefer std.debug.print("out {f}\n", .{std.zig.fmtString(out.items)});
+        const target = try std.mem.concat(alloc, u8, &.{ ";https://a.example/", case.shown });
+        defer alloc.free(target);
+        try std.testing.expect(std.mem.find(u8, out.items, target) != null);
+        // fx's own escapes are the only ones: each opens a style or a link,
+        // or ends a link.
+        for (out.items, 0..) |byte, index| {
+            if (byte == 0x1b) {
+                try std.testing.expect(index + 1 < out.items.len and std.mem.findScalar(u8, "[]\\", out.items[index + 1]) != null);
+            } else {
+                try std.testing.expect(byte >= 0x20 or byte == '\n');
+            }
+            try std.testing.expect(byte != 0x7f);
+        }
+        try std.testing.expect(std.mem.find(u8, out.items, "\u{9b}") == null);
+    };
+}
+
+test "a link whose address holds other UTF-8 text, or whose text holds an emoji sequence, stays a link" {
+    const alloc = std.testing.allocator;
+    const Case = struct { input: []const u8, target: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .input = "See [Zürich](https://例え.jp/Zürich) now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "Zürich" },
+        .{ .input = "See <https://例え.jp/Zürich> now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        .{ .input = "See https://例え.jp/Zürich now.\n", .target = ";https://例え.jp/Zürich\x1b\\", .text = "https://例え.jp/Zürich" },
+        // The link's text keeps its emoji sequence, joiner and all.
+        .{ .input = "See [\u{1f469}\u{200d}\u{1f4bb} dev](https://example.com/dev) now.\n", .target = ";https://example.com/dev\x1b\\", .text = "\u{1f469}\u{200d}\u{1f4bb} dev" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("input {f}\n", .{std.zig.fmtString(case.input)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, case.input, &out);
+        try std.testing.expect(std.mem.find(u8, out.items, case.target) != null);
+        try std.testing.expect(std.mem.find(u8, out.items, case.text) != null);
+    }
+}
+
 test "unsafe bare URL renders literally" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
