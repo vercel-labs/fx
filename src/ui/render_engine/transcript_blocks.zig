@@ -1180,13 +1180,15 @@ fn appendDiffContinuation(
 }
 
 /// `text` with each character wider than `cols` drawn as `?`, in its style and
-/// link, as assistant and tool rows draw one; null when it has none, or at
-/// zero columns, where nothing draws. For rows that reach the terminal
-/// unwrapped: no row holds such a character, so the terminal engine drops it
-/// while the row count gives it a row, and the frame fails (FXC-3620). Its
-/// marks go with it, and escape sequences stay. The caller owns the result.
+/// link, as assistant and tool rows draw one; null when it has none, at zero
+/// columns, where nothing draws, or at `display_width.max_cell_width` columns
+/// or more, where a row holds every character, so it reads no text then. For
+/// rows that reach the terminal unwrapped: no row holds such a character, so
+/// the terminal engine drops it while the row count gives it a row, and the
+/// frame fails (FXC-3620). Its marks go with it, and escape sequences stay.
+/// The caller owns the result.
 pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
-    if (cols == 0) return null;
+    if (cols == 0 or cols >= display_width.max_cell_width) return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var copied: usize = 0;
@@ -1905,7 +1907,8 @@ fn appendCodePanelLine(
                 fallback_style.apply(remaining[0..rune.start]);
                 try appendCodeRow(alloc, out, continuation_indent, fallback_style, "?", fallback_style);
                 style = fallback_style;
-                remaining = remaining[rune.start + rune.len ..];
+                // The `?` takes the character's marks with it (`unitOnRow`).
+                remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
                 continuation = true;
                 continue;
             }
@@ -1974,7 +1977,8 @@ fn renderUnboxedCode(
                     try out.append(alloc, '?');
                     if (fallback_style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
                     style = fallback_style;
-                    remaining = remaining[rune.start + rune.len ..];
+                    // The `?` takes the character's marks with it (`unitOnRow`).
+                    remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
                     try out.append(alloc, '\n');
                     continuation = true;
                     continue;
@@ -7128,6 +7132,40 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
     );
 }
 
+// From #5422's deep review (FXC-3814): a code row too narrow for a wide
+// character drew `?` for it, but its marks went on to start the next row, on
+// the indent there.
+test "a code block row that draws a character as ? drops its marks" {
+    const alloc = std.testing.allocator;
+    const Case = struct { code: []const u8, cols: u16, marks_kept: usize };
+    for ([_]Case{
+        // Unboxed rows, at 5 columns and fewer.
+        .{ .code = "\u{65e5}\u{301}x", .cols = 1, .marks_kept = 0 },
+        .{ .code = "\u{65e5}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}x", .cols = 1, .marks_kept = 0 },
+        // A character that fits keeps its mark.
+        .{ .code = "e\u{301}\u{65e5}\u{301}x", .cols = 1, .marks_kept = 1 },
+        // A panel's rows, under the line's indent.
+        .{ .code = "     \u{65e5}\u{301}x", .cols = 6, .marks_kept = 0 },
+        .{ .code = "     \u{65e5}\u{301}\u{301}\u{301}x", .cols = 6, .marks_kept = 0 },
+    }) |case| {
+        const language = try alloc.dupe(u8, "");
+        defer alloc.free(language);
+        const code = try alloc.dupe(u8, case.code);
+        defer alloc.free(code);
+        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, case.cols);
+        defer alloc.free(rendered);
+        errdefer std.debug.print("code {f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.code), case.cols, std.zig.fmtString(rendered) });
+        try std.testing.expect(std.mem.find(u8, rendered, "?") != null);
+        try std.testing.expectEqual(case.marks_kept, std.mem.count(u8, rendered, "\u{301}"));
+        // The row after the `?` starts with the code after the marks.
+        var rows = std.mem.splitScalar(u8, rendered, '\n');
+        while (rows.next()) |row| {
+            const text = std.mem.trimStart(u8, row, " ");
+            try std.testing.expect(!std.mem.startsWith(u8, text, "\u{301}"));
+        }
+    }
+}
+
 test "renderCodeBlockForTranscript bounds highlighted rows across every supported width" {
     const alloc = std.testing.allocator;
     const language = try alloc.dupe(u8, "Zig");
@@ -9998,6 +10036,33 @@ test "only a character that no row holds draws as ?" {
         defer block.deinit(alloc);
         try std.testing.expect(try markUnfitCharacters(alloc, block.bytes, 1) == null);
     };
+}
+
+// From #5268's deep review (FXC-3646): every raw entry, diff, notice, and
+// answered question goes through `markUnfitCharacters` at every width.
+test "from two columns on, a row holds every character, so nothing reads the text for one it cannot hold" {
+    const alloc = std.testing.allocator;
+    const text = "日本 e\u{301} 👍🏽 🇯🇵 1\u{fe0f}\u{20e3}";
+    for ([_]u16{ 0, 2, 3, 80, std.math.maxInt(u16) }) |cols| {
+        errdefer std.debug.print("cols {d}\n", .{cols});
+        const reads = display_width.unitReadsForTest();
+        try std.testing.expect(try markUnfitCharacters(alloc, text, cols) == null);
+        try std.testing.expectEqual(reads, display_width.unitReadsForTest());
+    }
+    // One column reads it, and draws each character as `?`.
+    const marked = (try markUnfitCharacters(alloc, text, 1)).?;
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings("?? e\u{301} ? ? ?", marked);
+}
+
+// From #5268's deep review (FXC-3646): text that ends early or holds no
+// UTF-8 is kept as it is at one column.
+test "at one column, empty text, a byte that is not UTF-8, and a cut escape stay as they are" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "\xff", "\x1b", "\x1b[", "\x1b]8;;https://x.example" }) |text| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        try std.testing.expect(try markUnfitCharacters(alloc, text, 1) == null);
+    }
 }
 
 /// The most bytes the `sgr_ends_styles` fuzz target reads.

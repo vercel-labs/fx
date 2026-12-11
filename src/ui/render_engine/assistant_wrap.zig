@@ -333,7 +333,7 @@ fn wrapAssistantTextWithBaseGutter(
         } else if (literal_command) {
             zero_width_run_bytes = 0;
         }
-        const replace_wide_unit = replace_wide_runes_at_one_content_col and content_cols == 1 and w_usize == 2;
+        const replace_wide_unit = replace_wide_runes_at_one_content_col and drawsAsQuestionMark(content_cols, w_usize);
         const w: u16 = if (replace_wide_unit) 1 else @intCast(w_usize);
 
         if (ch == ' ' and display_width.shouldWrapAt(col, w, cols)) {
@@ -795,14 +795,35 @@ pub fn wrapLiteralCommandOutputPrefix(
     };
 }
 
+/// Whether a row with `content_cols` columns of text draws a character
+/// `cell_width` columns wide as `?`: only a row of one column, where a
+/// 2-column character cannot fit. The `?` takes the character's marks with
+/// it (`display_width.marksRunEnd`).
+fn drawsAsQuestionMark(content_cols: u16, cell_width: usize) bool {
+    return content_cols == 1 and cell_width == 2;
+}
+
+/// Where to cut `text` so that `wrapLiteralCommandOutput` of the cut text
+/// draws `row_limit` rows as the whole text does. It counts the rows a break
+/// inside a word makes, which the caller's extra rows leave room for, and
+/// skips what the wrap draws in no cell, as the wrap does: sequences, control
+/// bytes, and the marks of a character drawn as `?`.
 fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
     const gutter: u16 = if (cols >= 3) 2 else 0;
+    const content_cols = cols -| gutter;
     var col: u16 = gutter + 1;
     var rows: usize = 1;
     var zero_width_run_bytes: usize = 0;
     var index: usize = 0;
     while (index < text.len and rows <= row_limit) {
         const byte = text[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, index);
+            // The wrap keeps an escape that does not end, with all after it.
+            if (end <= index) return text.len;
+            index = end;
+            continue;
+        }
         if (byte == '\r' or byte == '\n') {
             rows += 1;
             col = gutter + 1;
@@ -813,6 +834,10 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
         if (byte == '\t') {
             col = display_width.nextTabStopColumn(col, cols);
             zero_width_run_bytes = 0;
+            index += 1;
+            continue;
+        }
+        if (byte < 32) {
             index += 1;
             continue;
         }
@@ -830,7 +855,8 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
             continue;
         }
         zero_width_run_bytes = 0;
-        const width: u16 = @intCast(width_usize);
+        const replaced = drawsAsQuestionMark(content_cols, width_usize);
+        const width: u16 = if (replaced) 1 else @intCast(width_usize);
         if (display_width.shouldWrapAt(col, width, cols)) {
             rows += 1;
             col = gutter + 1;
@@ -838,6 +864,7 @@ fn literalLookaheadEnd(text: []const u8, cols: u16, row_limit: usize) usize {
         }
         col +|= width;
         index += unit.byte_len;
+        if (replaced) index = display_width.marksRunEnd(text, index);
     }
     return index;
 }
@@ -2218,6 +2245,82 @@ test "wrapLiteralCommandOutputPrefix bounds oversized record work" {
     try std.testing.expect(prefix.has_more);
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, prefix.bytes, "\n") + 1);
     try std.testing.expect(prefix.bytes.len < 256);
+}
+
+/// Checks that the compact prefix of `text`, `row_limit` rows at `cols`, is
+/// the full wrap's first rows, and that it has more exactly when the full
+/// wrap does.
+fn expectPrefixOfFullWrap(alloc: Allocator, text: []const u8, cols: u16, row_limit: usize) !void {
+    const full = try wrapLiteralCommandOutput(alloc, text, cols);
+    defer alloc.free(full);
+    var prefix = try wrapLiteralCommandOutputPrefix(alloc, text, cols, row_limit);
+    defer prefix.deinit(alloc);
+    errdefer std.debug.print("{d} columns, {d} rows: full {f}\nprefix {f} has_more={}\n", .{
+        cols, row_limit, std.zig.fmtString(full), std.zig.fmtString(prefix.bytes), prefix.has_more,
+    });
+    try std.testing.expectEqualStrings(literalPhysicalRowPrefix(full, row_limit), prefix.bytes);
+    try std.testing.expectEqual(literalHardLineCount(full) > row_limit, prefix.has_more);
+}
+
+// From #5422's deep review (FXC-3814): at one text column the wrap draws a
+// wide character as `?` and drops its marks, but the prefix's lookahead still
+// counted it two columns wide and its marks as rows, every 256 bytes. It cut
+// the text inside the marks, so the compact rows lost the text after them
+// and showed more lines that were not there.
+test "a command output prefix is the full wrap's first rows when a ? drops its marks" {
+    const alloc = std.testing.allocator;
+    const marks = @import("../../core/shared/text_utils.zig").repeat("\u{301}", 1024);
+    for ([_][]const u8{ "\u{65e5}" ++ marks, "\u{65e5}" ++ marks ++ "abc" }) |text| for ([_]u16{ 1, 3 }) |cols| {
+        try expectPrefixOfFullWrap(alloc, text, cols, 5);
+    };
+}
+
+test "a command output prefix is the full wrap's first rows at every width" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Mark runs around the bytes a row of only marks holds.
+    const run_lengths = [_]usize{ 0, 1, 127, 128, 129, 255, 256, 257, 1024 };
+    const bases = [_][]const u8{ "\u{65e5}", "e", "\u{65e5}\u{65e5}" };
+    const afters = [_][]const u8{ "", "abc", " abc def ghi", "\n\u{65e5}\u{301}x", "\x1b[1mb\x1b[22mo\x1b[31mld\x1b[39m" };
+    for (bases) |base| for (run_lengths) |run_length| for (afters) |after| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, base);
+        for (0..run_length) |_| try text.appendSlice(alloc, "\u{301}");
+        try text.appendSlice(alloc, after);
+        for (1..41) |cols_usize| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+            errdefer std.debug.print("base {f}, {d} marks, then {f}\n", .{ std.zig.fmtString(base), run_length, std.zig.fmtString(after) });
+            try expectPrefixOfFullWrap(alloc, text.items, @intCast(cols_usize), row_limit);
+        };
+    };
+}
+
+test "a command output prefix counts no escape or control byte as a column" {
+    // The lookahead counted each byte of a sequence after its escape as a
+    // column, and a run of them or of control bytes as a row of zero-width
+    // characters, which the wrap draws in no cell, so it cut the text early.
+    const alloc = std.testing.allocator;
+    const styled = @import("../../core/shared/text_utils.zig").repeat("\x1b[1;38;5;196mx\x1b[0m", 60);
+    // From #5531's gate: a run of control bytes that holds more rows of
+    // zero-width characters than the lookahead's margin, near the start of
+    // the text too, where the rows before it leave that margin whole.
+    const controls: [1100]u8 = @splat(0x07);
+    for ([_][]const u8{ styled ++ controls ++ "tail text here", "ab" ++ controls ++ " tail text here" }) |text| {
+        for ([_]u16{ 1, 3, 4, 10, 40 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+            try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
+        };
+    }
+}
+
+// From #5531's gate: at one text column the lookahead counted a `?` two
+// columns wide, so each line of one wide character cost it two rows, and over
+// many lines it cut the text before the rows the prefix shows.
+test "a command output prefix counts a ? one column wide on every line" {
+    const alloc = std.testing.allocator;
+    const text = @import("../../core/shared/text_utils.zig").repeat("\u{65e5}\n", 16);
+    for ([_]u16{ 1, 3 }) |cols| for ([_]usize{ 1, 3, 5 }) |row_limit| {
+        try expectPrefixOfFullWrap(alloc, text, cols, row_limit);
+    };
 }
 
 test "wrapLiteralCommandOutput preserves and rows a pathological zero width run" {

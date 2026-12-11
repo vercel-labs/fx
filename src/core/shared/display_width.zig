@@ -180,6 +180,11 @@ pub const DisplayUnit = struct {
     cell_width: usize,
 };
 
+/// The most cells one unit takes: a wide character or an emoji sequence
+/// takes two, and `displayUnitAt` gives no unit more. So a row this wide or
+/// wider holds every unit.
+pub const max_cell_width: usize = 2;
+
 pub noinline fn visibleWidth(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
@@ -388,18 +393,18 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     const rgi_len = matchRgiSequence(text, index);
-    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = 2 };
+    if (rgi_len != 0) return .{ .byte_len = rgi_len, .cell_width = max_cell_width };
 
     const first = decodeNextRune(text, index);
     const next_index = index + first.len;
     if (next_index < text.len and isInRanges(first.codepoint, &variation_bases)) {
         const selector = decodeNextRune(text, next_index);
         if (selector.codepoint == 0xfe0e) {
-            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) 2 else 1;
+            const cell_width: usize = if (isInRanges(first.codepoint, &wide_ranges)) max_cell_width else 1;
             return .{ .byte_len = first.len + selector.len, .cell_width = cell_width };
         }
         if (selector.codepoint == 0xfe0f) {
-            return .{ .byte_len = first.len + selector.len, .cell_width = 2 };
+            return .{ .byte_len = first.len + selector.len, .cell_width = max_cell_width };
         }
     }
 
@@ -470,7 +475,7 @@ noinline fn runeWidth(codepoint: u21) usize {
     if (codepoint < 32 or (codepoint >= 0x7f and codepoint < 0xa0)) return 0;
     if (isZeroWidthContinuation(codepoint)) return 0;
     if (isInRanges(codepoint, &wide_ranges) or
-        isInRanges(codepoint, &emoji_presentation_ranges)) return 2;
+        isInRanges(codepoint, &emoji_presentation_ranges)) return max_cell_width;
     return 1;
 }
 

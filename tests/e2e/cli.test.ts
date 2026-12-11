@@ -17,7 +17,6 @@ import {
   rmSync,
   symlinkSync,
   utimesSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
@@ -70,7 +69,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { waitForFileState } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -319,25 +318,15 @@ function profileFiles(home: string): Record<string, string> {
   return files;
 }
 
-// Resolves once `ready()` holds, checking again on each change in `dir`, and
-// rejects after `timeoutMs` with what it waited for.
-function untilChangeWithin(dir: string, ready: () => boolean, timeoutMs: number, waitedFor: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const deadline = AbortSignal.timeout(timeoutMs);
-    const watcher = watch(dir, () => {
-      if (ready()) settle();
-    });
-    const settle = (error?: Error) => {
-      watcher.close();
-      if (error) reject(error);
-      else resolve();
-    };
-    deadline.addEventListener("abort", () => settle(new Error(`Timed out after ${timeoutMs} ms waiting for ${waitedFor}`)), {
-      once: true,
-    });
-    watcher.on("error", settle);
-    if (ready()) settle();
-  });
+// Resolves once `ready()` holds, and rejects after `timeoutMs` with what it
+// waited for and the names in `dir`. It polls `ready()` rather than watch
+// `dir`, because Bun can report a file's creation and no event for a write
+// right after it. A `signal` that aborts ends the wait at its next step, as a
+// test's `finally` does once the wait no longer matters.
+async function pollUntil(dir: string, ready: () => boolean, timeoutMs: number, waitedFor: string, signal?: AbortSignal): Promise<void> {
+  if (await waitForCondition(ready, timeoutMs, 25, signal)) return;
+  const names = existsSync(dir) ? readdirSync(dir).sort().join(", ") : "(no folder)";
+  throw new Error(`Timed out after ${timeoutMs} ms waiting for ${waitedFor}; ${dir} holds: ${names || "(nothing)"}`);
 }
 
 function writeLegacySession(
@@ -1568,7 +1557,7 @@ describe("cli: closed terminal", () => {
           },
         });
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
-        await untilChangeWithin(home, openedLine, 6000, "fx to open the Codex sign-in page");
+        await pollUntil(home, openedLine, 6000, "fx to open the Codex sign-in page");
         // The browser follows the page to fx's callback.
         fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
         const first = await Promise.race([asked.then(() => "models"), run.then(() => "exit")]);
@@ -2147,7 +2136,12 @@ describe("cli: closed terminal", () => {
       const base = `http://127.0.0.1:${vercel.port}`;
       const held = join(home, "doctor-sessions-held");
       const release = join(home, "doctor-sessions-release");
+      // The test's end stops the wait, so it does not poll a removed folder.
+      const stopHeldWait = new AbortController();
       try {
+        const heldWait = pollUntil(home, () => existsSync(held), 10_000, "doctor to hold before its session check", stopHeldWait.signal);
+        // Stopped before the run takes it, the wait's rejection is not a failure.
+        heldWait.catch(() => {});
         writeSeededFxAuth(home, "team_old", base);
         const orphans = writeOrphanFolders(home);
         const run = runInPty({
@@ -2156,7 +2150,7 @@ describe("cli: closed terminal", () => {
           cwd: home,
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
-          closeWhen: untilChangeWithin(home, () => existsSync(held), 10_000, "doctor to hold before its session check"),
+          closeWhen: heldWait,
           // Doctor goes on the moment the terminal is closed, before the
           // stdout watch's next look, so only doctor's own look sees it.
           onPtyClosed: () => writeFileSync(release, ""),
@@ -2172,6 +2166,7 @@ describe("cli: closed terminal", () => {
         expect(existsSync(held)).toBe(true);
         for (const dir of orphans) expect(existsSync(dir)).toBe(true);
       } finally {
+        stopHeldWait.abort();
         writeFileSync(release, "");
         vercel.stop(true);
         rmSync(home, { recursive: true, force: true });
@@ -3452,7 +3447,7 @@ describe("cli: closed terminal", () => {
         env: { ...env(base), PATH: `${bin}:${process.env.PATH ?? ""}`, FX_NO_OPEN_BROWSER: undefined },
       });
       const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
-      await untilChangeWithin(home, openedLine, 6000, `fx to open the ${provider} sign-in page`);
+      await pollUntil(home, openedLine, 6000, `fx to open the ${provider} sign-in page`);
       // The browser follows the page to fx's callback; its answer can wait.
       fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
       const first = await Promise.race([asked.promise.then(() => "exchange"), run.then(() => "exit")]);
@@ -3983,14 +3978,6 @@ describe("cli: closed terminal", () => {
         servers[`s${index}`] = { command: ["/bin/sh", "-c", `echo $$ > '${pid}.tmp' && mv '${pid}.tmp' '${pid}.pid'; exec /bin/sleep 600`] };
       }
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
-      // A server's PID file appears only by its rename, once its whole PID is written.
-      // The test's end stops the wait, so it does not poll a removed folder.
-      const stopWaiting = new AbortController();
-      const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
-        timeoutMs: 10_000,
-        describe: "a server's .pid file",
-        signal: stopWaiting.signal,
-      }).then(() => {});
       const vercel = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -4001,6 +3988,16 @@ describe("cli: closed terminal", () => {
           return new Response("not found", { status: 404 });
         },
       });
+      // A server's PID file appears only by its rename, once its whole PID is written.
+      // The test's end stops the wait, so it does not poll a removed folder.
+      const stopWaiting = new AbortController();
+      const childStarted = waitForFileState(pids, (names) => (names ?? "").split("\n").some((name) => name.endsWith(".pid")), {
+        timeoutMs: 10_000,
+        describe: "a server's .pid file",
+        signal: stopWaiting.signal,
+      }).then(() => {});
+      // Stopped before the run takes it, the wait's rejection is not a failure.
+      childStarted.catch(() => {});
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
         writeSeededFxAuth(home, "team_old", base);
@@ -4321,7 +4318,7 @@ describe("cli: closed terminal", () => {
           },
         });
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
-        await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
+        await pollUntil(home, openedLine, 6000, "fx to open the Grok sign-in page");
         // The browser follows the page to fx's callback; its answer can wait.
         fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
         // fx must ask for the account before its terminal closes.
@@ -4392,7 +4389,7 @@ describe("cli: closed terminal", () => {
       const fx = bunSpawnFx(["login", "grok"], { cwd: home, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       try {
         const openedLine = () => existsSync(opened) && readFileSync(opened, "utf8").includes("\n");
-        await untilChangeWithin(home, openedLine, 6000, "fx to open the Grok sign-in page");
+        await pollUntil(home, openedLine, 6000, "fx to open the Grok sign-in page");
         // The browser follows the page to fx's callback.
         await fetch(readFileSync(opened, "utf8").split("\n")[0]!, { redirect: "follow" }).catch(() => {});
         const [code] = await Promise.all([fx.exited, new Response(fx.stdout).text(), new Response(fx.stderr).text()]);
@@ -10326,7 +10323,7 @@ describe("cli: credits", () => {
           // fx chose the model before the check answered. Send the answer,
           // and reply once the lookup has it, so the run takes it at its end.
           releaseHeld();
-          lookupFinished = untilChangeWithin(
+          lookupFinished = pollUntil(
             root,
             () => trace().includes("[credits] lookup finished"),
             10_000,
@@ -10417,7 +10414,7 @@ describe("cli: credits", () => {
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
           // Reply once the lookup has the 503, so it fails during the run.
-          lookupFinished = untilChangeWithin(
+          lookupFinished = pollUntil(
             root,
             () => trace().includes("[credits] lookup finished"),
             10_000,
@@ -15781,24 +15778,8 @@ describe("cli: ask stream events", () => {
         const errPath = join(home, "fx.err");
         const statusPath = join(home, "fx.status");
         const gateway = startDynamicFakeGateway(async () => {
-          if (!existsSync(headDonePath)) {
-            await new Promise<void>((resolve, reject) => {
-              const signal = AbortSignal.timeout(5000);
-              const watcher = watch(home, () => {
-                if (existsSync(headDonePath)) {
-                  watcher.close();
-                  resolve();
-                }
-              });
-              signal.addEventListener("abort", () => {
-                watcher.close();
-                reject(new Error("Timed out waiting for head.done"));
-              }, { once: true });
-              if (existsSync(headDonePath)) {
-                watcher.close();
-                resolve();
-              }
-            });
+          if (!(await waitForCondition(() => existsSync(headDonePath), 5000))) {
+            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}`);
           }
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
