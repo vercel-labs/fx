@@ -5940,40 +5940,67 @@ test("fx ask: [Image #1] in main's message to its subagent on a turn its report 
   const childBodies: string[] = [];
   let sentImage = false;
   let committedAtReport = -1;
-  // The child answers only once main has saved the turn that sent its
-  // message, so its report starts main's next turn instead of joining that one.
+  let committedAtSecondReport = -1;
+  // The child answers each message only once main has saved the turn that
+  // sent it, so each report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
+  // Main's saved turns when it sent each message, and when the child answered it.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // Main's turn that sent a message ends only once the child has asked about
+  // it, so an answer that does not wait for that save always comes too early,
+  // not only when main happens to be slow.
+  const childAsked = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body)) {
-      const answer = childBodies.push(body) === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW";
+      const asked = childBodies.push(body);
+      childAsked[asked - 1]?.resolve();
       const refused = await hold.wait();
       if (refused) return refused;
-      return fakeGatewayFinalText(answer);
+      committedAtAnswer.push(committedRootTurns(fixture.home));
+      return fakeGatewayFinalText(asked === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
     }
-    if (turnHasToolResult(body)) return fakeGatewayFinalText("QC_PARENT_OK");
+    if (turnHasToolResult(body)) {
+      await childAsked[committedAtMessage.length - 1]?.promise;
+      return fakeGatewayFinalText("QC_PARENT_OK");
+    }
     // The child's report starts main's next turn, which sends the image on.
     if (isReportTurn(body) && !sentImage) {
       sentImage = true;
       committedAtReport = committedRootTurns(fixture.home);
+      committedAtMessage.push(committedAtReport);
+      hold.mark();
       return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
     }
-    if (isReportTurn(body)) return fakeGatewayFinalText("QC_PARENT_DONE");
+    if (isReportTurn(body)) {
+      committedAtSecondReport = committedRootTurns(fixture.home);
+      return fakeGatewayFinalText("QC_PARENT_DONE");
+    }
+    committedAtMessage.push(committedRootTurns(fixture.home));
+    hold.mark();
     return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QC_TASK no image yet." } });
   }, { ...VISION_MODEL, classifierDecision: "clear" });
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
-    hold.mark();
     const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1] later."]);
     hold.check();
     expect(result.code).toBe(0);
     const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
     expect(images.length).toBe(1);
     expect(sentImage).toBe(true);
+    // Each answer went out only after main had saved the turn that sent its
+    // message.
+    expect(committedAtMessage.length).toBe(2);
+    expect(committedAtAnswer.length).toBe(2);
+    expect(committedAtAnswer[0]).toBeGreaterThan(committedAtMessage[0]!);
+    expect(committedAtAnswer[1]).toBeGreaterThan(committedAtMessage[1]!);
     // The report started a turn of its own: main had saved its first turn
     // when the report's request came. A report that came while that turn's
     // last request was open joins the turn, with a request of the same shape.
     expect(committedAtReport).toBeGreaterThanOrEqual(1);
+    // So did the report on the image: main had saved its second turn.
+    expect(committedAtSecondReport).toBeGreaterThanOrEqual(2);
     const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
     expect(later).toBeDefined();
     expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
