@@ -10,13 +10,8 @@
   { "file": "compaction-policy.test.ts", "weight": 5 },
   { "file": "provider-compaction.test.ts", "weight": 34 },
   { "file": "config-persistence.test.ts", "weight": 74 },
-<<<<<<< HEAD
-  { "file": "configured-providers.test.ts", "weight": 15 },
-  { "file": "mods.test.ts", "weight": 225 },
-=======
   { "file": "configured-providers.test.ts", "weight": 234 },
-  { "file": "mods.test.ts", "weight": 219 },
->>>>>>> origin/main
+  { "file": "mods.test.ts", "weight": 229 },
   { "file": "context-limits-live.test.ts", "weight": 1 },
   { "file": "doctor.test.ts", "weight": 37 },
   { "file": "theme-cli.test.ts", "weight": 1 },
