@@ -1,0 +1,54 @@
+#!/bin/sh
+# Model-check the whole cancel and stop flow of one agent's turns, with failed
+# saves (TurnCancel.tla; design/DESIGN.md has the facts and both designs).
+#
+# design-a is the design and must pass every rule. design-b, the hand-over of
+# an open log turn that #5232 built, must break MarkOnlyCancelled: a later
+# turn that continues an open log turn makes a mark of its cancel end the
+# earlier turn too. simulate-ideal and simulate-nonideal walk design a at
+# random, without and with failed writes. Each current-*.cfg is one old
+# behavior that a deep review found, and must break the rule named for it:
+#
+#   #4562  flag-cleared-at-begin   a stop before the take is cleared by it   NoSendAfterStop
+#          cancelled-when-done     Cancelled before the end is saved          ShownCancelKept
+#          notice-survives-switch  Cancelled on the next session's screen     NoticeOnItsScreen
+#   #4863  failed-end-counts       a failed end save counts as saved          ShownCancelKept
+#          retake-after-begin      the stop reaches the turn after it began   NoSendAfterStop
+#   #4922  counted                 a count latches the wrong turn             StopOnlyItsTurn
+#          counted-skips           the work's own turn runs on                StopReachesItsTurn
+#          unlabeled-mark          one synced flag for every turn             ShownCancelKept
+#   #5089  untargeted-poll         the slot's wait cancels any turn           StopOnlyItsTurn
+#          split-stop              check, unlock, then cancel                 StopOnlyItsTurn
+#          stale-label             a continued log turn keeps its old name    SyncedMarkNamesItsTurn
+#   #5232  continue-marked         a turn continues a marked log turn         UncancelledResumes
+#          mark-before-own-write   the mark lands in the turn before's log    SyncedMarkNamesItsTurn
+#          adopt-before-write      the name changes before the write lands    SyncedMarkNamesItsTurn
+#
+# The #5232 rows build on design b, which they are bugs of.
+
+set -eu
+
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
+. ../lib/tlc.sh
+
+tlc_verdicts "$@" <<'VERDICTS'
+TurnCancel design-a -
+TurnCancel design-b MarkOnlyCancelled
+TurnCancel simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+TurnCancel simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
+TurnCancel current-flag-cleared-at-begin NoSendAfterStop
+TurnCancel current-cancelled-when-done ShownCancelKept
+TurnCancel current-notice-survives-switch NoticeOnItsScreen
+TurnCancel current-failed-end-counts ShownCancelKept
+TurnCancel current-retake-after-begin NoSendAfterStop
+TurnCancel current-counted StopOnlyItsTurn
+TurnCancel current-counted-skips StopReachesItsTurn
+TurnCancel current-unlabeled-mark ShownCancelKept
+TurnCancel current-untargeted-poll StopOnlyItsTurn
+TurnCancel current-split-stop StopOnlyItsTurn
+TurnCancel current-stale-label SyncedMarkNamesItsTurn
+TurnCancel current-continue-marked UncancelledResumes
+TurnCancel current-mark-before-own-write SyncedMarkNamesItsTurn
+TurnCancel current-adopt-before-write SyncedMarkNamesItsTurn
+VERDICTS
