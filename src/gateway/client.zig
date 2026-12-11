@@ -191,6 +191,7 @@ test "native network failure evidence covers setup send read and resume failures
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {t}\n", .{case.err});
         const evidence = networkFailureEvidence(
             case.err,
             .possibly_sent,
@@ -3810,6 +3811,7 @@ test "a watched model connection probes for a dead peer" {
     defer watch.stop();
     try watch.start(&cancel, null, stream);
     inline for (dead_peer_probe_options) |option| {
+        errdefer std.debug.print("failed case: level {d}, option {d}\n", .{ option.level, option.name });
         var value: c_int = 0;
         var len: std.posix.socklen_t = @sizeOf(c_int);
         try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.getsockopt(
@@ -6687,6 +6689,7 @@ test "consumeSseStream captures Gateway-applied service tiers" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {t}\n", .{case.expected});
         var reader = std.Io.Reader.fixed(case.payload);
         var cancel_flag = std.atomic.Value(bool).init(false);
         var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
@@ -7330,6 +7333,7 @@ test "jsonNestsDeeperThan measures nesting up to its limit" {
         .{ .depth = max_rendered_detail_depth + 1, .deeper = true },
         .{ .depth = 20_000, .deeper = true },
     }) |case| {
+        errdefer std.debug.print("failed case: depth {d}\n", .{case.depth});
         const json = try testDeepPayload(alloc, "", "[", "[]", case.depth - 1, "");
         defer alloc.free(json);
         // `testDeepPayload` closes with `}`; rewrite the closers for arrays.
@@ -9034,6 +9038,7 @@ test "consumeSseStream observes complete skill arguments before finish even with
     };
     const alloc = std.testing.allocator;
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.json});
         const payload = try alloc.print(
             "data: {{\"type\":\"tool-input-start\",\"id\":\"skill_1\",\"toolName\":\"skill\"}}\n\n" ++
                 "data: {{\"type\":\"tool-input-end\",\"id\":\"skill_1\"}}\n\n" ++
@@ -9584,6 +9589,7 @@ test "consumeSseStream records malformed provider result correlation identity" {
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {t}\n", .{case.expected});
         const payload = try std.testing.allocator.print(
             "data: {{\"type\":\"tool-call\",\"toolCallId\":\"call_1\",\"toolName\":\"parallel_search\",\"input\":{{}},\"providerExecuted\":true}}\n\n" ++
                 "data: {{\"type\":\"tool-result\",\"result\":{{\"results\":[]}}{s}}}\n\n" ++

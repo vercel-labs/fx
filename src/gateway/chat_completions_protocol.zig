@@ -2420,9 +2420,8 @@ test "chat completions terminal usage cannot introduce content tools or a differ
 test "chat completions usage trailers may omit the repeated finish reason" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
-        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
-            errdefer std.debug.print("failed case: {s}\n", .{reason});
+            errdefer std.debug.print("failed case: with tools {}, finish reason \"{s}\"\n", .{ with_tools, reason });
             var reducer = try Reducer.init(alloc, test_tool_request(), .{});
             defer reducer.deinit();
             try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2642,6 +2641,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
         .{ .reason = "content_filter", .failure = error.ContentFiltered },
         .{ .reason = "stop", .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.reason});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_call);
@@ -2819,9 +2819,8 @@ test "chat completions consume_stream wipes the parse of an error chunk that quo
         "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
         "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
     }) |event| {
-        errdefer std.debug.print("failed case: {s}\n", .{event});
         for ([_]usize{ 1, 7, 64 }) |size| {
-            errdefer std.debug.print("failed case: {d}\n", .{size});
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
             var wire: std.ArrayList(u8) = .empty;
             defer wire.deinit(std.testing.allocator);
             try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
