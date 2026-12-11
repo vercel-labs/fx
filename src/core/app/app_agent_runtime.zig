@@ -3547,7 +3547,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
     const unsure: ToolCall = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" };
     try std.testing.expectEqualStrings("● Didn't use\x1b[0m \x1b[38;5;245man MCP tool · denied\x1b[0m", try app.describeToolActionDenied(app.agent(), arena, unsure, "Denied"));
     const mcp_action = try app.describeToolActionCompleted(app.agent(), arena, mcp_call);
-    try std.testing.expectEqualStrings("● Completed\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
+    try std.testing.expectEqualStrings("● Used a tool fx doesn't have:\x1b[0m \x1b[38;5;245mmcp_lookup\x1b[0m", mcp_action);
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
