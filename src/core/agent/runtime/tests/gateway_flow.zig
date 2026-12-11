@@ -10337,6 +10337,40 @@ test "processQueuedPrompt puts a paragraph break in the reply's text after a too
     }
 }
 
+test "processQueuedPrompt adds no second blank line when a tool with a row follows a tool with no row" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "provider_code_1", .name = "code_execution", .arguments_json = "{}", .provider_result = "{\"result\":\"2\"}", .provenance = .provider_executed },
+        .{ .id = "provider_search_1", .name = "exa_search", .arguments_json = "{}", .provider_result = "{\"results\":[]}", .provenance = .provider_executed },
+    };
+    const completions = [_]FakeCompletion{.{
+        .chunks = &.{"Let me compute."},
+        .streamed_tool_starts = &calls,
+        .streamed_provider_results = &calls,
+        .chunks_after_tool_starts = &.{"The answer is 2."},
+        .content = "Let me compute.The answer is 2.",
+        .tool_calls = &calls,
+        .finish_reason = .stop,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // The row ends the text before it, as after a tool with a row alone, so
+    // the break that waited from the tool with no row adds no second blank
+    // line on screen.
+    const rendered = try std.mem.join(alloc, "", hooks.texts.items);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "Let me compute.\n") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "The answer is 2.") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n") == null);
+    try std.testing.expect(test_support.answerBreakBetweenTexts(&hooks));
+}
+
 test "processQueuedPrompt ends a failed turn with an answer break after its text" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};
