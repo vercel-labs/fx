@@ -12028,6 +12028,31 @@ test "CLI response restart preserves completed output and removes only the faile
     try std.testing.expectEqualStrings("partial\n\nRestart notice\n\nReplacement.", stdout_capture.bytes.items);
 }
 
+test "CLI response restart counts the CRLF line breaks that end the output it keeps" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Completed tool commentary.\r\n\r\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
+    try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart notice\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    try std.testing.expectEqualStrings("Completed tool commentary.\r\n\r\nReplacement.", ctx.assistant_output.items);
+}
+
 test "CLI keeps an unreplaced preview on failure and discards it on completion" {
     const alloc = std.testing.allocator;
     for ([_]types.TurnPresentationOutcome{ .paused, .failed, .interrupted, .completed }) |outcome| {

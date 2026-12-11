@@ -225,20 +225,23 @@ pub const StreamChunkContext = struct {
         if (text.len > 0 and self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
-        var trailing: usize = 0;
-        while (trailing < text.len and text[text.len - trailing - 1] == '\n') : (trailing += 1) {}
+        // A `\r\n` counts as one line break, and line breaks alone, such as
+        // a `\r` and a `\n` in chunks of their own, add to the ones before.
+        const rest = std.mem.trimEnd(u8, text, "\r\n");
+        const trailing = lineBreaksIn(text[rest.len..]);
+        if (text.len > 0 and rest.len == 0) {
+            if (trailing == 0) return;
+            self.last_byte_was_newline = true;
+            self.trailing_newline_count = @intCast(@min(2, self.trailing_newline_count + trailing));
+            return;
+        }
         if (trailing == 0) {
             self.last_byte_was_newline = false;
             self.trailing_newline_count = 0;
             return;
         }
-
         self.last_byte_was_newline = true;
-        const bounded: u8 = @intCast(@min(trailing, @as(usize, 2)));
-        self.trailing_newline_count = if (trailing == text.len)
-            @min(2, self.trailing_newline_count + bounded)
-        else
-            bounded;
+        self.trailing_newline_count = @intCast(@min(trailing, 2));
     }
 
     fn recordSemanticBoundary(self: *StreamChunkContext) void {
@@ -3331,4 +3334,51 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
 
     try streamAssistantChunk(&stream_ctx, "world ");
     try std.testing.expectEqual(@as(usize, 2), tail_cap.calls);
+}
+
+test "a recovery attempt and a dropped language candidate clear the break that waits after a tool with no row" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    const hooks = capture.hooks();
+    for ([_]bool{ true, false }) |recovery| {
+        errdefer std.debug.print("failed case: {s}\n", .{if (recovery) "recovery attempt" else "dropped language candidate"});
+        var stream_ctx = StreamChunkContext{ .hooks = &hooks, .turn_id = 1, .alloc = alloc };
+        defer stream_ctx.deinit();
+        if (!recovery) {
+            stream_ctx.response_language_expected = .latin;
+            stream_ctx.response_language_hold_until_completion = true;
+            try streamAssistantChunk(&stream_ctx, "alpha");
+        }
+        stream_ctx.answer_after_tool_pending = true;
+        stream_ctx.paragraph_break_pending = true;
+
+        if (recovery) try stream_ctx.beginRecoveryAttempt() else stream_ctx.drop_staged_response_language_candidate();
+
+        try std.testing.expect(!stream_ctx.answer_after_tool_pending);
+        try std.testing.expect(!stream_ctx.paragraph_break_pending);
+    }
+}
+
+test "recordTextOutput counts a CRLF as one line break, also when it comes in pieces" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    const hooks = capture.hooks();
+    const Case = struct { name: []const u8, chunks: []const []const u8, count: u8, ended: bool };
+    const cases = [_]Case{
+        .{ .name = "a CRLF blank line", .chunks = &.{"text\r\n\r\n"}, .count = 2, .ended = true },
+        .{ .name = "two CRLF chunks", .chunks = &.{ "text", "\r\n", "\r\n" }, .count = 2, .ended = true },
+        .{ .name = "a line break, then a lone CR", .chunks = &.{ "text\n", "\r" }, .count = 1, .ended = true },
+        .{ .name = "a CR, then a line break", .chunks = &.{ "text\r", "\n" }, .count = 1, .ended = true },
+        .{ .name = "text after line breaks", .chunks = &.{ "text\r\n", "more" }, .count = 0, .ended = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var stream_ctx = StreamChunkContext{ .hooks = &hooks, .turn_id = 1, .alloc = alloc };
+        defer stream_ctx.deinit();
+        for (case.chunks) |chunk| stream_ctx.recordTextOutput(chunk);
+        try std.testing.expectEqual(case.count, stream_ctx.trailing_newline_count);
+        try std.testing.expectEqual(case.ended, stream_ctx.last_byte_was_newline);
+    }
 }
