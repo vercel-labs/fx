@@ -1197,6 +1197,8 @@ const TestCapture = struct {
 
     fn deinit(self: *TestCapture) void {
         active_capture = null;
+        // A folder restart the exit never took, such as when the run failed.
+        if (self.folder_relaunch) |*relaunch| relaunch.deinit(std.testing.allocator);
         self.stderr.deinit();
         self.stdout.deinit();
     }
@@ -1730,6 +1732,61 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
             capture.stderr.written(),
         );
     }
+}
+
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        // No `resume_handoff_id`, so the shutdown hands over no session.
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+        try std.testing.expectEqualStrings(
+            comptime folderRestartSkippedText(kind, "update restarts instead") ++
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "a save failure that stops a bare fx --resume's folder restart prints its launch prompt as for no session (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.shutdown_failure = error.TestSaveFailed;
+    var relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+    // `fx -r -- <prompt>` named no session.
+    relaunch.unsent_named_session = false;
+    capture.folder_relaunch = relaunch;
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqualStrings(
+        "fx: couldn't save the session: test save failed\n" ++
+            "fx: the launch named no session, so its first prompt was not sent:\nLAUNCH_PROMPT\n" ++
+            "fx: couldn't start again in /no/such/folder/fx-test: session not saved\nResume the session from that folder with:\nfx --resume folder-session\n",
+        capture.stderr.written(),
+    );
+}
+
+test "a folder restart the exit never takes, because the run failed, is freed with the capture" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TestRunFailed;
+    capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+
+    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+
+    // Still the capture's: `std.testing.allocator` reports it as a leak unless `TestCapture.deinit` frees it.
+    try std.testing.expect(capture.folder_relaunch != null);
 }
 
 test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
