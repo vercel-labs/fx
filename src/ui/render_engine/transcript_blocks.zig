@@ -7360,7 +7360,7 @@ test "renderCodeBlockForTranscript highlights registered profiles without stylin
         .code = zig_code,
     }, 80);
     defer alloc.free(highlighted);
-    try std.testing.expect(std.mem.find(u8, highlighted, "\x1b[38;5;252mconst\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.keyword_style ++ "const\x1b[39m") != null);
 
     const python_language = try alloc.dupe(u8, "python");
     defer alloc.free(python_language);
@@ -7372,7 +7372,7 @@ test "renderCodeBlockForTranscript highlights registered profiles without stylin
     }, 80);
     defer alloc.free(python);
     try std.testing.expect(std.mem.find(u8, python, "\x1b[2m─ python ─") != null);
-    try std.testing.expect(std.mem.find(u8, python, "\x1b[38;5;252mdef\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, python, shared_theme.fx_dark.syntax.keyword_style ++ "def\x1b[39m") != null);
 
     const unknown_language = try alloc.dupe(u8, "brainfuck");
     defer alloc.free(unknown_language);
@@ -7406,9 +7406,9 @@ test "semantic code blocks use the light syntax palette when requested" {
     });
     defer rendered.deinit(alloc);
 
-    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;238mconst\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;241m\"ready\"\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, rendered.bytes, "\x1b[38;5;243m// comment\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, shared_theme.fx_light.syntax.keyword_style ++ "const\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, shared_theme.fx_light.syntax.string_style ++ "\"ready\"\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, shared_theme.fx_light.syntax.comment_style ++ "// comment\x1b[39m") != null);
 }
 
 test "renderCodeBlockForTranscript infers registered high-confidence code blocks" {
@@ -7424,8 +7424,8 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     }, 100);
     defer alloc.free(unlabeled);
     try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[2m─ ts ─") != null);
-    try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[38;5;252mconst\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[38;5;252mawait\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, unlabeled, shared_theme.fx_dark.syntax.keyword_style ++ "const\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, unlabeled, shared_theme.fx_dark.syntax.keyword_style ++ "await\x1b[39m") != null);
 
     const json_language = try alloc.dupe(u8, "");
     defer alloc.free(json_language);
@@ -7437,7 +7437,7 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     }, 100);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\x1b[2m─ json ─") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\x1b[38;5;250m\"ready\"\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, json, shared_theme.fx_dark.syntax.string_style ++ "\"ready\"\x1b[39m") != null);
 
     const ambiguous_language = try alloc.dupe(u8, "");
     defer alloc.free(ambiguous_language);
@@ -8630,7 +8630,7 @@ test "renderEntriesToBytes reflows parser-rendered task lists at paint-time cols
     try std.testing.expect(std.mem.find(u8, source.items, "[ ]") == null);
     try std.testing.expect(std.mem.find(u8, source.items, "[x]") == null);
     try std.testing.expect(std.mem.find(u8, source.items, "[X]") == null);
-    try std.testing.expect(std.mem.find(u8, source.items, "\x1b[38;5;252m\xe2\x9c\x93\x1b[39m completed-") != null);
+    try std.testing.expect(std.mem.find(u8, source.items, shared_theme.fx_dark.task_completed_open ++ "\xe2\x9c\x93\x1b[39m completed-") != null);
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -9279,10 +9279,12 @@ test "a table writes no control from its cells at any width, and keeps its own s
         "\x1b[1\tmK",
         "\x1b[1\x07mK",
         "\x1b[1\x1bmK",
+        "\x1b[1\x7fmK",
         "\x1b]8;;https://a\rb\x07K",
         "\x1b]8;;https://a\tb\x1b\\K",
         "\x1b]8;;https://a\x1bcb\x07K",
         "\x1b]8;;https://a\x00b\x1b\\K",
+        "\x1b]8;;https://a\x7fb\x1b\\K",
         "\x1b[1\u{85}mK",
         "\x1b[1\u{e4}mK",
         "\x1b]8;;https://a\u{9b}b\x1b\\K",
@@ -9907,10 +9909,10 @@ test "renderEntriesToBytes preserves selected skill token spans through user car
     defer alloc.free(narrow);
 
     try std.testing.expect(std.mem.find(u8, wide, "$review then ") != null);
-    try std.testing.expect(std.mem.find(u8, wide, "\x1b[38;5;252mreview") != null);
+    try std.testing.expect(std.mem.find(u8, wide, shared_theme.fx_dark.user_card_accent_style ++ "review") != null);
     try std.testing.expect(std.mem.find(u8, wide, "$review then $review") == null);
     try std.testing.expect(std.mem.find(u8, narrow, "$review") != null);
-    try std.testing.expect(std.mem.find(u8, narrow, "\x1b[38;5;252mreview") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, shared_theme.fx_dark.user_card_accent_style ++ "review") != null);
 }
 
 test "renderEntriesToBytes keeps current user rails scoped through reflow" {
@@ -9966,7 +9968,7 @@ test "current compact rendering reflows user prompts without card background" {
     const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
     defer alloc.free(out);
 
-    try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
+    try std.testing.expect(std.mem.startsWith(u8, out, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mminimal prompt"));
     try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
 }
@@ -9991,7 +9993,7 @@ test "current compact rendering reflows user prompts with the fill after the rai
     try std.testing.expect(std.mem.startsWith(
         u8,
         out,
-        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
+        shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
     ));
 }
 

@@ -1,10 +1,10 @@
 //! Rewrites text that fx already drew in one theme into another theme's
-//! colors, by escape bytes. A loaded theme gives each slot that its file sets
-//! its own escape, within the padding limits of `theme.parse`, so each of those
-//! slots maps to its own new color. Slots left to the builtin variant, and
-//! repeats past the limits, share an escape: the first slot that has it
-//! decides its new color. The close after each span it rewrites becomes the
-//! close of the span's new open (`rewrite`).
+//! colors, by escape bytes. Every theme gives each slot its own escape,
+//! within the padding limits of `theme.parse` (the builtins by the same
+//! rule), so each slot maps to its own new color. A repeat past the limits
+//! shares an escape: the first slot that has it decides its new color. The
+//! close after each span it rewrites becomes the close of the span's new
+//! open (`rewrite`).
 
 const std = @import("std");
 const shared_theme = @import("theme.zig");
@@ -21,53 +21,12 @@ pub const Token = struct {
 
 pub const max_tokens = shared_theme.style_slot_count;
 
-// The builtin themes share escapes between slots that change to different
-// colors, so their flips keep a hand-pinned map.
-const dark_to_light_builtin = [_]Token{
-    .{ .from = "\x1b[1;38;5;255m", .to = "\x1b[1;38;5;235m" },
-    .{ .from = "\x1b[38;5;255m", .to = "\x1b[38;5;235m" },
-    .{ .from = "\x1b[1;38;5;252m", .to = "\x1b[1;38;5;238m" },
-    .{ .from = "\x1b[38;5;252m", .to = "\x1b[38;5;238m" },
-    .{ .from = "\x1b[38;5;250m", .to = "\x1b[38;5;241m" },
-    .{ .from = "\x1b[38;5;245m", .to = "\x1b[38;5;247m" },
-    .{ .from = shared_theme.fx_dark.link_style, .to = shared_theme.fx_light.link_style },
-};
-
-const light_to_dark_builtin = [_]Token{
-    .{ .from = "\x1b[1;38;5;235m", .to = "\x1b[1;38;5;255m" },
-    .{ .from = "\x1b[38;5;235m", .to = "\x1b[38;5;255m" },
-    .{ .from = "\x1b[1;38;5;238m", .to = "\x1b[1;38;5;252m" },
-    .{ .from = "\x1b[38;5;238m", .to = "\x1b[38;5;252m" },
-    .{ .from = "\x1b[38;5;241m", .to = "\x1b[38;5;250m" },
-    .{ .from = "\x1b[38;5;247m", .to = "\x1b[38;5;245m" },
-    .{ .from = shared_theme.fx_light.link_style, .to = shared_theme.fx_dark.link_style },
-};
-
-/// True only for a builtin variant itself: its name and every escape slot
-/// match, so a loaded theme that kept a builtin's name still gets a map.
-fn isBuiltin(theme: Theme) bool {
-    const base = shared_theme.builtin(theme.light);
-    if (!std.mem.eql(u8, theme.name, base.name)) return false;
-    for (0..shared_theme.style_slot_count) |index| {
-        if (!std.mem.eql(u8, shared_theme.styleSlot(theme, index), shared_theme.styleSlot(base, index))) return false;
-    }
-    return true;
-}
-
-/// The escape rewrite map from `from` to `to`, built in `buf` or pinned for a
-/// builtin-to-builtin flip. Empty when both are the same builtin or no slot
-/// changes. Any custom theme involved gets a map pairing each slot's old
-/// escape with its new one, the first slot winning when slots share an
-/// escape, longest first so combined forms match before their fg-only
-/// equivalents.
+/// The escape rewrite map from `from` to `to`, built in `buf`: each slot's
+/// old escape paired with its new one, the first slot winning when slots
+/// share an escape, longest first so combined forms match before their
+/// fg-only equivalents. Identical slots map to nothing, so it is empty when
+/// no slot changes.
 pub fn tokens(from: Theme, to: Theme, buf: *[max_tokens]Token) []const Token {
-    if (isBuiltin(from) and isBuiltin(to)) {
-        if (from.light == to.light) return &.{};
-        return if (to.light) dark_to_light_builtin[0..] else light_to_dark_builtin[0..];
-    }
-    // Any other pair, same variant or not (a `/theme` switch between two dark
-    // themes included), maps slot by slot; identical slots map to nothing.
-
     var n: usize = 0;
     for (0..max_tokens) |index| {
         n = appendPair(buf, n, shared_theme.styleSlot(from, index), shared_theme.styleSlot(to, index));
@@ -985,5 +944,39 @@ fn appendWithoutSgrs(alloc: Allocator, list: *std.ArrayList(u8), bytes: []const 
         }
         try list.append(alloc, bytes[index]);
         index += 1;
+    }
+}
+
+test "a flip between any two themes gives every slot its own new style" {
+    // From FXC-3824: fx-dark drew 28 of its slots in escapes that other slots
+    // also drew, and fx-light 24, so a flip from a builtin gave such a slot
+    // the new style of the first slot that shared its escape.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    for ([_]bool{ false, true }) |truecolor| {
+        var themes: [2 + 2 * shared_theme.named_themes.len]Theme = undefined;
+        themes[0] = shared_theme.fx_dark;
+        themes[1] = shared_theme.fx_light;
+        for (shared_theme.named_themes, 0..) |named, index| {
+            for ([_]bool{ false, true }, 0..) |light, variant| {
+                themes[2 + 2 * index + variant] = try shared_theme.parse(alloc, named.bytes(light), .{ .truecolor = truecolor });
+            }
+        }
+        for (themes) |from| {
+            for (themes) |to| {
+                var buf: [max_tokens]Token = undefined;
+                const map = tokens(from, to, &buf);
+                for (0..shared_theme.style_slot_count) |index| {
+                    const old = shared_theme.styleSlot(from, index);
+                    if (old.len == 0) continue;
+                    const drawn = try std.mem.concat(alloc, u8, &.{ old, "x" });
+                    const want = try std.mem.concat(alloc, u8, &.{ shared_theme.styleSlot(to, index), "x" });
+                    const got = try rewrite(alloc, drawn, map) orelse drawn;
+                    errdefer std.debug.print("{s} to {s} truecolor={}: slot {d}\n", .{ from.name, to.name, truecolor, index });
+                    try std.testing.expectEqualStrings(want, got);
+                }
+            }
+        }
     }
 }

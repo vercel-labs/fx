@@ -82,6 +82,11 @@ fn replayGrid(alloc: Allocator, cols: u16, rows: u16) !vt_emulator.Grid {
     return grid;
 }
 
+/// Bytes a replay's grid does not read, which `over_limit = .drop` does not
+/// cover: a control sequence with more parameters or intermediate bytes than
+/// the engine reads, or a synchronized update longer than it buffers.
+const RefusedBytes = error{ TooManyCsiParameters, TooManyCsiIntermediates, SynchronizedUpdateTooLarge };
+
 /// What one tape frame did to a replay's grid (`applyFrame`).
 const AppliedFrame = union(enum) {
     /// The grid drew the frame's bytes.
@@ -90,6 +95,8 @@ const AppliedFrame = union(enum) {
     resized,
     /// The grid does not take the frame's size, so the replay ends there.
     refused_size: struct { cols: u16, rows: u16 },
+    /// The grid does not read the frame's bytes, so the replay ends there.
+    refused_bytes: RefusedBytes,
     /// Nothing the grid draws: a marker, typed input, an interrupt, a kind
     /// this fx does not know, or a resize too short to hold a size.
     none,
@@ -100,7 +107,10 @@ const AppliedFrame = union(enum) {
 fn applyFrame(grid: *vt_emulator.Grid, frame: record_tape.ReplayFrame) !AppliedFrame {
     switch (frame.kind) {
         .stdout => {
-            try grid.feed(frame.payload);
+            grid.feed(frame.payload) catch |err| switch (err) {
+                error.TooManyCsiParameters, error.TooManyCsiIntermediates, error.SynchronizedUpdateTooLarge => |refused| return .{ .refused_bytes = refused },
+                else => return err,
+            };
             return .stdout;
         },
         .resize => {
@@ -200,6 +210,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             .stdout => stdout_bytes += frame.payload.len,
             .resized => resize_count += 1,
             .refused_size => |size| return replyUnreplayableSize(alloc, output, opts.json, size.cols, size.rows, frame_count),
+            .refused_bytes => |refused| return replyRefusedBytes(alloc, output, opts.json, refused, frame_count),
             .none => if (frame.kind == .marker) try markers.append(alloc, frame.payload),
         }
 
@@ -459,6 +470,17 @@ fn replyUnreplayableSize(alloc: Allocator, output: anytype, json: bool, cols: u1
         return replyFormattedError(alloc, output, json, code, 512, "fx replay: bad tape: frame {d} resizes its terminal to {d} columns by {d} rows, and fx replays {s}.\n", .{ index, cols, rows, limits }, fallback);
     }
     return replyFormattedError(alloc, output, json, code, 512, "fx replay: bad tape: its terminal is {d} columns by {d} rows, and fx replays {s}.\n", .{ cols, rows, limits }, fallback);
+}
+
+/// Refuses a tape whose frame `frame` holds bytes a replay's grid does not
+/// read (`RefusedBytes`).
+fn replyRefusedBytes(alloc: Allocator, output: anytype, json: bool, refused: RefusedBytes, frame: usize) !u8 {
+    const what = switch (refused) {
+        error.TooManyCsiParameters => "a control sequence with more parameters than fx reads",
+        error.TooManyCsiIntermediates => "a control sequence with more intermediate bytes than fx reads",
+        error.SynchronizedUpdateTooLarge => "a synchronized update longer than fx buffers",
+    };
+    return replyFormattedError(alloc, output, json, @errorName(refused), 256, "fx replay: bad tape: frame {d} writes {s}.\n", .{ frame, what }, "fx replay: bad tape: a frame it cannot read\n");
 }
 
 fn replyError(
@@ -1091,6 +1113,67 @@ test "a tape whose terminal no grid holds is refused in a plain sentence" {
     }
 }
 
+test "a tape whose bytes the replay's grid does not read is refused in a plain sentence" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tape_path = try testPath(alloc, tmp.dir, "refused.fxtape");
+    defer alloc.free(tape_path);
+    const tape_arg = try alloc.dupeSentinel(u8, tape_path, 0);
+    defer alloc.free(tape_arg);
+
+    // The engine buffers at most 1 MiB of a synchronized update.
+    const long_update = try alloc.alloc(u8, "\x1b[?2026h".len + 1024 * 1024 + 1);
+    defer alloc.free(long_update);
+    @memcpy(long_update[0.."\x1b[?2026h".len], "\x1b[?2026h");
+    @memset(long_update["\x1b[?2026h".len..], 'x');
+
+    const Case = struct { frames: []const TestFrame, stderr: []const u8, code: []const u8 };
+    const cases = [_]Case{
+        .{
+            .frames = &.{
+                .{ .delta_ms = 0, .kind = .stdout, .payload = "hi" },
+                .{ .delta_ms = 0, .kind = .stdout, .payload = "\x1b[   " },
+            },
+            .stderr = "fx replay: bad tape: frame 2 writes a control sequence with more intermediate bytes than fx reads.\n",
+            .code = "TooManyCsiIntermediates",
+        },
+        .{
+            .frames = &.{.{ .delta_ms = 0, .kind = .stdout, .payload = "\x1b[;;;;;;;;;;;;;;;;m" }},
+            .stderr = "fx replay: bad tape: frame 1 writes a control sequence with more parameters than fx reads.\n",
+            .code = "TooManyCsiParameters",
+        },
+        .{
+            .frames = &.{
+                .{ .delta_ms = 0, .kind = .stdout, .payload = long_update[0..1024] },
+                .{ .delta_ms = 0, .kind = .stdout, .payload = long_update[1024..] },
+            },
+            .stderr = "fx replay: bad tape: frame 2 writes a synchronized update longer than fx buffers.\n",
+            .code = "SynchronizedUpdateTooLarge",
+        },
+    };
+    for (cases) |case| {
+        const tape = try buildTape(alloc, 80, 24, "vtest", case.frames);
+        defer alloc.free(tape);
+        try writeTestFile(tape_path, tape);
+
+        var text = CaptureOutput.init(alloc);
+        defer text.deinit();
+        try testing.expectEqual(@as(u8, 1), try runCaptured(alloc, &.{tape_arg}, &text));
+        try testing.expectEqualStrings(case.stderr, text.stderr.written());
+        try testing.expectEqualStrings("", text.stdout.written());
+
+        var json = CaptureOutput.init(alloc);
+        defer json.deinit();
+        try testing.expectEqual(@as(u8, 1), try runCaptured(alloc, &.{ tape_arg, "--json" }, &json));
+        try testing.expectEqualStrings("", json.stderr.written());
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, json.stdout.written(), " \t\r\n"), .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(case.code, parsed.value.object.get("code").?.string);
+        try testing.expectEqualStrings(std.mem.trimEnd(u8, case.stderr, "\n"), parsed.value.object.get("error").?.string);
+    }
+}
+
 test "a tape at the widest size fx draws replays a wide character at its last column" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1178,9 +1261,9 @@ fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
 /// A tape is bytes from outside (R3.2). What parses writes back the same.
 /// A replay of it, on the grid and through the frame step `runWithOutput`
 /// uses (`replayGrid`, `applyFrame`), takes exactly each size that fits,
-/// stops at the first size that does not, and ends on the screen of a grid
-/// that the target feeds each frame itself; the round trip still reads every
-/// frame after a refused size.
+/// stops at the first size or the first bytes that the grid does not take,
+/// and ends on the screen of a grid that the target feeds each frame itself;
+/// the round trip still reads every frame after a refusal.
 fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
     const alloc = testing.allocator;
     var buffer: [replay_fuzz_buffer_bytes]u8 = undefined;
@@ -1223,8 +1306,13 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
         try again.writer.writeInt(u32, @intCast(frame.payload.len), .little);
         try again.writer.writeAll(frame.payload);
 
+        // What the target's own feed of this frame failed with, which the
+        // step must report as the same refusal.
+        var reference_refused: ?anyerror = null;
         if (reference) |*ref| switch (frame.kind) {
-            .stdout => try ref.feed(frame.payload),
+            .stdout => ref.feed(frame.payload) catch |err| {
+                reference_refused = err;
+            },
             .resize => if (frame.payload.len >= 4) {
                 ref.resize(std.mem.readInt(u16, frame.payload[0..2], .little), std.mem.readInt(u16, frame.payload[2..4], .little)) catch |err| switch (err) {
                     error.InvalidGridSize => {
@@ -1244,7 +1332,10 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
             std.mem.readInt(u16, frame.payload[2..4], .little),
         } else null;
         switch (try applyFrame(live, frame)) {
-            .stdout => try testing.expect(frame.kind == .stdout),
+            .stdout => {
+                try testing.expect(frame.kind == .stdout);
+                try testing.expectEqual(@as(?anyerror, null), reference_refused);
+            },
             .resized => {
                 const size = wanted orelse return error.TestUnexpectedResult;
                 try testing.expect(replaySizeFits(size[0], size[1]));
@@ -1256,6 +1347,14 @@ fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
                 try testing.expectEqual(size[0], refused.cols);
                 try testing.expectEqual(size[1], refused.rows);
                 try testing.expect(!replaySizeFits(refused.cols, refused.rows));
+                live.deinit();
+                grid = null;
+                if (reference) |*ref| ref.deinit();
+                reference = null;
+            },
+            .refused_bytes => |refused| {
+                try testing.expect(frame.kind == .stdout);
+                try testing.expectEqual(@as(?anyerror, refused), reference_refused);
                 live.deinit();
                 grid = null;
                 if (reference) |*ref| ref.deinit();
@@ -1298,6 +1397,10 @@ test "a replayed tape parses or is refused on fuzzed bytes, what parses writes b
             seedTapeHeader(0, 24),
             seedTapeHeader(80, 24) ++ seedTapeFrame(5, "marker") ++ seedTapeFrame(99, "unknown") ++ seedTapeFrame(4, "") ++ seedTapeFrame(2, "typed"),
             seedTapeHeader(80, 24) ++ seedTapeFrame(1, "cut")[0..7],
+            // Bytes the grid does not read: a control sequence with three
+            // intermediate bytes, and one with seventeen parameters.
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "\x1b[   ") ++ seedTapeFrame(1, "after"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "\x1b[;;;;;;;;;;;;;;;;m") ++ seedTapeFrame(1, "after"),
             "FXTP\x02" ++ seedTapeHeader(80, 24)[5..],
         }) ++ @import("fuzz_corpus").replay_tape.*),
     });

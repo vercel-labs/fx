@@ -2646,5 +2646,26 @@ class ResolveWalkTests(unittest.TestCase):
         self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
 
 
+class QuotedNameTests(unittest.TestCase):
+    """zig_facts reads a quoted name as the name it spells, as Zig does, so a
+    constant declared one way and named the other is the same constant."""
+
+    def test_a_quoted_constant_named_plain_and_a_plain_one_named_quoted_are_found(self) -> None:
+        text = (
+            'const @"quoted_alias" = "agent_turn_settings";\n'
+            'const plain_alias = "agent_turn_settings";\n'
+            "fn f(w: anytype) void {\n"
+            "    _ = @field(w, quoted_alias);\n"
+            '    _ = @field(w, @"plain_alias");\n'
+            "}\n"
+        )
+        repo = Repo(self)
+        repo.write({"src/core/agent/worker_runtime.zig": WORKER_RUNTIME, "src/core/session/speed.zig": text})
+        result = repo.check("turn-settings")
+        self.assertEqual(1, result.returncode, result.stderr)
+        for line in (4, 5):
+            self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
