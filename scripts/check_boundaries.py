@@ -412,9 +412,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/agent/runtime/request_recovery.zig", "heldWhileClosing"),
     ("src/core/agent/worker_runtime.zig", "startQuestionAsker"),
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
-    # A test helper after the file's first test, from #5119, which merged after
-    # this rule began to read code below a file's first test (#5335).
-    ("src/core/app/app_lifecycle.zig", "uninstallWaitsAfterCloseForTest"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
     ("src/core/app/app_mods_runtime.zig", "startVerbs"),

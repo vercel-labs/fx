@@ -94,26 +94,19 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
     return layoutFromSize(ws.row, ws.col, footer_rows);
 }
 
-/// The most rows or columns fx draws. The frame's layout and its loops both
-/// reach one past the last row or column in a `u16`, so neither may be
-/// `maxInt(u16)`. At 65,535 rows, a launch and the Ctrl+O screen overflow first
-/// in `frame_layout.rectFromTopHeight` (`top + height_rows - 1`), and a live
-/// resize in the main view in `frame_surface.FrameSurface.initFromShadow`
-/// (`while (row <= surface.rows) : (row += 1)`). The TUI's 5-row minimum and
-/// the cell cap keep its columns far below this bound; `fx ask` has no row
-/// minimum, so at 1 to 4 rows only this bound refuses 65,535 columns.
-pub const max_side: u16 = std.math.maxInt(u16) - 1;
-
 /// What fx says when it starts in a terminal that `layoutFromSize` refuses as
 /// too large: the TUI at launch, and `fx ask` before its first request.
-pub const too_large_message = std.fmt.comptimePrint(
-    "fx needs a smaller terminal: at most {d} cells, rows times columns, and at most {d} rows or columns.\n",
-    .{ contracts.max_render_cells, max_side },
-);
+pub const too_large_message = "fx needs a smaller terminal: " ++ contracts.grid_limits_text ++ ".\n";
 
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
     if (rows <= footer_rows) return error.TerminalTooSmall;
-    if (!sizeFitsGrids(rows, cols)) return error.TerminalTooLarge;
+    // Each grid fx builds has the terminal's size. The frame's layout and its
+    // loops also reach one past the last row or column: at 65,535 rows a
+    // launch overflows first in `frame_layout.rectFromTopHeight`. The 5-row
+    // minimum and the cell limit keep the TUI's columns far below the side
+    // limit; `fx ask` has no row minimum, so at 1 to 4 rows only that limit
+    // refuses 65,535 columns.
+    if (!contracts.gridSizeFits(cols, rows)) return error.TerminalTooLarge;
 
     return .{
         .rows = rows,
@@ -124,13 +117,6 @@ pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
         .divider_bottom_row = rows - 1,
         .hint_row = rows,
     };
-}
-
-/// Whether every grid fx builds at the terminal's size fits: at most
-/// `contracts.max_render_cells` cells, and at most `max_side` rows and columns.
-fn sizeFitsGrids(rows: u16, cols: u16) bool {
-    if (rows > max_side or cols > max_side) return false;
-    return @as(usize, rows) * cols <= contracts.max_render_cells;
 }
 
 /// A size fx cannot read or draw. A live resize to one keeps the last layout

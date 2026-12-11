@@ -509,7 +509,7 @@ pub const Agent = struct {
 };
 
 /// A `/compact` that waits for the next message, and the model it was typed on.
-pub const RequestedCompaction = struct {
+const RequestedCompaction = struct {
     model: [max_requested_compaction_model_bytes]u8 = undefined,
     /// 0 when the model id was too long to keep.
     model_len: usize = 0,
@@ -525,7 +525,7 @@ const RequestFixedTokensState = struct {
     tokens: usize = 0,
 };
 
-pub const RequestByteLimitState = struct {
+const RequestByteLimitState = struct {
     route: [model_provider.max_route_key_bytes]u8 = undefined,
     route_len: usize = 0,
     bytes: usize = 0,
@@ -537,7 +537,7 @@ pub const RequestByteLimitState = struct {
 
 const max_requested_compaction_model_bytes: usize = durable_model.max_bytes;
 
-pub const RequestTokenCalibrationState = struct {
+const RequestTokenCalibrationState = struct {
     route: [model_provider.max_route_key_bytes]u8 = undefined,
     route_len: usize = 0,
     cost: runtime_prompt_context.RequestTokenCalibration = .{

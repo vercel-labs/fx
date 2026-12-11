@@ -23,6 +23,7 @@ pass jumps from one quote, comment or `/` to the next, and the call patterns
 are tried only where a call name ends in `Sync(`, so the scan of the whole
 tree stays under about a second (the #5132 gate: 6 to 9 s before)."""
 
+import bisect
 import pathlib
 import re
 import unittest
@@ -44,10 +45,23 @@ SHELL_START = re.compile(
     r"[\"'](?:/[\w./-]*/)?(?:sh|bash|zsh)[\"']\s*,\s*(?:\[\s*)?[\"']-c[\"']\s*,\s*)"
     r"(?=[\"'`])"
 )
+# A word boundary in a shell command, the tool's name with any folder before
+# it, and a character that may follow the name. No boundary or following
+# character is one of the name's or folder's characters (SHELL_WORD_RUN).
+SHELL_BOUNDARY = r"[\s|;&(`]"
+SHELL_TOOL_BODY = r"(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")"
+SHELL_TOOL_AFTER = r"[\s;|&)`]"
 # The tool's name as a word of a shell command.
-SHELL_TOOL = re.compile(r"(?:^|[\s|;&(`])(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\s;|&)`]|$)")
+SHELL_TOOL = re.compile(r"(?:^|" + SHELL_BOUNDARY + r")" + SHELL_TOOL_BODY + r"(?=" + SHELL_TOOL_AFTER + r"|$)")
 # The same, at the start of a command (SHELL_TOOL's `^`).
-SHELL_TOOL_FIRST = re.compile(r"(?:/[\w./-]*/)?(?:" + "|".join(TOOLS) + r")(?=[\s;|&)`]|$)")
+SHELL_TOOL_FIRST = re.compile(SHELL_TOOL_BODY + r"(?=" + SHELL_TOOL_AFTER + r"|$)")
+# The same after a boundary and with a character after it, which one search
+# of a whole text finds (shells_naming_a_tool); the name alone; a boundary;
+# and a run of the characters a name and its folder are made of.
+SHELL_TOOL_INSIDE = re.compile(SHELL_BOUNDARY + SHELL_TOOL_BODY + r"(?=" + SHELL_TOOL_AFTER + r")")
+SHELL_TOOL_WORD = re.compile(SHELL_TOOL_BODY)
+SHELL_BOUNDARY_CHAR = re.compile(SHELL_BOUNDARY)
+SHELL_WORD_RUN = re.compile(r"[\w./-]+")
 TIMEOUT_KEY = re.compile(r"\btimeout\s*:\s*")
 # A number literal. A radix literal has a digit right after its prefix, so
 # `0x_` is no number, and an exponent may hold `_`, as in `0e0_0`.
@@ -120,6 +134,16 @@ class _Lexer:
         self.code_parts.append(part)
         self.bare_parts.append(NOT_NEWLINE.sub(" ", part))
 
+    def comment_end(self, at: int, token: str) -> int:
+        """The index just after the comment that `token`, // or /*, opens at
+        `at`: before its line break, after its */, or at the end of the text
+        when it is not closed."""
+        if token == "//":
+            end = self.text.find("\n", at)
+            return self.size if end < 0 else end
+        end = self.text.find("*/", at + 2)
+        return self.size if end < 0 else end + 2
+
     def quoted(self, at: int) -> int:
         """Reads the ' or " string whose quote is at `at`; returns the index after it."""
         end = STRING_BODY[self.text[at]].match(self.text, at + 1).end()
@@ -190,13 +214,8 @@ class _Lexer:
             if plain:
                 last = plain[-1]
             self.keep(index, at)
-            if token == "//":
-                end = text.find("\n", at)
-                index = size if end < 0 else end
-                self.comment(at, index)
-            elif token == "/*":
-                end = text.find("*/", at + 2)
-                index = size if end < 0 else end + 2
+            if token in ("//", "/*"):
+                index = self.comment_end(at, token)
                 self.comment(at, index)
             elif token in "'\"":
                 index = self.quoted(at)
@@ -232,6 +251,53 @@ class _Lexer:
                 last = token
             frame[2], frame[3] = depth, last
         return index
+
+
+class _CommentEnds:
+    """The line breaks and the */ of a text, each list found once, so the
+    reads that string_end starts inside other strings find a comment's end
+    by a binary search: a comment that is not closed runs to the end of the
+    text, and a str.find from each start read it again for each."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._breaks: list[int] | None = None
+        self._closes: list[int] | None = None
+
+    def end(self, at: int, token: str) -> int:
+        """_Lexer.comment_end, by the lists."""
+        if token == "//":
+            if self._breaks is None:
+                self._breaks = [found.start() for found in re.finditer("\n", self.text)]
+            places, offset, after = self._breaks, at, 0
+        else:
+            if self._closes is None:
+                self._closes = [found.start() for found in re.finditer(r"\*/", self.text)]
+            places, offset, after = self._closes, at + 2, 2
+        index = bisect.bisect_left(places, offset)
+        return places[index] + after if index < len(places) else len(self.text)
+
+
+class _EndsLexer(_Lexer):
+    """_Lexer for the ends alone: it builds no masks, and it finds a
+    comment's end through _CommentEnds, shared by every such read of the
+    text."""
+
+    def __init__(self, text: str, comments: _CommentEnds) -> None:
+        super().__init__(text)
+        self.comments = comments
+
+    def keep(self, start: int, end: int) -> None:
+        pass
+
+    def comment(self, start: int, end: int) -> None:
+        pass
+
+    def literal(self, start: int, end: int) -> None:
+        pass
+
+    def comment_end(self, at: int, token: str) -> int:
+        return self.comments.end(at, token)
 
 
 def masks(text: str) -> tuple[str, str, dict[int, int]]:
@@ -363,17 +429,17 @@ def has_deadline(call: str) -> bool:
     return any(not gives_no_deadline(value) for value in timeout_values(call))
 
 
-def string_end(text: str, start: int, ends: dict[int, int]) -> int:
+def string_end(text: str, start: int, ends: dict[int, int], comments: _CommentEnds) -> int:
     """Where the text of the string that opens at `text[start]` ends, with
     the code of any `${...}` in a template, as `ends` (masks) says. A quote
     that masks read as text, such as one in another string, is read from
-    there by the same lexer. Where a string ends depends only on where it
-    starts, so the ends that read finds go into `ends` too: the next quote
-    in the same string is then found there, and a string with many such
-    quotes is read once, not once for each."""
+    there by the same rules (_EndsLexer). Where a string ends depends only
+    on where it starts, so the ends that read finds go into `ends` too: the
+    next quote in the same string is then found there, and a string with
+    many such quotes is read once, not once for each."""
     end = ends.get(start)
     if end is None:
-        lexer = _Lexer(text)
+        lexer = _EndsLexer(text, comments)
         lexer.string(start)
         for at, found in lexer.ends.items():
             ends.setdefault(at, found)
@@ -383,25 +449,46 @@ def string_end(text: str, start: int, ends: dict[int, int]) -> int:
 
 def shells_naming_a_tool(text: str, opens: list[int], ends: dict[int, int]) -> list[bool]:
     """For each shell command string that opens at an index in `opens`,
-    whether SHELL_TOOL finds a process tool in its text (string_end). The
-    strings that end at the same place are searched together, once: in a
-    deep nest of templates that are not closed, each text runs to the end of
-    the file, and a search of each took time that grew with the square of
-    the depth. A tool in the text that starts at `a` is a SHELL_TOOL match
-    whose boundary character is at `a` or after it, which a search of the
-    widest of these texts finds, since no path or name holds such a
-    character; or one at `a` itself, which only that text's `^` takes."""
-    spans = [(start + 1, string_end(text, start, ends)) for start in opens]
-    by_end: dict[int, list[int]] = {}
-    for number, (_, end) in enumerate(spans):
-        by_end.setdefault(end, []).append(number)
-    named = [False] * len(opens)
-    for end, numbers in by_end.items():
-        widest = min(spans[number][0] for number in numbers)
-        last = max((match.start() + widest for match in SHELL_TOOL.finditer(text[widest:end])), default=-1)
-        for number in numbers:
-            begin = spans[number][0]
-            named[number] = last >= begin or SHELL_TOOL_FIRST.match(text, begin, end) is not None
+    whether SHELL_TOOL finds a process tool in its text (string_end). A tool
+    in the text from `begin` to `end` is one of these:
+    - a SHELL_TOOL_INSIDE match, with its boundary at `begin` or after and
+      its name ending by `end`. The name and folder hold no boundary or
+      following character, so each boundary starts at most one such match,
+      and one search of the whole text finds them all, in order; the first
+      one at `begin` or after ends first.
+    - a name at `begin` itself, which only that text's `^` takes.
+    - a name that ends at `end`, which that text's `$` takes in place of a
+      following character: it is the run of name characters that holds
+      `end - 1`, from its start, after a boundary.
+    So no text is searched again for each string, as a deep nest of closed
+    calls, each with its own end, did."""
+    if not opens:
+        return []
+    comments = _CommentEnds(text)
+    inside = list(SHELL_TOOL_INSIDE.finditer(text))
+    inside_starts = [found.start() for found in inside]
+    runs: list[re.Match[str]] | None = None
+    run_starts: list[int] = []
+    named = []
+    for start in opens:
+        begin, end = start + 1, string_end(text, start, ends, comments)
+        index = bisect.bisect_left(inside_starts, begin)
+        found = index < len(inside) and inside[index].end() <= end
+        found = found or SHELL_TOOL_FIRST.match(text, begin, end) is not None
+        # A name can end at `end` only when one of the names does.
+        if not found and end > begin and any(text.startswith(tool, end - len(tool)) for tool in TOOLS):
+            if runs is None:
+                runs = list(SHELL_WORD_RUN.finditer(text))
+                run_starts = [run.start() for run in runs]
+            index = bisect.bisect_right(run_starts, end - 1) - 1
+            if index >= 0 and runs[index].end() >= end:
+                word = run_starts[index]
+                found = (
+                    word > begin
+                    and SHELL_BOUNDARY_CHAR.match(text, word - 1) is not None
+                    and SHELL_TOOL_WORD.fullmatch(text, word, end) is not None
+                )
+        named.append(found)
     return named
 
 
@@ -690,6 +777,41 @@ class PsDeadlineTests(unittest.TestCase):
         code, bare, ends = masks(deep)
         self.assertEqual((len(deep), len(deep)), (len(code), len(bare)))
         self.assertEqual(3_001, len(ends))
+
+    def test_nested_closed_calls_and_comments_in_strings_read_in_linear_time(self) -> None:
+        # The deep review of #5382, FOLLOW-UP 1: deeply nested closed calls
+        # each have their own end, and each text was searched again (4,000
+        # took 4.1 s); and an unclosed comment in a template inside a string
+        # ran to the end of the file, and each shell call there read it again
+        # and built its masks (2,000 took 3.8 s).
+        import time
+
+        n = 20_000
+        for name, text, found in (
+            ("closed nested calls", "execSync(`${" * n + "1" + "}`)" * n, 0),
+            ("a /* comment in a string", "const s = '" + "execSync(`${ /* " * n + "';\n", 0),
+            ("a // comment in a string", "const s = '" + "execSync(`${ // " * n + "';\n", 0),
+        ):
+            with self.subTest(case=name):
+                started = time.perf_counter()
+                self.assertEqual(found, len(ps_calls_without_a_deadline(text)))
+                self.assertLess(time.perf_counter() - started, 2.0)
+        # Each of many nested calls that run ps is still found.
+        self.assertEqual(200, len(ps_calls_without_a_deadline("execSync(`${" * 200 + "`ps -p 1`" + "}`)" * 200)))
+
+    def test_the_tool_search_reads_each_kind_of_place(self) -> None:
+        # shells_naming_a_tool finds a tool in the middle of a command, at its
+        # start, and at its end, as SHELL_TOOL does in the command alone.
+        for command, found in (
+            ("echo; ps -p 1", True), ("ps", True), ("echo ps", True), ("/usr/bin/pgrep fx", True),
+            ("echo /bin/lsof", True), ("echo xps", False), ("echo ps2", False), ("echo $ps", False),
+            ("echo ps/x", False), ("a|lsof", True), ("(ps)", True), ("echo {ps", False),
+        ):
+            for quote in ('"', "'", "`"):
+                text = f"execSync({quote}{command}{quote});\n"
+                with self.subTest(command=command, quote=quote):
+                    self.assertEqual(1 if found else 0, len(ps_calls_without_a_deadline(text)))
+                    self.assertEqual(found, SHELL_TOOL.search(command) is not None)
 
     def test_deep_parentheses_take_one_pass(self) -> None:
         # The #5163 gate: each `(` taken off read the whole value again, so

@@ -1293,15 +1293,16 @@ pub const FolderRelaunch = struct {
     /// or for none: fx prints it before the restart instead of sending it.
     /// Owned like `launch_prompt`.
     unsent_prompt: ?[]u8 = null,
-    /// Whether the launch named the session `unsent_prompt` was for. A bare
-    /// `fx --resume` named none (D112).
+    /// Whether `unsent_prompt` had a session of its own: one the launch
+    /// named, or the new one a plain launch opened. A bare `fx --resume`
+    /// names none (D112).
     unsent_named_session: bool = true,
     /// The launch flags the restarted fx takes, from `restartArgs`. Owned by
     /// the allocator given to `deinit`.
     args: [][]u8 = &.{},
 
     /// A waiting launch prompt for the restart, whether it is for the
-    /// session the restart opens, and whether the launch named a session.
+    /// session the restart opens, and whether it had a session of its own.
     pub const Prompt = struct { text: []u8, sends: bool, named_session: bool };
 
     /// Why fx prints `unsent_prompt` and does not send it.

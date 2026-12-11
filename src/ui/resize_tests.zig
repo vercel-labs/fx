@@ -1804,8 +1804,12 @@ test "streamed tab indented fence closes and releases the following prose" {
     try expectRowPrefix(&h, code_row, "  │ ls");
     const prose_row = try findRowContaining(&h, "prose after");
     try std.testing.expect(prose_row > code_row);
-    const prose_cell = h.vt.cellAt(prose_row, 2) orelse return error.TestMissingCell;
-    try std.testing.expect(prose_cell.style.eql(.{}));
+    var prose_text: std.ArrayList(u8) = .empty;
+    defer prose_text.deinit(h.alloc);
+    try h.vt.rowText(prose_row, &prose_text);
+    const prose_index = std.mem.find(u8, prose_text.items, "prose after") orelse return error.TestMissingProse;
+    const prose_cell = h.vt.cellAt(prose_row, @intCast(prose_index + 1)) orelse return error.TestMissingCell;
+    try std.testing.expect(prose_cell.codepoint == 'p' and prose_cell.style.eql(.{}));
     try expectGridNotContains(&h, "│ ```");
     try expectGridNotContains(&h, "│ prose");
 }
@@ -2032,7 +2036,7 @@ test "streamed markdown task lists reflow through shrink and grow" {
     try std.testing.expect(completed_marker.style.fg.eql(.{ .indexed = 252 }));
     const completed_body = h.vt.cellAt(completed_initial, 10) orelse return error.TestMissingTaskBody;
     try std.testing.expectEqual(@as(u21, 'c'), completed_body.codepoint);
-    try std.testing.expect(completed_body.style.fg.eql(.default));
+    try std.testing.expect(completed_body.style.eql(.{}));
 
     try h.driveResize(15, 40, 4, true);
 
@@ -2047,7 +2051,8 @@ test "streamed markdown task lists reflow through shrink and grow" {
     const completed_narrow_marker = h.vt.cellAt(completed_narrow, 8) orelse return error.TestMissingTaskMarker;
     try std.testing.expect(completed_narrow_marker.style.fg.eql(.{ .indexed = 252 }));
     const completed_narrow_body = h.vt.cellAt(completed_narrow, 10) orelse return error.TestMissingTaskBody;
-    try std.testing.expect(completed_narrow_body.style.fg.eql(.default));
+    try std.testing.expectEqual(@as(u21, 'c'), completed_narrow_body.codepoint);
+    try std.testing.expect(completed_narrow_body.style.eql(.{}));
 
     try h.driveResize(26, 40, 4, true);
 
@@ -2062,7 +2067,8 @@ test "streamed markdown task lists reflow through shrink and grow" {
     const completed_wide_marker = h.vt.cellAt(completed_wide, 8) orelse return error.TestMissingTaskMarker;
     try std.testing.expect(completed_wide_marker.style.fg.eql(.{ .indexed = 252 }));
     const completed_wide_body = h.vt.cellAt(completed_wide, 10) orelse return error.TestMissingTaskBody;
-    try std.testing.expect(completed_wide_body.style.fg.eql(.default));
+    try std.testing.expectEqual(@as(u21, 'c'), completed_wide_body.codepoint);
+    try std.testing.expect(completed_wide_body.style.eql(.{}));
 }
 
 test "streamed depth-three markdown blockquotes reflow through shrink and grow" {
@@ -2260,14 +2266,14 @@ test "streamed unmatched emphasis markers stay literal and unstyled" {
     const star_row = try findRowContaining(&h, "not a list");
     try expectRowTrimmedEquals(&h, star_row, "  *not a list item");
     const star_cell = h.vt.cellAt(star_row, 4) orelse return error.TestMissingCell;
-    try std.testing.expect(star_cell.codepoint == 'n' and !star_cell.style.flags.italic);
+    try std.testing.expect(star_cell.codepoint == 'n' and star_cell.style.eql(.{}));
 
     const bold_row = try findRowContaining(&h, "then");
     try expectRowTrimmedEquals(&h, bold_row, "  bold then **open tail");
     const bold_cell = h.vt.cellAt(bold_row, 3) orelse return error.TestMissingCell;
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
     const open_cell = h.vt.cellAt(bold_row, 15) orelse return error.TestMissingCell;
-    try std.testing.expect(open_cell.codepoint == 'o' and !open_cell.style.flags.bold);
+    try std.testing.expect(open_cell.codepoint == 'o' and open_cell.style.eql(.{}));
 
     const code_row = try findRowContaining(&h, "zig build");
     try expectRowTrimmedEquals(&h, code_row, "  run `zig build");
@@ -2307,7 +2313,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const both_cell = h.vt.cellAt(both_row, 3) orelse return error.TestMissingCell;
     try std.testing.expect(both_cell.codepoint == 'b' and both_cell.style.flags.bold and both_cell.style.flags.italic);
     const stars_cell = h.vt.cellAt(both_row, 12) orelse return error.TestMissingCell;
-    try std.testing.expect(stars_cell.codepoint == '*' and !stars_cell.style.flags.bold);
+    try std.testing.expect(stars_cell.codepoint == '*' and stars_cell.style.eql(.{}));
     const x_cell = h.vt.cellAt(both_row, 25) orelse return error.TestMissingCell;
     try std.testing.expect(x_cell.codepoint == 'x' and x_cell.style.flags.bold and !x_cell.style.flags.italic);
 
@@ -2648,8 +2654,8 @@ test "an open line with control bytes draws the row its committed line draws" {
     try std.testing.expectEqualStrings(std.mem.trimEnd(u8, done_text.items, " "), std.mem.trimEnd(u8, open_text.items, " "));
     try std.testing.expect(std.mem.find(u8, open_text.items, "\x1b") == null);
     const red_index = std.mem.find(u8, open_text.items, "red") orelse return error.TestMissingRedWord;
-    const red_cell = open.vt.cellAt(open_row, @intCast(red_index)) orelse return error.TestMissingCell;
-    try std.testing.expect(!red_cell.style.flags.bold);
+    const red_cell = open.vt.cellAt(open_row, @intCast(red_index + 1)) orelse return error.TestMissingCell;
+    try std.testing.expect(red_cell.codepoint == 'r' and red_cell.style.eql(.{}));
 }
 
 test "an open line of block markers draws no rule row" {
@@ -4531,6 +4537,7 @@ test "a table cell draws a control in any place as text, the same before and aft
         .{ .cell = "\x1b]8;;https://a\x1bcb\x07K", .drawn = "\\x1b]8;;https://a\\x1bcb\\x07K" },
         .{ .cell = "\x1b]8;;https://a\x00b\x1b\\K", .drawn = "\\x1b]8;;https://a\\x00b\\x1b\\K" },
         .{ .cell = "\x1b[1\u{85}mK", .drawn = "\\x1b[1\\u{0085}mK" },
+        .{ .cell = "\x1b[1\u{e4}mK", .drawn = "\\x1b[1\u{e4}mK" },
         .{ .cell = "\x1b]8;;https://a\u{9b}b\x1b\\K", .drawn = "\\x1b]8;;https://a\\u{009b}b\\x1b\\K" },
         .{ .cell = "\x1b]8;;https://a\x9cb\x1b\\K", .drawn = "\\x1b]8;;https://a\\x9cb\\x1b\\K" },
         // A link whose address holds UTF-8 text stays a link.
@@ -10078,7 +10085,7 @@ test "partial-tail emission drops SGR state from the oldest-visible line" {
         return error.TestMissingTopCell;
     };
     try std.testing.expectEqual(@as(u21, 'X'), top_cell.codepoint);
-    try std.testing.expect(!top_cell.style.flags.bold);
+    try std.testing.expect(top_cell.style.eql(.{}));
 }
 
 test "assistant text preserves SGR across wrap boundaries at narrow cols" {
