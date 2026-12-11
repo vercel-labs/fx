@@ -1940,15 +1940,33 @@ export class TmuxSession {
     predicate: (escapes: string) => boolean,
     timeoutMs = 3_000,
   ): Promise<string> {
+    return this.waitForCapture(() => this.capturePaneEscapes(), predicate, timeoutMs, "pane colors");
+  }
+
+  /// As `waitForEscapes`, on the scrollback and the pane
+  /// (`captureFullScrollbackEscapes`).
+  async waitForScrollbackEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.captureFullScrollbackEscapes(), predicate, timeoutMs, "scrollback colors");
+  }
+
+  private async waitForCapture(
+    capture: () => Promise<string>,
+    predicate: (captured: string) => boolean,
+    timeoutMs: number,
+    what: string,
+  ): Promise<string> {
     const start = Date.now();
     let last = "";
     while (Date.now() - start < timeoutMs) {
-      last = await this.capturePaneEscapes();
+      last = await capture();
       if (predicate(last)) return last;
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane colors in ${this.name}.\nLast pane:\n${JSON.stringify(last)}${this.endedNote()}`,
+      `Timed out waiting for ${what} in ${this.name}.\nLast capture:\n${JSON.stringify(last)}${this.endedNote()}`,
     );
   }
 

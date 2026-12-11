@@ -8,7 +8,6 @@
 //! (`sync`), so no key needs a preview step of its own.
 
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const shared_theme = @import("../shared/theme.zig");
 const theme_retint = @import("../shared/theme_retint.zig");

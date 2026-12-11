@@ -1816,13 +1816,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // is drawn again in its colors.
       for (const sendKey of ["Up", "Up", "Up"]) await s.sendKeys(sendKey);
       await waitForThemeHighlight(s, "fx");
-      const deadline = Date.now() + 5_000;
-      let full = await s.captureFullScrollbackEscapes();
-      while (TRUECOLOR_SGR.test(full) && Date.now() < deadline) {
-        await Bun.sleep(50);
-        full = await s.captureFullScrollbackEscapes();
-      }
-      expect(full.split("\n").filter((line) => TRUECOLOR_SGR.test(line))).toEqual([]);
+      const full = await s.waitForScrollbackEscapes((escapes) => !TRUECOLOR_SGR.test(escapes), 5_000);
       expect(full).toContain("streamed 0 with");
 
       await s.sendKeys("Escape");
