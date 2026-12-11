@@ -49,8 +49,7 @@ pub const Cli = struct {
             return null;
         };
         var child = spawned.child;
-        defer reap(io, &child);
-        defer process_group.release(spawned.slot);
+        defer reap(io, &child, spawned.slot);
 
         const pid = child.id orelse return null;
         const stdout = child.stdout orelse return null;
@@ -60,7 +59,7 @@ pub const Cli = struct {
             .deadline_at_ms = io_mod.awakeMilliTimestamp() +| budget_ms,
             .cancel = self.cancel,
         };
-        var watcher = io.concurrent(Watch.run, .{&watch}) catch |err| {
+        var watcher = startWatch(io, &watch) catch |err| {
             traceFailure("watch task", err);
             return null;
         };
@@ -121,6 +120,13 @@ const Watch = struct {
     }
 };
 
+/// Starts the call's watch. A test can make the start fail, as a lack of
+/// threads does.
+fn startWatch(io: std.Io, watch: *Watch) std.Io.ConcurrentError!std.Io.Future(void) {
+    if (builtin.is_test and test_watch_start_fails) return error.ConcurrencyUnavailable;
+    return io.concurrent(Watch.run, .{watch});
+}
+
 /// Waits until `pid` has exited, and leaves it for `child.wait` to collect.
 /// When the wait cannot run, the group is killed so `child.wait` returns.
 fn waitForExit(pid: std.process.Child.Id) void {
@@ -150,14 +156,21 @@ fn killGroup(pid: std.process.Child.Id) void {
     };
 }
 
-/// Ends the call's process group, then reaps the child. A child that was
+/// Ends the call's process group, ends the child's listing at the process
+/// door, then reaps the child. The group goes first, so a close that waits
+/// for the door to empty finds no process of the call left
+/// (`tests/tla/recovery/HeadlessClose.tla` CloseStop). A child that was
 /// already waited for has no id, so its pid is not signalled once it is free.
 /// While the kernel collects fx's children, std's `kill` and `wait` find no
 /// child, and `kill` sends SIGTERM to a pid that may be free, so the child is
 /// only given up.
-fn reap(io: std.Io, child: *std.process.Child) void {
-    const pid = child.id orelse return;
+fn reap(io: std.Io, child: *std.process.Child, slot: process_group.Slot) void {
+    const pid = child.id orelse {
+        process_group.release(slot);
+        return;
+    };
     killGroup(pid);
+    process_group.release(slot);
     if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
     if (builtin.is_test) if (test_signal_sent) |hook| hook(.leader, pid);
     child.kill(io);
@@ -188,6 +201,9 @@ const Sent = enum {
 /// child's pid.
 var test_signal_sent: if (builtin.is_test) ?*const fn (Sent, std.process.Child.Id) void else void =
     if (builtin.is_test) null else {};
+
+/// Test builds only: a test sets it to make the call's watch fail to start.
+var test_watch_start_fails: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 /// Reads at most `out.len` bytes. Null when the output is longer, or on a read error.
 fn readBounded(io: std.Io, file: std.Io.File, out: []u8) ?[]const u8 {
@@ -447,6 +463,47 @@ test "a rex call that hangs while the kernel collects fx's children is killed wi
     try testing.expect(cli.capture(&.{"ls"}, &out) == null);
     try testing.expect(io_mod.awakeMilliTimestamp() - started < 10_000);
     try testing.expect(SentSignals.group.load(.seq_cst) >= 1);
+}
+
+/// Records, at each group kill, whether the process door still listed the child.
+const KillWhileListed = struct {
+    var kills: std.atomic.Value(usize) = .init(0);
+    var unlisted_kills: std.atomic.Value(usize) = .init(0);
+    var pid: std.atomic.Value(std.process.Child.Id) = .init(0);
+
+    fn arm() void {
+        kills.store(0, .seq_cst);
+        unlisted_kills.store(0, .seq_cst);
+        pid.store(0, .seq_cst);
+        test_signal_sent = &record;
+    }
+
+    fn disarm() void {
+        test_signal_sent = null;
+    }
+
+    fn record(sent: Sent, child: std.process.Child.Id) void {
+        if (sent != .group) return;
+        pid.store(child, .seq_cst);
+        _ = kills.fetchAdd(1, .seq_cst);
+        if (process_group.stopOfListedForTest(child) == null) _ = unlisted_kills.fetchAdd(1, .seq_cst);
+    }
+};
+
+test "a rex call that fails after its start keeps its child listed until its group is killed" {
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var fake = try Fake.create("#!/bin/sh\nexec sleep 30\n");
+    defer fake.deinit();
+    var out: [64]u8 = undefined;
+    const cli: Cli = .{ .rex_path = fake.rex_path, .cancel = &cancel };
+    test_watch_start_fails = true;
+    defer test_watch_start_fails = false;
+    KillWhileListed.arm();
+    defer KillWhileListed.disarm();
+    try testing.expect(cli.capture(&.{"ls"}, &out) == null);
+    try testing.expect(KillWhileListed.kills.load(.seq_cst) >= 1);
+    try testing.expectEqual(@as(usize, 0), KillWhileListed.unlisted_kills.load(.seq_cst));
+    try testing.expect(process_group.stopOfListedForTest(KillWhileListed.pid.load(.seq_cst)) == null);
 }
 
 test "a cancelled rex call does not start" {
