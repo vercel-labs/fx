@@ -4,8 +4,8 @@
 # Usage: detect-macos-need.sh <base-revision> <head-revision>
 #
 # macOS runs only when a change touches behavior that can differ on macOS: a
-# Zig file with a macOS, BSD, or Linux code path before or after the change,
-# build.zig, the macOS signing script, the native SDK addon, an E2E file listed
+# change to a Zig file's macOS, BSD, or Linux code before or after the change
+# (scripts/zig_platform_code.py decides, from the changed lines), build.zig, the macOS signing script, the native SDK addon, an E2E file listed
 # in tests/e2e/macos-platform-tests.json, a shared E2E helper that reads the
 # platform before or after the change, a TLA+ driver that only macOS runs (one
 # that macos.yml names) or a local file it imports or a model it checks, or
@@ -45,13 +45,13 @@ require_sdk_native() {
 }
 
 # Matches either side of the change, so removing a platform branch counts too.
+# The shared E2E helpers use it; Zig files go to scripts/zig_platform_code.py.
 has_platform_code() {
   local content
   content="$({ git show "$head:$1" 2>/dev/null; git show "$base:$1" 2>/dev/null; } || true)"
   grep -Eq "$2" <<<"$content"
 }
 
-zig_platform_code='\.linux([^A-Za-z0-9_]|$)|isBSD|\.macos|isDarwin|[Dd]arwin'
 ts_platform_code='process\.platform|platform\(\)'
 
 if ! jq -e 'type == "array"' "$platform_list" >/dev/null 2>&1; then
@@ -144,6 +144,8 @@ driver_runs() {
   return 1
 }
 
+zig_paths=()
+
 if [ -n "${MACOS_REQUESTED:-}" ]; then
   require "$MACOS_REQUESTED"
 fi
@@ -156,7 +158,7 @@ while IFS= read -r -d '' path; do
   case "$path" in
     .github/workflows/macos.yml)
       require_sdk_native "$path: the macOS checks changed" ;;
-    scripts/detect-macos-need.sh | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
+    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
       require "$path: the macOS checks changed" ;;
     build.zig | build.zig.zon)
       require "$path: build configuration changed" ;;
@@ -165,9 +167,7 @@ while IFS= read -r -d '' path; do
     src/napi_*.zig | sdk/node.js | sdk/tests/test-node-napi.mjs)
       require_sdk_native "$path: native SDK addon changed" ;;
     *.zig)
-      if has_platform_code "$path" "$zig_platform_code"; then
-        require "$path: has a macOS or Linux code path"
-      fi ;;
+      zig_paths+=("$path") ;;
     tests/e2e/*.test.ts)
       name="${path#tests/e2e/}"
       if [[ "$name" != */* ]] && is_platform_test "$name"; then
@@ -182,6 +182,23 @@ while IFS= read -r -d '' path; do
     require "$path: a TLA+ driver that only macOS runs uses it (.github/workflows/macos.yml)"
   fi
 done < "$tmp"
+
+# A changed Zig line counts when it is macOS, BSD, or Linux code, or sits in
+# or next to such code, before or after the change. When the helper cannot
+# decide, the check fails instead of skipping macOS.
+if [ "${#zig_paths[@]}" -gt 0 ]; then
+  zig_out="$(mktemp)"
+  if ! printf '%s\0' "${zig_paths[@]}" | python3 "$(dirname -- "$0")/zig_platform_code.py" "$base" "$head" > "$zig_out"; then
+    rm -f "$zig_out"
+    printf 'error: scripts/zig_platform_code.py failed; the macOS check cannot decide\n' >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r zig_path zig_reason; do
+    [ -n "$zig_path" ] || continue
+    require "$zig_path: changes macOS or Linux code ($zig_reason)"
+  done < "$zig_out"
+  rm -f "$zig_out"
+fi
 
 if [ "$needed" = true ]; then
   printf 'macOS arm64 checks needed:\n'
