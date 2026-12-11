@@ -2,7 +2,9 @@
 it saves a Zig cache entry on main.
 
 A fake `gh` first on PATH answers the list call from a file of entries, one
-`<id> <key>` line each, and records every call. No test uses the network.
+`<id> <key>` line each, and records every call. Like the API, it answers only
+the first 100 entries unless the call asks for every page with --paginate.
+No test uses the network.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ FAKE_GH = """#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_GH_DIR/calls"
 case "$*" in
   "api -X DELETE "*) exit 0 ;;
-  "api repos/"*"/actions/caches?"*) cat "$FAKE_GH_DIR/entries" ;;
+  "api --paginate repos/"*"/actions/caches?"*) cat "$FAKE_GH_DIR/entries" ;;
+  "api repos/"*"/actions/caches?"*) head -n 100 "$FAKE_GH_DIR/entries" ;;
   *) echo "fake gh refuses: $*" >&2; exit 1 ;;
 esac
 """
@@ -61,12 +64,21 @@ class DeleteOlderCachesTests(unittest.TestCase):
         result = self.run_script([(1, OLDER), (2, NEW), (3, OLD), (4, OTHER_JOB)], NEW)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertTrue(
-            self.calls()[0].startswith(f"api repos/vercel-labs/fx/actions/caches?key={PREFIX}&ref=refs/heads/main&"),
+            self.calls()[0].startswith(f"api --paginate repos/vercel-labs/fx/actions/caches?key={PREFIX}&ref=refs/heads/main&"),
             self.calls(),
         )
         deleted = [call.rsplit("/", 1)[1] for call in self.calls() if call.startswith("api -X DELETE ")]
         self.assertEqual(["1", "3"], deleted)
         self.assertIn(f"{NEW}: kept, 2 older entries deleted", result.stdout)
+
+    def test_it_reads_every_page(self) -> None:
+        # 150 entries: the new one last, after more than a page of older ones.
+        older = [(id, PREFIX + f"{id:064x}") for id in range(1, 150)]
+        result = self.run_script([*older, (150, NEW)], NEW)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        deleted = [call.rsplit("/", 1)[1] for call in self.calls() if call.startswith("api -X DELETE ")]
+        self.assertEqual([str(id) for id, _ in older], deleted)
+        self.assertIn(f"{NEW}: kept, 149 older entries deleted", result.stdout)
 
     def test_it_keeps_every_entry_when_the_new_one_is_missing(self) -> None:
         result = self.run_script([(1, OLDER), (3, OLD)], NEW)

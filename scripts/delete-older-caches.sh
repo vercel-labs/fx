@@ -23,7 +23,8 @@ if ! [[ "$key" =~ ^[^-].*-[0-9a-f]{64}$ ]]; then
   exit 2
 fi
 
-entries=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$prefix&ref=refs/heads/main&per_page=100" \
+# --paginate reads every page, so no older entry stays past the first 100.
+entries=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?key=$prefix&ref=refs/heads/main&per_page=100" \
   --jq '.actions_caches[] | "\(.id) \(.key)"')
 
 if ! awk -v key="$key" '$2 == key { found = 1 } END { exit !found }' <<<"$entries"; then

@@ -144,6 +144,27 @@ def macos_cache_problems(workflows: dict[str, str]) -> list[str]:
     return found
 
 
+MAIN_GUARD = "    if: github.ref == 'refs/heads/main'\n"
+
+
+def macos_fill_problems(workflow: str) -> list[str]:
+    """Every way macos-zig-cache.yml, whose text is `workflow`, could run
+    somewhere other than on main: a trigger other than schedule and
+    workflow_dispatch, and a job without the refs/heads/main guard."""
+    found = []
+    block = header_line("", "on").search(workflow)
+    end = None if block is None else TOP_LEVEL_KEY.search(workflow, block.end())
+    triggers = [] if block is None else re.findall(
+        r"(?m)^  ([A-Za-z_]+):", workflow[block.end() : None if end is None else end.start()]
+    )
+    if sorted(triggers) != ["schedule", "workflow_dispatch"]:
+        found.append(f"{MACOS_FILL} starts on {triggers}, not only on schedule and workflow_dispatch")
+    for job_name, job_text in workflow_jobs(workflow).items():
+        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in job_text.split("    steps:\n", 1)[0]:
+            found.append(f"{MACOS_FILL}: {job_name} runs without the refs/heads/main guard")
+    return found
+
+
 def job(steps: str, name: str = "a") -> str:
     return f"  {name}:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    steps:\n{steps}"
 
@@ -257,6 +278,21 @@ class ZigCacheTests(unittest.TestCase):
                 # The same change in macos.yml alone fails too.
                 changed = {**workflows, MACOS: workflows[MACOS].replace(old, new)}
                 self.assertEqual(1, len(macos_cache_problems(changed)))
+
+    def test_the_macos_cache_workflow_runs_only_on_main(self) -> None:
+        workflow = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}[MACOS_FILL]
+        self.assertEqual([], macos_fill_problems(workflow))
+        self.assertEqual(2, workflow.count(MAIN_GUARD))
+        for trigger in ("  push:\n    branches: [main]\n", "  pull_request:\n", "  merge_group:\n"):
+            with self.subTest(trigger=trigger):
+                changed = workflow.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + trigger, 1)
+                self.assertEqual(1, len(macos_fill_problems(changed)), macos_fill_problems(changed))
+        for guard in ("", "    if: always()\n", "    if: github.ref != 'refs/heads/main'\n"):
+            with self.subTest(guard=guard):
+                changed = workflow.replace(MAIN_GUARD, guard, 1)
+                self.assertEqual(
+                    [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(changed)
+                )
 
     def test_a_macos_cache_no_job_saves_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
