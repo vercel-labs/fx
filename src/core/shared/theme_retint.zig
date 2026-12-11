@@ -21,11 +21,9 @@ pub const Token = struct {
 
 pub const max_tokens = shared_theme.style_slot_count;
 
-/// The escape rewrite map from `from` to `to`, built in `buf`: each slot's
-/// old escape paired with its new one, the first slot winning when slots
-/// share an escape, longest first so combined forms match before their
-/// fg-only equivalents. Identical slots map to nothing, so it is empty when
-/// no slot changes.
+/// Each slot's old escape paired with its new one. The first slot wins an
+/// escape that slots share, and the longest come first, so a combined form
+/// matches before its fg-only prefix. Empty when no slot changes.
 pub fn tokens(from: Theme, to: Theme, buf: *[max_tokens]Token) []const Token {
     var n: usize = 0;
     for (0..max_tokens) |index| {
@@ -48,8 +46,8 @@ fn appendPair(buf: *[max_tokens]Token, n: usize, from: []const u8, to: []const u
 
 fn sortLongestFirst(map: []Token) void {
     if (map.len < 2) return;
-    // The list is bounded by the theme's slots; a local insertion sort avoids
-    // pulling a general block-sort implementation into this cold path.
+    // At most one entry per slot: an insertion sort keeps a general sort out
+    // of this cold path.
     for (map[1..], 1..) |token, index| {
         var insert_at = index;
         while (insert_at > 0 and token.from.len > map[insert_at - 1].from.len) : (insert_at -= 1) {
@@ -76,31 +74,24 @@ pub fn rewrite(alloc: Allocator, bytes: []const u8, map: []const Token) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
-/// The most spans `Retint` keeps open on one line. Past it, the oldest
-/// span leaves the stack, so its close stays as it is, and the closes of
-/// the spans after it are still rewritten.
+/// Past this many open spans on one line, the oldest leaves the stack, and
+/// its close stays as it is.
 const max_open_spans = 16;
 
 /// A span that `Retint` saw open.
 const OpenSpan = struct {
-    /// A hash of its open as the text drew it, so the same style drawn again
-    /// on top of it is no new span: fx draws an outer style again after each
-    /// inner span, as a heading after inline code, without closing it.
+    /// fx draws an outer style again after each inner span, as a heading
+    /// after inline code, so the same open drawn on top is no new span.
     open_hash: u64,
-    /// The close fx draws after it, `closingFor` of its open, when that
-    /// close ends something the open set; null when it ends nothing of it,
-    /// as `ESC[39m` ends nothing of an underline.
+    /// `closingFor` of its open, or null when that ends nothing the open
+    /// set, as `ESC[39m` ends nothing of an underline.
     from_close: ?[]const u8,
-    /// What `from_close` becomes: `closingFor` of the span's new open, or
-    /// `from_close` for a span the map leaves alone.
+    /// What `from_close` becomes: `closingFor` of the new open.
     to_close: []const u8,
-    /// The off code of a span that sets one attribute and no color, as
-    /// `ESC[24m` for `ESC[4m`, which fx draws after an attribute it opens on
-    /// its own. It stays as it is.
+    /// The off code fx draws after an attribute it opens on its own, as
+    /// `ESC[24m` after `ESC[4m`. It stays as it is.
     attribute_close: ?[]const u8,
 
-    /// The close at the start of `rest` that ends this span, and what the
-    /// retint writes for it, or null.
     fn closeAt(self: OpenSpan, rest: []const u8) ?Close {
         if (self.from_close) |close| {
             if (std.mem.startsWith(u8, rest, close)) return .{ .from = close, .to = self.to_close };
@@ -139,8 +130,6 @@ const OpenSpans = struct {
         self.len += 1;
     }
 
-    /// The close at the start of `rest` that ends the innermost span, when
-    /// there is one.
     fn closing(self: *const OpenSpans, rest: []const u8) ?Close {
         if (self.len == 0) return null;
         return self.spans[self.len - 1].closeAt(rest);
@@ -157,15 +146,11 @@ const OpenSpans = struct {
 /// closes end the spans the log opened (`tests/tla/assistant_stream/RestoreReplay.tla`
 /// `RestoreMatchesRetint`).
 ///
-/// fx draws a span as its open, its text, and its close: `closingFor(open)`
-/// after a theme's style, or the attribute's own off code after an
-/// attribute it opens on its own, as `ESC[24m` after a link's `ESC[4m`. A
-/// new open that sets bold, italic, or a background the old one did not
+/// A new open that sets bold, italic, or a background the old one did not
 /// would carry it past the span, and one that drops them would end them for
-/// an outer span, so the close after a span that the map rewrites becomes
-/// `closingFor` of its new open. Every SGR that sets something opens a span
-/// here, rewritten or not, and a close ends the innermost span only when it
-/// ends something that span set. A line break or a full reset ends them all,
+/// an outer span, so the close after a rewritten span becomes `closingFor`
+/// of its new open. A close ends the innermost span only when it ends
+/// something that span set, and a line break or a full reset ends them all,
 /// so a close that matches no open of its line stays as it is.
 pub const Retint = struct {
     spans: OpenSpans = .{},
@@ -265,15 +250,11 @@ const SgrParameters = struct {
     sets_closed_by_closing_for: bool = false,
 };
 
-/// Reads the parameters of the SGR `escape` as the pacer's SGR tracker does
-/// (`SgrState` in src/ui/assistant/pacer.zig), so the restore log that reads
-/// resets here and the state agree: each by value; the operands of an
-/// extended color only when all of them follow
-/// (`shared_theme.semicolonColorOperands`), so the 0 of `38;05;0` is an
-/// operand and the 0 of `38;0` resets; and a parameter with a colon as its
-/// own subparameters (`shared_theme.colonParameter`), which never reset. An empty parameter,
-/// or one of only zeros, resets every style (ECMA-48 8.3.117). Anything but
-/// a whole SGR reads as nothing.
+/// Reads the SGR `escape` as the pacer's SGR tracker does (`SgrState` in
+/// src/ui/assistant/pacer.zig), so the restore log that reads resets here
+/// and the state agree. An empty or all-zero parameter resets every style
+/// (ECMA-48 8.3.117), but the 0 of `38;05;0` is an operand. Anything but a
+/// whole SGR reads as nothing.
 fn sgrParameters(escape: []const u8) SgrParameters {
     var result: SgrParameters = .{};
     const len = sgrLen(escape) orelse return result;
