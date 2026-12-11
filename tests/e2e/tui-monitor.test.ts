@@ -1122,3 +1122,61 @@ test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a con
     await profile.close(!passed);
   }
 }, TIMEOUT);
+
+scenario("a saved-session /permissions remember deny stops a running reminder on its next firing", async (profile) => {
+  const args = { action: "start", every: "1d", prompt: "Triage CVEs", label: "cves" };
+  profile.script("Remind me daily.", [
+    () => fakeGatewayToolCall("r1", "monitor", args),
+    () => fakeGatewayFinalText("REMINDER_LIVE"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_REMINDER_DENIED");
+  profile.answer("Monitor event", "SAW_REMINDER_TICK");
+  const shell = await profile.launch({
+    env: { ...TRACED, FX_PERMISSION_MODE: "auto", FX_TEST_MONITOR_EVERY_MS: "1200" },
+  });
+  await shell.session.sendText("Remind me daily.");
+  await shell.session.waitForReplyAndTurnEnd("REMINDER_LIVE", 30_000);
+  await shell.session.waitForText("1 monitor", 30_000);
+
+  await shell.session.sendText(`/permissions remember deny monitor ${JSON.stringify(args)}`);
+  await shell.session.waitForText("Remember deny for this saved session", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForReplyAndTurnEnd("SAW_REMINDER_DENIED", 30_000);
+
+  const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(deniedReqs).toHaveLength(1);
+  const countAtStop = monitorRequests(profile).length;
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("No monitors are running.", 30_000);
+  await Bun.sleep(1500);
+  expect(monitorRequests(profile).length).toBe(countAtStop);
+  await shell.quit();
+});
+
+test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured monitor deny rule on a running reminder", async () => {
+  const profile = new Profile("rem-mode-deny", FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { monitor: "deny" } });
+    profile.script("Remind me daily.", [
+      () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1d", prompt: "Daily standup", label: "standup" }),
+      () => fakeGatewayFinalText("REM_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_REM_MODE_DENIED");
+    const shell = await profile.launch({
+      env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1200" },
+    });
+    await shell.session.sendText("Remind me daily.");
+    await shell.session.waitForReplyAndTurnEnd("REM_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+
+    await shell.session.sendText("/permissions auto");
+    await shell.session.waitForReplyAndTurnEnd("SAW_REM_MODE_DENIED", 30_000);
+    const deniedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+    expect(deniedReqs).toHaveLength(1);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}, TIMEOUT);

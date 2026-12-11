@@ -43,6 +43,7 @@ pub const Input = struct {
     every: []u8 = &.{},
     every_ms: i64 = 0,
     prompt: []u8 = &.{},
+    raw_args_json: []u8 = &.{},
 
     fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.command);
@@ -51,6 +52,7 @@ pub const Input = struct {
         alloc.free(self.until);
         alloc.free(self.every);
         alloc.free(self.prompt);
+        alloc.free(self.raw_args_json);
         self.* = undefined;
     }
 };
@@ -120,6 +122,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     input.until = try ctx.allocator.dupe(u8, until);
     input.every = try ctx.allocator.dupe(u8, if (every_present) every_raw else "");
     input.prompt = try ctx.allocator.dupe(u8, if (has_prompt) prompt else "");
+    input.raw_args_json = try ctx.allocator.dupe(u8, if (has_prompt) args_json else "");
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
 
@@ -279,6 +282,7 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
         input.every,
         interval_ms,
         next_run_ms,
+        if (input.raw_args_json.len > 0) input.raw_args_json else null,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooManyMonitors => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run.", .{monitor.max_monitors}) },

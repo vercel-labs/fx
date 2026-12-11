@@ -407,7 +407,7 @@ pub fn Runtime(comptime App: type) type {
         fn pollReminder(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64) void {
             const next_ms = item.next_run_ms orelse return;
             if (now_ms >= next_ms) {
-                if (reminderPolicyDenialReason(app, agent)) |reason| {
+                if (reminderPolicyDenialReason(app, agent, item.start_args_json)) |reason| {
                     revokeAndPost(app, agent, registry, item.id, reason, false);
                     return;
                 }
@@ -500,11 +500,30 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn reminderPolicyDenialReason(app: *App, agent: *AppAgent) ?[]const u8 {
+        fn reminderPolicyDenialReason(app: *App, agent: *AppAgent, start_args_json: ?[]const u8) ?[]const u8 {
             if (comptime !@hasField(App, "permission_engine")) return null;
             if (app_permission_runtime.Runtime(App).modeOf(app, agent) == .yolo) return null;
             if (permissions.rulesHideTool(app.permission_engine.rules, "monitor")) {
                 return "permission rule now denies this monitor";
+            }
+            if (start_args_json) |args_json| {
+                if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
+                    if (agent.session.snapshotPermissionState(app.alloc) catch null) |state_val| {
+                        var state = state_val;
+                        defer state.deinit(app.alloc);
+                        if (state.rules.items.len > 0) {
+                            var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                            defer key_arena_state.deinit();
+                            const workspace = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
+                            const key = tool_admission.monitorReminderStateKey(key_arena_state.allocator(), workspace, args_json) catch null;
+                            if (key) |resolved| {
+                                if (session_permission_state.decide(state, resolved) == .deny) {
+                                    return "permission rule now denies this monitor";
+                                }
+                            }
+                        }
+                    }
+                }
             }
             return null;
         }
@@ -515,7 +534,7 @@ pub fn Runtime(comptime App: type) type {
             command: []const u8,
             run_cfg: *const monitor.StoredRunConfig,
         ) ?[]const u8 {
-            if (reminderPolicyDenialReason(app, agent)) |reason| return reason;
+            if (reminderPolicyDenialReason(app, agent, null)) |reason| return reason;
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {

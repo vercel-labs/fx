@@ -3485,6 +3485,43 @@ pub fn commandStateKeyForContext(
     );
 }
 
+pub fn structuredToolStateKey(
+    arena: Allocator,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+    targets: []const permissions.PermissionCallTarget,
+) !session_permission_state.RuleKey {
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
+    try writeIdentityField(&canonical.writer, tool_name);
+    try writeIdentityField(&canonical.writer, arguments_json);
+    for (targets) |target| {
+        try writeIdentityField(&canonical.writer, target.role);
+        try writeIdentityField(&canonical.writer, target.path);
+    }
+    const bytes = try canonical.toOwnedSlice();
+    return session_permission_state.RuleKey.init(.structured_tool, bytes);
+}
+
+/// Builds the exact saved-session rule key for a monitor reminder start call
+/// (`permission = monitor`, `target_kind = .none`), sharing `structuredToolStateKey`
+/// with `permissionStateKeyForCall` so admission and runtime re-checks cannot drift.
+pub fn monitorReminderStateKey(
+    arena: Allocator,
+    workspace_root: []const u8,
+    arguments_json: []const u8,
+) !session_permission_state.RuleKey {
+    var targets = try permissions.permissionTargetsForCall(
+        arena,
+        workspace_root,
+        .{ .id = "", .name = "monitor", .arguments_json = arguments_json },
+        .none,
+    );
+    defer targets.deinit(arena);
+    return structuredToolStateKey(arena, "monitor", arguments_json, targets.items);
+}
+
 pub fn permissionStateKeyForCall(
     input: Input,
     arena: Allocator,
@@ -3498,19 +3535,9 @@ pub fn permissionStateKeyForCall(
         return commandStateKeyForContext(arena, command);
     }
 
-    var canonical: std.Io.Writer.Allocating = .init(arena);
-    defer canonical.deinit();
-    try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
     var targets = try permissionTargetsForCall(input, arena, call);
     defer targets.deinit(arena);
-    try writeIdentityField(&canonical.writer, call.name);
-    try writeIdentityField(&canonical.writer, call.arguments_json);
-    for (targets.items) |target| {
-        try writeIdentityField(&canonical.writer, target.role);
-        try writeIdentityField(&canonical.writer, target.path);
-    }
-    const bytes = try canonical.toOwnedSlice();
-    return session_permission_state.RuleKey.init(.structured_tool, bytes);
+    return structuredToolStateKey(arena, call.name, call.arguments_json, targets.items);
 }
 
 fn commandPermissionIdentityForContext(
@@ -13225,4 +13252,20 @@ test "monitor reminder start uses monitor permission with no command target, whi
     };
     try std.testing.expect(!try callUsesCommandAuthority(registry, arena, list_call));
     try std.testing.expectEqualStrings("terminal", try permissionNameForCallWithRegistry(registry, arena, list_call));
+
+    // Shared reminder state key matches admission's `permissionStateKeyForCall` byte-for-byte.
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const admission_key = try permissionStateKeyForCall(input, arena, reminder);
+    const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
+    try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
 }

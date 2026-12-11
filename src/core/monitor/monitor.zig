@@ -210,6 +210,9 @@ pub const Item = struct {
     next_run_ms: ?i64 = null,
     /// Reminder prompt text (non-null only for `.reminder`).
     prompt: ?[]u8 = null,
+    /// Raw start arguments JSON for `.reminder`, used to re-check live
+    /// saved-session permission rules on each firing.
+    start_args_json: ?[]u8 = null,
     /// Baseline of the last completed non-timeout scheduled command run.
     baseline: ?schedule_mod.RunFingerprint = null,
     first_run_done: bool = false,
@@ -236,11 +239,13 @@ pub const Seen = struct {
     label: []u8,
     last_event_ms: ?i64,
     next_run_ms: ?i64,
+    start_args_json: ?[]u8 = null,
 
     pub fn deinit(self: Seen, alloc: Allocator) void {
         alloc.free(self.id);
         alloc.free(self.exec_id);
         alloc.free(self.label);
+        if (self.start_args_json) |args| alloc.free(args);
     }
 };
 
@@ -503,6 +508,7 @@ pub const Registry = struct {
         every_text: []const u8,
         every_ms: i64,
         next_run_ms: i64,
+        start_args_json: ?[]const u8,
     ) AddError![]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -522,6 +528,8 @@ pub const Registry = struct {
         errdefer self.alloc.free(owned_every);
         const owned_prompt = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned_prompt);
+        const owned_args: ?[]u8 = if (start_args_json) |raw| try self.alloc.dupe(u8, raw) else null;
+        errdefer if (owned_args) |raw| self.alloc.free(raw);
         const caller_id = try alloc.dupe(u8, owned_id);
         errdefer alloc.free(caller_id);
 
@@ -535,6 +543,7 @@ pub const Registry = struct {
             .every_ms = every_ms,
             .next_run_ms = next_run_ms,
             .prompt = owned_prompt,
+            .start_args_json = owned_args,
         });
         self.next_id = minted_num +| 1;
         self.version += 1;
@@ -647,6 +656,8 @@ pub const Registry = struct {
             errdefer alloc.free(exec_id);
             const label = try alloc.dupe(u8, item.label);
             errdefer alloc.free(label);
+            const start_args: ?[]u8 = if (item.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
+            errdefer if (start_args) |raw| alloc.free(raw);
             try out.append(alloc, .{
                 .kind = item.kind,
                 .id = id,
@@ -654,6 +665,7 @@ pub const Registry = struct {
                 .label = label,
                 .last_event_ms = item.last_event_ms,
                 .next_run_ms = item.next_run_ms,
+                .start_args_json = start_args,
             });
         }
         return out.toOwnedSlice(alloc);
@@ -1508,6 +1520,7 @@ fn freeItem(alloc: Allocator, item: Item) void {
     }
     if (item.every_text) |value| alloc.free(value);
     if (item.prompt) |value| alloc.free(value);
+    if (item.start_args_json) |value| alloc.free(value);
     if (item.run_config) |cfg_val| {
         var cfg = cfg_val;
         cfg.deinit();
@@ -1976,7 +1989,7 @@ test "reminder: fires every interval without repeat suppression, skips on queue 
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    const id = try registry.addReminder(alloc, "daily", "Triage CVEs", "1d", 86_400_000, 100_000);
+    const id = try registry.addReminder(alloc, "daily", "Triage CVEs", "1d", 86_400_000, 100_000, null);
     defer alloc.free(id);
 
     // Before due: buffered.
