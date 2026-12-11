@@ -58,6 +58,7 @@ import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
+import { withoutShellTermNotice } from "./shell-job-notice";
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
@@ -16438,7 +16439,7 @@ const EXIT_CUTS = [
 /// What fx wrote to stderr, without the line the wrapper's shell writes for a
 /// child that SIGTERM ended.
 function fxStderr(path: string): string {
-  return readFileSync(path, "utf8").split("\n").filter((line) => line !== "Terminated").join("\n");
+  return withoutShellTermNotice(readFileSync(path, "utf8"));
 }
 
 /// Quits with /exit, holds the exit in the terminal's release, cuts it as

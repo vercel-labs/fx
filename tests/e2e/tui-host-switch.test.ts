@@ -27,6 +27,7 @@ import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
+import { withoutShellTermNotice } from "./shell-job-notice";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -1362,7 +1363,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(scrollback.split(`Resume this session with:\nfx --resume ${mainId}`).length - 1).toBe(1);
           expect(scrollback.split("Resume this session with:").length - 1).toBe(1);
           // The wrapper's shell says when SIGTERM ended its child.
-          expect(readFileSync(stderrPath, "utf8").split("\n").filter((line) => line !== "Terminated").join("\n")).toBe("");
+          expect(withoutShellTermNotice(readFileSync(stderrPath, "utf8"))).toBe("");
         } finally {
           await session?.kill();
           gateway.stop();
