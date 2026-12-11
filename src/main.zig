@@ -8673,6 +8673,44 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !vo
     }
 }
 
+test "a close, a switch, and fx's end stop every subagent's worker before they join any agent's commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const Stop = enum { close_first_instance, switch_subagents, stop_children };
+    for ([_]Stop{ .close_first_instance, .switch_subagents, .stop_children }) |stop| {
+        const alloc = std.testing.allocator;
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        if (stop == .close_first_instance) _ = try addTestInstanceAgent(&app, "second");
+        const first = try addTestChildAgent(&app, "child-1");
+        const second = try addTestChildAgent(&app, "child-2");
+        // Runs inside the first join of an agent's commands, the wait that can take seconds: by then the
+        // other subagent's worker must be stopped too, or it starts its queued prompt meanwhile.
+        const Seen = struct {
+            var workers: [2]*WorkerRuntime = undefined;
+            var all_stopped_at_first_join: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_stopped_at_first_join != null) return;
+                all_stopped_at_first_join = workers[0].interactiveAdmissionSnapshot() == .stopped and
+                    workers[1].interactiveAdmissionSnapshot() == .stopped;
+            }
+        };
+        Seen.workers = .{ &first.agent.worker, &second.agent.worker };
+        Seen.all_stopped_at_first_join = null;
+        managed_execution.test_stop_window_hook = .{ .context = &app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (stop) {
+            .close_first_instance => try App.AgentsAppRuntime.closeFirstInstance(&app),
+            .switch_subagents => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+            .stop_children => App.AgentsAppRuntime.stopChildren(&app, .cooperative),
+        }
+
+        try std.testing.expectEqual(@as(?bool, true), Seen.all_stopped_at_first_join);
+    }
+}
+
 test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

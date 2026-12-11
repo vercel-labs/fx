@@ -3304,15 +3304,7 @@ pub fn Runtime(comptime App: type) type {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
             }
-            // Each worker stops, its cancel and its stop in one step, before any thread is joined below, so none
-            // starts a queued prompt that `dropSet` then misses (`tests/tla/submit_gate/SubmitGate.tla`
-            // NoSilentDrop, `mutant-join-before-stop`, `mutant-cancel-then-stop`).
-            for (set) |entry| {
-                entry.agent.worker.requestShutdown();
-                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-                if (comptime agents.hasAgentField(App, "mcp_call")) entry.agent.mcp_call.end();
-                entry.agent.managed_executions.shutdown();
-            }
+            stopWorkersThenCommands(set, .cooperative);
             for (set) |entry| {
                 if (entry.agent.worker_thread) |thread| thread.join();
                 entry.agent.worker_thread = null;
@@ -3811,12 +3803,7 @@ pub fn Runtime(comptime App: type) type {
             // so each worker is told to stop and each slot lets go before any
             // agent is freed, as `dropHosted` does for one. One whose slot
             // never lets go is closed but kept.
-            for (app.child_agents.items) |child| {
-                child.agent.worker.requestShutdown();
-                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
-                if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
-                child.agent.managed_executions.shutdown();
-            }
+            stopWorkersThenCommands(app.child_agents.items, .cooperative);
             for (app.child_agents.items) |child| _ = child.bound.waitReleased(releaseTimeoutMs());
             var index = app.child_agents.items.len;
             while (index > 0) {
@@ -3895,15 +3882,25 @@ pub fn Runtime(comptime App: type) type {
             // screen first.
             attach(app, null);
             closeHandoffs(app);
-            for (app.child_agents.items) |child| {
+            stopWorkersThenCommands(app.child_agents.items, mode);
+        }
+
+        /// Stops a set of agents that a close, a switch, or the end of fx counts and drops, in two passes, the
+        /// one shape every such stop takes. First every worker stops, its cancel and its stop in one step, and its
+        /// commands' requests stop waiting for it, so the stops below never wait on them. Only then are the
+        /// agents' commands stopped and their threads joined, which can take seconds for a command that ignores
+        /// its stop. A worker still running during one agent's join would start its queued prompt, which the
+        /// count after misses (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`,
+        /// `mutant-join-before-stop-all`, `mutant-cancel-then-stop`).
+        fn stopWorkersThenCommands(set: []const *ChildAgent, comptime mode: ChildStop) void {
+            for (set) |child| {
                 child.agent.worker.requestShutdown();
-                // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
                 if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
-                switch (mode) {
-                    .cooperative => child.agent.managed_executions.shutdown(),
-                    .force => child.agent.managed_executions.terminateForProcessExit(),
-                }
             }
+            for (set) |child| switch (mode) {
+                .cooperative => child.agent.managed_executions.shutdown(),
+                .force => child.agent.managed_executions.terminateForProcessExit(),
+            };
         }
 
         /// Closes the hand-offs at shutdown, releasing every slot thread still

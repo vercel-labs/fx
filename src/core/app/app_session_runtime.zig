@@ -19030,6 +19030,39 @@ test "a /new that fails after its new session opened leaves the prompts pending 
     try std.testing.expectEqual(@as(usize, 0), try withdrawalsInLog(&app, old_id));
 }
 
+test "a switch that fails after it closed a saved session says its only queued prompt, which had no record, was not saved" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    // A saved session whose one queued prompt has no record, as after a failed write of its accepted input.
+    app.agent().worker.queued_unrecorded = 1;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.queuedPromptCount());
+
+    // The switch closed the session and opened none, then failed.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+}
+
 test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
