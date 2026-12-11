@@ -129,6 +129,11 @@ RIGHT_NESTED_CAT = "".join(f'"{part}" ++ (' for part in ["agent_", "turn_"] + ["
 # the same empty name twice: 2^300 joinings, two of them distinct.
 REPEATED_CAT = '(if (c) "x" else "agent_turn_settings")' + ' ++ (if (c) "" else "")' * 300
 
+def in_sources(path: str, sources: str | tuple[str, ...]) -> bool:
+    """Whether `path` is one of a rule's sources or inside one of them."""
+    return any(check_boundaries.inside(path, place) for place in ((sources,) if isinstance(sources, str) else sources))
+
+
 def test_only_declarations(facts: zig_facts.Facts) -> set[str]:
     """The names of the file's private top-level declarations that only its
     tests reach: some code uses one, and each use of it outside its own body
@@ -1706,26 +1711,34 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         # pub, or used by production code would let its rule pass code it
         # must check, and the checker itself only needs the file to exist.
         # The deep review of #5398: a Scan's `allowed_in` names the same kind
-        # of test helper, such as the indexer rule's `runGitForTest`.
+        # of test helper, such as the indexer rule's `runGitForTest`. The deep
+        # review of #5480: each entry must also still allow something its rule
+        # finds, as a door scan's `allowed_in` entries must.
+        tree = check_boundaries.Tree(ROOT)
         checked = 0
         for name, rules in check_boundaries.RULES.items():
             for rule in rules:
                 if isinstance(rule, check_boundaries.DoorScan):
-                    listed = rule.allowed_decls
+                    field, run = "allowed_decls", check_boundaries.door_scan
                 elif isinstance(rule, check_boundaries.Scan):
-                    listed = rule.allowed_in
+                    field, run = "allowed_in", check_boundaries.scan
                 else:
                     continue
+                listed = getattr(rule, field)
                 if not listed:
                     continue
                 read = zig_facts.read(ROOT, sorted({path for path, _ in listed}))
-                for path, decl in listed:
+                for index, (path, decl) in enumerate(listed):
                     with self.subTest(name, path=path, decl=decl):
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
                         facts = read[path]
                         found = [entry for entry in facts.decls if entry[4] == decl and not entry[2]]
                         self.assertTrue(found, f"{path} declares no {decl} at its top level")
                         self.assertFalse(any(entry[3] for entry in found), f"{path}: {decl} is pub")
                         self.assertIn(decl, test_only_declarations(facts), f"{path}: {decl} is unused, or code outside the tests uses it")
+                        rest = tuple(entry for at, entry in enumerate(listed) if at != index)
+                        unlisted = dataclasses.replace(rule, sources=(path,), **{field: rest})
+                        self.assertTrue(run(tree, unlisted), f"{path}: the rule finds nothing that the entry for {decl} allows")
                         checked += 1
         self.assertGreater(checked, 3)
 
@@ -1764,12 +1777,13 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                 if not isinstance(rule, check_boundaries.DoorScan) or not rule.allowed_in:
                     continue
                 read = zig_facts.read(ROOT, sorted({path for path, _ in rule.allowed_in}), calls=True)
-                for path, function in rule.allowed_in:
+                for index, (path, function) in enumerate(rule.allowed_in):
                     with self.subTest(name, path=path, function=function):
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
                         if function:
                             functions = read[path].functions or ()
                             self.assertIn(function, {named for _first, _last, named in functions}, f"{path} has no function {function}")
-                        unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for entry in rule.allowed_in if entry != (path, function)))
+                        unlisted = dataclasses.replace(rule, sources=(path,), allowed_in=tuple(entry for at, entry in enumerate(rule.allowed_in) if at != index))
                         self.assertTrue(check_boundaries.door_scan(tree, unlisted), f"{path}: the rule finds nothing that the entry for {function or 'code outside its functions'} allows")
                         checked += 1
         self.assertGreater(checked, 100)
@@ -1777,19 +1791,103 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
     def test_each_function_the_process_door_excepts_still_starts_a_process(self) -> None:
         # The deep review of #5442: an exception whose function is gone or no
         # longer starts a process lets a later start in a function of that
-        # name pass, so each one must still allow a start the rule finds.
+        # name pass, so each one must still allow a start the rule finds. Each
+        # check leaves out only its own entry, so a second copy of an entry
+        # fails it, as an entry that nothing needs does.
         tree = check_boundaries.Tree(ROOT)
         checked = 0
         for name, rules in check_boundaries.RULES.items():
             for rule in rules:
                 if not isinstance(rule, check_boundaries.StartDoor) or not rule.exceptions:
                     continue
-                for path, function, _reason in rule.exceptions:
+                for index, (path, function, _reason) in enumerate(rule.exceptions):
                     with self.subTest(name, path=path, function=function):
-                        unlisted = dataclasses.replace(rule, sources=(path,), exceptions=tuple(entry for entry in rule.exceptions if entry[:2] != (path, function)))
+                        self.assertTrue(in_sources(path, rule.sources), f"{path} is outside the rule's sources")
+                        unlisted = dataclasses.replace(rule, sources=(path,), exceptions=tuple(entry for at, entry in enumerate(rule.exceptions) if at != index))
                         self.assertTrue(check_boundaries.start_door(tree, unlisted), f"{path}: {function} starts no process the rule finds")
                         checked += 1
         self.assertGreater(checked, 0)
+
+    def test_each_place_a_rule_allows_still_holds_what_the_rule_finds(self) -> None:
+        # From #5480's ship gate (FXC-3783): an `allowed` file or folder, or an
+        # import path or module name a rule allows, that holds nothing its rule
+        # finds lets later code there pass. Each must be listed once, be inside
+        # the rule's sources, and hold something the rule finds with only that
+        # entry left out, but the doors below, which a rule allows on purpose
+        # because they are the code it protects. `std` is every file's own and
+        # is not checked.
+        doors = {
+            # GatewayRouting's own file: the rule makes it the one place that
+            # sets a request's routing.
+            ("gateway-routing", "Scan", "src/core/config/model_capabilities.zig"),
+            # The session store below Session.writeHeld: its log writer
+            # appends the lines that writeHeld lets through.
+            ("session-log-writer", "DoorScan", "src/core/session_manager"),
+            # The field's owner, as in the same rule's Scan of the field.
+            ("turn-settings", "FieldSwitchScan", "src/core/agent/worker_runtime.zig"),
+            # The mod store's three files may import each other.
+            ("mods-store", "OwnImports", "src/core/mods/store.zig"),
+        }
+        run = {
+            check_boundaries.Scan: check_boundaries.scan,
+            check_boundaries.DoorScan: check_boundaries.door_scan,
+            check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
+            check_boundaries.StartDoor: check_boundaries.start_door,
+        }
+        tree = check_boundaries.Tree(ROOT)
+        idle = set()
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                kind = type(rule).__name__
+                if type(rule) in run:
+                    self.assertEqual(len(set(rule.allowed)), len(rule.allowed), f"{name}: {kind} lists an allowed place twice")
+                    for index, place in enumerate(rule.allowed):
+                        self.assertTrue(in_sources(place, rule.sources), f"{name}: {kind} allows {place}, which is outside the rule's sources")
+                        rest = tuple(entry for at, entry in enumerate(rule.allowed) if at != index)
+                        sources = (place,) if place.endswith(".zig") else place
+                        if not run[type(rule)](tree, dataclasses.replace(rule, sources=sources, allowed=rest)):
+                            idle.add((name, kind, place))
+                        checked += 1
+                elif isinstance(rule, check_boundaries.OwnImports):
+                    self.assertEqual(len(set(rule.paths)), len(rule.paths), f"{name}: {kind} lists an import path twice")
+                    for index, path in enumerate(rule.paths):
+                        rest = tuple(entry for at, entry in enumerate(rule.paths) if at != index)
+                        if not check_boundaries.own_imports(tree, dataclasses.replace(rule, paths=rest)):
+                            idle.add((name, kind, path))
+                        checked += 1
+                    for module in sorted(rule.names - {"std"}):
+                        if not check_boundaries.own_imports(tree, dataclasses.replace(rule, names=rule.names - {module})):
+                            idle.add((name, kind, module))
+                        checked += 1
+        self.assertGreater(checked, 20)
+        # A door that holds code the rule finds no longer needs its place here.
+        self.assertEqual(doors, idle)
+
+    def test_each_front_door_is_imported_from_outside_its_module(self) -> None:
+        # From #5512's ship gate (FXC-3808): a front door that no file outside
+        # its module imports is stale, as an allowed place that holds nothing
+        # its rule finds is: the module moved or lost its callers, and its rule
+        # guards a door that nothing uses. Imports are read as the front-door
+        # rule reads them, as written and as the file they really are, and the
+        # test roots, which import every file with tests, do not count.
+        tree = check_boundaries.Tree(ROOT)
+        checked = 0
+        for name, rules in check_boundaries.RULES.items():
+            for rule in rules:
+                if isinstance(rule, check_boundaries.FrontDoor):
+                    module, door = rule.folder, f"{rule.folder}/{rule.door}"
+                elif isinstance(rule, check_boundaries.NameFrontDoor):
+                    module, door = rule.module, rule.module
+                else:
+                    continue
+                sources = tree.files(".", f":(exclude){module}", f":(exclude){check_boundaries.UNIT_TEST_LIST}", f":(exclude){check_boundaries.FUZZ_ROOT}")
+                tree.load(sources)
+                with self.subTest(name, door=door):
+                    imported = any(door in found.paths() for source in sources for found in tree.imports(source))
+                    self.assertTrue(imported, f"{name}: no file outside the module imports its front door {door}")
+                checked += 1
+        self.assertGreater(checked, 10)
 
     def test_a_session_log_append_after_the_first_test_is_found(self) -> None:
         repo = Repo(self)

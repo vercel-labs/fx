@@ -382,7 +382,8 @@ fn writeByteSize(writer: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
     const kib: u64 = 1024;
     const mib: u64 = 1024 * kib;
     if (bytes < mib) return writer.print("{d} KiB", .{@max(1, (bytes + kib / 2) / kib)});
-    const tenths = (bytes * 10 + mib / 2) / mib;
+    // A sparse file's size can fill the u64, so the tenths need more bits.
+    const tenths = (@as(u128, bytes) * 10 + mib / 2) / mib;
     try writer.print("{d}.{d} MiB", .{ tenths / 10, tenths % 10 });
 }
 
@@ -3792,6 +3793,11 @@ test "a too-large notice names the image, its size, the limit, and what to do" {
         .{
             .image = .{ .name = null, .size_bytes = null, .is_png = true },
             .expected = "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.",
+        },
+        .{
+            // A sparse file can claim any size a 64-bit offset holds.
+            .image = .{ .name = "sparse.png", .size_bytes = std.math.maxInt(u64), .is_png = true },
+            .expected = "sparse.png is 17592186044416.0 MiB, more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.",
         },
         .{
             .image = .{ .name = "evil\x1b]0;x\x07.webp", .size_bytes = 30 * mib, .is_png = false },

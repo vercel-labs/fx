@@ -786,24 +786,34 @@ pub fn sourcePresence(
     };
 }
 
-/// Whether reading the Gateway's credential with `preferred` can find a saved
+pub fn geminiApiKeyEnvPresent() bool {
+    return nonEmptyEnvValue("GEMINI_API_KEY") != null;
+}
+
+/// Whether reading `provider`'s credential with `preferred` can find a saved
 /// one, from presence alone: no secret is read and nothing asks the person,
 /// so a run can answer before its read ends. False only when each source the
-/// read would try is missing; storage that cannot tell may hold one. An
-/// environment credential counts as missing: a caller asks only when none
-/// is set.
-pub fn savedGatewayCredentialMayExist(secret_store: host.SecretStore, preferred: ?Source) bool {
-    const sources: []const Source = if (effectivePreferred(.gateway, preferred)) |source| &.{source} else &.{ .fx_login, .stored_key };
+/// read would try is missing; storage that cannot tell may hold one.
+pub fn savedCredentialMayExist(
+    secret_store: host.SecretStore,
+    provider: model_provider.ProviderId,
+    preferred: ?Source,
+) bool {
+    const sources: []const Source = switch (provider) {
+        .gateway => if (effectivePreferred(.gateway, preferred)) |source| &.{source} else &.{ .fx_login, .stored_key },
+        .google => if (effectivePreferred(.google, preferred)) |source| &.{source} else &.{ .google_subscription, .gemini_api_key },
+        .codex, .grok, .configured => return true,
+    };
     for (sources) |source| {
         switch (source) {
-            .fx_login, .stored_key => if (sourcePresence(secret_store, source) != .missing) return true,
+            .fx_login, .stored_key, .google_subscription, .gemini_api_key => if (sourcePresence(secret_store, source) != .missing) return true,
             else => return true,
         }
     }
     return false;
 }
 
-test "a saved Gateway credential may exist unless each source the read tries is missing" {
+test "a saved credential may exist unless each source the read tries is missing" {
     const Store = struct {
         fn presence(raw: ?*anyopaque) host.SecretStorePresence {
             const value: *const host.SecretStorePresence = @ptrCast(@alignCast(raw.?));
@@ -814,21 +824,36 @@ test "a saved Gateway credential may exist unless each source the read tries is 
     var store = host.unavailable_secret_store;
     store.context = &stored;
     store.presence_fn = Store.presence;
-    // Tests keep the fx login in a profile that holds none.
+    // Tests keep the fx login and Google login in a profile that holds none.
     var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(std.testing.allocator);
     defer home.deinit();
-    try std.testing.expect(!savedGatewayCredentialMayExist(store, null));
-    try std.testing.expect(!savedGatewayCredentialMayExist(store, .fx_login));
-    try std.testing.expect(!savedGatewayCredentialMayExist(store, .stored_key));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, null));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .fx_login));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .stored_key));
     // A ChatGPT preference reads as none for the Gateway.
-    try std.testing.expect(!savedGatewayCredentialMayExist(store, .chatgpt_subscription));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .chatgpt_subscription));
     stored = .present;
-    try std.testing.expect(savedGatewayCredentialMayExist(store, null));
-    try std.testing.expect(!savedGatewayCredentialMayExist(store, .fx_login));
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, null));
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, .fx_login));
     stored = .unavailable;
-    try std.testing.expect(savedGatewayCredentialMayExist(store, .stored_key));
-    try std.testing.expect(savedGatewayCredentialMayExist(host.unavailable_secret_store, .ai_gateway_api_key));
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, .stored_key));
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .gateway, .ai_gateway_api_key));
+
+    // Google checks google_subscription and gemini_api_key.
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, null));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .google_subscription));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .gemini_api_key));
+    var fake_google: google_session.FakeGoogleKeychain = .{
+        .alloc = std.testing.allocator,
+        .value = try std.testing.allocator.dupe(u8, "{}"),
+    };
+    defer fake_google.deinit();
+    fake_google.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, null));
+    try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, .google_subscription));
+    try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .gemini_api_key));
 }
 
 /// Shared admission for reading a saved OAuth credential.

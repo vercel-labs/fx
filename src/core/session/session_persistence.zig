@@ -1421,6 +1421,14 @@ test "the folder restart passes the launch's waiting first prompt on after --" {
     try std.testing.expectEqualStrings("-fix the bug", with_prompt[5]);
 }
 
+test "the folder restart says why it prints a launch prompt: it was for another session, or the launch named none (D112)" {
+    var relaunch = try FolderRelaunch.init("/a", "abc123");
+    // A prompt kept for a restart is for another session unless the launch named none.
+    try std.testing.expectEqualStrings("the first prompt of the launch was for another session, so it was not sent", relaunch.unsentReason());
+    relaunch.unsent_named_session = false;
+    try std.testing.expectEqualStrings("the launch named no session, so its first prompt was not sent", relaunch.unsentReason());
+}
+
 test "the folder restart starts fx with the launch's flags and the mode the person chose, which wins (D112)" {
     const alloc = std.testing.allocator;
     var relaunch = try FolderRelaunch.init("/a/b", "abc123");

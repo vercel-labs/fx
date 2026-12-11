@@ -79,9 +79,6 @@ pub const OmissionReason = enum {
     /// The caller's instruction filter left the file out. Last, so the backing
     /// integers of the earlier reasons stay as they are.
     hook_denied,
-    /// The permission policy does not allow reading the file outside the
-    /// workspace without asking (`InstructionReadPolicy`).
-    read_not_allowed,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -95,7 +92,6 @@ pub const OmissionReason = enum {
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
             .hook_denied => "a hook left it out",
-            .read_not_allowed => "the permission policy does not allow reading it",
         };
     }
 };

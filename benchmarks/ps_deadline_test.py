@@ -81,15 +81,18 @@ REGEX_BEFORE = set("(,=:[!&|?{};+-*%<>~^")
 # that may start a regex literal, and in a template's `${ }` its braces.
 CODE_STOP = re.compile(r"//|/\*|[\"'`/]")
 NESTED_CODE_STOP = re.compile(r"//|/\*|[\"'`/{}]")
+# The characters that end a ' or " string's text, and the tokens that stop a
+# template's text. STRING_BODY and TEMPLATE_STOP read them, and so do the
+# indexes of _LiteralEnds.
+STRING_ENDS = {quote: quote + "\n" for quote in "'\""}
+TEMPLATE_TOKENS = ("`", "${")
 # The text of a ' or " string up to its quote or the end of its line; a
 # backslash takes the next character with it, a line break too.
-STRING_BODY = {
-    quote: re.compile(r"(?:[^" + quote + r"\\\n]|\\[\s\S]?)*") for quote in "'\""
-}
+STRING_BODY = {quote: re.compile(r"(?:[^" + re.escape(ends) + r"\\]|\\[\s\S]?)*") for quote, ends in STRING_ENDS.items()}
 # A regex literal's text up to its `/`: a `/` in a [class] does not end it,
 # and it ends at the end of its line.
 REGEX_BODY = re.compile(r"(?:[^\\\n/\[]|\\[\s\S]?|\[(?:[^\\\n\]]|\\[\s\S]?)*\]?)*")
-TEMPLATE_STOP = re.compile(r"\\[\s\S]?|`|\$\{")
+TEMPLATE_STOP = re.compile(r"\\[\s\S]?|" + "|".join(re.escape(token) for token in TEMPLATE_TOKENS))
 NOT_NEWLINE = re.compile(r"[^\n]")
 
 
@@ -144,9 +147,26 @@ class _Lexer:
         end = self.text.find("*/", at + 2)
         return self.size if end < 0 else end + 2
 
+    def quoted_end(self, at: int) -> int:
+        """Where the text of the ' or " string whose quote is at `at` ends:
+        at its closing quote, at a line break, or at the end of the text."""
+        return STRING_BODY[self.text[at]].match(self.text, at + 1).end()
+
+    def regex_end(self, start: int) -> int:
+        """Where the text of a regex literal that starts at `start` ends: at
+        its closing `/`, at a line break, or at the end of the text."""
+        return REGEX_BODY.match(self.text, start).end()
+
+    def template_stop(self, index: int) -> tuple[int, str, int] | None:
+        """The next place in a template's text, from `index`, that the
+        reader acts on: a backslash with the character it takes, a backtick,
+        or a `${`, as (start, token, end); None when there is none."""
+        stop = TEMPLATE_STOP.search(self.text, index)
+        return None if stop is None else (stop.start(), stop.group(), stop.end())
+
     def quoted(self, at: int) -> int:
         """Reads the ' or " string whose quote is at `at`; returns the index after it."""
-        end = STRING_BODY[self.text[at]].match(self.text, at + 1).end()
+        end = self.quoted_end(at)
         self.keep(at, at + 1)
         self.literal(at + 1, end)
         self.keep(end, end + 1)
@@ -158,56 +178,82 @@ class _Lexer:
         if self.text[at] != "`":
             return self.quoted(at)
         self.keep(at, at + 1)
-        return self.read([[_TEMPLATE, at, at + 1]], at + 1)
+        return self.read([[_TEMPLATE, at, at + 1, []]], at + 1)
 
     def code(self) -> None:
         """Reads the whole text as code."""
-        self.read([[_CODE, False, 0, ""]], 0)
+        self.read([[_CODE, False, "", []]], 0)
+
+    # Where each frame ended from each state it passed (_EndsLexer); the
+    # main read notes none.
+    frame_ends: dict[tuple[int, bool | None], int] | None = None
+
+    def close(self, stack: list[list], end: int) -> int:
+        """Ends the frame on top of `stack` at `end`: just after the `}` of
+        nested code, or the index of a template's closing backtick, or the
+        end of the text. Returns where the read goes on."""
+        frame = stack.pop()
+        if self.frame_ends is not None:
+            for state in frame[-1]:
+                self.frame_ends[state] = end
+        if frame[0] == _TEMPLATE:
+            self.ends[frame[1]] = end
+            return self.size if end >= self.size else end + 1
+        if stack and stack[-1][0] == _CODE:
+            stack[-1][2] = "}"
+        return end
 
     def read(self, stack: list[list], index: int) -> int:
         """Reads from `index` until `stack` is empty; returns where it ended.
-        A code frame is [_CODE, nested, depth, last]: in a template's `${`
-        (nested) it ends at the `}` that closes it, `depth` counts the `{`
-        open inside it, and `last` is the last character read, which tells a
-        regex literal from a division. A template frame is [_TEMPLATE, at,
-        start]: the index of its backtick, and where its text not yet kept
-        starts (None while a `${ }` in it is read)."""
+        A code frame is [_CODE, nested, last, states]: nested code, after a
+        template's `${` or a `{` in nested code, ends at the `}` that closes
+        it, and `last` is the last character read, which tells a regex
+        literal from a division. A
+        template frame is [_TEMPLATE, at, start, states]: the index of its
+        backtick, and where its text not yet kept starts (None while a `${ }`
+        in it is read). How a frame goes on from a place depends only on that
+        place, on its kind, and for code on whether a regex may start there;
+        an ends-only read (frame_ends) notes each such state a frame passes
+        in `states`, and a later read that comes to one of them steps to the
+        end of that frame (close)."""
         text, size = self.text, self.size
+        frame_ends = self.frame_ends
         while stack:
             frame = stack[-1]
+            if frame_ends is not None:
+                state = (index, None if frame[0] == _TEMPLATE else frame[2] == "" or frame[2] in REGEX_BEFORE)
+                known = frame_ends.get(state)
+                if known is not None:
+                    index = self.close(stack, known)
+                    continue
+                frame[-1].append(state)
             if frame[0] == _TEMPLATE:
-                at = frame[1]
                 start = index if frame[2] is None else frame[2]
                 frame[2] = start
-                stop = TEMPLATE_STOP.search(text, index)
+                stop = self.template_stop(index)
                 if stop is None:
                     self.literal(start, size)
-                    self.ends[at] = size
-                    stack.pop()
-                    index = size
+                    index = self.close(stack, size)
                     continue
-                where, token = stop.start(), stop.group()
+                where, token, after = stop
                 if token == "`":
                     self.literal(start, where)
                     self.keep(where, where + 1)
-                    self.ends[at] = where
-                    stack.pop()
-                    index = where + 1
+                    index = self.close(stack, where)
                 elif token == "${":
                     self.literal(start, where)
                     self.keep(where, where + 2)
                     frame[2] = None
-                    stack.append([_CODE, True, 0, ""])
+                    stack.append([_CODE, True, "", []])
                     index = where + 2
                 else:
-                    index = stop.end()
+                    index = after
                 continue
-            nested, depth, last = frame[1], frame[2], frame[3]
+            nested, last = frame[1], frame[2]
             stop = (NESTED_CODE_STOP if nested else CODE_STOP).search(text, index)
             if stop is None:
                 self.keep(index, size)
-                stack.pop()
-                index = size
+                index = self.close(stack, size)
                 continue
             at, token = stop.start(), stop.group()
             plain = text[index:at].rstrip()
@@ -221,15 +267,15 @@ class _Lexer:
                 index = self.quoted(at)
                 last = token
             elif token == "`":
-                frame[2], frame[3] = depth, token
+                frame[2] = token
                 self.keep(at, at + 1)
-                stack.append([_TEMPLATE, at, at + 1])
+                stack.append([_TEMPLATE, at, at + 1, []])
                 index = at + 1
                 continue
             elif token == "/":
                 self.keep(at, at + 1)
                 if last == "" or last in REGEX_BEFORE:
-                    end = REGEX_BODY.match(text, at + 1).end()
+                    end = self.regex_end(at + 1)
                     self.literal(at + 1, end)
                     self.keep(end, end + 1)
                     index = end + 1
@@ -237,35 +283,81 @@ class _Lexer:
                     index = at + 1
                 last = "/"
             elif token == "{":
+                # The code up to the matching `}` is read as nested code of
+                # its own, after which this code goes on as after a `}`.
                 self.keep(at, at + 1)
-                depth += 1
-                last = token
+                frame[2] = last
+                stack.append([_CODE, True, token, []])
                 index = at + 1
+                continue
             else:
                 self.keep(at, at + 1)
-                index = at + 1
-                if depth == 0:
-                    stack.pop()
-                    continue
-                depth -= 1
-                last = token
-            frame[2], frame[3] = depth, last
+                index = self.close(stack, at + 1)
+                continue
+            frame[2] = last
         return index
 
+class _AlignedStops:
+    """For a scan that steps over each backslash and the character after it,
+    as STRING_BODY and TEMPLATE_STOP read a literal, the first place from an
+    index where it meets one of the characters that `pattern` finds. A stop
+    is met unless an odd run of backslashes right before it takes it; the
+    run's length is known for each stop once. Only the first stop after a
+    start can have a run that begins before the start, so only it needs its
+    count from the start itself."""
 
-class _CommentEnds:
-    """The line breaks and the */ of a text, each list found once, so the
-    reads that string_end starts inside other strings find a comment's end
-    by a binary search: a comment that is not closed runs to the end of the
-    text, and a str.find from each start read it again for each."""
+    def __init__(self, text: str, pattern: re.Pattern[str]) -> None:
+        self.places: list[int] = []
+        self.runs_from: list[int] = []
+        met: list[bool] = []
+        for found in pattern.finditer(text):
+            place = found.start()
+            run_from = place
+            while run_from > 0 and text[run_from - 1] == "\\":
+                run_from -= 1
+            self.places.append(place)
+            self.runs_from.append(run_from)
+            met.append((place - run_from) % 2 == 0)
+        # next_met[i] is the first stop at or after the i-th that a scan
+        # from before its run meets.
+        self.next_met = [len(met)] * (len(met) + 1)
+        for number in range(len(met) - 1, -1, -1):
+            self.next_met[number] = number if met[number] else self.next_met[number + 1]
+
+    def first(self, start: int) -> int | None:
+        """The first stop that a scan from `start` meets, or None."""
+        number = bisect.bisect_left(self.places, start)
+        if number == len(self.places):
+            return None
+        place = self.places[number]
+        if self.runs_from[number] < start:
+            if (place - start) % 2 == 0:
+                return place
+            number += 1
+        found = self.next_met[number]
+        return self.places[found] if found < len(self.places) else None
+
+
+class _LiteralEnds:
+    """Where each kind of literal of a text ends, from any start, found once
+    for the text, so the reads that string_end starts inside other strings
+    do not read the same text again for each: a comment, a quoted string or
+    a regex literal that is not closed runs to the end of its line or of
+    the text, and each such read started at a new place. Each index is made
+    the first time a read needs it."""
 
     def __init__(self, text: str) -> None:
         self.text = text
         self._breaks: list[int] | None = None
         self._closes: list[int] | None = None
+        self._quoted: dict[str, _AlignedStops] = {}
+        self._template: _AlignedStops | None = None
+        self._regex: tuple[list[int], list[int]] | None = None
+        # Where each frame ended from each state it passed (_Lexer.read).
+        self.frame_ends: dict[tuple[int, bool | None], int] = {}
 
-    def end(self, at: int, token: str) -> int:
-        """_Lexer.comment_end, by the lists."""
+    def comment_end(self, at: int, token: str) -> int:
+        """_Lexer.comment_end, by binary search."""
         if token == "//":
             if self._breaks is None:
                 self._breaks = [found.start() for found in re.finditer("\n", self.text)]
@@ -277,15 +369,69 @@ class _CommentEnds:
         index = bisect.bisect_left(places, offset)
         return places[index] + after if index < len(places) else len(self.text)
 
+    def quoted_end(self, at: int) -> int:
+        """_Lexer.quoted_end: the quote or line break the string meets."""
+        quote = self.text[at]
+        if quote not in self._quoted:
+            self._quoted[quote] = _AlignedStops(self.text, re.compile("[" + re.escape(STRING_ENDS[quote]) + "]"))
+        found = self._quoted[quote].first(at + 1)
+        return len(self.text) if found is None else found
+
+    def template_stop(self, index: int) -> tuple[int, str, int] | None:
+        """_Lexer.template_stop, without the backslashes, which it steps over
+        as the reader does."""
+        if self._template is None:
+            # Each token's first character, where the rest follows it.
+            starts = "|".join(re.escape(token[0]) + (f"(?={re.escape(token[1:])})" if len(token) > 1 else "") for token in TEMPLATE_TOKENS)
+            self._template = _AlignedStops(self.text, re.compile(starts))
+        found = self._template.first(index)
+        if found is None:
+            return None
+        token = next(token for token in TEMPLATE_TOKENS if self.text.startswith(token, found))
+        return found, token, found + len(token)
+
+    def regex_end(self, start: int) -> int:
+        """_Lexer.regex_end, from a table made from the end back of where a
+        regex body ends from each place, outside a [class] and in one. A
+        regex cannot give the end from every start in linear time, so this
+        table writes REGEX_BODY's rule a second time: a backslash takes the
+        next character, a line break or a `/` outside a class ends the body,
+        and `[` and `]` open and close a class.
+        test_the_literal_index_ends_each_literal_where_the_reader_does keeps
+        the two in step."""
+        if self._regex is None:
+            text, size = self.text, len(self.text)
+            outside = [size] * (size + 2)
+            inside = [size] * (size + 2)
+            for index in range(size - 1, -1, -1):
+                char = text[index]
+                if char == "\\":
+                    outside[index] = outside[index + 2] if index + 1 < size else size
+                    inside[index] = inside[index + 2] if index + 1 < size else size
+                    continue
+                if char == "\n":
+                    outside[index] = inside[index] = index
+                    continue
+                outside[index] = index if char == "/" else inside[index + 1] if char == "[" else outside[index + 1]
+                inside[index] = outside[index + 1] if char == "]" else inside[index + 1]
+            self._regex = (outside, inside)
+        return self._regex[0][start]
+
 
 class _EndsLexer(_Lexer):
-    """_Lexer for the ends alone: it builds no masks, and it finds a
-    comment's end through _CommentEnds, shared by every such read of the
-    text."""
+    """_Lexer for the ends alone: it builds no masks, it finds where each
+    literal ends through _LiteralEnds, and it notes each string's end in
+    `ends` and where each frame ended from each state it passed in
+    _LiteralEnds.frame_ends, which every such read of the text shares. A
+    state is read only the first time any read comes to it, and there are
+    at most three for each place, so all the reads of a text take time that
+    grows with its length, not with their count."""
 
-    def __init__(self, text: str, comments: _CommentEnds) -> None:
+    def __init__(self, text: str, literals: _LiteralEnds, ends: dict[int, int]) -> None:
         super().__init__(text)
-        self.comments = comments
+        self.literals = literals
+        self.ends = ends
+        self.frame_ends = literals.frame_ends
 
     def keep(self, start: int, end: int) -> None:
         pass
@@ -297,7 +443,16 @@ class _EndsLexer(_Lexer):
         pass
 
     def comment_end(self, at: int, token: str) -> int:
-        return self.comments.end(at, token)
+        return self.literals.comment_end(at, token)
+
+    def quoted_end(self, at: int) -> int:
+        return self.literals.quoted_end(at)
+
+    def regex_end(self, start: int) -> int:
+        return self.literals.regex_end(start)
+
+    def template_stop(self, index: int) -> tuple[int, str, int] | None:
+        return self.literals.template_stop(index)
 
 
 def masks(text: str) -> tuple[str, str, dict[int, int]]:
@@ -429,22 +584,18 @@ def has_deadline(call: str) -> bool:
     return any(not gives_no_deadline(value) for value in timeout_values(call))
 
 
-def string_end(text: str, start: int, ends: dict[int, int], comments: _CommentEnds) -> int:
+def string_end(text: str, start: int, ends: dict[int, int], literals: _LiteralEnds) -> int:
     """Where the text of the string that opens at `text[start]` ends, with
     the code of any `${...}` in a template, as `ends` (masks) says. A quote
     that masks read as text, such as one in another string, is read from
     there by the same rules (_EndsLexer). Where a string ends depends only
-    on where it starts, so the ends that read finds go into `ends` too: the
-    next quote in the same string is then found there, and a string with
-    many such quotes is read once, not once for each."""
-    end = ends.get(start)
-    if end is None:
-        lexer = _EndsLexer(text, comments)
-        lexer.string(start)
-        for at, found in lexer.ends.items():
-            ends.setdefault(at, found)
-        end = lexer.ends[start]
-    return end
+    on where it starts, and where a frame ends only on the state it is in,
+    so what that read finds goes into `ends` and `literals` too: a later
+    read finds it there and steps over it, and many such quotes in one
+    string are read once, not once for each."""
+    if start not in ends:
+        _EndsLexer(text, literals, ends).string(start)
+    return ends[start]
 
 
 def shells_naming_a_tool(text: str, opens: list[int], ends: dict[int, int]) -> list[bool]:
@@ -464,14 +615,14 @@ def shells_naming_a_tool(text: str, opens: list[int], ends: dict[int, int]) -> l
     calls, each with its own end, did."""
     if not opens:
         return []
-    comments = _CommentEnds(text)
+    literals = _LiteralEnds(text)
     inside = list(SHELL_TOOL_INSIDE.finditer(text))
     inside_starts = [found.start() for found in inside]
     runs: list[re.Match[str]] | None = None
     run_starts: list[int] = []
     named = []
     for start in opens:
-        begin, end = start + 1, string_end(text, start, ends, comments)
+        begin, end = start + 1, string_end(text, start, ends, literals)
         index = bisect.bisect_left(inside_starts, begin)
         found = index < len(inside) and inside[index].end() <= end
         found = found or SHELL_TOOL_FIRST.match(text, begin, end) is not None
@@ -798,6 +949,53 @@ class PsDeadlineTests(unittest.TestCase):
                 self.assertLess(time.perf_counter() - started, 2.0)
         # Each of many nested calls that run ps is still found.
         self.assertEqual(200, len(ps_calls_without_a_deadline("execSync(`${" * 200 + "`ps -p 1`" + "}`)" * 200)))
+
+    def test_unclosed_strings_and_regex_classes_in_strings_read_in_linear_time(self) -> None:
+        # The deep review of #5411, FOLLOW-UP 1: in a string, the fake
+        # template of each shell call held a quote or a regex class that is
+        # not closed; each ran to the end of the line, and each call read it
+        # again (4,000 took 3.3 s and 3.8 s). Each read that the shell check
+        # starts now steps over what an earlier one read.
+        import time
+
+        n = 20_000
+        for name, text in (
+            ("an unclosed quote", "const s = '" + 'execSync(`${ \\" ' * n + "';\n"),
+            ("an unclosed regex class", "const s = '" + "execSync(`${ /[ " * n + "';\n"),
+            ("an unclosed regex", "const s = '" + "execSync(`${ /a " * n + "';\n"),
+            ("an unclosed template", 'const s = "' + "execSync(`${ `\\` " * n + '";\n'),
+            # Shapes that a timing fuzz found, where two reads of the same
+            # text take the same place as code and as a literal.
+            ("regexes and comments out of step", "x = /" + "*/*/execSync(`${ " * n + "\n"),
+            ("a comment end after a line break", "execSync(`${ " + "execSync(\n*/$execSync(`${ " * n + "\n"),
+            ("an escaped quote after a line break", "execSync(`${ \n\\\"" * n + "\n"),
+            ("a string's escaped quote after a line break", "const s = '" + "\n\\'execSync(`${ " * n + "\n"),
+        ):
+            with self.subTest(case=name):
+                started = time.perf_counter()
+                self.assertEqual([], ps_calls_without_a_deadline(text))
+                self.assertLess(time.perf_counter() - started, 2.0)
+
+    def test_the_literal_index_ends_each_literal_where_the_reader_does(self) -> None:
+        # _LiteralEnds must give the same end as _Lexer's own patterns, from
+        # every start, also after backslashes and in a regex class.
+        import random
+
+        chooser = random.Random(5411)
+        for _ in range(300):
+            text = "".join(chooser.choice("ab\\'\"`$/[]\n{} ") for _ in range(chooser.randint(1, 40)))
+            literals, reader = _LiteralEnds(text), _Lexer(text)
+            for start in range(len(text)):
+                with self.subTest(text=text, start=start):
+                    self.assertEqual(reader.regex_end(start), literals.regex_end(start))
+                    # The reader steps over each backslash stop; the index
+                    # gives the stop after them.
+                    stop = reader.template_stop(start)
+                    while stop is not None and stop[1].startswith("\\"):
+                        stop = reader.template_stop(stop[2])
+                    self.assertEqual(stop, literals.template_stop(start))
+                    if text[start] in "'\"":
+                        self.assertEqual(reader.quoted_end(start), literals.quoted_end(start))
 
     def test_the_tool_search_reads_each_kind_of_place(self) -> None:
         # shells_naming_a_tool finds a tool in the middle of a command, at its

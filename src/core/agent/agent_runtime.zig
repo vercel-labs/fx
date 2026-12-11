@@ -46,6 +46,7 @@ pub const processAgentPrompt = runtime_orchestrator.processAgentPrompt;
 pub const compactContext = runtime_orchestrator.compactContext;
 pub const manualCompactionNote = @import("runtime/compaction_note.zig").manualCompactionNote;
 pub const CompactionNoteCancel = @import("runtime/compaction_note.zig").CancelHint;
+pub const manualCompactionCapabilities = runtime_orchestrator.manualCompactionCapabilities;
 pub const manualCompactionSize = runtime_orchestrator.manualCompactionSize;
 pub const keptReasoningToRefold = runtime_orchestrator.keptReasoningToRefold;
 pub const sessionWriteFailure = runtime_orchestrator.sessionWriteFailure;

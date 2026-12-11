@@ -12674,3 +12674,34 @@ test "FXC-2629: a sequential review hold stored behind a handle is a bounded pre
     try std.testing.expect(std.mem.find(u8, saved.output, "<tool_result_preview") != null);
     try std.testing.expect(std.mem.findScalar(u8, saved.output, 0x1b) == null);
 }
+
+test "pushContextNotice drops only the line breaks that end a notice, with or without a context notice host" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, text: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "one line break", .text = "[context] skill descriptions shortened\n", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "several line breaks", .text = "[context] skill descriptions shortened\n\n\n", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "a notice of two lines", .text = "[context] first line\n[context] second line\n", .shown = "[context] first line\n[context] second line" },
+        .{ .name = "no line break", .text = "[context] skill descriptions shortened", .shown = "[context] skill descriptions shortened" },
+        .{ .name = "a line break before the notice", .text = "\n[context] skill descriptions shortened\n", .shown = "\n[context] skill descriptions shortened" },
+        .{ .name = "a space before the last line break", .text = "[context] skill descriptions shortened \n", .shown = "[context] skill descriptions shortened " },
+    };
+    for (cases) |case| {
+        // A host with no context notice of its own gets it as a system notice.
+        for ([_]bool{ true, false }) |context_host| {
+            errdefer std.debug.print("failed case: {s}, context notice host: {}\n", .{ case.name, context_host });
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            var deps = hooks.deps();
+            if (!context_host) deps.push_context_notice = null;
+
+            try deps.pushContextNotice(case.text);
+
+            const shown = if (context_host) hooks.context_notices.items else hooks.system_notices.items;
+            const other = if (context_host) hooks.system_notices.items else hooks.context_notices.items;
+            try std.testing.expectEqual(@as(usize, 1), shown.len);
+            try std.testing.expectEqualStrings(case.shown, shown[0]);
+            try std.testing.expectEqual(@as(usize, 0), other.len);
+        }
+    }
+}

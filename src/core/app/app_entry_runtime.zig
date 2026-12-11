@@ -647,6 +647,8 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    // First, so every way the restart can fail prints it too (R3.8).
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
@@ -655,7 +657,6 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
-    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
@@ -1699,6 +1700,23 @@ test "app entry relaunches only after teardown with the validated handoff" {
         "deinit",
         "stderr-attempt",
     });
+}
+
+test "a folder restart that fails before it starts still prints the launch prompt it does not send (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    // The folder is gone, so the restart fails where it enters it.
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/no/such/folder/fx-test", "session-123");
+    defer relaunch.deinit(alloc);
+    relaunch.unsent_prompt = try alloc.dupe(u8, "UNSENT_PROMPT");
+    relaunch.unsent_named_session = false;
+
+    relaunchInSessionFolder(TestApp, alloc, capture.deps(), &relaunch);
+
+    const written = capture.stderr.written();
+    try std.testing.expect(std.mem.find(u8, written, "fx: the launch named no session, so its first prompt was not sent:\nUNSENT_PROMPT\n") != null);
+    try std.testing.expect(std.mem.find(u8, written, "fx: couldn't start again in /no/such/folder/fx-test") != null);
 }
 
 test "app entry falls back to doctor hint when relaunch failure message overflows" {

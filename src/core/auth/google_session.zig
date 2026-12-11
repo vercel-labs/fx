@@ -277,6 +277,7 @@ const KeychainBackend = struct {
     load_fn: *const fn (?*anyopaque, Allocator) KeychainError!?[]u8,
     store_fn: *const fn (?*anyopaque, []const u8) KeychainError!void,
     delete_fn: *const fn (?*anyopaque, Allocator) KeychainError!bool,
+    presence_fn: *const fn (?*anyopaque) native_keychain.Error!host.SecretStorePresence = nativeKeychainPresence,
 
     fn load(self: KeychainBackend, alloc: Allocator) KeychainError!?[]u8 {
         return self.load_fn(self.context, alloc);
@@ -289,7 +290,15 @@ const KeychainBackend = struct {
     fn delete(self: KeychainBackend, alloc: Allocator) KeychainError!bool {
         return self.delete_fn(self.context, alloc);
     }
+
+    fn presence(self: KeychainBackend) native_keychain.Error!host.SecretStorePresence {
+        return self.presence_fn(self.context);
+    }
 };
+
+fn nativeKeychainPresence(_: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+    return native_keychain.googleSessionPresence();
+}
 
 const native_keychain_backend: KeychainBackend = .{
     .load_fn = nativeKeychainLoad,
@@ -324,18 +333,40 @@ pub fn storesInKeychain() bool {
     return storageBackend() == .macos_keychain;
 }
 
+/// Tests only: the fake Keychain a test of a whole flow puts in place of the
+/// macOS Keychain (`FakeGoogleKeychain.install`).
+var test_keychain: ?KeychainBackend = null;
+
+pub fn testKeychainInstalled() bool {
+    return (comptime builtin.is_test) and test_keychain != null;
+}
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
     if (comptime host_target.is_wasm) return .profile_file;
-    if (comptime builtin.is_test) return .profile_file;
+    if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
     return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
+}
+
+fn keychainBackend() KeychainBackend {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake;
+    }
+    return native_keychain_backend;
+}
+
+fn keychainPresence() native_keychain.Error!host.SecretStorePresence {
+    if (comptime builtin.is_test) {
+        if (test_keychain) |fake| return fake.presence();
+    }
+    return native_keychain.googleSessionPresence();
 }
 
 pub fn presence() host.SecretStorePresence {
     if (comptime host_target.is_wasm) return .missing;
     return switch (storageBackend()) {
-        .macos_keychain => native_keychain.googleSessionPresence() catch .unavailable,
+        .macos_keychain => keychainPresence() catch .unavailable,
         .profile_file => session_presence.profileFile(auth_file_name, max_record_bytes),
     };
 }
@@ -344,7 +375,7 @@ pub fn requireSignInStorage() error{CredentialStorageUnavailable}!void {
     if (comptime host_target.is_wasm) return;
     const check_file = switch (storageBackend()) {
         .macos_keychain => blk: {
-            const available = native_keychain.googleSessionPresence() catch return error.CredentialStorageUnavailable;
+            const available = keychainPresence() catch return error.CredentialStorageUnavailable;
             if (available == .unavailable) return error.CredentialStorageUnavailable;
             break :blk lock_file_name;
         },
@@ -434,7 +465,7 @@ pub const Mutation = struct {
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
     return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, native_keychain_backend),
+        .macos_keychain => loadKeychain(alloc, keychainBackend()),
         .profile_file => loadProfileFile(alloc),
     };
 }
@@ -496,7 +527,7 @@ fn openPrivateFxDir(create: bool) !?io_mod.VerifiedDir {
 pub fn beginMutation(alloc: Allocator) !Mutation {
     if (comptime host_target.is_wasm) return error.CredentialStorageUnavailable;
     const fx_dir = (try openPrivateFxDir(true)).?;
-    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), native_keychain_backend);
+    return lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, storageBackend(), keychainBackend());
 }
 
 /// Like `beginMutation`, except on profile-file storage it returns null without
@@ -505,7 +536,7 @@ pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
-    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, native_keychain_backend);
+    return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
 }
 
 /// Removes `sub` from the saved Google accounts under `google-auth.lock`,
@@ -882,12 +913,23 @@ const TestEnv = struct {
     }
 };
 
-const FakeGoogleKeychain = struct {
+pub const FakeGoogleKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
+    load_err: ?native_keychain.Error = null,
     load_calls: usize = 0,
     store_calls: usize = 0,
     delete_calls: usize = 0,
+
+    pub fn install(self: *FakeGoogleKeychain) void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = self.backend();
+    }
+
+    pub fn uninstall() void {
+        if (comptime !builtin.is_test) @compileError("FakeGoogleKeychain is test-only");
+        test_keychain = null;
+    }
 
     fn backend(self: *FakeGoogleKeychain) KeychainBackend {
         return .{
@@ -895,10 +937,17 @@ const FakeGoogleKeychain = struct {
             .load_fn = loadCallback,
             .store_fn = storeCallback,
             .delete_fn = deleteCallback,
+            .presence_fn = presenceCallback,
         };
     }
 
-    fn deinit(self: *FakeGoogleKeychain) void {
+    fn presenceCallback(raw: ?*anyopaque) native_keychain.Error!host.SecretStorePresence {
+        const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
+        if (self.load_err) |err| return err;
+        return if (self.value != null) .present else .missing;
+    }
+
+    pub fn deinit(self: *FakeGoogleKeychain) void {
         if (self.value) |v| secret.zeroAndFree(self.alloc, v);
         self.* = undefined;
     }
@@ -906,6 +955,7 @@ const FakeGoogleKeychain = struct {
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeGoogleKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
+        if (self.load_err) |err| return err;
         const stored = self.value orelse return error.KeychainItemNotFound;
         return try alloc.dupe(u8, stored);
     }
@@ -951,6 +1001,22 @@ fn testAccountInput(sub: []const u8, email: []const u8, key: []const u8, nonce: 
             "https://www.googleapis.com/auth/generative-language.peruserquota",
         },
     };
+}
+
+/// Builds a valid, unexpired serialized Google session JSON for tests that
+/// install `FakeGoogleKeychain`. Caller frees with `secret.zeroAndFree`.
+pub fn testKeychainLoginJsonAlloc(alloc: Allocator, access_token: []const u8) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("testKeychainLoginJsonAlloc is test-only");
+    const key = try testDpopKeyAlloc(alloc, 0x33);
+    defer secret.zeroAndFree(alloc, key);
+    var input = testAccountInput("sub-test-kc", "kc-google@example.com", key, null);
+    input.access_token = access_token;
+    input.access_token_expires_at_s = 4_102_444_800;
+    input.refresh_token_expires_at_s = 4_102_500_000;
+    var record: Record = .{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, input, true);
+    return stringify(alloc, record);
 }
 
 fn seedTestAccounts(alloc: Allocator, inputs: []const AccountInput, active_index: usize) !void {

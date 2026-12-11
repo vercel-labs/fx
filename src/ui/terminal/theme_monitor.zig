@@ -110,6 +110,9 @@ pub const Monitor = struct {
     /// A switch out of a pin during a paste or the native clear probe held
     /// its notifications and color-scheme request (`holdSchemeRequest`).
     scheme_request_held: bool = false,
+    /// A frame kept the terminal's background for a read
+    /// (`noteBackgroundKept`), so the theme's still owes the terminal.
+    background_kept: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -206,6 +209,39 @@ pub const Monitor = struct {
         }
         self.query_state = .{ .awaiting_background = .{ .deadline_ms = deadline_ms } };
         return .write_query;
+    }
+
+    /// Whether a frame must keep the background the terminal has, not give
+    /// it the theme's: a read of the terminal's own background is owed, and
+    /// its query is not out yet, as while a paste or the native clear probe
+    /// holds a switch's read and then its fence. The terminal answers in
+    /// order, so once the query is out a frame may give it fx's background
+    /// (`tests/tla/theme/ThemeReads.tla` FrameBg, ReadsTerminal). While the
+    /// terminal already shows fx's background, fx asks it nothing.
+    pub fn keepsTerminalBackground(self: *const Monitor) bool {
+        if (!self.enabled or self.own_background) return false;
+        return switch (self.query_state) {
+            .idle => self.theme_dirty,
+            .awaiting_response_fence, .background_ready => true,
+            .awaiting_background, .awaiting_report => false,
+        };
+    }
+
+    /// Notes that a frame kept the terminal's background for a read
+    /// (`keepsTerminalBackground`).
+    pub fn noteBackgroundKept(self: *Monitor) void {
+        self.background_kept = true;
+    }
+
+    /// Whether a frame kept the terminal's background for a read that no
+    /// longer needs it, its query out or the read over, so fx owes the
+    /// terminal a frame with the theme's background. True once for each
+    /// time a frame kept it: a read whose answer changes nothing redraws
+    /// nothing on its own.
+    pub fn takeBackgroundRelease(self: *Monitor) bool {
+        if (!self.background_kept or self.keepsTerminalBackground()) return false;
+        self.background_kept = false;
+        return true;
     }
 
     fn reportIsOwnEcho(self: *const Monitor) bool {
@@ -873,6 +909,47 @@ test "a guess that waits for a report reads the terminal once fx gives its backg
     try std.testing.expect(silent.takeSettledUpdate() == null);
     silent.poll(1 + background_response_timeout_ms);
     try std.testing.expect(silent.takeSettledUpdate().?.light);
+}
+
+test "frames keep the terminal's background until a held read's query is out, then owe one frame" {
+    // From #5367's gate (F1): the frames of a switch held by a paste gave the
+    // terminal fx's background, so the read after the paste asked nothing
+    // and settled on the guess (`tests/tla/theme/ThemeReads.tla` FrameBg,
+    // ReadsTerminal).
+    var monitor = Monitor{};
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    monitor.start();
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 0));
+    monitor.holdSchemeRequest();
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    monitor.noteBackgroundKept();
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(1).?);
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    for (response_fence) |byte| _ = monitor.feed(byte, 2);
+    try std.testing.expect(monitor.keepsTerminalBackground());
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    // The query is out, and the terminal answers it before it reads a later
+    // background.
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(3).?);
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    try std.testing.expect(monitor.takeBackgroundRelease());
+    try std.testing.expect(!monitor.takeBackgroundRelease());
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ response_fence) |byte| _ = monitor.feed(byte, 4);
+    try std.testing.expect(monitor.takeSettledUpdate().?.light);
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+
+    // While the terminal shows fx's background, a read asks nothing, so no
+    // frame keeps the terminal's.
+    monitor.noteOwnBackground(true);
+    try std.testing.expectEqual(BackgroundRead.waiting, monitor.startBackgroundRead(true, false, 5));
+    try std.testing.expect(!monitor.keepsTerminalBackground());
+    // Once fx gives it back, the read it owes keeps it until its query.
+    monitor.noteOwnBackground(false);
+    try std.testing.expect(monitor.keepsTerminalBackground());
 }
 
 test "a background read settles its guess only when the terminal answers neither its query nor with a report" {
