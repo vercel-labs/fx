@@ -1214,9 +1214,9 @@ pub const Reducer = struct {
         const code = stringField(fields, "code") orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
         // Decoded text, which can quote the key, so each copy here is wiped.
-        const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets);
         defer secret.zeroAndFree(alloc, masked_code);
-        const masked_message = try chat_completions_protocol.maskedForCut(alloc, message, self.secrets, types.ModelFailureDiagnostic.max_bytes);
+        const masked_message = try chat_completions_protocol.maskedForCut(alloc, message, self.secrets);
         defer secret.zeroAndFree(alloc, masked_message);
         var bounded_code = types.ModelFailureDiagnostic.init(masked_code);
         defer std.crypto.secureZero(u8, &bounded_code.bytes);
