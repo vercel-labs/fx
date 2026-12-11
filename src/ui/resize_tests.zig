@@ -4463,18 +4463,22 @@ fn streamedReplyGrid(alloc: Allocator, reply: []const u8, cut: usize, cols: u16)
 // later piece of the stream than it.
 test "an assistant row with one column for text draws a wide character's marks with its ?, in one piece or cut after it" {
     const alloc = std.testing.allocator;
-    for ([_]usize{ 1, 30 }) |mark_count| {
+    // FXC-3789: a tab between the character and its marks moves no column
+    // there, so the marks go with the `?` too.
+    for ([_][]const u8{ "", "\t" }) |tab| for ([_]usize{ 1, 30 }) |mark_count| {
         var reply: std.ArrayList(u8) = .empty;
         defer reply.deinit(alloc);
         try reply.appendSlice(alloc, "\u{65e5}");
+        try reply.appendSlice(alloc, tab);
         for (0..mark_count) |_| try reply.appendSlice(alloc, "\u{301}");
         try reply.appendSlice(alloc, "e\u{301}\n");
         const after_character = "\u{65e5}".len;
-        const cuts = [_]usize{ after_character, after_character + "\u{301}".len * (mark_count / 2) };
+        const after_tab = after_character + tab.len;
+        const cuts = [_]usize{ after_character, after_tab, after_tab + "\u{301}".len * (mark_count / 2) };
 
         var cols: u16 = 1;
         while (cols <= 3) : (cols += 1) {
-            errdefer std.debug.print("{d} marks at {d} columns\n", .{ mark_count, cols });
+            errdefer std.debug.print("{d} marks at {d} columns, tab {}\n", .{ mark_count, cols, tab.len > 0 });
             const whole = try streamedReplyGrid(alloc, reply.items, reply.items.len, cols);
             defer alloc.free(whole);
             try std.testing.expect(std.mem.find(u8, whole, "?") != null);
@@ -4486,7 +4490,7 @@ test "an assistant row with one column for text draws a wide character's marks w
                 try std.testing.expectEqualStrings(whole, streamed);
             }
         }
-    }
+    };
 }
 
 test "a diff with a wide character in Ctrl+O survives a resize to one column" {

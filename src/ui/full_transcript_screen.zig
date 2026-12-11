@@ -1658,6 +1658,34 @@ test "a character drawn as ? takes its marks off the next piece of its text, not
     }
 }
 
+test "a character drawn as ? takes the marks after its tab, in one piece or past a page edge" {
+    // FXC-3789: at one column a tab moves no column, so the terminal joins a
+    // mark after it to the `?`. A page edge can fall before the tab, after
+    // it, or between two marks.
+    const alloc = std.testing.allocator;
+    const Case = struct { pieces: []const []const u8, rows: []const u8 };
+    const cases = [_]Case{
+        .{ .pieces = &.{"日\t\u{301}\t\u{302}x"}, .rows = "?x" },
+        .{ .pieces = &.{ "日", "\t\u{301}x" }, .rows = "?x" },
+        .{ .pieces = &.{ "日", "\t", "\u{301}x" }, .rows = "?\tx" },
+        .{ .pieces = &.{ "日\t", "\t", "", "\u{301}x" }, .rows = "?\t\tx" },
+        .{ .pieces = &.{ "日\t\u{301}", "\t\u{302}x" }, .rows = "?x" },
+        // A tab that something other than a mark follows ends the marks.
+        .{ .pieces = &.{ "日\t", "x\u{301}" }, .rows = "?\tx\u{301}" },
+        .{ .pieces = &.{ "日\tx", "\t\u{301}" }, .rows = "?\tx\t\u{301}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("pieces {any}\n", .{case.pieces});
+        var walker = ProjectionRowWalker.initWindow(alloc, 1, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        walker.beginText();
+        for (case.pieces) |piece| _ = try walker.appendTextPiece(piece, "");
+        const rows = try walker.toOwnedSlice();
+        defer alloc.free(rows);
+        try std.testing.expectEqualStrings(case.rows, rows);
+    }
+}
+
 test "stored result projection preserves line breaks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4294,8 +4322,9 @@ const ProjectionRowWalker = struct {
     col: u16 = 1,
     row_has_bytes: bool = false,
     /// The last piece of the text ended with a character the row drew as
-    /// `?`, so the zero-width marks that start the next piece are that
-    /// character's, and go with it, as in one piece (FXC-3696).
+    /// `?`, and its marks or tabs, so the zero-width marks that start the
+    /// next piece, after any tabs, are that character's, and go with it, as
+    /// in one piece (FXC-3696, FXC-3789).
     drops_marks: bool = false,
     window: ?Window = null,
     build_checkpoint: ?*BuildCheckpoint = null,
@@ -4505,8 +4534,9 @@ const ProjectionRowWalker = struct {
         var index: usize = 0;
         if (self.drops_marks) {
             index = display_width.marksRunEnd(bytes, 0);
-            // The marks go on into the next piece only when they fill this one.
-            self.drops_marks = index == bytes.len;
+            // The marks go on into the next piece only when they, and the
+            // tabs that a mark can still follow, fill this one.
+            self.drops_marks = display_width.marksRunGoesOn(bytes, index);
         }
         while (index < bytes.len) {
             try build_checkpoint.tick(self.build_checkpoint);
@@ -4569,7 +4599,7 @@ const ProjectionRowWalker = struct {
             self.row_has_bytes = true;
             if (width > 0) self.col +|= @intCast(width);
             index = drawn.end;
-            self.drops_marks = drawn.replaced and drawn.end == bytes.len;
+            self.drops_marks = drawn.replaced and display_width.marksRunGoesOn(bytes, drawn.end);
         }
         return !self.windowFilled();
     }
@@ -4929,8 +4959,9 @@ const PagedLiteralCommandRecord = struct {
     /// The command decoder hands the text on one codepoint at a time.
     carry: UnitCarry = .{},
     /// The last piece of the text ended with a character the row drew as
-    /// `?`, so the zero-width marks that start the next piece are that
-    /// character's, and go with it, as in the shared wrap.
+    /// `?`, and its marks or tabs, so the zero-width marks that start the
+    /// next piece, after any tabs, are that character's, and go with it, as
+    /// in the shared wrap.
     drops_marks: bool = false,
 
     fn deinit(self: *PagedLiteralCommandRecord, alloc: Allocator) void {
@@ -4962,7 +4993,7 @@ const PagedLiteralCommandRecord = struct {
         var offset: usize = 0;
         if (self.drops_marks) {
             offset = display_width.marksRunEnd(text, 0);
-            self.drops_marks = offset == text.len;
+            self.drops_marks = display_width.marksRunGoesOn(text, offset);
         }
         while (offset < text.len) {
             const byte = text[offset];
@@ -5003,7 +5034,7 @@ const PagedLiteralCommandRecord = struct {
                 if (width > self.contentCols()) {
                     // The row draws it as `?`, and its marks go with it.
                     offset = display_width.marksRunEnd(text, offset + unit.byte_len);
-                    self.drops_marks = offset == text.len;
+                    self.drops_marks = display_width.marksRunGoesOn(text, offset);
                     continue;
                 }
             }
@@ -5291,7 +5322,10 @@ test "a paged command record measures a character that comes in pieces as one ch
         "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 " ++
             // FXC-3696: a run of marks longer than the carry after a wide
             // character, and after a character that fits.
-            "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " ",
+            "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " " ++
+            // FXC-3789: marks after a tab after a wide character, which the
+            // decoder hands on apart from it.
+            "日\t" ++ text_utils.repeat("\u{301}", 3) ++ "\t\u{302} ",
     );
     const plain = transcript_blocks.Styles{
         .system_notice_label_style = "",
@@ -5333,8 +5367,12 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
-        // FXC-3646: a character drawn as `?` takes its marks with it.
-        if (cols == 1) try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
+        // FXC-3646: a character drawn as `?` takes its marks with it, and
+        // FXC-3789: the marks after its tabs too.
+        if (cols == 1) {
+            try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
+            try std.testing.expect(std.mem.find(u8, actual, "\u{302}") == null);
+        }
     }
 }
 

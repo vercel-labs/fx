@@ -1229,8 +1229,9 @@ pub const UnitOnRow = struct {
 /// How a row `cols` wide draws `unit`, the character at `text[index..]`: as it
 /// is, or as `?` when it is wider than the row, since no row holds it. The
 /// `?` takes the character's place in its style and link, and its zero-width
-/// marks go with it; a mark is never ASCII, so a line break or a tab after it
-/// stays. `markUnfitCharacters`, the full transcript's rows, and the rows of
+/// marks go with it, with the tabs before them (`display_width.marksRunEnd`);
+/// a line break after it stays, and so does a tab that no mark follows.
+/// `markUnfitCharacters`, the full transcript's rows, and the rows of
 /// `assistant_wrap` draw one so.
 /// Nothing draws at 0 columns, so there every character stays as it is, as
 /// `markUnfitCharacters` keeps the text then.
@@ -9844,6 +9845,30 @@ test "only a character that no row holds draws as ?" {
         defer block.deinit(alloc);
         try std.testing.expect(try markUnfitCharacters(alloc, block.bytes, 1) == null);
     };
+}
+
+// FXC-3789: at one column a tab moves no column, so the terminal joined a
+// mark after it to the `?`.
+test "at one column, a mark after a tab goes with the character drawn as ?" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, marked: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "日\t\u{301}Z", .marked = "?Z" },
+        .{ .text = "\x1b[1m日\t\t\u{301}\t\u{302}\x1b[0mZ", .marked = "\x1b[1m?\x1b[0mZ" },
+        // A tab that no mark follows stays, and so does a mark after a line
+        // break or a space.
+        .{ .text = "日\tZ\t", .marked = "?\tZ\t" },
+        .{ .text = "日\t\n\u{301}", .marked = "?\t\n\u{301}" },
+        .{ .text = "日\t \u{301}", .marked = "?\t \u{301}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const marked = (try markUnfitCharacters(alloc, case.text, 1)).?;
+        defer alloc.free(marked);
+        try std.testing.expectEqualStrings(case.marked, marked);
+    }
+    // A character that fits keeps the mark after its tab.
+    try std.testing.expect(try markUnfitCharacters(alloc, "e\t\u{301}", 1) == null);
 }
 
 /// The most bytes the `sgr_ends_styles` fuzz target reads.
