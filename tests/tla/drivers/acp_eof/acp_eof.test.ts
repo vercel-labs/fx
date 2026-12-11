@@ -15,11 +15,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
+import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { parseValue } from "../graph.mjs";
 import { artifacts, binary, targetHelpers, testEnvironment } from "../lib/context";
 import { runTlc, TLA_ROOT } from "../lib/tlc";
@@ -132,30 +132,12 @@ function spawnAcp(cwd: string, env: Record<string, string>): AcpProc {
   };
 }
 
+// Polls for the marker rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
 async function waitForFile(path: string, timeoutMs = STEP_TIMEOUT_MS): Promise<void> {
-  if (existsSync(path)) return;
-  const dir = dirname(path);
-  const base = basename(path);
-  await new Promise<void>((resolve, reject) => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    const onAbort = () => {
-      watcher.close();
-      reject(new Error(`Timed out waiting for marker ${path}`));
-    };
-    const watcher = watch(dir, (_event, filename) => {
-      if ((filename === null || filename === base) && existsSync(path)) {
-        signal.removeEventListener("abort", onAbort);
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (existsSync(path)) {
-      signal.removeEventListener("abort", onAbort);
-      watcher.close();
-      resolve();
-    }
-  });
+  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
+    throw new Error(`Timed out after ${timeoutMs} ms waiting for marker ${path}`);
+  }
 }
 
 function makeGatewayEnv(
