@@ -1155,6 +1155,11 @@ class ScanTests(unittest.TestCase):
                     f"    _ = @field(w, {RIGHT_NESTED_CAT});\n"
                     f"    _ = @field(w, {REPEATED_CAT});\n"
                     "}\n"
+                    # A constant with a quoted name, as Zig reads the name.
+                    'const @"quoted name" = "agent_turn_settings";\n'
+                    "fn byQuoted(w: anytype) void {\n"
+                    '    _ = @field(w, @"quoted name");\n'
+                    "}\n"
                 ),
             }
         )
@@ -1169,7 +1174,7 @@ class ScanTests(unittest.TestCase):
         self.assertIn(b'src/core/session/speed.zig:40:         const s = @field(app.agent().worker, "agent_turn_settings");\n', result.stderr)
         self.assertIn(b"src/core/session/speed.zig:49:     return @field(app.agent().worker, name).fast_mode;\n", result.stderr)
         self.assertIn(b'src/core/session/speed.zig:52:     _ = @field(w, comptime "agent_turn_settings");\n', result.stderr)
-        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74):
+        for line in (55, 56, 57, 61, 62, 64, 70, 71, 72, 73, 74, 78):
             self.assertIn(f"src/core/session/speed.zig:{line}: ".encode(), result.stderr)
         for line in (b"speed.zig:5:", b"speed.zig:10:", b"speed.zig:11:", b"speed.zig:13:", b"speed.zig:18:", b"speed.zig:19:", b"speed.zig:24:", b"speed.zig:36:", b"speed.zig:45:", b"speed.zig:58:", b"speed.zig:65:", b"worker_runtime.zig"):
             self.assertNotIn(line, result.stderr)
@@ -1467,6 +1472,18 @@ class SessionStoreTests(unittest.TestCase):
                     "}\n"
                     # The names in a string are text, not code.
                     'const words = "extern @extern( durable_sessions has_v2_session_store";\n'
+                    # An optional's payload, a quoted name, and a labeled switch.
+                    "fn forms(app: anytype, ptr: anytype) void {\n"
+                    "    switch (ptr.sink.?) {\n"
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    '    switch (app.@"sink") {\n'
+                    "        inline else => |x| _ = x,\n"
+                    "    }\n"
+                    "    blk: switch (app.sink) {\n"
+                    "        inline else => |x| break :blk x,\n"
+                    "    }\n"
+                    "}\n"
                 ),
                 "src/acp/snapshot.zig": (
                     'const store = @import("../core/session/js_host_session_store.zig");\n'
@@ -1485,7 +1502,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(b'src/acp/snapshot.zig:1:@import("../core/session/js_host_session_store.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:5:@import("../core/session/session_persistence.zig")', result.stderr)
         self.assertIn(b'src/acp/snapshot.zig:6:@import("../core/hosts/js_host_journal.zig")', result.stderr)
-        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83):
+        for line in (3, 6, 16, 17, 18, 19, 21, 22, 24, 27, 31, 35, 39, 44, 49, 53, 56, 59, 65, 70, 73, 76, 77, 83, 89, 92, 95):
             self.assertIn(f"src/acp/new.zig:{line}: ".encode(), result.stderr)
         self.assertNotIn(b"src/acp/new.zig:20: ", result.stderr)
         # A comment, an outbound request's kind, a test, the fact a snapshot
