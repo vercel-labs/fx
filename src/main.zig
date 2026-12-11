@@ -1239,6 +1239,13 @@ const App = struct {
         return RenderAppRuntime.applyThemeSetting(self, value);
     }
 
+    /// Whether a frame drawn outside the render loop, as the `/new`
+    /// scrollback handoff's, keeps the terminal's background; see
+    /// `keepsTerminalBackground` in app_render_runtime.zig.
+    pub fn keepsTerminalBackground(self: *App) bool {
+        return RenderAppRuntime.keepsTerminalBackground(self);
+    }
+
     pub fn notificationPreferences(self: *const App) app_notification_runtime.Preferences {
         return NotificationAppRuntime.preferences(self);
     }
@@ -6014,6 +6021,101 @@ test "a switch held by a paste or the probe reads the terminal's background befo
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.theme_background_query_with_fence));
         try std.testing.expect(std.mem.find(u8, written, "\x1b]11;#").? > query_at);
     }
+}
+
+test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
+    // From #5441's deep review: a settings change switched the theme during
+    // a paste of /new, and the /new ran before the read's query went out.
+    // The scrollback handoff's frame gave the terminal holly's background,
+    // so the read found fx's color, asked nothing, and a light terminal kept
+    // holly-dark (`tests/tla/theme/ThemeReads.tla` FrameBg).
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-dark.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holly-light.json", .data = "{\"type\":\"light\",\"background\":\"#f4f0e0\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    // The handoff runs only in a terminal of the frame's size.
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var size: std.posix.winsize = .{ .row = 12, .col = 80, .xpixel = 0, .ypixel = 0 };
+    const set_size: c_int = @intCast(std.c.T.IOCSWINSZ);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(pty.slave, set_size, &size));
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = pty.slave }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    // Every control write goes where the frames go, in order.
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try app.shell.writeTranscript(alloc, &app.metrics, "old session retained\n", true);
+    try flushFrameForTest(&app);
+
+    // The settings change comes during the paste, so the switch's read waits.
+    app.input_runtime.paste.begin(.composer, 1024);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
+    try app.collectThemeFacts();
+    try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
+    try flushFrameForTest(&app);
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    // The paste ends, and the loop writes the read's fence.
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.query_state == .awaiting_response_fence);
+
+    // The pasted /new runs before the fence answers, and its handoff writes
+    // a frame that keeps the background the terminal has.
+    var buffer: [64 * 1024]u8 = undefined;
+    const before_new = try written_file.readPositionalAll(io, &buffer, 0);
+    try app.newSession(app.screenAgent());
+    try std.testing.expect(app.main_agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(try written_file.readPositionalAll(io, &buffer, 0) > before_new);
+    try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
+
+    // The fence answers, and the query goes out before any frame gives the
+    // terminal holly's color.
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    const written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    const query_at = std.mem.find(u8, written, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
+    try std.testing.expect((std.mem.find(u8, written, "\x1b]11;#") orelse written.len) > query_at);
+
+    // A light terminal answers, and holly's light background follows.
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try flushFrameForTest(&app);
+    try std.testing.expectEqual(@as(?u24, 0xf4f0e0), app.shell.shadow_vt.?.default_background);
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {
