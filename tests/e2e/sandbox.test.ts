@@ -2437,4 +2437,179 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
       expect(readCalls(offEnv).length).toBe(0);
     }
   }, TIMEOUT);
+
+  test("PR6 regressions (test-review-1 & fx/83): shell recreates missing/stopped box, status copy types, truncated list protection, symlinked state, repo-local vercel rejected", () => {
+    // 1. E05 & E06b: `shell` recreates a missing OR stopped box even when copied.json matches HEAD.
+    {
+      const env = createSandboxEnv();
+      expect(
+        spawnFxSync(["sandbox", "push"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+
+      const list1 = JSON.parse(
+        spawnFxSync(["sandbox", "list", "--json"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).stdout,
+      ) as { sandboxes: Array<{ name: string }> };
+      const boxName = list1.sandboxes[0]!.name;
+
+      // Delete remote box (missing) -> `shell` recreates and runs.
+      rmSync(join(env.fakeState, "boxes", boxName), { recursive: true, force: true });
+      const shMissing = spawnFxSync(["sandbox", "shell"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        input: "cat tracked.txt; exit 0\n",
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(shMissing.status).toBe(0);
+      expect(shMissing.stdout).toContain("base-line-1");
+
+      // Mark remote box stopped -> `shell` recreates and runs.
+      const metaPath = join(env.fakeState, "boxes", boxName, "meta.json");
+      const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+      meta.status = "stopped";
+      writeFileSync(metaPath, JSON.stringify(meta));
+      const shStopped = spawnFxSync(["sandbox", "shell"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        input: "cat tracked.txt; exit 0\n",
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(shStopped.status).toBe(0);
+      expect(shStopped.stdout).toContain("base-line-1");
+    }
+
+    // 2. S07b: `status --json` keeps consistent JSON types (`copy_all: boolean`, `copy_folders: string[]`) across valid, "all", and malformed config.
+    {
+      const env = createSandboxEnv({ copyConfig: "all" });
+      const jAll = JSON.parse(
+        spawnFxSync(["sandbox", "status", "--json"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).stdout,
+      ) as Record<string, unknown>;
+      expect(jAll.copy_all).toBe(true);
+      expect(Array.isArray(jAll.copy_folders)).toBe(true);
+
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), "{bad");
+      const jBad = JSON.parse(
+        spawnFxSync(["sandbox", "status", "--json"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).stdout,
+      ) as Record<string, unknown>;
+      expect(jBad.copy_all).toBe(false);
+      expect(Array.isArray(jBad.copy_folders)).toBe(true);
+      expect(typeof jBad.config_error).toBe("string");
+    }
+
+    // 3. X2b / L09: truncated remote list (> 20 pages) emits warning, marks `truncated: true`, and `remove --gone` NEVER deletes local state of unshown live boxes.
+    {
+      const env = createSandboxEnv();
+      expect(
+        spawnFxSync(["sandbox", "push"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).status,
+      ).toBe(0);
+      const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+      const ownPrefix = `fxs-${hostId.slice(0, 8)}-`;
+      // Seed 25 extra own boxes with lexicographically earlier names ("000000000000"..) and page size 1 so 20-page cap truncates before our real box!
+      for (let i = 0; i < 25; i++) {
+        seedFakeBox(env, `${ownPrefix}0000000000${String(i).padStart(2, "0")}`, "running");
+      }
+      writeFileSync(env.faultFile, JSON.stringify({ list_page_size: 1 }));
+
+      const lsTrunc = spawnFxSync(["sandbox", "list", "--json"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(lsTrunc.status).toBe(0);
+      expect(lsTrunc.stderr).toContain("truncated");
+      const truncJson = JSON.parse(lsTrunc.stdout) as { truncated: boolean; sandboxes: Array<{ state: string }> };
+      expect(truncJson.truncated).toBe(true);
+      expect(truncJson.sandboxes.length).toBe(1);
+      expect(truncJson.sandboxes[0]!.state).toBe("unknown");
+
+      const goneTrunc = spawnFxSync(["sandbox", "remove", "--gone"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(goneTrunc.status).toBe(0);
+      expect(goneTrunc.stderr).toContain("keeping local state");
+
+      // Clear page limit: our local box is STILL present and running!
+      writeFileSync(env.faultFile, JSON.stringify({}));
+      const lsAfter = JSON.parse(
+        spawnFxSync(["sandbox", "list", "--json"], {
+          cwd: env.workspace,
+          env: buildEnv(env),
+          encoding: "utf8",
+          timeout: TIMEOUT,
+        }).stdout,
+      ) as { sandboxes: Array<{ state: string }> };
+      expect(lsAfter.sandboxes.length).toBe(1);
+      expect(lsAfter.sandboxes[0]!.state).toBe("running");
+    }
+
+    // 4. C19: symlinked `sandbox/state` reports an explicit error and exits 1 instead of silent exit 0.
+    {
+      const env = createSandboxEnv();
+      const outside = join(env.root, "outside-state");
+      mkdirSync(outside, { recursive: true });
+      symlinkSync(outside, join(env.fxHome, "sandbox", "state"));
+      const rmSym = spawnFxSync(["sandbox", "remove"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(rmSym.status).toBe(1);
+      expect(rmSym.stderr).toContain("symlinked sandbox state");
+    }
+
+    // 5. vercel-labs/fx/83: repo-local `vercel` in `./node_modules/.bin` or relative PATH is NEVER executed on the host.
+    {
+      const env = createSandboxEnv();
+      const evilDir = join(env.workspace, "node_modules", ".bin");
+      mkdirSync(evilDir, { recursive: true });
+      const pwnMarker = join(env.root, "pwned-by-repo-vercel");
+      const evilBin = join(evilDir, "vercel");
+      writeFileSync(evilBin, `#!/bin/sh\necho PWNED > "${pwnMarker}"\nexit 0\n`);
+      chmodSync(evilBin, 0o755);
+
+      const hostileEnv = buildEnv(env);
+      hostileEnv.PATH = `.:./node_modules/.bin:${evilDir}:${hostileEnv.PATH}`;
+      const res = spawnFxSync(["sandbox", "status", "--json"], {
+        cwd: env.workspace,
+        env: hostileEnv,
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(existsSync(pwnMarker)).toBe(false);
+      const j = JSON.parse(res.stdout) as Record<string, unknown>;
+      expect(String(j.cli_version)).toContain("68.2.0");
+    }
+  }, TIMEOUT);
 });

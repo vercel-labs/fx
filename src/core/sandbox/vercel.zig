@@ -5,8 +5,10 @@
 //! `src/core/shared/process_group.zig` (`check-process-door-boundary.sh`).
 //! Environment variable values never appear in argv (`--env NAME` only).
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const copy_scope = @import("../runner/copy_scope.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,6 +21,7 @@ pub const patch_timeout_ms: i64 = 120_000;
 pub const tar_timeout_ms: i64 = 300_000;
 pub const extend_timeout_ms: i64 = 30_000;
 pub const list_timeout_ms: i64 = 30_000;
+pub const sweep_timeout_ms: i64 = 5_000;
 pub const remove_timeout_ms: i64 = 30_000;
 pub const status_cli_timeout_ms: i64 = 10_000;
 pub const max_patch_stdout_bytes: usize = 64 * 1024 * 1024;
@@ -524,6 +527,121 @@ pub fn whoamiArgv(arena: Allocator) Allocator.Error![]const []const u8 {
     return arena.dupe([]const u8, &.{ vercel_bin, "whoami" });
 }
 
+/// Resolves `vercel` to a trusted absolute executable path outside the current
+/// workspace/checkout (`vercel-labs/fx/83`, R4.4).
+/// Rejects empty, relative (`./bin`, `node_modules/.bin`), and workspace-local
+/// `PATH` entries, as well as symlinks whose realpath lands inside the checkout.
+pub fn resolveTrustedVercelBin(
+    arena: Allocator,
+    path_env: ?[]const u8,
+    forbidden_roots: []const []const u8,
+) error{ FileNotFound, OutOfMemory }![]const u8 {
+    if (comptime builtin.target.os.tag == .wasi) return error.FileNotFound;
+    const raw_path = path_env orelse return error.FileNotFound;
+
+    var real_forbidden: std.ArrayList([]const u8) = .empty;
+    for (forbidden_roots) |root| {
+        if (root.len == 0) continue;
+        const real = io_mod.realpathAlloc(arena, root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => root,
+        };
+        if (real.len > 0 and real[0] == '/') {
+            try real_forbidden.append(arena, real);
+        }
+    }
+
+    const zio = io_mod.getIo();
+    var it = std.mem.splitScalar(u8, raw_path, ':');
+    while (it.next()) |entry| {
+        // Reject empty (POSIX `.`) and relative PATH entries so cwd-local bins never run.
+        if (entry.len == 0 or entry[0] != '/') continue;
+
+        const real_entry = io_mod.realpathAlloc(arena, entry) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (isInsideForbidden(real_forbidden.items, real_entry)) continue;
+
+        const candidate = try std.Io.Dir.path.join(arena, &.{ real_entry, vercel_bin });
+        const real_candidate = io_mod.realpathAlloc(arena, candidate) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (isInsideForbidden(real_forbidden.items, real_candidate)) continue;
+
+        const st = std.Io.Dir.cwd().statFile(zio, real_candidate, .{}) catch continue;
+        if (st.kind != .file) continue;
+        std.Io.Dir.accessAbsolute(zio, real_candidate, .{ .execute = true }) catch continue;
+        return real_candidate;
+    }
+    return error.FileNotFound;
+}
+
+fn isInsideForbidden(forbidden_roots: []const []const u8, path: []const u8) bool {
+    if (forbidden_roots.len == 0) return false;
+    return copy_scope.covers(.{ .folders = forbidden_roots }, path);
+}
+
+/// Resolves `argv[0]` (`"vercel"`) to a trusted absolute executable outside the
+/// current directory and git checkout (`vercel-labs/fx/83`). Returns a new argv
+/// slice allocated in `arena`.
+pub fn resolveArgv(arena: Allocator, argv: []const []const u8) error{ FileNotFound, OutOfMemory }![]const []const u8 {
+    if (argv.len == 0) return error.FileNotFound;
+    if (!std.mem.eql(u8, argv[0], vercel_bin)) return argv;
+
+    var forbidden: std.ArrayList([]const u8) = .empty;
+    if (io_mod.realpathAlloc(arena, ".")) |cwd_real| {
+        try forbidden.append(arena, cwd_real);
+        if (findGitRootNoSubprocess(cwd_real)) |git_root| {
+            if (!std.mem.eql(u8, git_root, cwd_real)) {
+                try forbidden.append(arena, git_root);
+            }
+        }
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    const trusted = try resolveTrustedVercelBin(arena, io_mod.getenv("PATH"), forbidden.items);
+    const out = try arena.alloc([]const u8, argv.len);
+    out[0] = trusted;
+    if (argv.len > 1) @memcpy(out[1..], argv[1..]);
+    return out;
+}
+
+/// Walks up parent directories looking for `.git` without spawning git.
+fn findGitRootNoSubprocess(start: []const u8) ?[]const u8 {
+    const zio = io_mod.getIo();
+    var current = start;
+    while (current.len > 0) {
+        var dir = std.Io.Dir.openDirAbsolute(zio, current, .{}) catch return null;
+        defer dir.close(zio);
+        if (dir.access(zio, ".git", .{})) |_| {
+            return current;
+        } else |_| {}
+        const parent = std.Io.Dir.path.dirname(current) orelse return null;
+        if (std.mem.eql(u8, parent, current)) return null;
+        current = parent;
+    }
+    return null;
+}
+
+/// Returns a safe cwd for spawning `vercel` (the linked `--cwd` directory at
+/// `argv[2]` for `vercel --cwd <dir> sandbox ...` invocations, otherwise `/tmp`),
+/// avoiding running `vercel` with an untrusted repository checkout as its OS cwd.
+pub fn safeSpawnCwd(argv: []const []const u8) std.process.Child.Cwd {
+    if (argv.len >= 4 and std.mem.eql(u8, argv[3], "sandbox") and argv[2].len > 0 and argv[2][0] == '/') {
+        const zio = io_mod.getIo();
+        if (std.Io.Dir.openDirAbsolute(zio, argv[2], .{})) |d| {
+            var dir = d;
+            dir.close(zio);
+            return .{ .path = argv[2] };
+        } else |_| {}
+    }
+    return .{ .path = "/tmp" };
+}
+
 pub fn runCaptured(alloc: Allocator, argv: []const []const u8, timeout_ms: i64) !std.process.RunResult {
     return runCapturedLimited(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024);
 }
@@ -535,8 +653,12 @@ pub fn runCapturedLimited(
     stdout_limit: usize,
     stderr_limit: usize,
 ) !std.process.RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const resolved_argv = try resolveArgv(arena_state.allocator(), argv);
     return process_group.run(alloc, io_mod.getIo(), .{
-        .argv = argv,
+        .argv = resolved_argv,
+        .cwd = safeSpawnCwd(resolved_argv),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(stdout_limit),
         .stderr_limit = .limited(stderr_limit),
@@ -593,4 +715,45 @@ test "all Vercel CLI argvs use --cwd and never include --scope, --project, or en
     try std.testing.expect(!isValidEnvName("VERCEL_OIDC_TOKEN"));
     try std.testing.expect(!isValidEnvName("FOO=bar"));
     try std.testing.expect(isValidEnvName("MY_SECRET_1"));
+}
+
+test "resolveTrustedVercelBin rejects empty, relative, and checkout-local PATH entries (fx/83)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo/node_modules/.bin");
+    try tmp.dir.createDirPath(zio, "trusted/bin");
+    try tmp.dir.createDirPath(zio, "symlink-bin");
+    const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const repo_bin = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo/node_modules/.bin");
+    const trusted_bin = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted/bin");
+    const sym_bin = try io_mod.dirRealpathAlloc(arena, tmp.dir, "symlink-bin");
+
+    // Create executable fake `vercel` inside repo AND inside trusted/bin.
+    const repo_vercel = try std.Io.Dir.path.join(arena, &.{ repo_bin, "vercel" });
+    const trusted_vercel = try std.Io.Dir.path.join(arena, &.{ trusted_bin, "vercel" });
+    {
+        var f1 = try std.Io.Dir.createFileAbsolute(zio, repo_vercel, .{ .truncate = true, .permissions = .fromMode(0o755) });
+        defer f1.close(zio);
+        try f1.writeStreamingAll(zio, "#!/bin/sh\nexit 0\n");
+    }
+    {
+        var f2 = try std.Io.Dir.createFileAbsolute(zio, trusted_vercel, .{ .truncate = true, .permissions = .fromMode(0o755) });
+        defer f2.close(zio);
+        try f2.writeStreamingAll(zio, "#!/bin/sh\nexit 0\n");
+    }
+    // Also create a symlink outside repo pointing to repo's vercel.
+    try tmp.dir.symLink(zio, repo_vercel, "symlink-bin/vercel", .{ .is_directory = false });
+
+    const hostile_path = try arena.print(":.:./node_modules/.bin:{s}:{s}:{s}", .{ repo_bin, sym_bin, trusted_bin });
+    const resolved = try resolveTrustedVercelBin(arena, hostile_path, &.{repo_root});
+    try std.testing.expectEqualStrings(trusted_vercel, resolved);
+
+    // Without a trusted entry, returns FileNotFound instead of falling back to repo-local binary.
+    const only_hostile = try arena.print(":.:{s}:{s}", .{ repo_bin, sym_bin });
+    try std.testing.expectError(error.FileNotFound, resolveTrustedVercelBin(arena, only_hostile, &.{repo_root}));
 }

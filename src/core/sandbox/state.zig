@@ -513,9 +513,16 @@ pub fn isStateLockHeld(state_dir: *io_mod.VerifiedDir) bool {
     return true;
 }
 
+pub const StateListError = error{
+    StateDirUnsafe,
+    OutOfMemory,
+};
+
 /// Lists every valid local `state/<key>/box.json` record under `<fx_home>/sandbox/state`,
-/// sorted deterministically by `created_ms` then `name`. Allocated slices live in `arena`.
-pub fn listLocalStates(arena: Allocator, fx_home: []const u8) Allocator.Error![]LocalStateEntry {
+/// sorted deterministically by `created_ms` then `name`. Returns `error.StateDirUnsafe`
+/// if `<fx_home>/sandbox` or `<fx_home>/sandbox/state` is a symlink or unsafe path.
+/// Allocated slices live in `arena`.
+pub fn listLocalStates(arena: Allocator, fx_home: []const u8) StateListError![]LocalStateEntry {
     if (fx_home.len == 0) return &.{};
     const zio = io_mod.getIo();
     const resolved = io_mod.realpathAlloc(arena, fx_home) catch |err| switch (err) {
@@ -525,9 +532,9 @@ pub fn listLocalStates(arena: Allocator, fx_home: []const u8) Allocator.Error![]
     var home_dir = io_mod.openDirAbsoluteNoFollow(resolved, .{ .iterate = false }) catch return &.{};
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
-    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return &.{}) orelse return &.{};
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return error.StateDirUnsafe) orelse return &.{};
     defer sandbox_dir.close();
-    var states_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch return &.{}) orelse return &.{};
+    var states_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch return error.StateDirUnsafe) orelse return &.{};
     defer states_dir.close();
 
     var entries: std.ArrayList(LocalStateEntry) = .empty;

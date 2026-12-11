@@ -302,6 +302,15 @@ if (sub === "copy") {
   if (!existsSync(boxDir(name))) {
     fail(`Error: Named sandbox '${name}' not found for this project.\nstatus code: 404 Not Found`);
   }
+  {
+    const mp = join(boxDir(name), "meta.json");
+    if (existsSync(mp)) {
+      const m = JSON.parse(readFileSync(mp, "utf8")) as Record<string, unknown>;
+      if (m.status && m.status !== "running") {
+        fail(`Error: Cannot resume sandbox '${name}' because it is ${String(m.status)}`);
+      }
+    }
+  }
   const target = mapSandboxPath(name, remotePath);
   mkdirSync(dirname(target), { recursive: true });
   copyFileSync(src, target);
@@ -316,6 +325,9 @@ if (sub === "extend") {
   }
   const metaPath = join(dir, "meta.json");
   const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+  if (meta.status && meta.status !== "running") {
+    fail(`Error: Cannot resume sandbox '${name}' because it is ${String(meta.status)}`);
+  }
   meta.extendedCount = Number(meta.extendedCount ?? 0) + 1;
   meta.lastExtendMs = Date.now();
   writeFileSync(metaPath, JSON.stringify(meta));
@@ -527,6 +539,15 @@ if (sub === "exec") {
   const dir = boxDir(boxName);
   if (!existsSync(dir)) {
     fail(`Error: Named sandbox '${boxName}' not found for this project.\nstatus code: 404 Not Found`);
+  }
+  {
+    const mp = join(dir, "meta.json");
+    if (existsSync(mp)) {
+      const m = JSON.parse(readFileSync(mp, "utf8")) as Record<string, unknown>;
+      if (m.status && m.status !== "running") {
+        fail(`Error: Cannot resume sandbox '${boxName}' because it is ${String(m.status)}`);
+      }
+    }
   }
 
   // Real Vercel CLI echoes `$ <argv>` to stderr before starting the command.

@@ -16,9 +16,15 @@ const Allocator = std.mem.Allocator;
 
 const max_list_stdout_bytes: usize = 2 * 1024 * 1024;
 const max_list_stderr_bytes: usize = 256 * 1024;
+const max_sweep_pages: usize = 3;
+
+pub const RemoteList = struct {
+    boxes: []const list_parse.RemoteBox,
+    truncated: bool = false,
+};
 
 pub const ListRemoteResult = union(enum) {
-    ok: []const list_parse.RemoteBox,
+    ok: RemoteList,
     cli_missing,
     failed: []const u8,
 };
@@ -46,6 +52,17 @@ pub fn listRemoteBoxes(
     vercel_dir: []const u8,
     own_prefix: []const u8,
 ) Allocator.Error!ListRemoteResult {
+    return listRemoteBoxesBounded(alloc, arena, vercel_dir, own_prefix, vercel.list_timeout_ms, list_parse.max_list_pages);
+}
+
+fn listRemoteBoxesBounded(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    own_prefix: []const u8,
+    timeout_ms: i64,
+    max_pages: usize,
+) Allocator.Error!ListRemoteResult {
     var all_boxes: std.ArrayList(list_parse.RemoteBox) = .empty;
     var seen_boxes: collections.StringArrayMap(void) = .empty;
     defer seen_boxes.deinit(arena);
@@ -53,13 +70,14 @@ pub fn listRemoteBoxes(
     defer seen_cursors.deinit(arena);
 
     var cursor: ?[]const u8 = null;
+    var truncated = false;
     var page_idx: usize = 0;
-    while (page_idx < list_parse.max_list_pages) : (page_idx += 1) {
+    while (page_idx < max_pages) : (page_idx += 1) {
         const argv = try vercel.listArgv(arena, vercel_dir, own_prefix, cursor);
         const res = vercel.runCapturedLimited(
             alloc,
             argv,
-            vercel.list_timeout_ms,
+            timeout_ms,
             max_list_stdout_bytes,
             max_list_stderr_bytes,
         ) catch |err| {
@@ -79,6 +97,7 @@ pub fn listRemoteBoxes(
         }
 
         const page = try list_parse.parseListPage(arena, res.stdout, res.stderr, own_prefix);
+        if (page.truncated) truncated = true;
         for (page.boxes) |b| {
             if (seen_boxes.contains(b.name)) continue;
             try seen_boxes.put(arena, b.name, {});
@@ -87,11 +106,18 @@ pub fn listRemoteBoxes(
 
         const next_c = page.next_cursor orelse break;
         if (seen_cursors.contains(next_c)) break;
+        if (page_idx + 1 >= max_pages) {
+            truncated = true;
+            break;
+        }
         try seen_cursors.put(arena, next_c, {});
         cursor = next_c;
     }
 
-    return .{ .ok = try all_boxes.toOwnedSlice(arena) };
+    return .{ .ok = .{
+        .boxes = try all_boxes.toOwnedSlice(arena),
+        .truncated = truncated,
+    } };
 }
 
 /// Removes own-prefix sandboxes on Vercel using `--delete-orphan-snapshots`.
@@ -103,6 +129,17 @@ pub fn removeRemoteBoxes(
     vercel_dir: []const u8,
     own_prefix: []const u8,
     names: []const []const u8,
+) Allocator.Error!RemoveBatchResult {
+    return removeRemoteBoxesWithTimeout(alloc, arena, vercel_dir, own_prefix, names, vercel.remove_timeout_ms);
+}
+
+fn removeRemoteBoxesWithTimeout(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    own_prefix: []const u8,
+    names: []const []const u8,
+    timeout_ms: i64,
 ) Allocator.Error!RemoveBatchResult {
     if (names.len == 0) return .{ .removed = &.{}, .failed = &.{} };
 
@@ -120,7 +157,7 @@ pub fn removeRemoteBoxes(
     }
 
     const batch_argv = try vercel.removeManyArgv(arena, vercel_dir, valid.items);
-    const batch_res = vercel.runCaptured(alloc, batch_argv, vercel.remove_timeout_ms) catch null;
+    const batch_res = vercel.runCaptured(alloc, batch_argv, timeout_ms) catch null;
     if (batch_res) |r| {
         defer alloc.free(r.stdout);
         defer alloc.free(r.stderr);
@@ -145,7 +182,7 @@ pub fn removeRemoteBoxes(
     var removed: std.ArrayList([]const u8) = .empty;
     for (valid.items) |name| {
         const one_argv = try vercel.removeArgv(arena, vercel_dir, name);
-        const one_res = vercel.runCaptured(alloc, one_argv, vercel.remove_timeout_ms) catch {
+        const one_res = vercel.runCaptured(alloc, one_argv, timeout_ms) catch {
             try failed.append(arena, name);
             continue;
         };
@@ -203,9 +240,9 @@ pub fn maybeSweepBeforeCreate(
     if (!sweep_lock.isSweepDue(alloc, now_ms)) return;
     sweep_lock.touchStamp(alloc, now_ms);
 
-    const remote_res = listRemoteBoxes(alloc, arena, vercel_dir, own_prefix) catch return;
-    const remote_boxes = switch (remote_res) {
-        .ok => |boxes| boxes,
+    const remote_res = listRemoteBoxesBounded(alloc, arena, vercel_dir, own_prefix, vercel.sweep_timeout_ms, max_sweep_pages) catch return;
+    const remote = switch (remote_res) {
+        .ok => |r| r,
         .cli_missing => {
             debug_trace.logf("sandbox", "event=sweep_list_skipped detail=cli_missing", .{});
             return;
@@ -221,11 +258,12 @@ pub fn maybeSweepBeforeCreate(
     const plan = list_parse.planSweep(
         arena,
         inputs,
-        remote_boxes,
+        remote.boxes,
         own_prefix,
         current_box_name,
         .auto_sweep,
         now_ms,
+        !remote.truncated,
     ) catch return;
 
     for (plan.drop_local_keys) |k| {
@@ -237,7 +275,7 @@ pub fn maybeSweepBeforeCreate(
         return;
     }
 
-    const rm_res = removeRemoteBoxes(alloc, arena, vercel_dir, own_prefix, plan.remote_remove) catch return;
+    const rm_res = removeRemoteBoxesWithTimeout(alloc, arena, vercel_dir, own_prefix, plan.remote_remove, vercel.sweep_timeout_ms) catch return;
     var removed_set: collections.StringArrayMap(void) = .empty;
     defer removed_set.deinit(arena);
     for (rm_res.removed) |n| {

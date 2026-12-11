@@ -22,6 +22,7 @@ pub const RemoteBox = struct {
 pub const ListPage = struct {
     boxes: []const RemoteBox,
     next_cursor: ?[]const u8,
+    truncated: bool = false,
 };
 
 pub const SweepMode = enum {
@@ -124,10 +125,10 @@ pub fn parseListPage(
     var boxes: std.ArrayList(RemoteBox) = .empty;
     var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(arena);
+    var truncated = false;
 
     var lines = std.mem.splitScalar(u8, stdout, '\n');
     while (lines.next()) |raw_line| {
-        if (boxes.items.len >= max_boxes_per_page) break;
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
         if (std.mem.startsWith(u8, line, "NAME") or
@@ -145,6 +146,11 @@ pub fn parseListPage(
         if (!isValidStatusToken(status)) continue;
         if (seen.contains(name)) continue;
 
+        if (boxes.items.len >= max_boxes_per_page) {
+            truncated = true;
+            break;
+        }
+
         const name_copy = try arena.dupe(u8, name);
         const status_copy = try arena.dupe(u8, status);
         try seen.put(arena, name_copy, {});
@@ -160,6 +166,7 @@ pub fn parseListPage(
     return .{
         .boxes = try boxes.toOwnedSlice(arena),
         .next_cursor = next_cursor,
+        .truncated = truncated,
     };
 }
 
@@ -187,6 +194,7 @@ pub fn planSweep(
     exclude_box_name: ?[]const u8,
     mode: SweepMode,
     now_ms: i64,
+    remote_complete: bool,
 ) Allocator.Error!SweepPlan {
     var remote_map: collections.StringArrayMap([]const u8) = .empty;
     defer remote_map.deinit(arena);
@@ -232,8 +240,8 @@ pub fn planSweep(
                 try pending_seen.put(arena, entry.name, {});
                 try pending.append(arena, .{ .name = entry.name, .key = entry.key });
             }
-        } else {
-            // Absent on Vercel: clean up local state record (with grace period during auto_sweep).
+        } else if (remote_complete) {
+            // Absent on Vercel (confirmed by a complete list): clean up local state record.
             const should_drop = switch (mode) {
                 .remove_all, .remove_gone => true,
                 .auto_sweep => (!entry.worktree_exists) or
@@ -341,7 +349,7 @@ test "planSweep protects live worktrees, busy sandboxes, and foreign prefixes" {
         .{ .name = "fxs-deadbeef-000000000000", .status = "stopped" },
     };
 
-    const gone_plan = try planSweep(arena, &local, &remote, prefix, null, .remove_gone, 1_000_000);
+    const gone_plan = try planSweep(arena, &local, &remote, prefix, null, .remove_gone, 1_000_000, true);
     try std.testing.expectEqual(@as(usize, 4), gone_plan.remote_remove.len);
     try std.testing.expectEqualStrings("fxs-a1b2c3d4-222222222222", gone_plan.remote_remove[0]);
     try std.testing.expectEqualStrings("fxs-a1b2c3d4-333333333333", gone_plan.remote_remove[1]);
@@ -350,13 +358,32 @@ test "planSweep protects live worktrees, busy sandboxes, and foreign prefixes" {
     try std.testing.expectEqual(@as(usize, 1), gone_plan.busy_skipped.len);
     try std.testing.expectEqualStrings("fxs-a1b2c3d4-444444444444", gone_plan.busy_skipped[0]);
 
-    const all_plan = try planSweep(arena, &local, &remote, prefix, null, .remove_all, 1_000_000);
+    const all_plan = try planSweep(arena, &local, &remote, prefix, null, .remove_all, 1_000_000, true);
     // All 6 non-busy own boxes (1,2,3,5,6,7); busy (4) skipped; 3 foreign untouched.
     try std.testing.expectEqual(@as(usize, 6), all_plan.remote_remove.len);
     for (all_plan.remote_remove) |name| {
         try std.testing.expect(isOwnSandboxName(prefix, name));
         try std.testing.expect(!std.mem.eql(u8, name, "fxs-a1b2c3d4-444444444444"));
     }
+
+    // Truncated remote list (`remote_complete == false`) must never drop local state for unshown boxes.
+    const partial_plan = try planSweep(arena, &local, &.{}, prefix, null, .remove_gone, 1_000_000, false);
+    try std.testing.expectEqual(@as(usize, 0), partial_plan.drop_local_keys.len);
+}
+
+test "parseListPage marks truncated when more than max_boxes_per_page own rows appear" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var buf: std.Io.Writer.Allocating = .init(arena);
+    try buf.writer.writeAll("NAME STATUS\n");
+    for (0..max_boxes_per_page + 1) |i| {
+        try buf.writer.print("fxs-a1b2c3d4-{x:0>12} running\n", .{i});
+    }
+    const page = try parseListPage(arena, buf.written(), "", "fxs-a1b2c3d4-");
+    try std.testing.expectEqual(max_boxes_per_page, page.boxes.len);
+    try std.testing.expect(page.truncated);
 }
 
 fn fuzzSandboxCliList(_: void, smith: *std.testing.Smith) !void {

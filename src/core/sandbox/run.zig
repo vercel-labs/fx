@@ -989,7 +989,7 @@ fn runSingleExec(
     cb: IoCallbacks,
 ) !ExecResult {
     const zio = io_mod.getIo();
-    const argv = if (plain_digest) |digest|
+    const raw_argv = if (plain_digest) |digest|
         try vercel.execRunPlainArgv(arena, .{
             .vercel_dir = params.vercel_dir,
             .box_name = params.box_name,
@@ -1005,8 +1005,21 @@ fn runSingleExec(
     else
         try vercel.execRunArgv(arena, params);
 
+    const argv = vercel.resolveArgv(arena, raw_argv) catch |err| {
+        if (err == error.FileNotFound) {
+            return .{ .not_run = .{
+                .reason = .cli_failed,
+                .cli_kind = .other,
+                .detail = "",
+                .vercel_missing = true,
+            } };
+        }
+        return err;
+    };
+
     const spawned = process_group.spawn(zio, .{
         .argv = argv,
+        .cwd = vercel.safeSpawnCwd(argv),
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

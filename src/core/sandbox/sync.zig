@@ -420,11 +420,28 @@ pub fn uploadHelper(
     return true;
 }
 
+pub const ExtendStatus = enum {
+    ok,
+    not_found_or_stopped,
+    failed,
+};
+
+pub fn extendSandboxStatus(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) ExtendStatus {
+    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return .failed;
+    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return .failed;
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (ok) return .ok;
+    if (markers.classifyCliError(res.stderr) == .not_found_or_stopped) return .not_found_or_stopped;
+    return .failed;
+}
+
 pub fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return;
-    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return;
-    alloc.free(res.stdout);
-    alloc.free(res.stderr);
+    _ = extendSandboxStatus(alloc, arena, vercel_dir, box_name);
 }
 
 pub fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {

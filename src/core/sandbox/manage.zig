@@ -50,6 +50,7 @@ pub const ListSnapshot = struct {
     prefix: []const u8,
     sandboxes: []const ListItem,
     unrecorded_remote_count: usize = 0,
+    truncated: bool = false,
 };
 
 pub const StatusSnapshot = struct {
@@ -149,8 +150,8 @@ pub fn executeList(
     const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
     const remote_res = try sweep.listRemoteBoxes(alloc, arena, vercel_dir, own_prefix);
-    const remote_boxes = switch (remote_res) {
-        .ok => |boxes| boxes,
+    const remote = switch (remote_res) {
+        .ok => |r| r,
         .cli_missing => {
             sync.writeErr(
                 cb,
@@ -164,8 +165,18 @@ pub fn executeList(
         },
     };
 
-    const local_entries = try state.listLocalStates(arena, fx_home);
-    const snapshot = try buildListSnapshot(arena, own_prefix, local_entries, remote_boxes, show_all);
+    if (remote.truncated) {
+        sync.writeErr(cb, "fx: sandbox list reached the safety cap; results are truncated.\n");
+    }
+
+    const local_entries = state.listLocalStates(arena, fx_home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateDirUnsafe => {
+            sync.writeErr(cb, "fx: refusing to read symlinked sandbox state directory.\n");
+            return 1;
+        },
+    };
+    const snapshot = try buildListSnapshot(arena, own_prefix, local_entries, remote.boxes, remote.truncated, show_all);
 
     var out: std.Io.Writer.Allocating = .init(arena);
     if (as_json) {
@@ -182,6 +193,7 @@ fn buildListSnapshot(
     own_prefix: []const u8,
     local_entries: []const state.LocalStateEntry,
     remote_boxes: []const list_parse.RemoteBox,
+    truncated: bool,
     show_all: bool,
 ) Allocator.Error!ListSnapshot {
     var remote_map: collections.StringArrayMap([]const u8) = .empty;
@@ -198,7 +210,7 @@ fn buildListSnapshot(
     for (local_entries) |e| {
         if (!list_parse.isOwnSandboxName(own_prefix, e.record.name)) continue;
         try known_names.put(arena, e.record.name, {});
-        const remote_state = remote_map.get(e.record.name) orelse "gone";
+        const remote_state = remote_map.get(e.record.name) orelse if (truncated) "unknown" else "gone";
         try items.append(arena, .{
             .name = e.record.name,
             .state = remote_state,
@@ -248,13 +260,14 @@ fn buildListSnapshot(
         .prefix = own_prefix,
         .sandboxes = try items.toOwnedSlice(arena),
         .unrecorded_remote_count = unrecorded.items.len,
+        .truncated = truncated,
     };
 }
 
 pub fn renderListJson(w: *std.Io.Writer, snap: ListSnapshot) !void {
     try w.writeAll("{\"prefix\":");
     try text_utils.writeJsonCompact(snap.prefix, w);
-    try w.writeAll(",\"sandboxes\":[");
+    try w.print(",\"truncated\":{s},\"sandboxes\":[", .{if (snap.truncated) "true" else "false"});
     for (snap.sandboxes, 0..) |item, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
@@ -493,7 +506,13 @@ pub fn executeStatus(
         const p = state.hostPrefix(&hid);
         break :blk try arena.dupe(u8, &p);
     } else null;
-    const local_entries = try state.listLocalStates(arena, fx_home);
+    const local_entries = state.listLocalStates(arena, fx_home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateDirUnsafe => blk: {
+            try notes.append(arena, "sandbox state directory is a symlink and was not read");
+            break :blk &.{};
+        },
+    };
 
     const snap: StatusSnapshot = .{
         .cli_installed = cli_installed,
@@ -537,17 +556,12 @@ pub fn renderStatusJson(w: *std.Io.Writer, snap: StatusSnapshot) !void {
     try text_utils.writeJsonCompact(snap.project_id, w);
     try w.writeAll(",\"project_name\":");
     try text_utils.writeJsonCompact(snap.project_name, w);
-    try w.writeAll(",\"copy\":");
-    if (snap.copy_all) {
-        try text_utils.writeJsonCompact("all", w);
-    } else {
-        try w.writeByte('[');
-        for (snap.copy_folders, 0..) |folder, i| {
-            if (i > 0) try w.writeByte(',');
-            try text_utils.writeJsonCompact(folder, w);
-        }
-        try w.writeByte(']');
+    try w.print(",\"copy_all\":{s},\"copy_folders\":[", .{if (snap.copy_all) "true" else "false"});
+    for (snap.copy_folders, 0..) |folder, i| {
+        if (i > 0) try w.writeByte(',');
+        try text_utils.writeJsonCompact(folder, w);
     }
+    try w.writeByte(']');
     try w.writeAll(",\"vcpus\":");
     if (snap.vcpus) |v| {
         try w.print("{d}", .{v});
@@ -696,6 +710,14 @@ pub fn executeRemove(
     const own_prefix: []const u8 = &own_prefix_arr;
     const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
+    const local_entries = state.listLocalStates(arena, fx_home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateDirUnsafe => {
+            sync.writeErr(cb, "fx: refusing to use symlinked sandbox state directory.\n");
+            return 1;
+        },
+    };
+
     // Mode 1: explicit `<name>...`
     if (explicit_names.items.len > 0) {
         // Validate EVERY name before making any Vercel CLI call (`SandboxSweep.tla` OnlyOwnPrefixRemoved).
@@ -710,8 +732,6 @@ pub fn executeRemove(
                 return 1;
             }
         }
-
-        const local_entries = try state.listLocalStates(arena, fx_home);
 
         var to_remove: std.ArrayList([]const u8) = .empty;
         var seen: collections.StringArrayMap(void) = .empty;
@@ -752,8 +772,8 @@ pub fn executeRemove(
     // Mode 2: `--gone` or `--all`
     if (gone or all) {
         const remote_res = try sweep.listRemoteBoxes(alloc, arena, vercel_dir, own_prefix);
-        const remote_boxes = switch (remote_res) {
-            .ok => |boxes| boxes,
+        const remote = switch (remote_res) {
+            .ok => |r| r,
             .cli_missing => {
                 sync.writeErr(
                     cb,
@@ -767,16 +787,20 @@ pub fn executeRemove(
             },
         };
 
-        const local_entries = try state.listLocalStates(arena, fx_home);
+        if (remote.truncated) {
+            sync.writeErr(cb, "fx: sandbox list reached the safety cap; keeping local state for unshown sandboxes.\n");
+        }
+
         const inputs = try sweep.buildSweepInputs(arena, local_entries);
         const plan = try list_parse.planSweep(
             arena,
             inputs,
-            remote_boxes,
+            remote.boxes,
             own_prefix,
             null,
             if (all) .remove_all else .remove_gone,
             io_mod.milliTimestamp(),
+            !remote.truncated,
         );
 
         var had_failure = false;
@@ -840,7 +864,6 @@ pub fn executeRemove(
     const box_name_arr = state.computeBoxName(&host_id, key);
     const box_name: []const u8 = &box_name_arr;
 
-    const local_entries = try state.listLocalStates(arena, fx_home);
     var found: ?state.LocalStateEntry = null;
     for (local_entries) |e| {
         if (std.mem.eql(u8, e.key, &key)) {
@@ -1029,11 +1052,13 @@ pub fn executeShell(
     // Ensure sandbox exists and copy when clean; if sandbox copy is dirty, keep
     // its changes intact and still open the interactive shell.
     var existing_box = try state.readBoxRecord(arena, &state_dir);
+    var box_verified_live = false;
     if (existing_box == null) {
         if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
             return 125;
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
+        box_verified_live = true;
     } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
         if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
             if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
@@ -1041,21 +1066,34 @@ pub fn executeShell(
             }
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
+        box_verified_live = true;
     }
 
     if (is_plain_candidate) {
         const plain_res = try plain.inspectPlainDir(alloc, arena, real_root, home, &state_dir);
         switch (plain_res) {
             .ok => |snap| {
-                const up_to_date = if (try plain.readSentRecord(arena, &state_dir)) |sent|
-                    std.mem.eql(u8, &sent.digest, &snap.digest)
-                else
-                    false;
-                if (!up_to_date) {
+                var needs_copy = true;
+                if (try plain.readSentRecord(arena, &state_dir)) |sent| {
+                    if (std.mem.eql(u8, &sent.digest, &snap.digest)) {
+                        needs_copy = false;
+                    }
+                }
+                if (!needs_copy and !box_verified_live) {
+                    if (sync.extendSandboxStatus(alloc, arena, vercel_dir, box_name) == .not_found_or_stopped) {
+                        if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            return 125;
+                        }
+                        needs_copy = true;
+                    }
+                    box_verified_live = true;
+                }
+                if (needs_copy) {
                     const copy_res = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
                     switch (copy_res) {
-                        .copied => {},
+                        .copied => box_verified_live = true,
                         .dirty => {
+                            box_verified_live = true;
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
@@ -1064,6 +1102,7 @@ pub fn executeShell(
                             }
                             const retry = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
                             if (retry != .copied and retry != .dirty) return 125;
+                            box_verified_live = true;
                         },
                         .helper_missing => {
                             if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
@@ -1071,6 +1110,7 @@ pub fn executeShell(
                             }
                             const retry = try sync.copyPlainDir(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, snap, false, cb);
                             if (retry != .copied and retry != .dirty) return 125;
+                            box_verified_live = true;
                         },
                         .busy, .failed => return 125,
                     }
@@ -1086,17 +1126,30 @@ pub fn executeShell(
         const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
         switch (wt_res) {
             .ok => |wt| {
-                const up_to_date = if (try state.readCopiedRecord(arena, &state_dir)) |copied|
-                    std.mem.eql(u8, copied.sha, wt.head_sha) and
+                var needs_copy = true;
+                if (try state.readCopiedRecord(arena, &state_dir)) |copied| {
+                    if (std.mem.eql(u8, copied.sha, wt.head_sha) and
                         std.mem.eql(u8, copied.tree, wt.tree_oid) and
-                        std.mem.eql(u8, copied.includes_hash, &wt.includes_hash)
-                else
-                    false;
-                if (!up_to_date) {
+                        std.mem.eql(u8, copied.includes_hash, &wt.includes_hash))
+                    {
+                        needs_copy = false;
+                    }
+                }
+                if (!needs_copy and !box_verified_live) {
+                    if (sync.extendSandboxStatus(alloc, arena, vercel_dir, box_name) == .not_found_or_stopped) {
+                        if (!try sync.recreateFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            return 125;
+                        }
+                        needs_copy = true;
+                    }
+                    box_verified_live = true;
+                }
+                if (needs_copy) {
                     const copy_res = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
                     switch (copy_res) {
-                        .copied => {},
+                        .copied => box_verified_live = true,
                         .dirty => {
+                            box_verified_live = true;
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
@@ -1105,6 +1158,7 @@ pub fn executeShell(
                             }
                             const retry = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
                             if (retry != .copied and retry != .dirty) return 125;
+                            box_verified_live = true;
                         },
                         .helper_missing => {
                             if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
@@ -1112,6 +1166,7 @@ pub fn executeShell(
                             }
                             const retry = try sync.copyWorktree(alloc, arena, &state_dir, vercel_dir, box_name, remote_helper_path, home, wt, false, cb);
                             if (retry != .copied and retry != .dirty) return 125;
+                            box_verified_live = true;
                         },
                         .busy, .failed => return 125,
                     }
@@ -1137,14 +1192,16 @@ pub fn executeShell(
     try lock.switchMode(false);
 
     const now_ms = io_mod.milliTimestamp();
-    if (existing_box) |b| {
-        if (now_ms - b.used_ms >= pre_shell_extend_age_ms) {
-            sync.extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+    if (!box_verified_live) {
+        if (existing_box) |b| {
+            if (now_ms - b.used_ms >= pre_shell_extend_age_ms) {
+                sync.extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+            }
         }
     }
 
     const connect_argv = try vercel.connectArgv(arena, vercel_dir, real_cwd, box_name);
-    const exit_code = runInteractiveConnect(connect_argv, cb);
+    const exit_code = runInteractiveConnect(arena, connect_argv, cb);
 
     // Best-effort refresh of `used_ms` after the interactive shell closes.
     if (state.readBoxRecord(arena, &state_dir) catch null) |rec| {
@@ -1157,8 +1214,19 @@ pub fn executeShell(
     return exit_code;
 }
 
-fn runInteractiveConnect(argv: []const []const u8, cb: IoCallbacks) u8 {
+fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, cb: IoCallbacks) u8 {
     const zio = io_mod.getIo();
+    const argv = vercel.resolveArgv(arena, raw_argv) catch |err| {
+        if (err == error.FileNotFound) {
+            sync.writeErr(
+                cb,
+                "fx: the Vercel CLI (vercel) is not on PATH. Install it, then sign in with vercel login.\n",
+            );
+        } else {
+            sync.writeErr(cb, "fx: could not start interactive sandbox shell.\n");
+        }
+        return 125;
+    };
 
     var prev_int: std.posix.Sigaction = undefined;
     const have_sig = comptime (builtin.target.os.tag != .wasi and !builtin.is_test);
@@ -1176,6 +1244,7 @@ fn runInteractiveConnect(argv: []const []const u8, cb: IoCallbacks) u8 {
 
     const spawned = process_group.spawn(zio, .{
         .argv = argv,
+        .cwd = vercel.safeSpawnCwd(argv),
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
