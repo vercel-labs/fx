@@ -926,8 +926,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         FieldSwitchScan(
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink and no @field of its session log's case, `v2` (RULES.md R6.6). Call the sink:",
-            fields=("v2",),
+            "over the sink, no @field of its session log's case, `v2`, and no @field that picks the store by the "
+            "build target (RULES.md R6.6). Call the sink:",
+            # The store picks the Scan above finds as names, named by a string.
+            fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
         ),
     ),
