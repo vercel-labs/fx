@@ -124,7 +124,7 @@ pub const own_draft_menus = ComposerMenuSet.initMany(&.{ .agents, .help, .effort
 
 /// An agent switch closes every other menu, help, `/effort`, and `/usage`
 /// too, so each gives its draft back to the agent that leaves
-/// (`App.closeComposerMenusForSwitch`): the agent list switches the agent it
+/// (`App.closeFooterMenusForSwitch`): the agent list switches the agent it
 /// shows while it stays open.
 pub const agent_switch_keeps = ComposerMenuSet.initOne(.agents);
 
