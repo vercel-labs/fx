@@ -796,11 +796,11 @@ pub fn wrapLiteralCommandOutputPrefix(
 }
 
 /// Whether a row with `content_cols` columns of text draws a character
-/// `cell_width` columns wide as `?`: only a row of one column, where a
-/// 2-column character cannot fit. The `?` takes the character's marks with
-/// it (`display_width.marksRunEnd`).
+/// `cell_width` columns wide as `?`: one wider than the row, as
+/// `transcript_blocks.unitOnRow` draws it. The `?` takes the character's marks
+/// with it (`display_width.marksRunEnd`).
 fn drawsAsQuestionMark(content_cols: u16, cell_width: usize) bool {
-    return content_cols == 1 and cell_width == 2;
+    return content_cols > 0 and cell_width > content_cols;
 }
 
 /// Where to cut `text` so that `wrapLiteralCommandOutput` of the cut text
@@ -1633,6 +1633,16 @@ test "a row with one column for text reads a long run of tab-separated marks in 
         errdefer std.debug.print("{t}: {d} reads for 2048 pairs, {d} for 4096\n", .{ writer, reads[0], reads[1] });
         try std.testing.expect(reads[1] <= 2 * reads[0] + 64);
     }
+}
+
+// From #5539's deep review (FXC-3837): the rule named the one case that a
+// 2-column limit leaves, a 2-column character in one column, so a wider
+// character would have drawn past a row of two columns.
+test "a row draws as ? each character wider than its columns for text" {
+    for (0..5) |content_cols| for (0..display_width.max_cell_width + 3) |cell_width| {
+        errdefer std.debug.print("{d} columns, a character {d} wide\n", .{ content_cols, cell_width });
+        try std.testing.expectEqual(content_cols > 0 and cell_width > content_cols, drawsAsQuestionMark(@intCast(content_cols), cell_width));
+    };
 }
 
 test "wrapAssistantText explicit indentation respects narrow widths and wide units" {
