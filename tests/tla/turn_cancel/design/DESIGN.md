@@ -53,7 +53,7 @@ Each bug is a config of `../TurnCancel.tla` that must break the rule named besid
 | --- | --- | --- | --- | --- |
 | B1 | #4562 | A parent's stop before the child's turn began set the worker's flag, which the take cleared. | NoSendAfterStop (`flag-cleared-at-begin`) | `managed_owner.zig` "a stop of a child's work that lands before its turn begins is kept for that turn, until the next work (D108)" |
 | B2 | #4562 | "Cancelled" showed once the worker was done, before the end was saved. | ShownCancelKept (`cancelled-when-done`) | `app_worker_runtime.zig` "a cancel whose mark is not synced says Cancelled once the loop saved its turn's end (D108)"; `Resume.tla` `shows_cancelled_when_done` |
-| B3 | #4562 | `/new` after Esc said "Cancelled" on the new session's screen. | NoticeOnItsScreen (`notice-survives-switch`) | `cancel_mark.test.ts` "a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel" |
+| B3 | #4562 | `/new` after Esc said "Cancelled" on the new session's screen. | NoticeOnItsScreen (`notice-survives-switch`) | `tests/tla/drivers/tui_close/cancel_mark.test.ts` "a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel" |
 | B4 | #4863 | A failed or dropped save of the end counted as saved. | ShownCancelKept (`failed-end-counts`) | `app_worker_runtime.zig` "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" |
 | B5 | #4863 | A stop before the take reached the turn only after it began, so the turn could send first. | NoSendAfterStop (`retake-after-begin`) | `worker_runtime.zig` "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" |
 | B6 | #4922 | A count of turns begun made a stop cancel the running turn ahead of the work's. | StopReachesItsTurn (`counted-skips`) | `tool_host.zig` "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (R2.4, D108)" |
@@ -94,7 +94,7 @@ Pick design a. It is the only design that holds every fact. It is also simpler: 
 | The marker | marks the open log turn when the flag is set (`markCancelled` `:3681`, `cancelNeedsMarkLocked` `:3704`) | change: marks only the log turn of a turn it was asked for |
 | The ack | the open log turn's label (`writeCancelMarkHeld` `:3734`, `cancel_mark_synced` `worker_runtime.zig:1074`) | change: the turn that became final, by id |
 | The screen | "Cancelled" when the mark synced for that id or the end saved (`finishCancelNotice`, `app_worker_runtime.zig:1228`) | change: when the session reports the turn final |
-| `fx ask`, ACP, a plain subagent run | a bool flag each (`cli_ask.zig:1246`, `acp/sessions.zig:1573`, `agent_adapter.zig:716`) | change: `beginTurn(id)` and `requestMark(id)` through the same session API, and the session sink for ACP |
+| `fx ask`, ACP, a plain subagent run | a bool flag each (`cli_ask.zig:1246`, `acp/sessions.zig:1573`, `agent_adapter.zig:707`) | change: `beginTurn(id)` and `requestMark(id)` through the same session API, and the session sink for ACP |
 | The untargeted cancel calls | test callers only (`requestTurnCancel`, `requestInteractiveCancel`, `cancelApprovalTurn`) | change: close, shutdown and switch keep one named call each; the tests move to the named calls |
 
 ## Open questions
