@@ -3942,6 +3942,11 @@ const App = struct {
         self.shell.applyStagedAssistantTail(self.alloc, tail_id);
     }
 
+    pub fn pacerTailCut(ctx: *anyopaque, tail_id: u64, words: usize) anyerror!void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        self.shell.applyStagedAssistantTailCut(self.alloc, tail_id, words);
+    }
+
     pub fn pacerEmit(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *App = @ptrCast(@alignCast(ctx));
         _ = try self.shell.streamAssistantChunk(self.alloc, &self.metrics, text);
@@ -4006,6 +4011,7 @@ const App = struct {
             .finish_fn = App.pacerFinish,
             .model_call_fn = App.pacerModelCall,
             .tail_due_fn = App.pacerTailDue,
+            .tail_cut_fn = App.pacerTailCut,
         };
     }
 
@@ -9494,9 +9500,10 @@ test "a hidden main agent's assistant tail lands in its own transcript while a c
 
     try std.testing.expectEqual(@as(usize, 0), app.shell.assistant_tail.items.len);
     try std.testing.expectEqual(@as(usize, 0), child.screen.transcript.assistant_tail.items.len);
+    // One frame reveals the tail's first word; the rest follows word by word.
     try std.testing.expectEqual(@as(usize, 1), app.main_screen.transcript.assistant_tail.items.len);
     try std.testing.expectEqualStrings(
-        "Streaming **bo",
+        "Streaming ",
         app.main_screen.transcript.assistant_tail.items[0].assistant_turn.segments.text.items,
     );
 }
@@ -9514,7 +9521,7 @@ test "a hidden child with only a due tail is visited and its tail is applied" {
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "Tail only") };
     const tail_id = TranscriptRuntime.stageSlotAssistantTail(&child.screen.transcript, alloc, events);
-    try child.screen.pacer.setTailAt(alloc, tail_id, 0);
+    try child.screen.pacer.setTailAt(alloc, tail_id, 0, .{ .words = 1 });
     try std.testing.expect(child.screen.pacer.hasTail());
     try std.testing.expect(child.screen.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), child.screen.pacer.pending.items.len);
@@ -9544,7 +9551,7 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     const events = try alloc.alloc(assistant_presentation.Event, 1);
     events[0] = .{ .text = try alloc.dupe(u8, "Main tail only") };
     const tail_id = TranscriptRuntime.stageSlotAssistantTail(&app.main_screen.transcript, alloc, events);
-    try app.main_screen.pacer.setTailAt(alloc, tail_id, 0);
+    try app.main_screen.pacer.setTailAt(alloc, tail_id, 0, .{ .words = 1 });
     try std.testing.expect(app.main_screen.pacer.hasTail());
     try std.testing.expect(app.main_screen.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), app.main_screen.pacer.pending.items.len);
@@ -9836,6 +9843,13 @@ test "the shown tail stays until the committed text replaces it in the same tick
     var shown = [_]assistant_presentation.Event{.{ .text = @constCast("Streaming bold") }};
     try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &shown);
     try App.tickAgentInContext({}, &app, &app.main_agent);
+    var now_ns: i128 = io_mod.nanoTimestamp();
+    var ticks: usize = 0;
+    while (app.pacer.hasPending()) : (ticks += 1) {
+        try std.testing.expect(ticks < 1_000);
+        now_ns += assistant_pacer.reveal_frame_ns;
+        try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
+    }
     try std.testing.expectEqual(@as(usize, 1), app.shell.assistant_tail.items.len);
 
     const deps = app_callbacks.Bindings(App).workerEventHandlers(&app.main_agent);
@@ -9850,17 +9864,16 @@ test "the shown tail stays until the committed text replaces it in the same tick
     var next = [_]assistant_presentation.Event{.{ .text = @constCast("Next line") }};
     try App.WorkerAppRuntime.pushAssistantTail(&app, &app.main_agent, &next);
     try App.tickAgentInContext({}, &app, &app.main_agent);
+    now_ns += assistant_pacer.reveal_frame_ns;
+    try app.pacer.tick(alloc, now_ns, app.pacerCallbacks());
 
-    // While "bold\n" is still pending after the first word tick, the shown tail stays.
-    try std.testing.expect(app.pacer.hasPending());
+    // The line the tail showed goes out at once, in the same tick as the next
+    // tail's first words, so no frame lacks it.
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Streaming bold\n") != null);
     try std.testing.expectEqual(@as(usize, 1), app.shell.assistant_tail.items.len);
-    try std.testing.expectEqualStrings(
-        "Streaming bold",
-        app.shell.assistant_tail.items[0].assistant_turn.segments.text.items,
-    );
+    try std.testing.expect(std.mem.startsWith(u8, app.shell.assistant_tail.items[0].assistant_turn.segments.text.items, "Next "));
 
-    var now_ns: i128 = io_mod.nanoTimestamp();
-    var ticks: usize = 0;
+    ticks = 0;
     while (app.pacer.hasPending()) : (ticks += 1) {
         try std.testing.expect(ticks < 1_000);
         now_ns += assistant_pacer.reveal_frame_ns;
