@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const build_checkpoint = @import("build_checkpoint.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -34,12 +35,18 @@ const WordBreak = struct {
 const WordBreaks = struct {
     last: ?WordBreak = null,
     previous: ?WordBreak = null,
+    /// A byte that draws came after `last`, so nothing after it joins
+    /// `last`. A check that passes moves `last.end` past what it read, and
+    /// one that fails sets this, so `out` is read once after `last`, not
+    /// again for each mark (vercel-labs/fx/110).
+    drawn_after_last: bool = false,
 
     /// Extends `last` when only escapes in `out` lie between it and
     /// `word_break`, so they are one run; otherwise demotes it to `previous`.
     fn record(self: *WordBreaks, out: []const u8, word_break: WordBreak) void {
+        defer self.drawn_after_last = false;
         if (self.last) |*last| {
-            if (onlyEscapes(out[last.end..word_break.start])) {
+            if (!self.drawn_after_last and onlyEscapes(out[last.end..word_break.start])) {
                 last.has_marks = last.has_marks or word_break.has_marks;
                 last.end = word_break.end;
                 last.source_end = word_break.source_end;
@@ -64,7 +71,11 @@ const WordBreaks = struct {
         hyperlink: ?[]const u8,
     ) void {
         const last = if (self.last) |*last| last else return;
-        if (!onlyEscapes(out[last.end..marks_start])) return;
+        if (self.drawn_after_last) return;
+        if (!onlyEscapes(out[last.end..marks_start])) {
+            self.drawn_after_last = true;
+            return;
+        }
         last.has_marks = true;
         last.end = out.len;
         last.source_end = source_end;
@@ -73,10 +84,16 @@ const WordBreaks = struct {
     }
 };
 
+/// How many bytes `onlyEscapes` has looked at in tests, at the start of each
+/// escape and at the byte that ends its check, so a test can pin how much
+/// work a wrap does without reading a clock (`RULES.md` R7.3).
+threadlocal var test_escape_checks: usize = 0;
+
 /// Whether `bytes` holds only whole escapes, which draw nothing.
 fn onlyEscapes(bytes: []const u8) bool {
     var i: usize = 0;
     while (i < bytes.len) {
+        if (builtin.is_test) test_escape_checks += 1;
         if (bytes[i] != 0x1b) return false;
         const end = display_width.ansiSequenceEnd(bytes, i);
         if (end <= i) return false;
@@ -456,7 +473,7 @@ fn wrapAssistantTextWithBaseGutter(
                     // A run that ends the row and holds zero-width characters
                     // goes with the break too, as a reflow at it does, since
                     // tmux would draw them on its spaces (FXC-3993).
-                    if (run.has_marks and onlyEscapes(out.items[run.end..])) {
+                    if (run.has_marks and !word_breaks.drawn_after_last and onlyEscapes(out.items[run.end..])) {
                         cutRowEnd(&out, run.start, source_map);
                         row_sgr = run.sgr;
                         row_hyperlink = run.hyperlink;
@@ -3153,4 +3170,27 @@ test "a line whose start drops its indent gives no row an indent" {
     const kept = try wrapTranscriptAssistantTextInterruptible(alloc, "  ab cdefg", 9, null);
     defer alloc.free(kept);
     try std.testing.expectEqualStrings("    ab\n    cdefg", kept);
+}
+
+// From #5687's security review (vercel-labs/fx/110): each mark after a
+// character that draws made the break check read again every escape between
+// the row's last break and that character, so many style opens before a
+// letter and many marks after it took work that grew with their product.
+test "the marks after a character read the escapes before it once" {
+    const alloc = std.testing.allocator;
+    var checks: [2]usize = undefined;
+    for ([_]usize{ 100, 1000 }, 0..) |marks, index| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        try text.appendSlice(alloc, "word ");
+        for (0..200) |_| try text.appendSlice(alloc, "\x1b[3m");
+        try text.append(alloc, 'x');
+        for (0..marks) |_| try text.appendSlice(alloc, "\u{301}");
+        const before = test_escape_checks;
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, 80, null);
+        alloc.free(wrapped);
+        checks[index] = test_escape_checks - before;
+    }
+    errdefer std.debug.print("{d} escape checks for 100 marks, {d} for 1000\n", .{ checks[0], checks[1] });
+    try std.testing.expectEqual(checks[0], checks[1]);
 }
