@@ -274,9 +274,10 @@ pub fn Runtime(comptime App: type) type {
             const target = token_pass.startModelFor(current, seed.configured_model, has_pass) orelse return;
             if (std.mem.eql(u8, current, target)) return;
             debug_trace.logf("token_pass", "start model={s}", .{target});
-            // Token Pass credit pays only for standard speed; the built-in
-            // default goes back to the speed the profile chose.
-            try session_commands.Commands(App).adoptStartModel(app, agent, target, if (has_pass) false else seed.fast_mode);
+            // The speeds follow the rule `fx ask` and `fx acp` follow: the
+            // settings', then the launch's flags, and Token Pass turns off
+            // each speed that no flag set.
+            try session_commands.Commands(App).adoptStartModel(app, agent, target, token_pass.runSpeeds(startSpeedInputs(seed), has_pass));
             state.fx_moved_to_default = has_pass;
             if (!has_pass and state.default_noted) {
                 // The transcript said Token Pass is active; say what changed.
@@ -286,6 +287,20 @@ pub fn Runtime(comptime App: type) type {
                 state.default_noted = false;
             }
             try noteStartModel(app);
+        }
+
+        /// What the start model's speeds come from: the settings' speeds as
+        /// the launch read them, with FX_ULTRAFAST, and the launch's
+        /// `--fast` or `--no-fast` and `--ultrafast` or `--no-ultrafast`.
+        fn startSpeedInputs(seed: anytype) token_pass.SpeedInputs {
+            return .{
+                .settings = .{
+                    .fast_mode = seed.fast_mode,
+                    .ultrafast_mode = seed.ultrafast_process_override orelse seed.configured_ultrafast_mode,
+                },
+                .fast_flag = seed.fast_process_override,
+                .ultrafast_flag = seed.launch_choices.ultrafast_mode,
+            };
         }
 
         /// Queues a start-model notice on the first instance's own worker, so
@@ -439,6 +454,10 @@ const ClosedFirstStartFakeApp = struct {
         seed: struct {
             configured_model: []const u8 = "test/configured-model",
             fast_mode: bool = false,
+            configured_ultrafast_mode: bool = false,
+            ultrafast_process_override: ?bool = null,
+            fast_process_override: ?bool = null,
+            launch_choices: struct { ultrafast_mode: ?bool = null } = .{},
         } = .{},
     } = .{},
     selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
