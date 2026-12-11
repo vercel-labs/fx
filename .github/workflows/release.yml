@@ -251,10 +251,11 @@ jobs:
       embed-google-client-secret: true
 
   # The only job with the Apple signing credentials. It signs and notarizes
-  # the arm64 PGSO candidate and the Intel binary under one approval.
+  # the Intel binary and the arm64 PGSO candidate under one approval. It runs
+  # when the Intel build passed, even if the arm64 build did not.
   sign-macos:
     needs: [check-version, build-macos-arm64, build-macos-x86_64]
-    if: needs.check-version.outputs.needed == 'true'
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}
     name: Sign macOS
     runs-on: macos-15
     environment: apple-signing
@@ -267,19 +268,6 @@ jobs:
 
       - name: Require native arm64 host
         run: test "$(uname -m)" = arm64
-
-      - name: Download eligible candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fx-pgso-aggregate
-
-      - name: Restore executable mode
-        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
-
-      - name: Confirm release eligibility
-        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
 
       - name: Download the unsigned Intel binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -302,6 +290,59 @@ jobs:
           fi
           test "$(xcrun lipo -archs "$binary")" = x86_64
           chmod +x "$binary"
+
+      - name: Sign and notarize the Intel binary
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"
+
+      - name: Package the Intel release binary
+        run: |
+          binary="$RUNNER_TEMP/fx-macos-x86_64/fx"
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"macOS Intel signed executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
+          package_dir="$RUNNER_TEMP/fx-package-macos-x86_64"
+          mkdir -p "$package_dir"
+          cp "$binary" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf fx-macos-x86_64.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          shasum -a 256 fx-macos-x86_64.tar.gz > fx-macos-x86_64.tar.gz.sha256
+
+      - name: Upload the Intel release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-macos-x86_64
+          path: |
+            fx-macos-x86_64.tar.gz
+            fx-macos-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+      # The Intel archive is signed and uploaded first, so a Release run whose
+      # arm64 candidate did not qualify still has it for a release published by
+      # hand, beside sign-macos-arm64-from-run.yml's arm64 archive. The job then
+      # fails here, and release does not run.
+      - name: Stop when the arm64 candidate did not qualify
+        if: needs.build-macos-arm64.result != 'success'
+        env:
+          ARM64_RESULT: ${{ needs.build-macos-arm64.result }}
+        run: |
+          echo "::error::build-macos-arm64 ended with $ARM64_RESULT, so this run signs only the Intel binary"
+          exit 1
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
 
       - name: Sign and notarize stable release candidate
         env:
@@ -361,40 +402,14 @@ jobs:
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
           if-no-files-found: error
 
-      - name: Sign and notarize the Intel binary
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"
-
-      - name: Package the Intel release binary
-        run: |
-          binary="$RUNNER_TEMP/fx-macos-x86_64/fx"
-          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"macOS Intel signed executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$binary" >> "$GITHUB_STEP_SUMMARY"
-          package_dir="$RUNNER_TEMP/fx-package-macos-x86_64"
-          mkdir -p "$package_dir"
-          cp "$binary" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-macos-x86_64.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
-          shasum -a 256 fx-macos-x86_64.tar.gz > fx-macos-x86_64.tar.gz.sha256
-
-      - name: Upload the Intel release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: fx-macos-x86_64
-          path: |
-            fx-macos-x86_64.tar.gz
-            fx-macos-x86_64.tar.gz.sha256
-          if-no-files-found: error
-
   # The signed Intel archive runs on an Intel Mac before release: the same
   # bytes that ship, checked against their SHA-256 file, signed, notarized,
   # and executable.
+  # It also runs when sign-macos stopped for the arm64 candidate after it
+  # uploaded the Intel archive.
   verify-macos-x86_64:
     needs: [check-version, sign-macos]
-    if: needs.check-version.outputs.needed == 'true'
+    if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}
     name: Verify macos-x86_64
     runs-on: macos-15-intel
     timeout-minutes: 20
@@ -426,7 +441,7 @@ jobs:
           "$RUNNER_TEMP/fx-macos-x86_64/unpacked/fx" help
 
   release:
-    needs: [check-version, package-linux, sign-macos, verify-macos-x86_64]
+    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
     timeout-minutes: 60

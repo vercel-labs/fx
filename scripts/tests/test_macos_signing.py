@@ -968,7 +968,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             sign_release,
         )
         self.assertIn(
-            "needs: [check-version, package-linux, sign-macos, verify-macos-x86_64]",
+            "needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]",
             release,
         )
         workflow_call = pgso.split("  workflow_dispatch:\n", 1)[0]
@@ -986,8 +986,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             sign_release,
         )
         report_position = sign_release.index("python3 -m scripts.pgso report")
-        signing_position = sign_release.index("scripts/sign-and-notarize-macos.sh")
-        package_position = sign_release.index("tar -czf")
+        signing_position = sign_release.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"')
+        package_position = sign_release.index('tar -czf "$archive"')
         self.assertLess(report_position, signing_position)
         self.assertLess(signing_position, package_position)
         intel_check = sign_release.index("      - name: Confirm the Intel binary is the one the build made\n")
@@ -1222,6 +1222,11 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
     def test_the_signed_archive_runs_on_an_intel_mac_before_release(self) -> None:
         self.assertTrue(has_line(self.verify, "runs-on: macos-15-intel", "    "))
         self.assertTrue(has_line(self.verify, "needs: [check-version, sign-macos]", "    "))
+        self.assertTrue(has_line(
+            self.verify,
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.sign-macos.result != 'skipped' }}",
+            "    ",
+        ))
         self.assertIn('run: test "$(uname -m)" = x86_64', self.verify)
         verify = workflow_step(self.verify, "      - name: Verify notarized Intel binary\n")
         # It runs in every release, not only in a validation run.
@@ -1232,10 +1237,15 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, package-linux, sign-macos, verify-macos-x86_64]\n", self.release)
+        self.assertIn("    needs: [check-version, package-linux, build-macos-arm64, sign-macos, verify-macos-x86_64]\n", self.release)
 
     def test_the_unpack_step_refuses_an_archive_that_is_not_the_one_named(self) -> None:
-        script = step_script(workflow_step(self.verify, "      - name: Unpack the archive it names\n"))
+        unpack = workflow_step(self.verify, "      - name: Unpack the archive it names\n")
+        self.assertTrue(has_line(unpack, "shasum -a 256 -c fx-macos-x86_64.tar.gz.sha256"))
+        self.assertTrue(has_line(unpack, "test -x unpacked/fx"))
+        for key in ("if:", "continue-on-error"):
+            self.assertNotIn(key, unpack)
+        script = step_script(unpack)
         if subprocess.run(["sh", "-c", "command -v shasum"], capture_output=True).returncode != 0:
             self.skipTest("shasum is not installed")
         for case in ("good", "tampered", "not executable"):
@@ -1266,6 +1276,46 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
                     env=dict(os.environ, RUNNER_TEMP=str(root)), capture_output=True, text=True,
                 )
                 self.assertEqual(case == "good", result.returncode == 0, result.stdout + result.stderr)
+
+    def test_the_intel_steps_cannot_be_skipped(self) -> None:
+        for name in (
+            "Download the unsigned Intel binary",
+            "Confirm the Intel binary is the one the build made",
+            "Sign and notarize the Intel binary",
+            "Package the Intel release binary",
+            "Upload the Intel release artifact",
+        ):
+            with self.subTest(name):
+                step = workflow_step(self.sign, f"      - name: {name}\n")
+                self.assertNotIn("if:", step)
+                self.assertNotIn("continue-on-error", step)
+
+    def test_the_intel_archive_is_signed_before_the_arm64_candidate_is_read(self) -> None:
+        # A Release run whose arm64 candidate did not qualify, as v0.0.20's
+        # did, still signs, uploads, and verifies the Intel archive for a
+        # release published by hand with sign-macos-arm64-from-run.yml.
+        self.assertTrue(has_line(
+            self.sign,
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}",
+            "    ",
+        ))
+        order = [
+            "      - name: Download the unsigned Intel binary\n",
+            "      - name: Confirm the Intel binary is the one the build made\n",
+            "      - name: Sign and notarize the Intel binary\n",
+            "      - name: Package the Intel release binary\n",
+            "      - name: Upload the Intel release artifact\n",
+            "      - name: Stop when the arm64 candidate did not qualify\n",
+            "      - name: Download eligible candidate\n",
+            "      - name: Confirm release eligibility\n",
+            "      - name: Sign and notarize stable release candidate\n",
+        ]
+        positions = [self.sign.index(name) for name in order]
+        self.assertEqual(sorted(positions), positions)
+        stop = workflow_step(self.sign, "      - name: Stop when the arm64 candidate did not qualify\n")
+        self.assertTrue(has_line(stop, "if: needs.build-macos-arm64.result != 'success'"))
+        self.assertTrue(has_line(stop, "exit 1"))
+        self.assertNotIn("continue-on-error", stop)
 
     def test_the_intel_archive_is_packaged_as_before(self) -> None:
         package = workflow_step(self.sign, "      - name: Package the Intel release binary\n")
