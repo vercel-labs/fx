@@ -14128,6 +14128,16 @@ const TornTopSink = struct {
     torn: bool,
     take: usize,
     writes: usize = 0,
+    /// The shadow when the frame's first write came, and that shadow fed
+    /// every byte of the frame: what the area's top row held before the
+    /// frame, and what the whole frame writes there (`deferredCutTop`).
+    before: ?vt_emulator.Grid = null,
+    painted: ?vt_emulator.Grid = null,
+
+    fn deinit(self: *TornTopSink) void {
+        if (self.before) |*grid| grid.deinit();
+        if (self.painted) |*grid| grid.deinit();
+    }
 
     fn sink(self: *TornTopSink) vt_emulator_frame_sink {
         return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = oweBytes };
@@ -14143,6 +14153,11 @@ const TornTopSink = struct {
         self.writes += 1;
         var taken = bytes.len;
         if (self.writes == 1) {
+            if (self.shell.shadow_vt) |shadow| {
+                self.before = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted = shadow.duplicate(shadow.alloc) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+                self.painted.?.feed(bytes) catch return .{ .partial = .{ .accepted_bytes = 0, .err = error.OutOfMemory } };
+            }
             taken = @min(self.take, bytes.len);
             if (self.torn) {
                 var move_buf: [16]u8 = undefined;
@@ -14201,10 +14216,18 @@ test "a resumed fill whose deferred frames are cut inside the area's top row, th
             drafted = false;
         }
         var cut = TornTopSink{ .file = h.file, .shell = &h.shell, .top = h.shell.committed_frame_layout.transcript_area.top, .torn = tearing, .take = 3000 };
+        defer cut.deinit();
         h.shell.test_frame_sink = cut.sink();
         defer h.shell.test_frame_sink = null;
         try fillFrame(&h, &screen, &input, &approval);
-        if (deferredCutTop(h.last_frame.cut, h.shell.committed_frame_layout.transcript_area.top) == .top_row_torn) {
+        const torn = if (cut.before) |*before| deferredCutTop(
+            h.last_frame.cut,
+            h.shell.shadow_vt orelse return error.TestNoShadow,
+            before,
+            &cut.painted.?,
+            h.shell.committed_frame_layout.transcript_area.top,
+        ) == .top_row_torn else false;
+        if (torn) {
             torn_cuts += 1;
             if (try recoveryRunProven(&h) == 0) torn_unknown += 1;
         }
@@ -14703,8 +14726,8 @@ test "a replay after a takeover cut at the start of its paint over a blank top r
     const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expect(h.last_frame.document_append_clear_rows != null);
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 1, frame_cut.first_row_off_frame);
+    // The shadow proves the blank top row and no row under it.
+    try std.testing.expectEqual(@as(u16, 1), try recoveryRunProven(&h));
     try std.testing.expect(try fillRowBlank(&screen, top));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
@@ -14795,13 +14818,10 @@ test "a rewrite that shrinks a notice while the footer grows, cut in its paint, 
     // them, so the endpoint is the view's end, not the old notice's end.
     _ = try cutRewriteShrink(&h, &screen, &input, &approval, .{ .raw_rows = 0 }, 56);
     const frame_cut = h.last_frame.cut orelse return error.TestFrameNotCut;
-    const top = h.shell.committed_frame_layout.transcript_area.top;
     try std.testing.expectEqual(FrameCutPhase.paint, frame_cut.phase);
-    try std.testing.expect(!frame_cut.band_kept_by_paint);
-    try std.testing.expectEqual(top + 2, frame_cut.first_row_off_frame);
     // The shadow proves the view's two rows, so the next append starts
-    // under them, at the first row off the frame.
-    try std.testing.expectEqual(frame_cut.first_row_off_frame, top + try recoveryRunProven(&h));
+    // under them.
+    try std.testing.expectEqual(@as(u16, 2), try recoveryRunProven(&h));
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
@@ -15402,11 +15422,13 @@ test "a deferred frame cut anywhere in its paint, after the area grows back and 
     // (FXC-3312): before its paint, in its paint before it changed the
     // area's top row, inside that row after the paint changed it (the row is
     // then part old row, part view), and below it.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     var seen: std.EnumSet(DeferredCutTop) = .empty;
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
         errdefer std.debug.print("deferred frame cut after {d} bytes\n", .{accept});
-        seen.insert(try expectDeferredCutLandsRows(accept));
+        seen.insert(try expectDeferredCutLandsRows(accept, &painted));
     }
     try std.testing.expect(seen.eql(.full));
 }
@@ -15424,15 +15446,56 @@ fn recoveryRunProven(h: *Harness) !u16 {
 /// Where a cut deferred frame's bytes stopped, as the area's top row shows.
 const DeferredCutTop = enum { before_paint, top_row_unpainted, top_row_torn, top_row_painted, whole };
 
-fn deferredCutTop(frame_cut: ?render_engine.terminal_diff.FrameCut, area_top: u16) DeferredCutTop {
+/// Reads the area's top row in the shadow after the frame: the row the
+/// whole frame writes there (`painted`), the row the shadow held before the
+/// frame (`before`), or neither.
+fn deferredCutTop(
+    frame_cut: ?render_engine.terminal_diff.FrameCut,
+    shadow: *const vt_emulator.Grid,
+    before: *const vt_emulator.Grid,
+    painted: *const vt_emulator.Grid,
+    area_top: u16,
+) DeferredCutTop {
     const cut = frame_cut orelse return .whole;
     if (cut.phase != .paint) return .before_paint;
-    if (cut.first_row_off_frame > area_top) return .top_row_painted;
-    if (cut.band_kept_by_paint) return .top_row_unpainted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, painted.*, area_top)) return .top_row_painted;
+    if (vt_emulator.Grid.rowsMatchAt(shadow.*, area_top, before.*, area_top)) return .top_row_unpainted;
     return .top_row_torn;
 }
 
-fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
+/// Lands items 0 to 7, the last through a frame the terminal took none of,
+/// then types a draft that makes the area a row shorter: the next frame is
+/// the deferred one.
+fn setUpDeferredCut(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    try h.shell.initViewport(&h.metrics, 1);
+    try landItemsThroughFx(h, screen, input, approval);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "item 7\n", .unknown_raw);
+    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = cut_init.sink();
+    try fillFrame(h, screen, input, approval);
+    h.shell.test_frame_sink = null;
+    for (0..60) |_| try input.insertionState().insertByte(h.alloc, 'k');
+}
+
+/// The shadow after the deferred frame of `setUpDeferredCut` when the
+/// terminal takes all of it. The caller owns the grid.
+fn deferredFramePainted(alloc: Allocator) !vt_emulator.Grid {
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    try fillFrame(&h, &screen, &input, &approval);
+    if (h.last_frame.cut != null) return error.TestDeferredFrameCut;
+    const shadow = h.shell.shadow_vt orelse return error.TestNoShadow;
+    return shadow.duplicate(alloc);
+}
+
+fn expectDeferredCutLandsRows(accept: usize, painted: *const vt_emulator.Grid) !DeferredCutTop {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -15442,16 +15505,10 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    try h.shell.initViewport(&h.metrics, 1);
-    try landItemsThroughFx(&h, &screen, &input, &approval);
-    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "item 7\n", .unknown_raw);
-    var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
-    h.shell.test_frame_sink = cut_init.sink();
-    try fillFrame(&h, &screen, &input, &approval);
-    h.shell.test_frame_sink = null;
-
     // A draft makes the area a row shorter, and the deferred frame is cut.
-    for (0..60) |_| try input.insertionState().insertByte(alloc, 'k');
+    try setUpDeferredCut(&h, &screen, &input, &approval);
+    var before = try (h.shell.shadow_vt orelse return error.TestNoShadow).duplicate(alloc);
+    defer before.deinit();
     var cut_defer = PartialFrameSink{ .file = h.file, .accept = accept, .shell = &h.shell };
     h.shell.test_frame_sink = cut_defer.sink();
     try fillFrame(&h, &screen, &input, &approval);
@@ -15460,7 +15517,7 @@ fn expectDeferredCutLandsRows(accept: usize) !DeferredCutTop {
     // The screen's top row stays the progress's next row until the paint
     // changes it, and no row is known there once it is half painted.
     const area_top = h.shell.committed_frame_layout.transcript_area.top;
-    const top = deferredCutTop(h.last_frame.cut, area_top);
+    const top = deferredCutTop(h.last_frame.cut, h.shell.shadow_vt orelse return error.TestNoShadow, &before, painted, area_top);
     switch (top) {
         .before_paint, .top_row_unpainted => try std.testing.expect(try recoveryRunProven(&h) > 0),
         .top_row_torn => try std.testing.expectEqual(@as(u16, 0), try recoveryRunProven(&h)),
@@ -15500,9 +15557,11 @@ test "the resumed fill's busy-frame law catches frames that change the screen bu
 test "a recovery that would scroll more rows than the flow has after its progress fails the frame" {
     // The planted bug plans one row more than the flow has after the
     // progress, which would push a row of no flow row into scrollback.
+    var painted = try deferredFramePainted(std.testing.allocator);
+    defer painted.deinit();
     screen_proof.test_plant_follows = .scroll_past_flow;
     defer screen_proof.test_plant_follows = .none;
-    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0));
+    try std.testing.expectError(error.FrameScrollPastFlow, expectDeferredCutLandsRows(0, &painted));
 }
 
 test "the resumed fill's laws catch a screen proof that trusts every row" {
