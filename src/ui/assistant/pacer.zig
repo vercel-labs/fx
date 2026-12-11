@@ -5013,9 +5013,11 @@ test "a tail slot that waited six frames shows on this reveal, as StreamTail.tla
     // 96 ms, could stay hidden on its seventh.
     const alloc = std.testing.allocator;
     const now_ns: i128 = 10 * std.time.ns_per_s;
+    // The spec's numbers, not the constants, so a change to the cap fails
+    // here (FXC-3861).
     for ([_]struct { waited_ns: i128, shown: u64 }{
-        .{ .waited_ns = reveal_age_cap_ns, .shown = 3 },
-        .{ .waited_ns = reveal_age_cap_ns - reveal_frame_ns, .shown = 1 },
+        .{ .waited_ns = 96 * std.time.ns_per_ms, .shown = 3 },
+        .{ .waited_ns = 80 * std.time.ns_per_ms, .shown = 1 },
     }) |case| {
         var pacer = AssistantPacer{};
         defer pacer.deinit(alloc);
@@ -5024,6 +5026,111 @@ test "a tail slot that waited six frames shows on this reveal, as StreamTail.tla
         for (1..4) |id| try pacer.setTailAt(alloc, id, now_ns - case.waited_ns, .{ .words = id });
         try pacer.tick(alloc, now_ns, cap.callbacks());
         try std.testing.expectEqual(case.shown, cap.last_tail_id);
+    }
+}
+
+test "every reveal of words with no tail slot stays inside the window, rate, and cap terms" {
+    // FXC-3861, from #5553's gate: words left in the arrival list after a
+    // reveal, or every word stamped with the first arrival, passed every
+    // other test and showed more words than any term allows.
+    const alloc = std.testing.allocator;
+    var reply: [100 * 5]u8 = undefined;
+    for (0..100) |index| _ = try std.mem.print(reply[index * 5 ..][0..5], "w{d:0>3} ", .{index});
+    for ([_]RevealClock{ .frame, .short, .random }) |clock| {
+        const seeds: u64 = if (clock == .random) 20 else 1;
+        for (1..seeds + 1) |seed| {
+            var prng = std.Random.DefaultPrng.init(seed);
+            for ([_]usize{ 6, 12, 24, 48, 64, 100 }) |words| {
+                for (1..6) |parts| {
+                    if (words == 6 and parts > 1) continue;
+                    try expectRevealsInTerms(alloc, &reply, words, parts, clock, prng.random());
+                }
+            }
+        }
+    }
+}
+
+/// When a test ticks the pacer: once a frame; 15.9 ms after a reveal and
+/// 13 ms after any other tick, as a frame timer that fires just short of a
+/// frame; or 5 to 60 ms apart. Test helper.
+const RevealClock = enum { frame, short, random };
+
+/// Sends `words` of `reply`, five-byte words, in `parts` parts, ticks the
+/// pacer by `clock`, and fails on a reveal outside StreamTail.tla's terms,
+/// with its numbers: 16 ms frames, a 100 ms window, and a 96 ms cap,
+/// counted from the tick that first saw a word. A reveal shows at least the
+/// window term and the words that waited the cap, and at most the largest
+/// of the window, rate, and cap terms. Test helper.
+fn expectRevealsInTerms(alloc: Allocator, reply: []const u8, words: usize, parts: usize, clock: RevealClock, random: std.Random) !void {
+    const ms = std.time.ns_per_ms;
+    const frame_ns: i128 = 16 * ms;
+    const window_ns: i128 = 100 * ms;
+    const cap_ns: i128 = 96 * ms;
+    var part_at: [5]i128 = undefined;
+    for (part_at[0..parts], 0..) |*at, index| at.* = if (parts == 1)
+        0
+    else if (clock == .random)
+        @as(i128, random.intRangeAtMost(u8, 0, 150)) * ms
+    else
+        @as(i128, @intCast(index)) * 25 * ms;
+    std.mem.sort(i128, part_at[0..parts], {}, std.sort.asc(i128));
+
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    var seen_ns: [100]i128 = undefined;
+    var sent: usize = 0;
+    var next_part: usize = 0;
+    var shown: usize = 0;
+    var now_ns: i128 = 0;
+    var last_tick_ns: ?i128 = null;
+    var last_reveal_ns: ?i128 = null;
+    while (shown < words) {
+        try std.testing.expect(now_ns < 10 * std.time.ns_per_s);
+        while (next_part < parts and part_at[next_part] <= now_ns) : (next_part += 1) {
+            const end = if (next_part + 1 == parts) words else (next_part + 1) * (words / parts);
+            try pacer.enqueue(alloc, reply[sent * 5 .. end * 5]);
+            for (seen_ns[sent..end]) |*at| at.* = now_ns;
+            sent = end;
+        }
+
+        const backlog = sent - shown;
+        const elapsed_ns = std.math.clamp(if (last_tick_ns) |at| now_ns - at else frame_ns, frame_ns, std.time.ns_per_s);
+        var recent: usize = 0;
+        var waited: usize = 0;
+        for (seen_ns[0..sent], 0..) |at, index| {
+            if (at < now_ns and at > now_ns - window_ns) recent += 1;
+            if (index >= shown and now_ns - at >= cap_ns) waited += 1;
+        }
+        const window_term: usize = @intCast(@min(@as(i128, @intCast(backlog)), @divCeil(@as(i128, @intCast(backlog)) * elapsed_ns, window_ns)));
+        const ns_per_s: f64 = @floatFromInt(std.time.ns_per_s);
+        const rate_per_s = @as(f64, @floatFromInt(recent)) / (@as(f64, @floatFromInt(window_ns)) / ns_per_s);
+        const rate_term: usize = @intFromFloat(@min(@as(f64, @floatFromInt(backlog)), @ceil(rate_per_s * (@as(f64, @floatFromInt(elapsed_ns)) / ns_per_s))));
+        const cap_term = @min(backlog, waited);
+        const may_reveal = if (last_reveal_ns) |at| now_ns - at >= frame_ns else true;
+
+        try pacer.tick(alloc, now_ns, cap.callbacks());
+        const k = std.mem.count(u8, cap.emitted.items, "w") - shown;
+        errdefer std.debug.print(
+            "{t} {d} words in {d} parts, tick at {d} us: showed {d} of {d}; window {d}, rate {d}, cap {d}\n",
+            .{ clock, words, parts, @divFloor(now_ns, std.time.ns_per_us), k, backlog, window_term, rate_term, cap_term },
+        );
+        if (backlog == 0 or !may_reveal) {
+            try std.testing.expectEqual(@as(usize, 0), k);
+        } else {
+            try std.testing.expect(k >= @max(window_term, cap_term));
+            try std.testing.expect(k <= @max(@max(window_term, rate_term), cap_term));
+        }
+
+        shown += k;
+        if (k > 0) last_reveal_ns = now_ns;
+        last_tick_ns = now_ns;
+        now_ns += switch (clock) {
+            .frame => frame_ns,
+            .short => if (k > 0) 15_900 * std.time.ns_per_us else 13 * ms,
+            .random => @as(i128, random.intRangeAtMost(u32, 5_000, 60_000)) * std.time.ns_per_us,
+        };
     }
 }
 
