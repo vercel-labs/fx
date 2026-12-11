@@ -69,7 +69,7 @@ import {
   writeUsageClock,
 } from "./usage-fakes";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
-import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
+import { shownFileState, waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -10317,6 +10317,8 @@ describe("cli: credits", () => {
         for (const send of held.splice(0)) send();
       };
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10328,6 +10330,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("NO_PASS_ASK");
@@ -10390,6 +10393,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         releaseHeld();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
@@ -10410,6 +10414,8 @@ describe("cli: credits", () => {
       let creditsDown = false;
       let creditsFailed = 0;
       let lookupFinished: Promise<void> = Promise.resolve();
+      // The test's end stops the lookup wait, so it does not poll a removed folder.
+      const stopLookupWait = new AbortController();
       const gateway = startFakeGateway([
         fakeGatewayFinalText("SAVING_ASK"),
         async () => {
@@ -10419,6 +10425,7 @@ describe("cli: credits", () => {
             () => trace().includes("[credits] lookup finished"),
             10_000,
             "`[credits] lookup finished` in the trace",
+            stopLookupWait.signal,
           );
           await lookupFinished.catch(() => {});
           return fakeGatewayFinalText("CREDITS_DOWN_ASK");
@@ -10478,6 +10485,7 @@ describe("cli: credits", () => {
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
+        stopLookupWait.abort();
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
       }
@@ -15777,9 +15785,11 @@ describe("cli: ask stream events", () => {
         const headDonePath = join(home, "head.done");
         const errPath = join(home, "fx.err");
         const statusPath = join(home, "fx.status");
+        // The case's end stops the head.done wait, so it does not poll a removed folder.
+        const stopHeadWait = new AbortController();
         const gateway = startDynamicFakeGateway(async () => {
-          if (!(await waitForCondition(() => existsSync(headDonePath), 5000))) {
-            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}`);
+          if (!(await waitForCondition(() => existsSync(headDonePath), 5000, 25, stopHeadWait.signal))) {
+            throw new Error(`Timed out after 5000 ms waiting for ${headDonePath}; its folder holds:\n${shownFileState(dirname(headDonePath))}`);
           }
           return fakeGatewayFinalText("DONE_AFTER_HEAD");
         });
@@ -15822,6 +15832,7 @@ describe("cli: ask stream events", () => {
           const trace = readFileSync(tracePath, "utf8");
           expect(trace).toContain("stream result dropped reason=OutputReaderGone");
         } finally {
+          stopHeadWait.abort();
           gateway.stop();
           cleanupIsolatedTestHome(home);
         }
