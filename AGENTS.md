@@ -172,7 +172,8 @@ same order as the corpus.
 
 Every root E2E file also needs a weight in `tests/e2e/ci-shard-weights.json`
 and a macOS weight in `tests/e2e/macos-shard-weights.json`. CI fails on a
-missing or stale entry.
+missing or stale entry. Each training and verification scenario in the corpus
+also needs a weight in `scripts/pgso/shard-weights.json`.
 
 ### Adding a Command
 
@@ -390,7 +391,7 @@ Those MCP jobs also run for `src/core/app/app_mcp_runtime.zig` and `src/builtins
 
 The `TLA+ transcript window model` job takes about 4 minutes, so a pull request runs it only when the same detector finds a change to `src/ui/transcript/transcript_window*`, the model in `tests/tla/transcript_window/`, its drivers in `tests/tla/drivers/transcript_window/`, the driver code they share (`tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`), the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`), `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`. It runs `tests/tla/transcript_window/check.sh --ci`, which leaves out the planted bugs and the run of a built fx along the model; run `tests/tla/transcript_window/check.sh` without `--ci` before you change the window.
 
-The `TLA+ subagent and session-write models` job takes a few minutes, so a pull request runs it only when the same detector finds a change to `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, the models in `tests/tla/subagent/` and `tests/tla/turn_cancel/` and the session-write and live sessions models in `tests/tla/session/`, their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`, the shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and `tests/e2e/saved-sessions.ts`), `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`. It checks the models' design configs and drives a built fx along them, and leaves out the planted bugs and fx's old defects; run `tests/tla/subagent/check.sh`, `tests/tla/turn_cancel/check.sh`, and `tests/tla/session/check.sh` with no arguments before you change that code.
+The `TLA+ subagent and session-write models` and `TLA+ subagent and session-write drivers` jobs take a few minutes, so a pull request runs them only when the same detector finds a change to `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, the models in `tests/tla/subagent/` and `tests/tla/turn_cancel/` and the session-write and live sessions models in `tests/tla/session/`, their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`, the shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and `tests/e2e/saved-sessions.ts`), `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`. They check the models' design configs and drive a built fx along them, and leave out the planted bugs and fx's old defects; run `tests/tla/subagent/check.sh`, `tests/tla/turn_cancel/check.sh`, and `tests/tla/session/check.sh` with no arguments before you change that code.
 
 The `TLA+ shell quiet notice model` job takes a few minutes, so a pull request runs it only when the same detector finds a change to `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, `src/tools/shell/`, the model in `tests/tla/managed_execution/`, its drivers in `tests/tla/drivers/managed_execution/`, the shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, and `tests/evals/eval-helpers.ts`), `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`. It checks the model's design configs, runs `walk.ts` on `quiet_notice.zig` through `lab.zig`, and runs `binary.ts` against the built fx, and leaves out the planted bugs, `--self-check` mutants, and stress driver; run `tests/tla/managed_execution/check.sh` with no arguments, `bun tests/tla/drivers/managed_execution/walk.ts --self-check`, `bun tests/tla/drivers/managed_execution/binary.ts --self-check`, and `bun tests/tla/drivers/managed_execution/stress.ts` before you change that code.
 
@@ -407,6 +408,8 @@ The macOS arm64 PGSO workflow does not run on pull requests. The release dry run
 The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, builds and qualifies a Linux candidate on GitHub-hosted arm64 runners with the same sharded jobs as the macOS workflow. Like the macOS workflow, the release dry run runs it every night on `main`, and it does not run on pull requests; and `gh workflow run pgso-linux-arm64.yml --ref <branch>` runs it on a branch. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` does the same on a GitHub-hosted x86_64 runner, in the same nightly run, and the stable release ships its candidate as the Linux x86_64 binary.
 
 The release dry run, `.github/workflows/release-dry-run.yml`, runs every night at 02:07 UTC on `main`'s newest commit whose CI push run passed, or on `main`'s head when no recent commit did, and on request with `gh workflow run release-dry-run.yml --ref <branch>`, which builds the branch. It runs the three PGSO workflows, Release's Linux packaging checks, the macOS arm64 release eligibility check, and an unsigned macOS Intel build. It never publishes, names no environment, so no approval holds it, and has its own concurrency group, so it never waits in or holds Release's queue. It does share GitHub's macOS runners with a release that runs in the same hours. It does not sign or notarize, since signing needs the `apple-signing` approval; the validate-only release covers that. On `main`, a run with a job that failed or did not finish in time opens or updates the issue "Nightly release dry run failed", naming the commit it built, and the next passing run closes it.
+
+The stale-profile PGSO check, `.github/workflows/pgso-stale-linux-arm64.yml`, builds a Linux arm64 PGSO candidate from main's newest commit every two hours, and from a pull request that changes `scripts/pgso/` or `build.zig`, with the profile of the last release dry run whose Linux arm64 qualification passed. It finds a broken PGSO pipeline before the night does, and never qualifies a release. A scheduled failure opens or updates the issue "Stale-profile PGSO check failed". `scripts/pgso/README.md` says what it checks.
 
 Live model evals and the live ACP suite need credentials and are not deterministic, so they run only on request. Run the live ACP suite with `gh workflow run ci.yml --ref <branch> -f acp_live=true`.
 
@@ -500,6 +503,16 @@ unexplained growth before changing the threshold. The full macOS arm64, Linux
 arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
 production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
 11.500 MiB for Linux x86_64) and performance gates.
+
+On a pull request, Binary Size also estimates each PGSO target's size, as an
+early and informational warning (`scripts/pgso_size_estimate.py`). The newest
+passed release dry run on `main` records, for each target, its PGSO candidate's
+size and the ReleaseSafe control it came from, which is the same build Binary
+Size measures. Their ratio, times the pull request's ReleaseSafe size, gives the
+estimate; macOS arm64 takes its ratio against the Linux arm64 control, since
+pull requests build no macOS binary. When an estimate leaves less than PGSO's
+preferred headroom under the ceiling, the step adds a warning annotation. It
+adds a summary line for every target and never fails the check.
 
 ## Documentation
 
