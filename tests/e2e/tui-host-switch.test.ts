@@ -26,6 +26,7 @@ import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { endedLogLines, logLines, parseCompleteJsonlLines } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
+import { showsStatusPanel } from "./info-panel";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -5698,6 +5699,61 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           },
           (home) => {
             writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
+          },
+        );
+      } finally {
+        closeNow.release();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "main closing the shown subagent closes the /status panel a shortcut opened there, and main's composer comes back with its draft",
+    async () => {
+      const closeNow = held();
+      let mainCalls = 0;
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) return text("panel_child_done", "PANEL_CLOSE_CHILD_DONE");
+            mainCalls += 1;
+            if (mainCalls === 1) {
+              return toolCall("panel_main_t", "subagent", { request: { action: "message", agent: "tester", message: "PANEL_CLOSE_TASK", report: "never" } });
+            }
+            if (mainCalls === 2) {
+              // Main's turn waits here, with /status open on tester's screen.
+              await closeNow.promise;
+              return toolCall("panel_main_close", "subagent", { request: { action: "close", agent: "tester" } });
+            }
+            return text("panel_main_done", "PANEL_CLOSE_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER start tester, then close it");
+            await until("main's turn that closes tester", () => mainCalls >= 2);
+            await waitForSent(session, "tester");
+            await session.sendLiteral("PANEL_CLOSE_MAIN_DRAFT");
+            await session.waitForPane((pane) => composerContains(pane, "PANEL_CLOSE_MAIN_DRAFT"), 10_000);
+            await showAgent(session, "tester");
+            await session.waitForPane((pane) => pane.includes("\u2503 PANEL_CLOSE_TASK"), 10_000);
+            // The key bound to /status opens its panel in place of tester's
+            // composer, whose draft waits under it.
+            await session.sendLiteral("PANEL_CLOSE_CHILD_DRAFT");
+            await session.waitForPane((pane) => composerContains(pane, "PANEL_CLOSE_CHILD_DRAFT"), 10_000);
+            await session.sendKeys("F8");
+            await session.waitForPane((pane) => showsStatusPanel(pane.split("\n")) && !composerContains(pane, "PANEL_CLOSE_CHILD_DRAFT"), 10_000);
+            // No key: main's close puts main back on screen, with its own
+            // composer and draft, and no panel of tester's over them.
+            closeNow.release();
+            const back = await session.waitForPane(
+              (pane) => pane.includes("PANEL_CLOSE_MAIN_DONE") && composerContains(pane, "PANEL_CLOSE_MAIN_DRAFT"),
+              30_000,
+            );
+            expect(showsStatusPanel(back.split("\n"))).toBe(false);
+            expect(back).not.toContain("PANEL_CLOSE_CHILD_DRAFT");
+          },
+          (home) => {
+            writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/status" } }));
           },
         );
       } finally {
