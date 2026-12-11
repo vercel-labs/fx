@@ -1380,7 +1380,7 @@ fn gridWithCard(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
 
 /// The rail keeps the terminal background and `rail_fg`; every cell from the
 /// column after the rail to the column before the right edge has `fill`, and
-/// the last column keeps the terminal background, as the rail's does.
+/// the last column stays an empty plain cell.
 fn expectFilledCardRow(
     grid: *const vt_emulator.Grid,
     row: u16,
@@ -1395,7 +1395,8 @@ fn expectFilledCardRow(
     while (col < grid.cols) : (col += 1) {
         try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(grid.cellAt(row, grid.cols).?.style.bg.eql(.default));
+    const gap = grid.cellAt(row, grid.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 fn expectUnfilledRow(grid: *const vt_emulator.Grid, row: u16) !void {
@@ -2086,10 +2087,10 @@ fn cardRowsText(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
     return out.toOwnedSlice(alloc);
 }
 
-/// Every row of a filled message keeps the rail's column and the last column
-/// on the terminal background, fills the columns between them, and draws no
-/// character in the last column: the fill and the text end at the same
-/// column, and the two gaps are one column each.
+/// Every row of a filled message keeps the rail's column on the terminal
+/// background, fills the columns between the rail and the last column, and
+/// leaves the last column an empty plain cell: the fill and the text end at
+/// the same column, and the two gaps are one column each.
 fn expectFillEndsWithTheText(
     grid: *const vt_emulator.Grid,
     rows: u16,
@@ -2108,7 +2109,7 @@ fn expectFillEndsWithTheText(
         }
         const gap = grid.cellAt(row, grid.cols).?;
         try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
-        try std.testing.expect(gap.style.bg.eql(.default));
+        try std.testing.expect(gap.style.eql(.{}));
     }
 }
 
@@ -2618,7 +2619,8 @@ test "sent messages stay readable and keep the rail clear under every theme and 
                 while (col < cols) : (col += 1) {
                     try std.testing.expect(grid.cellAt(1, col).?.style.bg.eql(fill));
                 }
-                try std.testing.expect(grid.cellAt(1, cols).?.style.bg.eql(.default));
+                const gap = grid.cellAt(1, cols).?;
+                try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
                 const fill_rgb = shownRgb(fill, case.terminal.bg);
                 const text_rgb = shownRgb(grid.cellAt(1, 3).?.style.fg, case.terminal.fg);
                 // WCAG AA for body text.

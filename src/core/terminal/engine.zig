@@ -6004,11 +6004,11 @@ test "a link opener too long to keep ends the link open before it, in any reads"
         while (offset < case.bytes.len) : (offset += read) try grid.feed(case.bytes[offset..@min(case.bytes.len, offset + read)]);
         try testing.expect(grid.atControlSequenceBoundary());
         for (case.linked, 1..) |want, col| {
-            const id = grid.cellAt(1, @intCast(col)).?.style.hyperlink_id;
+            const cell = grid.cellAt(1, @intCast(col)).?;
             if (want) |url| {
-                try testing.expectEqualStrings(url, grid.hyperlinkUrl(id).?);
+                try testing.expectEqualStrings(url, grid.hyperlinkUrl(cell.style.hyperlink_id).?);
             } else {
-                try testing.expectEqual(@as(u32, 0), id);
+                try testing.expect(cell.codepoint == "abcde"[col - 1] and cell.style.eql(.{}));
             }
         }
     };
