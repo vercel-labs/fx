@@ -1,0 +1,12 @@
+%% Design a: owned log turns. The pick. Model: ../TurnCancel.tla, ../design-a.cfg.
+flowchart LR
+  Stop["parent stop / Esc / close<br/>Ctrl+C / session/cancel"] -->|turn id| W["Worker, one locked step:<br/>cancel the running turn with that id,<br/>or record the stop for its take"]
+  W -->|kept cancel| RM["Session.requestMark(id)<br/>lock-free, signal-safe"]
+  Host["host"] -->|before the first write| BT["Session.beginTurn(id)"]
+  RM --> Marker["marker: marks only the log turn<br/>whose owner is id,<br/>or puts the mark in id's first write"]
+  BT --> Write["first write of id, one batch:<br/>close the open log turn<br/>(cancelled if marked, else superseded),<br/>then open id's log turn"]
+  Write -->|lands: owner = id| Log["open log turn, one owner"]
+  Write -->|fails: log and owner unchanged| Log
+  Marker --> Log
+  Log -->|end, mark, or close synced| Final["final turns, by id<br/>Session.turnFinal(id)"]
+  Final --> Notice["screen notice {turn, session}<br/>says Cancelled when final;<br/>a switch drops old notices"]

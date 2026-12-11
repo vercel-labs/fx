@@ -1,0 +1,11 @@
+%% Design b: hand-over, #5232 with its review's three guards. Model: ../design-b.cfg.
+%% It breaks MarkOnlyCancelled: turn 2 takes over turn 1's failed log turn,
+%% and turn 2's mark then ends turn 1's content too (D108, F5).
+flowchart LR
+  Stop["parent stop / Esc / close"] -->|turn id| W["Worker, one locked step"]
+  W -->|kept cancel| Flag["intent flag + turn it was set for"]
+  Later["later turn's write"] -->|writes match, log not marked| Hand["continue the open log turn,<br/>take it over once the write landed"]
+  Hand --> Log["open log turn<br/>holds turn 1 and turn 2"]
+  Flag --> Marker["marker: marks the open log turn<br/>only for its owner's cancel"]
+  Marker --> Log
+  Log -->|mark synced| Bad["turn 1's content ends cancelled<br/>though only turn 2 was cancelled"]
