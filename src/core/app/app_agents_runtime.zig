@@ -2671,6 +2671,12 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| child.status_record.invalidate();
         }
 
+        /// fx painted the screen again, so each record the terminal holds is
+        /// reported again, and still cleared when its subagent's work ends.
+        pub fn resendSubagentStatus(app: *App) void {
+            for (app.child_agents.items) |child| child.status_record.resend();
+        }
+
         fn subagentActivity(app: *App, child: *ChildAgent, message: *program_status.MessageBuilder) program_status.Activity {
             if (subagentWaitsOnApproval(app, child)) {
                 const request = subagentApproval(app, child).request.?.view();
