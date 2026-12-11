@@ -5236,6 +5236,9 @@ fn modelDetails(
 /// could not make is named as one. The caller owns the text.
 fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     if (failure.category == .transport) {
+        if (provider == .gateway) if (gateway_endpoint.baseUrl()) |base| if (gateway_endpoint.unreachableText(base)) |text| {
+            return alloc.print("could not list models: {s}", .{text});
+        };
         return alloc.print(
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
             .{model_catalog.serviceName(provider)},

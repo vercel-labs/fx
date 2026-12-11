@@ -89,6 +89,8 @@ pub const Active = struct {
     /// `base_url` with the chat path. `FX_GATEWAY_CHAT_URL` still wins for
     /// chat, where the chat URL is resolved.
     chat_url: []const u8,
+    /// What fx says when no connection to `base_url` could be made.
+    unreachable_text: []const u8,
 };
 
 pub const Setting = union(enum) {
@@ -180,10 +182,13 @@ pub fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]c
     };
     const owned_base = try alloc.dupe(u8, base_url);
     errdefer alloc.free(owned_base);
+    const chat_url = try std.mem.concat(alloc, u8, &.{ base_url, chat_path });
+    errdefer alloc.free(chat_url);
     return .{ .on = .{
         .config = config,
         .base_url = owned_base,
-        .chat_url = try std.mem.concat(alloc, u8, &.{ base_url, chat_path }),
+        .chat_url = chat_url,
+        .unreachable_text = try std.mem.concat(alloc, u8, &.{ text_unreachable_prefix, base_url, text_unreachable_suffix }),
     } };
 }
 
@@ -305,6 +310,18 @@ pub noinline fn failureText(err: anyerror) ?[]const u8 {
     };
 }
 
+/// The words for a connection to `url` that could not be made, while the
+/// setting is on and `url` is the endpoint's: whatever runs the gateway is not
+/// running, so the person's network is not the cause. Null otherwise, such as
+/// for an `FX_GATEWAY_CHAT_URL` on another port. Lives as long as the process.
+pub fn unreachableText(url: []const u8) ?[]const u8 {
+    const value = active() orelse return null;
+    if (!std.mem.startsWith(u8, url, value.base_url)) return null;
+    const rest = url[value.base_url.len..];
+    if (rest.len > 0 and rest[0] != '/') return null;
+    return value.unreachable_text;
+}
+
 /// The line `fx login`, `/login` and `/provider` add while the setting is
 /// there, or null.
 pub fn inUseNote() ?[]const u8 {
@@ -333,6 +350,8 @@ const text_key_file_empty = "Gateway endpoint key file is empty.";
 const text_key_file_malformed = "Gateway endpoint key file has invalid characters.";
 const text_key_file_unreadable = "Could not read the gateway endpoint key file.";
 const text_unsupported = "Gateway endpoint is not supported in this build.";
+const text_unreachable_prefix = "Gateway endpoint at ";
+const text_unreachable_suffix = " is not answering";
 const text_in_use = "A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.";
 const text_logout = "The gateway endpoint in ~/.fx/settings.json is still in use; signing out leaves it and its key file.";
 
@@ -346,15 +365,15 @@ test {
 /// Sets the setting tests see to `on` with `origin` and `key_file`, as the
 /// profile would; call `resetForTest` after.
 pub fn setForTest(origin: []const u8, key_file: []const u8) void {
-    const chat = struct {
-        var buf: [max_base_url_bytes + chat_path.len]u8 = undefined;
+    const kept = struct {
+        var chat: [max_base_url_bytes + chat_path.len]u8 = undefined;
+        var unreachable_text: [text_unreachable_prefix.len + max_base_url_bytes + text_unreachable_suffix.len]u8 = undefined;
     };
-    @memcpy(chat.buf[0..origin.len], origin);
-    @memcpy(chat.buf[origin.len..][0..chat_path.len], chat_path);
     test_setting = .{ .on = .{
         .config = .{ .origin = .init(origin), .key_file = .init(key_file) },
         .base_url = "",
-        .chat_url = chat.buf[0 .. origin.len + chat_path.len],
+        .chat_url = std.mem.print(&kept.chat, "{s}{s}", .{ origin, chat_path }) catch unreachable,
+        .unreachable_text = std.mem.print(&kept.unreachable_text, "{s}{s}{s}", .{ text_unreachable_prefix, origin, text_unreachable_suffix }) catch unreachable,
     } };
     // The base is the kept origin's own bytes, as the profile's would be.
     test_setting.on.base_url = test_setting.on.config.origin.slice();
@@ -368,6 +387,7 @@ fn freeSetting(alloc: Allocator, setting: Setting) void {
     if (setting == .on) {
         alloc.free(setting.on.base_url);
         alloc.free(setting.on.chat_url);
+        alloc.free(setting.on.unreachable_text);
     }
 }
 
@@ -387,6 +407,7 @@ test "the profile's setting is read with its addresses, and its absence is off" 
     defer freeSetting(alloc, on);
     try std.testing.expectEqualStrings("http://127.0.0.1:8787", on.on.base_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:8787/v4/ai/language-model", on.on.chat_url);
+    try std.testing.expectEqualStrings("Gateway endpoint at http://127.0.0.1:8787 is not answering", on.on.unreachable_text);
     try std.testing.expectEqualStrings("my-gateway.key", on.on.config.key_file.slice());
 
     // FX_GATEWAY_BASE_URL moves every request, chat included; a refused one does not.
@@ -509,6 +530,23 @@ test "the notes and addresses follow the setting" {
     try std.testing.expect(logoutNote() != null);
 }
 
+test "a connection that fails is named as the endpoint's only for the endpoint's own address" {
+    defer resetForTest();
+    try std.testing.expect(unreachableText("http://127.0.0.1:8787/v4/ai/language-model") == null);
+    test_setting = .{ .unusable = error.GatewayEndpointBaseUrlInvalid };
+    try std.testing.expect(unreachableText("http://127.0.0.1:8787/v4/ai/language-model") == null);
+
+    setForTest("http://127.0.0.1:8787", "a.key");
+    const text = "Gateway endpoint at http://127.0.0.1:8787 is not answering";
+    for ([_][]const u8{ "http://127.0.0.1:8787", "http://127.0.0.1:8787/v4/ai/language-model", "http://127.0.0.1:8787/coding-agent/v1/models" }) |url| {
+        try std.testing.expectEqualStrings(text, unreachableText(url).?);
+    }
+    // Another port, such as an FX_GATEWAY_CHAT_URL of its own, or the public gateway.
+    for ([_][]const u8{ "http://127.0.0.1:87870/v4/ai/language-model", "http://127.0.0.1:9002/chat", "https://ai-gateway.vercel.sh/v4/ai/language-model" }) |url| {
+        try std.testing.expect(unreachableText(url) == null);
+    }
+}
+
 test "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDecoders, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -531,6 +569,7 @@ fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
     const setting = fromSettings(fba.allocator(), bytes, bytes) catch return;
     if (setting == .on) {
         try std.testing.expect(std.mem.startsWith(u8, setting.on.chat_url, setting.on.base_url));
+        try std.testing.expect(std.mem.endsWith(u8, setting.on.unreachable_text, text_unreachable_suffix));
         try std.testing.expect(isKeyFileName(setting.on.config.key_file.slice()));
     }
 }

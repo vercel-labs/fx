@@ -802,10 +802,11 @@ fn streamAgentCompletion(
             agent_stream_provider_contract.EventSink.onToolStart,
             request.cancel_flag,
         )) catch |err| {
-        request.attempt_evidence.network_failure = gateway_client.networkFailureEvidence(
-            err,
-            request.delivery.load(),
-        );
+        const network_failure = gateway_client.networkFailureEvidence(err, request.delivery.load());
+        request.attempt_evidence.network_failure = network_failure;
+        if (network_failure) |evidence| if (evidence.cause == .connectivity_lost) {
+            request.attempt_evidence.unreachable_text = gateway_endpoint.unreachableText(stream_request.chat_url);
+        };
         return err;
     };
     if (result.status != .ok) {

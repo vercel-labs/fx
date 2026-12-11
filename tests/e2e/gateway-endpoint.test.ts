@@ -138,6 +138,15 @@ class WatchProxy {
   }
 }
 
+/** A loopback port nothing listens on: one the system just gave out and took back. */
+async function closedLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
 type Fixture = { home: string; gateways: StrictGateway[]; proxy: WatchProxy };
 const fixtures: Fixture[] = [];
 
@@ -200,9 +209,9 @@ function fxEnv(fixture: Fixture, env: Record<string, string | undefined> = {}): 
   };
 }
 
-async function fx(fixture: Fixture, args: string[], env: Record<string, string | undefined> = {}) {
+async function fx(fixture: Fixture, args: string[], env: Record<string, string | undefined> = {}, timeoutMs = 20_000) {
   fixture.proxy.tried.length = 0;
-  return runFx(args, { cwd: fixture.home, timeoutMs: 20_000, env: fxEnv(fixture, env) });
+  return runFx(args, { cwd: fixture.home, timeoutMs, env: fxEnv(fixture, env) });
 }
 
 /** Only the key file's key reached the fake, only on planned routes, and nothing tried to leave. */
@@ -303,6 +312,23 @@ describe("gateway endpoint setting", () => {
     expect(ask.code).not.toBe(0);
     expect(ask.stdout).not.toContain(ANSWER);
     expect(gateway.agentChatBearers).toEqual([`Bearer ${KEY}`]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("an endpoint that is not running is named as such, and nothing goes anywhere else", async () => {
+    const closed = await closedLoopbackPort();
+    const { fixture, gateway } = await setUp({ baseUrl: `http://127.0.0.1:${closed}` });
+    gateway.plan();
+    const named = `Gateway endpoint at http://127.0.0.1:${closed} is not answering`;
+    const models = await fx(fixture, ["models"]);
+    expect(models.code).not.toBe(0);
+    expect(models.stderr).toContain(`could not list models: ${named}`);
+    // The request waits for the endpoint to come back, and says so, until it is stopped.
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."], {}, 4_000);
+    expect(ask.code).not.toBe(0);
+    expect(ask.stderr).toContain(`[notice] ${named} · retrying`);
+    expect(ask.stderr).not.toContain("Offline");
+    expect(gateway.routes).toEqual([]);
     expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
 
