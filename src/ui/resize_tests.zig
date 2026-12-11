@@ -10478,7 +10478,7 @@ test "fresh session publishes the last visible transcript rows before clearing" 
     try expectGridContains(&h, "agent_step_limit=0");
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") == null);
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "agent_step_limit=0") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "Commands 1") == null);
@@ -10512,7 +10512,7 @@ test "fresh session scrollback handoff releases pre-fx rows before the transcrip
     try expectGridContains(&h, "pre-fx first");
     try expectGridContains(&h, "owned last");
 
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "pre-fx first") != null);
     try std.testing.expect(std.mem.find(u8, probe.history.items, "owned last") != null);
@@ -10532,7 +10532,7 @@ test "fresh session handoff waits for an admitted resize" {
     h.shell.render_requests.observeResizeSignal(100, 100);
     try std.testing.expectError(
         error.SessionScrollbackHandoffUnavailable,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expectEqual(before, try h.file.length(io_mod.getIo()));
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old session visible") != null);
@@ -10573,7 +10573,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10581,7 +10581,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
 
     try std.testing.expect(h.shell.sessionScrollbackHandoffPending());
     h.shell.test_frame_sink = null;
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
@@ -10625,7 +10625,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     h.shell.test_frame_sink = .{ .ctx = &sink, .write_frame = PartialSink.write };
     try std.testing.expectError(
         error.SessionScrollbackHandoffIncomplete,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.test_frame_sink = null;
     try capturePhysicalFrame(&h, &probe);
@@ -10652,7 +10652,7 @@ test "a handoff that gives way after pushing rows leaves each row once in scroll
     try h.flush();
 
     // Once the agent is idle, the switch hands every row off again.
-    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics);
+    try h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false);
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
     for ([_][]const u8{ "old first", "old second", "old third", "turn output" }) |row| {
@@ -10678,7 +10678,7 @@ test "resizing after a partial session handoff cancels without clearing transcri
     h.shell.layout.cols = 39;
     try std.testing.expectError(
         error.SessionScrollbackHandoffGeometryChanged,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     h.shell.cancelSessionScrollbackHandoff("geometry_changed");
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
@@ -10704,7 +10704,7 @@ test "failed fresh session scrollback handoff keeps the old transcript" {
     h.shell.test_frame_sink = .{ .ctx = &sink_context, .write_frame = FailSink.write };
     try std.testing.expectError(
         error.TerminalSyncRecoveryFailed,
-        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
+        h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics, false),
     );
     try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old transcript still owned") != null);
     try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.entries.items.len);
