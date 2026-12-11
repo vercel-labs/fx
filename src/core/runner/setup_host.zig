@@ -17,6 +17,7 @@ const settings_keys = @import("../config/settings_keys.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -163,8 +164,10 @@ pub fn fxCommandWord(alloc: std.mem.Allocator, fx_bin: []const u8) std.mem.Alloc
     return alloc.print("{f}", .{text_utils.terminalSafe(word)});
 }
 
+/// The installed fx that a fix command runs (`self_exe.installedPath`), so a
+/// command given after an update replaced fx on disk still names a file.
 pub fn runningBinaryPath(arena: std.mem.Allocator) []const u8 {
-    return std.process.executablePathAlloc(io_mod.getIo(), arena) catch "fx";
+    return self_exe.installedPathAlloc(arena) catch "fx";
 }
 
 fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
