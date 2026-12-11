@@ -14586,8 +14586,10 @@ test "a recovery appends under its proven rows whatever a cut band replay left i
     // appends from under the proven run, so a scroll pushes only rows the
     // append wrote (`tests/tla/screen_proof/ScreenProof.tla` FrameOps), and
     // after the live rows, scrollback and the screen hold every row once.
+    // Each kind's sweep has its own test; these two kinds leave all three
+    // in both row parities, so they show the rule for each.
     var areas: [std.enums.values(CutArea).len]usize = @splat(0);
-    for (std.enums.values(BandReplayKind)) |kind| for ([_]bool{ false, true }) |shifted| {
+    for ([_]BandReplayKind{ .normal_buffer_recovery, .footer_growth_after_takeover }) |kind| for ([_]bool{ false, true }) |shifted| {
         const sweep = try sweepBandReplayCuts(kind, shifted);
         for (&areas, sweep.areas) |*total, count| total.* += count;
     };
@@ -14836,10 +14838,13 @@ test "a rewrite while fx recovers, its own frame cut after any byte, then live r
     }
 }
 
-const SecondFrameTake = enum { none, part, all };
+/// How much of the second frame after a cut band replay the terminal
+/// takes. A second frame it takes whole is the first recovery frame of the
+/// band replay sweeps (`sweepBandReplayCuts`), so only cut ones are here.
+const SecondFrameTake = enum { none, part };
 
 /// Cuts a band replay after `first` bytes, then lands a live row in a
-/// second frame that the terminal takes none of, part of, or whole, then
+/// second frame that the terminal takes none of or part of, then
 /// checks that live rows land once and scrollback holds the store's rows.
 fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool, first: usize, second: SecondFrameTake) !void {
     const alloc = std.testing.allocator;
@@ -14860,7 +14865,6 @@ fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool,
     var second_cut = PartialFrameSink{ .file = h.file, .accept = switch (second) {
         .none => 0,
         .part => 40,
-        .all => std.math.maxInt(usize),
     }, .shell = &h.shell };
     h.shell.test_frame_sink = second_cut.sink();
     try fillFrame(&h, &screen, &input, &approval);
@@ -14868,7 +14872,7 @@ fn expectBandReplayThenSecondFrameKeepsRows(kind: BandReplayKind, shifted: bool,
     try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
 }
 
-test "a band replay cut after any byte, then a second frame cut or whole, then live rows, keeps every row once" {
+test "a band replay cut after any byte, then a second frame cut, then live rows, keeps every row once" {
     // FXC-3545: after two cuts the clear before the alignment scroll erased
     // rows the shadow showed, and the scroll put blank rows in scrollback.
     const alloc = std.testing.allocator;

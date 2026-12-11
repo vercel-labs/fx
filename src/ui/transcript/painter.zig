@@ -23,6 +23,7 @@ const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -2642,6 +2643,60 @@ fn advanceControlBoundary(
     return captureControlBoundary(alloc, &state);
 }
 
+/// The state a full feed of a flow's first bytes gives, which the oracles
+/// compare each resumed state with. Its bytes belong to `oracle_feeds`.
+const OracleFeed = struct {
+    resume_bytes: []const u8,
+    steady_bytes: []const u8,
+    cursor_col: u16,
+    pending_wrap: bool,
+};
+
+/// A flow's first bytes, by two hashes of them, their length and the width.
+const OracleFeedKey = struct {
+    hash: u64,
+    check: u64,
+    len: usize,
+    cols: u16,
+};
+
+/// The full feeds the oracles made, for the test run (test builds only). A
+/// full feed depends only on the bytes it feeds and the width, so the same
+/// bytes give the same state, and each resumed state is still compared with
+/// it; only the feed is not made again. Two prefixes with the same key
+/// would give one of them the other's state, and the compare would then fail
+/// the test, not pass it.
+var oracle_feeds: std.AutoHashMapUnmanaged(OracleFeedKey, OracleFeed) = .empty;
+var oracle_feed_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var oracle_feed_lock: std.Io.Mutex = .init;
+
+/// The state a full feed of `bytes[0..raw_offset]` at `cols` gives, fed
+/// once per test run.
+fn oracleFullFeed(alloc: Allocator, bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
+    if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
+    const prefix = bytes[0..raw_offset];
+    const key: OracleFeedKey = .{
+        .hash = std.hash.Wyhash.hash(0, prefix),
+        .check = std.hash.Wyhash.hash(0x9e3779b97f4a7c15, prefix),
+        .len = raw_offset,
+        .cols = cols,
+    };
+    oracle_feed_lock.lockUncancelable(io_mod.getIo());
+    defer oracle_feed_lock.unlock(io_mod.getIo());
+    if (oracle_feeds.get(key)) |feed| return feed;
+    var full = try prepareControlBoundary(alloc, bytes, cols, raw_offset);
+    defer full.deinit(alloc);
+    const arena = oracle_feed_arena.allocator();
+    const feed: OracleFeed = .{
+        .resume_bytes = try arena.dupe(u8, full.resume_bytes),
+        .steady_bytes = try arena.dupe(u8, full.steady_bytes),
+        .cursor_col = full.cursor_col,
+        .pending_wrap = full.pending_wrap,
+    };
+    try oracle_feeds.put(std.heap.page_allocator, key, feed);
+    return feed;
+}
+
 /// The oracle for an advanced boundary: feeds the whole prefix and compares.
 /// A mismatch fails a test; otherwise the full boundary wins.
 fn checkControlBoundaryAgainstFull(
@@ -2651,8 +2706,7 @@ fn checkControlBoundaryAgainstFull(
     raw_offset: usize,
     advanced: *const PreparedControlBoundary,
 ) !void {
-    var full = try prepareControlBoundary(alloc, bytes, cols, raw_offset);
-    defer full.deinit(alloc);
+    const full = try oracleFullFeed(alloc, bytes, cols, raw_offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.resume_bytes) and
         std.mem.eql(u8, full.steady_bytes, advanced.steady_bytes) and
         full.cursor_col == advanced.cursor_col and
@@ -2676,8 +2730,7 @@ fn checkResumeEndpointAgainstFull(
     offset: usize,
     advanced: *const PreparedResumeDocumentAppend,
 ) !void {
-    var full = try prepareControlBoundary(alloc, bytes, cols, offset);
-    defer full.deinit(alloc);
+    const full = try oracleFullFeed(alloc, bytes, cols, offset);
     if (std.mem.eql(u8, full.resume_bytes, advanced.endpoint_resume_bytes) and
         full.cursor_col == advanced.endpoint_cursor_col and
         full.pending_wrap == advanced.endpoint_pending_wrap) return;
