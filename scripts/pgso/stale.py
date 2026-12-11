@@ -62,8 +62,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # The share of the night's profiled functions whose records may no longer
 # match this commit's code. Past it, the profile has drifted too far from the
-# code for the candidate to show what the nightly would build.
-MAX_STALE_MISMATCH_SHARE = 0.25
+# code for the candidate to show what the nightly would build. Measured on
+# Dec 11: a profile 508 commits old had 343 of 15,512 functions mismatched
+# (2.2%).
+MAX_STALE_MISMATCH_SHARE = 0.10
 
 # Where each target's nightly qualification puts its verdict and its profile:
 # the aggregate job as the release dry run names it, and the candidate
@@ -84,7 +86,7 @@ STALE_ISSUE_TITLE = "Stale-profile PGSO check failed"
 # compiled as if it had no profile.
 _STALE_RECORD_WARNING = re.compile(
     r"warning: \S+: function (?:control flow|basic block count) change detected"
-    r" \((?:hash|counter) mismatch\) (\S+) Hash = \d+",
+    r" \((?:hash|counter) mismatch\) (\S+) Hash = \d+(?: up to \d+ count discarded)?",
     re.IGNORECASE,
 )
 _TOTAL_FUNCTIONS = re.compile(r"(?m)^Total functions: (\d+)$")

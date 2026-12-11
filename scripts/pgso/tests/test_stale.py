@@ -26,6 +26,19 @@ class StaleProfileUseTests(unittest.TestCase):
         check("\n".join([mismatch("core.b"), mismatch("core.a", "basic block count", "counter"), RETURN_PATH, ""]))
         self.assertEqual(("core.a", "core.b"), check.mismatched)
 
+    def test_the_line_llvm_writes_counts_as_a_mismatch(self) -> None:
+        check = stale.StaleProfileUse(profiled_functions=15512)
+        check(
+            "warning: /home/runner/work/_temp/fx-pgso-stale/candidate/fx.opt-size.bc: function control flow change detected"
+            " (hash mismatch) core.shared.text_utils.SecretSpans.nextBefore Hash = 925191747010082791 up to 19387263 count discarded"
+        )
+        self.assertEqual(("core.shared.text_utils.SecretSpans.nextBefore",), check.mismatched)
+
+    def test_a_mismatch_line_with_other_text_after_it_is_strict_stderr(self) -> None:
+        check = stale.StaleProfileUse(profiled_functions=100)
+        with self.assertRaisesRegex(PgsoError, "unexpected stderr"):
+            check(mismatch("core.a") + " up to 12 count discarded and more")
+
     def test_a_share_past_the_limit_fails(self) -> None:
         check = stale.StaleProfileUse(profiled_functions=10)
         too_many = int(10 * stale.MAX_STALE_MISMATCH_SHARE) + 1
