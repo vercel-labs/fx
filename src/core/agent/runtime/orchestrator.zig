@@ -1518,6 +1518,56 @@ test "response language context conflicts reads a CJK context message whole past
     try std.testing.expect(response_language_context_conflicts(.latin, &messages));
 }
 
+test "the response language hold reads no more than the request carries, however long the turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const latin: [response_language.probe_limit_bytes]u8 = @splat('a');
+    // A turn of 2,000 tool steps, after history of 100 messages; a compaction
+    // cut all but its last 10 out of the request.
+    const history = try arena.alloc(ChatMessage, 100);
+    for (history) |*message| message.* = .{ .role = .assistant, .content = &latin };
+    const suffix = try arena.alloc(ChatMessage, 2_000);
+    for (suffix) |*message| message.* = .{ .role = .tool, .content = &latin };
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    const window = requestWindow(history, suffix, handoff, &.{}, 1_990);
+    var prompt = try buildProviderPromptForCompactionWindow(arena, &.{}, &.{}, history, .{ .role = .user, .content = "go" }, suffix, handoff, &.{}, 1_990);
+    var carried: usize = 0;
+    for (prompt.messages.items) |message| carried += if (message.content) |content| content.len else 0;
+    test_language_probe_bytes = 0;
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, window));
+    try std.testing.expect(test_language_probe_bytes > 0);
+    try std.testing.expect(test_language_probe_bytes <= carried);
+    prompt.deinit(arena);
+}
+
+test "the response language hold reads text the request still carries, and not text a compaction cut out" {
+    const han = "中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文中文";
+    const latin = "plain words in the expected script, and enough of them to count as prose here";
+    const handoff: ChatMessage = .{ .role = .user, .content = "summary" };
+    var suffix = [_]ChatMessage{
+        .{ .role = .tool, .content = han },
+        .{ .role = .assistant, .content = latin },
+        .{ .role = .tool, .content = latin },
+    };
+    // No compaction: the whole turn is in the request.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, null, &.{}, 0)));
+    // A compaction cut the other script's message out of the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 1)));
+    // It stays when the cut kept it, or when the history the compaction kept holds it.
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &.{}, 0)));
+    const kept = [_]ChatMessage{.{ .role = .assistant, .content = han }};
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, handoff, &kept, 1)));
+    // The durable history a compaction replaced is not in the request.
+    try std.testing.expect(!responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&kept, &suffix, handoff, &.{}, 1)));
+    // A provider's summary block reaches the request in the assistant role,
+    // so one in another script holds the reply, as later turns already do.
+    // fx's own summary is a user message, which the hold skips.
+    const assistant_summary: ChatMessage = .{ .role = .assistant, .content = han };
+    try std.testing.expect(responseLanguageHoldUntilCompletion(.latin, &.{}, &.{}, requestWindow(&.{}, &suffix, assistant_summary, &.{}, 1)));
+}
+
 test "legacy exec argument projection releases temporary allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
@@ -3904,6 +3954,24 @@ fn toolboxSubject(
     return marked;
 }
 
+/// Puts the names of the MCP tool a ready call runs, directly or through a
+/// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
+/// hooks match either name and its admission reads the same names. Any other
+/// call, and a toolbox open, stays as it is.
+fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!void {
+    const resolve = deps.mcp_permission_for_call orelse return;
+    const target: *ToolCall = if (subject.*) |*carried| carried else switch (prepared.*) {
+        .ready => |*ready| ready,
+        else => return,
+    };
+    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return;
+    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return;
+    target.mcp_permission = resolve(deps.ctx, arena, target.*, advertised_names) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// The call a subagent's live authority decides: a toolbox open or search as
 /// the tool it replaced, so a profile without `skill` reads no skill through
 /// toolbox; any other call as it is.
@@ -5236,6 +5304,14 @@ test "compacted request keeps the pending user prompt after the handoff" {
     try agent_stream_provider.validate_prompt_lanes(projected.instructions.items, projected.messages.items);
 }
 
+/// The bytes `response_language_context_conflicts` gave `evidence`, counted
+/// in test builds only, so a test can bound the scan.
+var test_language_probe_bytes: usize = 0;
+
+/// The hold the turn loop last decided for a request it built; test builds
+/// only, so a test can drive the real call site.
+pub var test_last_language_hold: ?bool = null;
+
 fn response_language_context_conflicts(
     expected: ?response_language.Script,
     messages: []const ChatMessage,
@@ -5245,26 +5321,55 @@ fn response_language_context_conflicts(
         if (message.role == .user) continue;
         const content = message.content orelse continue;
         const probe = text_utils.utf8PrefixByBytes(content, response_language.probe_limit_bytes);
+        if (builtin.is_test) test_language_probe_bytes += probe.len;
         const actual = response_language.evidence(probe).script orelse continue;
         if (actual != expected_script) return true;
     }
     return false;
 }
 
+/// What a request carries after the turn's fixed prefix and overlay: the
+/// durable history, or once a compaction ran inside the turn its summary
+/// and the history it kept, and then the turn's messages after the cut.
+/// The request and the response language hold both read it here.
+const RequestWindow = struct {
+    handoff: ?ChatMessage,
+    history: []const ChatMessage,
+    suffix: []const ChatMessage,
+};
+
+fn requestWindow(
+    durable_history: []const ChatMessage,
+    within_turn_suffix: []const ChatMessage,
+    handoff: ?ChatMessage,
+    retained_history_tail: []const ChatMessage,
+    compacted_suffix_len: usize,
+) RequestWindow {
+    if (handoff == null) return .{ .handoff = null, .history = durable_history, .suffix = within_turn_suffix };
+    return .{
+        .handoff = handoff,
+        .history = retained_history_tail,
+        .suffix = within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+    };
+}
+
 /// Whether the reply waits for its completion in the response language: some
 /// context the request carries conflicts with the expected script. A request
 /// rebuilt after a steer joins it recomputes this, since the steer is new context.
+/// Text a compaction cut out of the request is not read, so the scan stays
+/// within the request's size however long the turn runs.
 fn responseLanguageHoldUntilCompletion(
     expected: ?response_language.Script,
     stable_prefix: []const ChatMessage,
     overlay: []const ChatMessage,
-    history: []const ChatMessage,
-    suffix: []const ChatMessage,
+    window: RequestWindow,
 ) bool {
+    const handoff: []const ChatMessage = if (window.handoff) |*message| message[0..1] else &.{};
     return response_language_context_conflicts(expected, stable_prefix) or
         response_language_context_conflicts(expected, overlay) or
-        response_language_context_conflicts(expected, history) or
-        response_language_context_conflicts(expected, suffix);
+        response_language_context_conflicts(expected, handoff) or
+        response_language_context_conflicts(expected, window.history) or
+        response_language_context_conflicts(expected, window.suffix);
 }
 
 fn recoveryToolEvidence(
@@ -9766,25 +9871,26 @@ fn buildProviderPromptForCompactionWindow(
     retained_history_tail: []const ChatMessage,
     compacted_suffix_len: usize,
 ) !runtime_prompt_context.ProviderPrompt {
-    if (handoff == null) return runtime_prompt_context.buildProviderPrompt(
+    const window = requestWindow(durable_history, within_turn_suffix, handoff, retained_history_tail, compacted_suffix_len);
+    const summary = window.handoff orelse return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
-        durable_history,
+        window.history,
         current_user_message,
-        within_turn_suffix,
+        window.suffix,
     );
     var compacted_history: std.ArrayList(ChatMessage) = .empty;
     defer compacted_history.deinit(alloc);
-    try compacted_history.append(alloc, handoff.?);
-    try compacted_history.appendSlice(alloc, retained_history_tail);
+    try compacted_history.append(alloc, summary);
+    try compacted_history.appendSlice(alloc, window.history);
     return runtime_prompt_context.buildProviderPrompt(
         alloc,
         stable_prefix,
         ephemeral_overlay,
         compacted_history.items,
         current_user_message,
-        within_turn_suffix[@min(compacted_suffix_len, within_turn_suffix.len)..],
+        window.suffix,
     );
 }
 
@@ -11180,13 +11286,6 @@ fn processQueuedPromptLoop(
         last_gateway_message_count = gateway_instructions.items.len + gateway_messages.items.len +
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
-        const response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-            response_language_expectation,
-            stable_prefix,
-            ephemeral_overlay.items,
-            history_messages.items,
-            within_turn_suffix.items,
-        );
 
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
@@ -11199,7 +11298,8 @@ fn processQueuedPromptLoop(
             .turn_id = turn_id,
             .step_id = step_ctx.step_id,
             .response_language_expected = response_language_expectation,
-            .response_language_hold_until_completion = response_language_hold_until_completion,
+            // Each attempt decides it from the request it builds.
+            .response_language_hold_until_completion = false,
             .provisional_statuses = .{
                 .presentation_group_id = presentation_group_id,
             },
@@ -11414,6 +11514,15 @@ fn processQueuedPromptLoop(
             gateway_instructions = provider_prompt.instructions;
             gateway_messages = provider_prompt.messages;
             current_user_message_index = provider_prompt.current_user_index;
+            // The hold follows the request just built, also after a
+            // compaction inside this step cut text out of it.
+            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+                response_language_expectation,
+                stable_prefix,
+                ephemeral_overlay.items,
+                requestWindow(history_messages.items, within_turn_suffix.items, active_compaction_handoff, active_compaction_history_tail, compacted_suffix_len),
+            );
+            if (builtin.is_test) test_last_language_hold = stream_ctx.response_language_hold_until_completion;
             debug_trace.eventf("agent", "before_provider_preflight", step_ctx, "model={s} messages={d}", .{ gateway_model, gateway_instructions.items.len + gateway_messages.items.len });
             try appendRecoveryConversationContext(
                 overlay_arena,
@@ -12128,14 +12237,8 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            // The steering is new context for the response language.
-                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-                                response_language_expectation,
-                                stable_prefix,
-                                ephemeral_overlay.items,
-                                history_messages.items,
-                                within_turn_suffix.items,
-                            );
+                            // The steering is new context for the response
+                            // language: the rebuilt request decides the hold.
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
@@ -14416,6 +14519,7 @@ fn processQueuedPromptLoop(
         @memset(hook_permissions, .none);
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
+                try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names);
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
@@ -14950,7 +15054,7 @@ fn processQueuedPromptLoop(
                             decision.denialReason() orelse .user_denied;
                         // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                         const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                            user_hooks.permissionDenied(arena, parallel_call, @tagName(reason));
+                            user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
                         if (!hook_retry) try turn_review_cache.remember(
                             arena,
                             parallel_call,
@@ -14990,7 +15094,7 @@ fn processQueuedPromptLoop(
 
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -16217,7 +16321,7 @@ fn processQueuedPromptLoop(
                     decision.denialReason() orelse .user_denied;
                 // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                 const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                    user_hooks.permissionDenied(arena, execution_call, @tagName(reason));
+                    user_hooks.permissionDenied(arena, execution_call, permission_outcome.mcp_permission, @tagName(reason));
                 if (!hook_retry) try turn_review_cache.remember(
                     arena,
                     tool_call,
@@ -16382,13 +16486,14 @@ fn processQueuedPromptLoop(
                             &local_grants,
                             config.workspace_root,
                             tool_call,
+                            permission_outcome.mcp_permission,
                             target.canonical_path,
                             permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
                     const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
 

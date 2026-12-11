@@ -88,6 +88,17 @@ NAMED_FILES = (
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
 )
+# The files and folders the reach rules ban, each of which must be in the
+# tree; a folder gets a placeholder file.
+NO_REACH_PLACES = tuple(
+    dict.fromkeys(
+        place
+        for rules in check_boundaries.RULES.values()
+        for rule in rules
+        if isinstance(rule, check_boundaries.NoReach)
+        for place in (*rule.banned, *rule.step_banned)
+    )
+)
 # Names an inner file may have that a pattern over the path's text left out:
 # a digit, other punctuation, and a byte that is not UTF-8, as the literal
 # writes it, the name of the file, and the name shown.
@@ -183,6 +194,9 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
+        self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
+        # The toolbox rule's constant, which its module must declare.
+        self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})
 
     def write(self, files: dict[str, str | bytes]) -> None:
         """Writes each file; a name the file system refuses skips the case."""
@@ -422,6 +436,18 @@ class BoundaryCheckTests(unittest.TestCase):
         result = self.repo.check("mods-store")
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+
+    def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
+        # The #5542 deep review: a banned file or folder that moved left the
+        # rule nothing to guard, and it passed.
+        for name, gone in (("agents", "src/core/terminal"), ("agents", "src/main.zig"), ("session-store", "src/core/session/libfx_journal.zig")):
+            with self.subTest(name, gone=gone):
+                repo = Repo(self)
+                target = repo.path / gone
+                shutil.rmtree(target) if target.is_dir() else target.unlink()
+                result = repo.check(name)
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
 
     def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
         # The test-review of #4220: a rule about a module that moved checked
@@ -2288,6 +2314,17 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertEqual(code, result.returncode, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
 
+    def test_the_rule_needs_the_constant_it_names(self) -> None:
+        # The #5542 deep review: a renamed constant left the rule nothing to
+        # match, and it passed.
+        for text in ('pub const name = "toolbox";\n', 'const tool_name = "toolbox";\n', 'test "tool_name" {}\n'):
+            with self.subTest(text=text):
+                repo = Repo(self)
+                repo.write({"src/core/tooling/toolbox.zig": text})
+                result = repo.check("toolbox")
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertIn(b"src/core/tooling/toolbox.zig does not declare the pub constant tool_name that a boundary rule names", result.stderr)
+
     def test_the_rule_needs_toolbox_zig(self) -> None:
         repo = Repo(self)
         (repo.path / "src" / "core" / "tooling" / "toolbox.zig").unlink()
@@ -2572,6 +2609,38 @@ class CappedJoinTests(unittest.TestCase):
         self.assertTrue(names)
         for name in names:
             self.assertLess(len(name.encode()), limit, name)
+
+
+class ResolveWalkTests(unittest.TestCase):
+    """zig_facts reads a name through the constants in scope in a loop, each
+    node once (#5169's review, follow-up 1): a chain of any length is read
+    whole, `comptime` is read through, and a name that names itself ends."""
+
+    def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
+        text = (
+            'const std = comptime @import("std");\n'
+            "const p0 = std.process;\n"
+            + "".join(f"const p{i} = p{i - 1};\n" for i in range(1, 70))
+            + "const loop = loop.spawn;\n"
+            + "fn start(io: std.Io) !void {\n"
+            + '    _ = try p69.spawn(io, .{ .argv = &.{"x"} });\n'
+            + '    _ = try std.process.run(gpa, io, .{ .argv = &.{"x"} });\n'
+            + "    _ = try loop(io);\n"
+            + "}\n"
+        )
+        repo = Repo(self)
+        repo.write(
+            {
+                "src/tools/run.zig": text,
+                "src/core/shared/process_group.zig": 'const std = @import("std");\nfn spawn(io: std.Io) !void {\n    _ = try std.process.spawn(io, .{});\n}\n',
+            }
+        )
+        result = repo.check("process-door")
+        self.assertEqual(1, result.returncode, result.stderr)
+        first = text.splitlines().index("fn start(io: std.Io) !void {") + 2
+        self.assertIn(f'src/tools/run.zig:{first}: _ = try p69.spawn(io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertIn(f'src/tools/run.zig:{first + 1}: _ = try std.process.run(gpa, io, .{{ .argv = &.{{"x"}} }});'.encode(), result.stderr)
+        self.assertNotIn(f"src/tools/run.zig:{first + 2}:".encode(), result.stderr)
 
 
 if __name__ == "__main__":

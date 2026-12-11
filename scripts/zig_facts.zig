@@ -35,8 +35,9 @@
 //! constants and variables in scope at that point, as
 //! ["import", PATH, FIELD...], ["str", BYTES], or ["other"]. A name reads
 //! as the value it is declared with: a var given a value later, a value from
-//! a labeled block or a function call, or a chain of more than 64 names
-//! reads as ["other"].
+//! a labeled block or a function call, or a chain of names that names
+//! itself reads as ["other"]; a chain of any other length is read whole,
+//! through parentheses and `comptime`.
 //!
 //! `globals` holds each container-level var, in source order, with its line
 //! and START, the byte its declaration starts at.
@@ -262,49 +263,54 @@ const Source = struct {
         return false;
     }
 
-    fn resolve(source: *const Source, written: Ast.Node.Index, depth: u8) Allocator.Error!Value {
-        // A chain of constants this long, or one that names itself, is not
-        // followed further.
-        if (depth > 64) return .other;
+    /// The value `written` names, through parentheses, `comptime`, and the
+    /// constants in scope, with the fields read on the way. It is read in a
+    /// loop, and each node once, so a chain of constants of any length is
+    /// read whole and one that names itself reads as `.other`.
+    fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
-        const node = ungrouped(tree, written);
-        switch (tree.nodeTag(node)) {
-            .identifier => {
-                const token = tree.nodeMainToken(node);
-                const decl = source.lookup(try source.name(token), token) orelse return .other;
-                const value = decl.value.unwrap() orelse return .other;
-                return source.resolve(value, depth + 1);
-            },
-            .field_access => {
-                const object, const field = tree.nodeData(node).node_and_token;
-                switch (try source.resolve(object, depth + 1)) {
-                    .import => |parts| {
-                        const longer = try source.gpa.alloc([]const u8, parts.len + 1);
-                        @memcpy(longer[0..parts.len], parts);
-                        longer[parts.len] = try source.name(field);
-                        return .{ .import = longer };
-                    },
-                    else => return .other,
-                }
-            },
-            .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
-                if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
-                // The file's imports were all decoded before any call is read.
-                const path = (importPath(source, node) catch return .other) orelse return .other;
-                const parts = try source.gpa.alloc([]const u8, 1);
-                parts[0] = path;
-                return .{ .import = parts };
-            },
-            .string_literal => {
-                const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.InvalidLiteral => return .other,
-                };
-                return .{ .str = text };
-            },
-            .multiline_string_literal => return .{ .str = try multilineText(source, node) },
-            else => return .other,
-        }
+        var seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+        // The fields read on the way, the last one read first: `a.b.c` is c, b.
+        var fields: std.ArrayList([]const u8) = .empty;
+        var next = written;
+        const path = while (true) {
+            const node = withoutComptime(tree, next);
+            if ((try seen.getOrPut(source.gpa, node)).found_existing) return .other;
+            switch (tree.nodeTag(node)) {
+                .identifier => {
+                    const token = tree.nodeMainToken(node);
+                    const decl = source.lookup(try source.name(token), token) orelse return .other;
+                    next = decl.value.unwrap() orelse return .other;
+                },
+                .field_access => {
+                    const object, const field = tree.nodeData(node).node_and_token;
+                    try fields.append(source.gpa, try source.name(field));
+                    next = object;
+                },
+                .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+                    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@import")) return .other;
+                    // The file's imports were all decoded before any call is read.
+                    break (importPath(source, node) catch return .other) orelse return .other;
+                },
+                .string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    const text = std.zig.string_literal.parseAlloc(source.gpa, tree.tokenSlice(tree.nodeMainToken(node))) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidLiteral => return .other,
+                    };
+                    return .{ .str = text };
+                },
+                .multiline_string_literal => {
+                    if (fields.items.len > 0) return .other;
+                    return .{ .str = try multilineText(source, node) };
+                },
+                else => return .other,
+            }
+        };
+        const parts = try source.gpa.alloc([]const u8, fields.items.len + 1);
+        parts[0] = path;
+        for (fields.items, 0..) |field, n| parts[parts.len - 1 - n] = field;
+        return .{ .import = parts };
     }
 };
 
@@ -522,7 +528,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        if (!isMemEql(try source.resolve(call.ast.fn_expr, 0))) continue;
+        if (!isMemEql(try source.resolve(call.ast.fn_expr))) continue;
         try calls.append(gpa, .{ source.line(tree.firstToken(node)), node });
     }
     std.mem.sort(struct { u32, Ast.Node.Index }, calls.items, {}, struct {
@@ -544,7 +550,7 @@ fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8
             while (at < values.items.len and values.items[at][0] <= high) : (at += 1) {
                 if (written > 0) try out.writeByte(',');
                 written += 1;
-                try writeValue(out, try source.resolve(values.items[at][1], 0));
+                try writeValue(out, try source.resolve(values.items[at][1]));
             }
         }
         try out.writeAll("]]");
@@ -721,7 +727,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const node = nodeAt(i);
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, node) orelse continue;
-        const parts = switch (try source.resolve(call.ast.fn_expr, 0)) {
+        const parts = switch (try source.resolve(call.ast.fn_expr)) {
             .import => |parts| parts,
             else => continue,
         };
@@ -750,7 +756,7 @@ fn writeStarts(gpa: Allocator, out: *Writer, source: *const Source) !void {
         const call = tree.fullCall(&buffer, node).?;
         var testing = false;
         for (call.ast.params) |param| {
-            switch (try source.resolve(param, 0)) {
+            switch (try source.resolve(param)) {
                 .import => |parts| if (parts.len >= 2 and std.mem.eql(u8, parts[0], "std") and std.mem.eql(u8, parts[1], "testing")) {
                     testing = true;
                 },
@@ -920,7 +926,7 @@ fn fieldLeaves(walk: *FieldWalk, node: Ast.Node.Index, leaves: *std.ArrayList(As
 
 /// The string a leaf of `fieldLeaves` is, if it is one.
 fn leafText(source: *const Source, leaf: Ast.Node.Index) Allocator.Error!?[]const u8 {
-    return switch (try source.resolve(leaf, 0)) {
+    return switch (try source.resolve(leaf)) {
         .str => |text| text,
         else => null,
     };

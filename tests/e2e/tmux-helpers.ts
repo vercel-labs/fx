@@ -1081,8 +1081,8 @@ const liveSessions = new Set<TmuxSession>();
 
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
-/// `launchScript` instead of `tmuxCommand`, so large environments (such as a
-/// runner's full `process.env` passed through `fxChildEnv`) never exceed
+/// `launchScript` instead of `tmuxCommand`, so a large environment that a test
+/// gives TmuxSession, such as the many variables of a CI runner, never exceeds
 /// tmux's 16 KiB `MAX_IMSGSIZE` command limit. Credentials stay in
 /// `sessionEnvArgs` (`-e KEY=VALUE`) only and never appear in `launchScript`
 /// or `tmuxCommand`.

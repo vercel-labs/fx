@@ -25,7 +25,8 @@ pub const contract_version = "1";
 pub const exit_did_not_run: u8 = 125;
 /// The command may have run, and its result is unknown (L6, V7).
 pub const exit_unknown: u8 = 255;
-/// A stop, by SIGTERM (V10).
+/// A stop, by SIGTERM (V10). A stop by SIGINT exits 130 and one by SIGHUP 129: 128 plus the
+/// signal, as a shell reports it (`stoppedExit`).
 pub const exit_stopped: u8 = 143;
 /// The longest team or project id the command line may carry.
 const max_id_bytes: usize = 256;
@@ -538,22 +539,43 @@ fn failedRun(arena: Allocator, stderr: *std.Io.Writer, err: anyerror) u8 {
     return exit_did_not_run;
 }
 
-/// Set by SIGTERM (V10). The handler does only this atomic store, and the run reads it.
+/// Set by a stop signal (V10). The handler does only atomic stores, and the run reads this one.
 var stop_requested: std.atomic.Value(bool) = .init(false);
+/// The first signal that started the stop, or 0 before any. The stop's exit code is 128 plus it.
+var stop_signal: std.atomic.Value(u8) = .init(0);
+
+/// The signals that start the stop (V10): SIGTERM, which fx sends, SIGINT, which Ctrl+C in the
+/// terminal that started the runner sends, and SIGHUP, which that terminal's close sends.
+const stop_signals = [_]std.posix.SIG{ .TERM, .INT, .HUP };
 
 fn onStop(sig: std.posix.SIG) callconv(.c) void {
-    _ = sig;
+    _ = stop_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst);
     stop_requested.store(true, .seq_cst);
 }
 
-/// Installs the SIGTERM handler that starts the stop (V10), before any work begins.
+/// Installs the handlers that start the stop (V10), before any work begins. A SIGINT or SIGHUP
+/// that the runner's parent ignores, as under nohup, stays ignored, as fx's own close handlers
+/// leave it. SIGTERM is fx's stop, so it always stops the run.
 fn installStopHandler() void {
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onStop },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    for (stop_signals) |sig| {
+        var inherited: std.posix.Sigaction = undefined;
+        std.posix.sigaction(sig, null, &inherited);
+        // `handler` is an untagged C union, so compare the handler pointer, the field the install sets.
+        if (sig != .TERM and inherited.handler.handler == std.posix.SIG.IGN) continue;
+        std.posix.sigaction(sig, &act, null);
+    }
+}
+
+/// The stop's exit code: 128 plus the signal that started it, and `exit_stopped` when no signal did.
+fn stoppedExit() u8 {
+    const sig = stop_signal.load(.seq_cst);
+    if (sig == 0) return exit_stopped;
+    return 128 + sig;
 }
 
 /// Isolated mode (I1 to I4): the profile's network arguments (N27), the sweep of this host's
@@ -817,7 +839,7 @@ const stopped_before_send_note = "fx: stopped before the command was sent; it di
 
 fn stoppedBeforeSend(stderr: *std.Io.Writer) u8 {
     writeNote(stderr, stopped_before_send_note);
-    return exit_stopped;
+    return stoppedExit();
 }
 
 const journal_set_aside_note = "fx: the sync journal was damaged, so fx set it aside; files from the last bring-back count as changed on this machine\n";
@@ -979,7 +1001,7 @@ fn exitFor(arena: Allocator, stderr: *std.Io.Writer, outcome: vercel.ExecOutcome
         },
         .stopped => |confirmed| {
             writeNote(stderr, if (confirmed) "fx: stopped; the remote command was killed\n" else "fx: stopped; fx could not confirm that the remote command stopped\n");
-            return exit_stopped;
+            return stoppedExit();
         },
         .unknown => |id| {
             const line = if (id) |text|
@@ -1367,4 +1389,201 @@ test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N
     const not_sent = try exitNoteOf(arena, .{ .not_sent = "ConnectionRefused" });
     try std.testing.expectEqual(exit_did_not_run, not_sent.code);
     try std.testing.expectEqualStrings("fx: did not run: sending the command failed: ConnectionRefused\n", not_sent.note);
+}
+
+// --- Stop signals (V10, R2.4) ---------------------------------------------------
+
+/// Tests only: sets every stop signal to `start` and gives back what each was, so a test does not
+/// depend on what the test process inherited.
+fn startStopSignalsForTest(start: ?std.posix.Sigaction.handler_fn) [stop_signals.len]std.posix.Sigaction {
+    const act: std.posix.Sigaction = .{ .handler = .{ .handler = start }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved: [stop_signals.len]std.posix.Sigaction = undefined;
+    for (stop_signals, &saved) |sig, *old| std.posix.sigaction(sig, &act, old);
+    return saved;
+}
+
+/// Tests only: puts back the actions `startStopSignalsForTest` gave, and clears the stop.
+fn restoreStopSignalsForTest(saved: [stop_signals.len]std.posix.Sigaction) void {
+    for (stop_signals, saved) |sig, old| std.posix.sigaction(sig, &old, null);
+    stop_requested.store(false, .seq_cst);
+    stop_signal.store(0, .seq_cst);
+}
+
+/// Tests only: the handler `sig` runs now. `handler` is an untagged C union, so this compares the
+/// handler pointer, the field the install sets.
+fn handlerOf(sig: std.posix.SIG) ?std.posix.Sigaction.handler_fn {
+    var now: std.posix.Sigaction = undefined;
+    std.posix.sigaction(sig, null, &now);
+    return now.handler.handler;
+}
+
+const on_stop_handler: ?std.posix.Sigaction.handler_fn = onStop;
+
+test "SIGINT and SIGHUP start the stop as SIGTERM does, and the stop exits 128 plus the signal (V10)" {
+    const Case = struct { sig: std.posix.SIG, code: u8 };
+    for ([_]Case{ .{ .sig = .TERM, .code = 143 }, .{ .sig = .INT, .code = 130 }, .{ .sig = .HUP, .code = 129 } }) |case| {
+        const saved = startStopSignalsForTest(std.posix.SIG.DFL);
+        defer restoreStopSignalsForTest(saved);
+        installStopHandler();
+        // Checked before the raise: with no handler, the signal's default action ends the test process.
+        try std.testing.expectEqual(on_stop_handler, handlerOf(case.sig));
+        try std.posix.raise(case.sig);
+        try std.testing.expect(stop_requested.load(.seq_cst));
+
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try std.testing.expectEqual(case.code, (try exitNoteOf(arena, .{ .stopped = true })).code);
+        try std.testing.expectEqual(case.code, (try exitNoteOf(arena, .{ .stopped = false })).code);
+        try std.testing.expectEqual(case.code, (try exitNoteOf(arena, .stopped_unsent)).code);
+    }
+}
+
+test "a SIGINT or SIGHUP that the runner's parent ignored stays ignored, and SIGTERM still stops the run (V10)" {
+    const saved = startStopSignalsForTest(std.posix.SIG.IGN);
+    defer restoreStopSignalsForTest(saved);
+    installStopHandler();
+    try std.testing.expectEqual(on_stop_handler, handlerOf(.TERM));
+    try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(.INT));
+    try std.testing.expectEqual(std.posix.SIG.IGN, handlerOf(.HUP));
+}
+
+/// Tests only: one exec on its own thread, so a test can raise a signal while it streams and fail a
+/// run that does not end within its grace instead of hanging.
+const SignalledRun = struct {
+    context: *vercel.SandboxContext,
+    session: *vercel.SandboxSession,
+    request: vercel.ExecRequest,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    outcome: ?vercel.ExecOutcome = null,
+    ended: std.Io.Event = .unset,
+
+    fn go(job: *SignalledRun) void {
+        const limits: vercel.ExecLimits = .{ .first_line_ms = 2_000, .extend_every_ms = 60 * 60 * 1000, .reattach_pause_ms = 1 };
+        job.outcome = vercel.runExec(job.context, job.session, job.request, .{ .stdout = job.stdout, .stderr = job.stderr }, limits);
+        job.ended.set(io_mod.getIo());
+    }
+
+    fn endsWithin(job: *SignalledRun, ms: i64) bool {
+        const deadline = io_mod.milliTimestamp() + ms;
+        while (!job.ended.isSet()) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) return false;
+            // A timeout here can also be a spurious wake, so the loop checks the event and the clock again.
+            job.ended.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+        return true;
+    }
+};
+
+const Stall = enum { exec_stream, reattach_logs, reattach_wait };
+
+/// A SIGINT while the run reads the exec stream, or, after a quiet close, the reattach logs or the
+/// wait for the exit code, sends kill 15, then kill 9, cuts the read, and ends within the grace
+/// with 130 (V8, V10, R2.4). The server holds the stalled reply and sets `sent` then, so the raise
+/// comes after the run can know the command's id.
+fn expectSigintStops(stall: Stall) !void {
+    const test_server = @import("vercel/test_server.zig");
+    const started = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+    const kill_line = "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1";
+    const grace_ms: i64 = 2_000;
+    const saved = startStopSignalsForTest(std.posix.SIG.DFL);
+    defer restoreStopSignalsForTest(saved);
+    installStopHandler();
+    try std.testing.expectEqual(on_stop_handler, handlerOf(.INT));
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var sent: std.Io.Event = .unset;
+    const in_exec = [_]test_server.Reply{
+        .{ .mode = .lines_then_hold, .body = started, .sent = &sent },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const in_logs = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_hold, .body = "", .sent = &sent },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const in_wait = [_]test_server.Reply{
+        .{ .mode = .lines_then_close, .body = started },
+        .{ .mode = .lines_then_close, .body = "" },
+        .{ .mode = .hold, .sent = &sent },
+        .{ .body = "{}" },
+        .{ .body = "{}" },
+    };
+    const replies: []const test_server.Reply = switch (stall) {
+        .exec_stream => &in_exec,
+        .reattach_logs => &in_logs,
+        .reattach_wait => &in_wait,
+    };
+    var server: test_server.Server = .{ .replies = replies, .keep_body = true };
+    try server.listen();
+    try server.start();
+    defer server.close();
+    var origin_buffer: [64]u8 = undefined;
+    const origin = try std.mem.print(&origin_buffer, "http://127.0.0.1:{d}", .{server.port()});
+
+    var context: vercel.SandboxContext = .{
+        .alloc = arena,
+        .cancel = &stop_requested,
+        .base = vercel.resolveBaseUrl(origin),
+        .token = .{ .value = "vca_runner_fake" },
+        .trace = .{ .context = null, .line = ignoreTrace },
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-0123456789abcdef",
+        .repo_root = "/w/repo",
+        .state_dir = &state_dir,
+    };
+    var session: vercel.SandboxSession = .{
+        .state = .{ .name = "fx-0123456789abcdef", .session_id = "sess_1", .expires_at_ms = std.math.maxInt(i64), .vcpus = 2, .vcpus_requested = null },
+        .generation = .kept,
+        .size_note = .none,
+    };
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    var job: SignalledRun = .{
+        .context = &context,
+        .session = &session,
+        .request = .{ .root = "/w/repo", .cwd = "/w/repo", .stamp = "/w/repo/.git/fx-stamp-run1", .command = "sleep 60", .env = &.{}, .timeout_ms = null, .grace_ms = grace_ms },
+        .stdout = &out_stdout.writer,
+        .stderr = &out_stderr.writer,
+    };
+    // The run is a task this helper owns and awaits (R3.9).
+    var running = try std.testing.io.concurrent(SignalledRun.go, .{&job});
+    try sent.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try std.posix.raise(.INT);
+    const in_time = job.endsWithin(grace_ms);
+    // Closing the server drops the held reply, so a run that missed the grace still ends.
+    server.close();
+    running.await(std.testing.io);
+
+    try std.testing.expectEqual(true, in_time);
+    try std.testing.expectEqualDeep(@as(?vercel.ExecOutcome, .{ .stopped = false }), job.outcome);
+    try std.testing.expectEqual(@as(u8, 130), (try exitNoteOf(arena, job.outcome.?)).code);
+    try std.testing.expectEqual(replies.len, server.servedCount());
+    try std.testing.expect(std.mem.find(u8, server.head(replies.len - 2), kill_line) != null);
+    try std.testing.expect(std.mem.find(u8, server.head(replies.len - 1), kill_line) != null);
+    try std.testing.expect(std.mem.find(u8, server.kept[0..server.kept_len], "\"signal\":9") != null);
+}
+
+test "a SIGINT while the exec streams sends kill 15, then 9, cuts the stream, and exits 130 within the grace (V10, R2.4)" {
+    try expectSigintStops(.exec_stream);
+}
+
+test "a SIGINT while the reattach reads stalled logs sends kill 15, then 9, cuts the read, and exits 130 within the grace (V8, V10, R2.4)" {
+    try expectSigintStops(.reattach_logs);
+}
+
+test "a SIGINT while the reattach waits on a stalled exit code sends kill 15, then 9, cuts the wait, and exits 130 within the grace (V8, V10, R2.4)" {
+    try expectSigintStops(.reattach_wait);
 }
