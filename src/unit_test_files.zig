@@ -41,7 +41,7 @@ test {
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
-    _ = @import("core/shared/unicode_classes.zig");
+    _ = @import("core/agent/presentation/text_util.zig");
     _ = @import("core/agent/question_answer.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
@@ -580,6 +580,7 @@ test {
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
+    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
