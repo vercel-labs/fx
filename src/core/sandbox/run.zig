@@ -1,8 +1,9 @@
 //! `fx sandbox run [--force] [--no-copy] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <cmd>`
 //!
 //! Single execution path for terminals, scripts, shims, other agents, and the
-//! fx shell tool (R1.4). In PR 3, every run executes on the sandbox as it is
-//! (no file copy yet; `--force` and the changed-copy block come in PR 4).
+//! fx shell tool (R1.4). Copies git worktrees before running (unless `--no-copy`),
+//! blocks on a changed sandbox copy until `fx sandbox pull` or `--force`, and
+//! keeps warm runs to 1 Vercel Sandbox CLI call.
 const std = @import("std");
 const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -11,27 +12,24 @@ const cold_blob = @import("../shared/cold_blob.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const copy_consent = @import("../runner/copy_consent.zig");
+const copy_scope = @import("../runner/copy_scope.zig");
 const sandbox_policy = @import("../runner/policy.zig");
+const git_ops = @import("git_ops.zig");
 const link = @import("link.zig");
 const markers = @import("markers.zig");
 const state = @import("state.zig");
+const sync = @import("sync.zig");
 const vercel = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const IoCallbacks = sync.IoCallbacks;
 
 /// Extend the 30-minute sandbox timeout when `used_ms` is older than 10 minutes
 /// (leaving less than 20 minutes remaining) or every 5 minutes during a run.
 const pre_run_extend_age_ms: i64 = 10 * 60 * 1000;
 const heartbeat_extend_interval_ms: i64 = 5 * 60 * 1000;
 const used_ms_refresh_interval_ms: i64 = 60 * 1000;
-const default_grace_ms: i64 = 5000;
-
-pub const IoCallbacks = struct {
-    ctx: ?*anyopaque = null,
-    write_stdout: *const fn (?*anyopaque, []const u8) anyerror!void,
-    write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
-};
 
 pub const RunArgs = struct {
     force: bool = false,
@@ -49,9 +47,6 @@ pub const ParseError = error{
     InvalidEnvName,
     OutOfMemory,
 };
-
-const RunFlag = enum { force, no_copy, root, cwd, env };
-const run_flag_ids = cli_flags.idTable(RunFlag, builtin_commands.sandbox_options);
 
 /// Parses arguments after `fx sandbox run` through `cli_flags` against the
 /// single option list in `src/builtins/commands.zig`. Allocated slices live in `arena`.
@@ -75,7 +70,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
     var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest[0..sep_index.?]);
     while (parser.next() catch return error.UnknownFlag) |item| switch (item) {
         .positional => return error.UnknownFlag,
-        .option => |match| switch (run_flag_ids[match.index].?) {
+        .option => |match| switch (sync.sandbox_flag_ids[match.index].?) {
             .force => force = true,
             .no_copy => no_copy = true,
             .root => {
@@ -93,6 +88,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
                 if (!vercel.isValidEnvName(name)) return error.InvalidEnvName;
                 try env_list.append(arena, name);
             },
+            .to => return error.UnknownFlag,
         },
     };
 
@@ -215,61 +211,6 @@ const ForwardSink = struct {
     }
 };
 
-fn writeErr(cb: IoCallbacks, text: []const u8) void {
-    // Diagnostic stderr writes are best-effort; the process exit code still reports failure.
-    cb.write_stderr(cb.ctx, text) catch {};
-}
-
-fn writeErrFmt(arena: Allocator, cb: IoCallbacks, comptime fmt: []const u8, args: anytype) void {
-    const text = arena.print(fmt, args) catch return;
-    writeErr(cb, text);
-}
-
-/// Interactive terminal Yes/No asker for `fx sandbox run` when run directly by a
-/// person in a TTY on a folder not yet listed in `~/.fx/sandbox/config.json`.
-const TtyCopyAsker = struct {
-    callbacks: IoCallbacks,
-
-    fn asker(self: *TtyCopyAsker) copy_consent.Asker {
-        return .{ .context = self, .ask_fn = askFn };
-    }
-
-    fn askFn(ctx: *anyopaque, question: copy_consent.Question) copy_consent.Answer {
-        const self: *TtyCopyAsker = @ptrCast(@alignCast(ctx));
-        const zio = io_mod.getIo();
-        const stdin = std.Io.File.stdin();
-        const is_tty = stdin.isTty(zio) catch false;
-        if (!is_tty) return .unavailable;
-
-        var buf: [512]u8 = undefined;
-        const prompt = std.mem.print(
-            &buf,
-            "fx: {s}\n  {s} [y/N]: ",
-            .{ question.prompt, question.explanation },
-        ) catch return .unavailable;
-        self.callbacks.write_stderr(self.callbacks.ctx, prompt) catch return .unavailable;
-
-        var line: [64]u8 = undefined;
-        var pos: usize = 0;
-        while (pos < line.len) {
-            var byte: [1]u8 = undefined;
-            const n = std.c.read(stdin.handle, &byte, 1);
-            if (n <= 0) {
-                if (pos == 0) return .hung_up;
-                break;
-            }
-            if (byte[0] == '\n' or byte[0] == '\r') break;
-            line[pos] = byte[0];
-            pos += 1;
-        }
-        const trimmed = std.mem.trim(u8, line[0..pos], " \t");
-        if (std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes")) {
-            return .yes;
-        }
-        return .no;
-    }
-};
-
 /// Executes `fx sandbox run` end-to-end and returns the process exit code.
 pub fn execute(
     alloc: Allocator,
@@ -294,7 +235,7 @@ pub fn execute(
             error.InvalidEnvName => "invalid or forbidden --env variable name",
             error.OutOfMemory => return error.OutOfMemory,
         };
-        writeErrFmt(
+        sync.writeErrFmt(
             arena,
             cb,
             "fx sandbox run: {s}\nusage: fx sandbox run [--force] [--no-copy] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <command>\n",
@@ -304,7 +245,7 @@ pub fn execute(
     };
 
     if (!sandbox_execution_enabled) {
-        writeErr(
+        sync.writeErr(
             cb,
             "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
         );
@@ -316,31 +257,50 @@ pub fn execute(
     const owner = state.resolveOwner(owner_env);
 
     // Link check BEFORE any sandbox CLI call (`ProviderRun.tla` NoCallWithoutLink).
-    const link_info = (try link.readLink(arena, fx_home)) orelse {
+    if ((try link.readLink(arena, fx_home)) == null) {
         const msg = if (is_agent)
             try link.unlinkedAgentMessage(arena, fx_home)
         else
             try link.unlinkedTerminalMessage(arena, fx_home);
-        writeErr(cb, msg);
-        if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
+        sync.writeErr(cb, msg);
+        if (msg.len == 0 or msg[msg.len - 1] != '\n') sync.writeErr(cb, "\n");
         return 125;
-    };
-    _ = link_info;
+    }
 
-    // Resolve worktree root and working directory.
+    // Resolve working directory and canonical root to be copied BEFORE checking
+    // copy consent (`vercel-labs/fx/68`): consent must authorize the exact git
+    // worktree root that will be bundled, and --cwd must stay inside --root.
     const raw_cwd = args.cwd orelse ".";
     const real_cwd = io_mod.realpathAlloc(arena, raw_cwd) catch |err| {
-        writeErrFmt(arena, cb, "fx: could not resolve cwd {f}: {s}\n", .{ text_utils.terminalSafe(raw_cwd), @errorName(err) });
+        sync.writeErrFmt(arena, cb, "fx: could not resolve cwd {f}: {s}\n", .{ text_utils.terminalSafe(raw_cwd), @errorName(err) });
         return 125;
     };
-    const raw_root = args.root orelse findWorktreeRoot(arena, real_cwd);
-    const real_root = io_mod.realpathAlloc(arena, raw_root) catch real_cwd;
+    const explicit_root: ?[]const u8 = if (args.root) |r|
+        io_mod.realpathAlloc(arena, r) catch |err| {
+            sync.writeErrFmt(arena, cb, "fx: could not resolve root {f}: {s}\n", .{ text_utils.terminalSafe(r), @errorName(err) });
+            return 125;
+        }
+    else
+        null;
+    if (explicit_root) |er| {
+        if (!copy_scope.covers(.{ .folders = &.{er} }, real_cwd)) {
+            sync.writeErrFmt(
+                arena,
+                cb,
+                "fx: --cwd ({f}) must be inside --root ({f}).\n",
+                .{ text_utils.terminalSafe(real_cwd), text_utils.terminalSafe(er) },
+            );
+            return 125;
+        }
+    }
+    const git_top = if (!args.no_copy) try git_ops.resolveGitToplevel(arena, real_cwd) else null;
+    const real_root = git_top orelse (explicit_root orelse sync.findWorktreeRoot(arena, real_cwd));
 
-    // Reuse PR 2's `copy` consent check on every run (R1.4).
+    // Reuse PR 2's `copy` consent check on the exact root that will be copied (R1.4).
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     defer policy.destroy();
     if (policy.message().len > 0) {
-        writeErrFmt(
+        sync.writeErrFmt(
             arena,
             cb,
             "fx: invalid sandbox config: {f}\n",
@@ -349,7 +309,7 @@ pub fn execute(
         return 125;
     }
 
-    var tty_asker = TtyCopyAsker{ .callbacks = cb };
+    var tty_asker = sync.TtyCopyAsker{ .callbacks = cb };
     const stdin_tty = if (!is_agent and !builtin.is_test)
         (std.Io.File.stdin().isTty(io_mod.getIo()) catch false)
     else
@@ -366,18 +326,14 @@ pub fn execute(
     switch (consent_outcome) {
         .allowed => {},
         .refused => |texts| {
-            writeErr(cb, texts.display orelse texts.model);
-            writeErr(cb, "\n");
+            sync.writeErr(cb, texts.display orelse texts.model);
+            sync.writeErr(cb, "\n");
             return 125;
         },
     }
 
-    if (args.force) {
-        writeErr(
-            cb,
-            "fx: PR 3 runs on the sandbox as it is (no copy yet); --force and the changed-copy block come in PR 4.\n",
-        );
-    }
+    var sig_guard = SignalGuard.install();
+    defer sig_guard.uninstall();
 
     // Build combined env var allowlist from config `env` + CLI `--env`.
     var env_names: std.ArrayList([]const u8) = .empty;
@@ -393,10 +349,11 @@ pub fn execute(
     const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
-        writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
+        sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
         return 125;
     };
-    const key = state.computeStateKey(&host_id, owner, real_root);
+    const effective_root = real_root;
+    const key = state.computeStateKey(&host_id, owner, effective_root);
     const box_name_arr = state.computeBoxName(key);
     const box_name: []const u8 = &box_name_arr;
 
@@ -406,40 +363,104 @@ pub fn execute(
     const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{helper_sha});
 
     var state_dir = state.openStateDir(fx_home, &key) catch |err| {
-        writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
+        sync.writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
         return 125;
     };
     defer state_dir.close();
 
-    var sig_guard = SignalGuard.install();
-    defer sig_guard.uninstall();
-
-    // Acquire shared lock first for the fast warm path; upgrade to exclusive only
-    // when creating/recreating the box or uploading the helper.
+    // Acquire shared lock BEFORE inspecting the Mac git worktree so a concurrent
+    // `fx sandbox pull` (exclusive lock) finishes before we compute the Mac tree.
     var lock = state.StateLock.acquire(&state_dir, false) catch |err| {
-        writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
+        sync.writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
         return 125;
     };
     defer lock.release();
 
     if (g_stop_requested.load(.acquire)) return 143;
 
+    const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
+    var wt_opt: ?git_ops.WorktreeInfo = null;
+    if (!args.no_copy) {
+        const wt_res = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+        switch (wt_res) {
+            .ok => |info| {
+                if (!std.mem.eql(u8, info.top, effective_root)) {
+                    sync.writeErrFmt(
+                        arena,
+                        cb,
+                        "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                        .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                    );
+                    return 125;
+                }
+                wt_opt = info;
+            },
+            else => {
+                sync.reportGitInspectFailure(arena, cb, effective_root, wt_res, null);
+                return 125;
+            },
+        }
+    }
+    const copy_root = if (wt_opt) |wt| wt.top else effective_root;
+
     var existing_box = try state.readBoxRecord(arena, &state_dir);
+    var expected_gen: u64 = 0;
+    var needs_copy = false;
+    if (wt_opt) |wt| {
+        if (args.force) {
+            needs_copy = true;
+        } else if (try state.readCopiedRecord(arena, &state_dir)) |copied| {
+            if (std.mem.eql(u8, copied.sha, wt.head_sha) and
+                std.mem.eql(u8, copied.tree, wt.tree_oid) and
+                std.mem.eql(u8, copied.includes_hash, &wt.includes_hash))
+            {
+                expected_gen = copied.generation;
+            } else {
+                needs_copy = true;
+            }
+        } else {
+            needs_copy = true;
+        }
+    }
+
     const needs_create = existing_box == null;
     const needs_helper = if (existing_box) |b| !std.mem.eql(u8, b.helper_sha, helper_sha) else true;
 
-    if (needs_create or needs_helper) {
+    if (needs_create or needs_helper or needs_copy) {
         try lock.switchMode(true);
         if (g_stop_requested.load(.acquire)) return 143;
-        // Re-read after taking exclusive lock in case a sibling prepared it.
+
+        // Re-read box and Mac worktree after taking exclusive lock in case a sibling
+        // `pull` or `copy` completed while we waited to upgrade the lock.
         existing_box = try state.readBoxRecord(arena, &state_dir);
+        if (!args.no_copy) {
+            const fresh_wt = try git_ops.inspectWorktree(arena, real_cwd, include_specs);
+            switch (fresh_wt) {
+                .ok => |info| {
+                    if (!std.mem.eql(u8, info.top, effective_root)) {
+                        sync.writeErrFmt(
+                            arena,
+                            cb,
+                            "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to copy.\n",
+                            .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(effective_root) },
+                        );
+                        return 125;
+                    }
+                    wt_opt = info;
+                },
+                else => {
+                    sync.reportGitInspectFailure(arena, cb, effective_root, fresh_wt, null);
+                    return 125;
+                },
+            }
+        }
         if (existing_box == null) {
-            if (!try prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+            if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, copy_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                 return if (g_stop_requested.load(.acquire)) 143 else 125;
             }
             existing_box = try state.readBoxRecord(arena, &state_dir);
         } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
-            if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+            if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
                 return if (g_stop_requested.load(.acquire)) 143 else 125;
             }
             var updated = existing_box.?;
@@ -448,6 +469,52 @@ pub fn execute(
             // Refreshing box.json metadata is best-effort; helper is already uploaded on the sandbox.
             state.writeBoxRecord(alloc, &state_dir, updated) catch {};
             existing_box = updated;
+        }
+
+        if (wt_opt) |wt| {
+            // Re-check copied.json under exclusive lock (unless --force) so concurrent siblings share one copy.
+            var still_needs_copy = args.force;
+            if (!still_needs_copy) {
+                if (try state.readCopiedRecord(arena, &state_dir)) |copied| {
+                    if (std.mem.eql(u8, copied.sha, wt.head_sha) and
+                        std.mem.eql(u8, copied.tree, wt.tree_oid) and
+                        std.mem.eql(u8, copied.includes_hash, &wt.includes_hash))
+                    {
+                        expected_gen = copied.generation;
+                    } else {
+                        still_needs_copy = true;
+                    }
+                } else {
+                    still_needs_copy = true;
+                }
+            }
+            if (still_needs_copy) {
+                if (g_stop_requested.load(.acquire)) return 143;
+                const copy_ok = try copyWithRecreateRetry(
+                    alloc,
+                    arena,
+                    &state_dir,
+                    vercel_dir,
+                    box_name,
+                    owner,
+                    copy_root,
+                    vcpus,
+                    helper_script,
+                    helper_sha,
+                    remote_helper_path,
+                    home,
+                    wt,
+                    args.force,
+                    cb,
+                );
+                switch (copy_ok) {
+                    .copied => |gen| {
+                        expected_gen = gen;
+                        existing_box = try state.readBoxRecord(arena, &state_dir);
+                    },
+                    .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
+                }
+            }
         }
         try lock.switchMode(false);
     }
@@ -458,12 +525,12 @@ pub fn execute(
     const now_ms = io_mod.milliTimestamp();
     if (existing_box) |b| {
         if (now_ms - b.used_ms >= pre_run_extend_age_ms) {
-            extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+            sync.extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
         }
     }
 
-    // Attempt warm exec; if sandbox expired/stopped or helper disappeared BEFORE
-    // start marker, recreate once and retry (never after start marker, R3.3).
+    // Attempt warm exec; if sandbox expired/stopped, helper disappeared, or copy
+    // was missing/stale BEFORE start marker, recover once and retry (never after start marker, R3.3).
     var retried = false;
     while (true) {
         if (g_stop_requested.load(.acquire)) return 143;
@@ -473,20 +540,33 @@ pub fn execute(
         const exec_res = try runSingleExec(
             alloc,
             arena,
-            vercel_dir,
-            box_name,
-            env_names.items,
-            remote_helper_path,
-            nonce,
-            real_cwd,
-            args.command,
+            .{
+                .vercel_dir = vercel_dir,
+                .box_name = box_name,
+                .env_names = env_names.items,
+                .helper_path = remote_helper_path,
+                .nonce = nonce,
+                .expected_gen = expected_gen,
+                .top = copy_root,
+                .remote_cwd = real_cwd,
+                .want_sha = if (wt_opt) |wt| wt.head_sha else "-",
+                .want_tree = if (wt_opt) |wt| wt.tree_oid else "-",
+                .no_copy = args.no_copy,
+                .command = args.command,
+            },
             grace_ms,
             sig_guard.pipe_fds[0],
             cb,
         );
 
         switch (exec_res) {
-            .exited => |code| {
+            .exited => |done| {
+                if (done.changed) {
+                    sync.writeErr(
+                        cb,
+                        "fx: the command changed files in the sandbox copy; see them with fx sandbox diff, and take them with fx sandbox pull.\n",
+                    );
+                }
                 const done_ms = io_mod.milliTimestamp();
                 if (existing_box) |b| {
                     if (done_ms - b.used_ms >= used_ms_refresh_interval_ms) {
@@ -496,16 +576,16 @@ pub fn execute(
                         state.writeBoxRecord(alloc, &state_dir, updated) catch {};
                     }
                 }
-                return code;
+                return done.code;
             },
             .stopped => return 143,
             .unknown => |reason| {
                 switch (reason) {
-                    .stream_lost => writeErr(
+                    .stream_lost => sync.writeErr(
                         cb,
                         "fx: the connection to the sandbox ended before the command did, so its exit code is unknown. fx stopped what was left of it.\n",
                     ),
-                    .kill_failed => writeErr(
+                    .kill_failed => sync.writeErr(
                         cb,
                         "fx: fx could not stop the command in the sandbox; it may run there until the sandbox ends (at most 60 minutes).\n",
                     ),
@@ -513,18 +593,58 @@ pub fn execute(
                 return 255;
             },
             .not_run => |info| {
-                if (!retried and (info.cli_kind == .not_found_or_stopped or info.cli_kind == .helper_missing)) {
+                if (info.reason == .dirty) {
+                    state.forgetCopiedRecord(&state_dir);
+                    sync.reportDirtyBlock(arena, cb, info.dirty_lines, info.dirty_total);
+                    return 125;
+                }
+                if (info.reason == .busy) {
+                    sync.writeErr(
+                        cb,
+                        "fx: a command from an earlier run still runs in the sandbox, so fx did not copy over it. Wait for it, or remove the sandbox with fx sandbox remove.\n",
+                    );
+                    return 125;
+                }
+
+                const can_recover = !retried and (info.cli_kind == .not_found_or_stopped or
+                    info.cli_kind == .helper_missing or
+                    ((info.reason == .needs_copy or info.reason == .stale) and wt_opt != null));
+                if (can_recover) {
                     retried = true;
                     try lock.switchMode(true);
                     if (g_stop_requested.load(.acquire)) return 143;
                     if (info.cli_kind == .not_found_or_stopped) {
-                        removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
-                        if (!try prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                        sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                        if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                             return if (g_stop_requested.load(.acquire)) 143 else 125;
                         }
-                    } else {
-                        if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+                    } else if (info.cli_kind == .helper_missing) {
+                        if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
                             return if (g_stop_requested.load(.acquire)) 143 else 125;
+                        }
+                    }
+                    if (wt_opt) |wt| {
+                        state.forgetCopiedRecord(&state_dir);
+                        const copy_ok = try copyWithRecreateRetry(
+                            alloc,
+                            arena,
+                            &state_dir,
+                            vercel_dir,
+                            box_name,
+                            owner,
+                            effective_root,
+                            vcpus,
+                            helper_script,
+                            helper_sha,
+                            remote_helper_path,
+                            home,
+                            wt,
+                            args.force,
+                            cb,
+                        );
+                        switch (copy_ok) {
+                            .copied => |gen| expected_gen = gen,
+                            .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
                         }
                     }
                     existing_box = try state.readBoxRecord(arena, &state_dir);
@@ -538,15 +658,78 @@ pub fn execute(
     }
 }
 
+const CopyRetryResult = union(enum) {
+    copied: u64,
+    failed,
+};
+
+fn copyWithRecreateRetry(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    owner: []const u8,
+    effective_root: []const u8,
+    vcpus: ?u8,
+    helper_script: []const u8,
+    helper_sha: []const u8,
+    remote_helper_path: []const u8,
+    home: []const u8,
+    wt: git_ops.WorktreeInfo,
+    force: bool,
+    cb: IoCallbacks,
+) !CopyRetryResult {
+    var retried = false;
+    while (true) {
+        if (g_stop_requested.load(.acquire)) return .failed;
+        const res = try sync.copyWorktree(alloc, arena, state_dir, vercel_dir, box_name, remote_helper_path, home, wt, force, cb);
+        switch (res) {
+            .copied => |gen| return .{ .copied = gen },
+            .dirty, .busy, .failed => return .failed,
+            .not_found_or_stopped => {
+                if (retried) {
+                    sync.writeErr(cb, "fx: sandbox is not available, so the command did not run.\n");
+                    return .failed;
+                }
+                retried = true;
+                sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                if (!try sync.prepareFreshBox(alloc, arena, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                    return .failed;
+                }
+                continue;
+            },
+            .helper_missing => {
+                if (retried) {
+                    sync.writeErr(cb, "fx: sandbox helper is missing, so the command did not run.\n");
+                    return .failed;
+                }
+                retried = true;
+                if (!try sync.uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+                    return .failed;
+                }
+                continue;
+            },
+        }
+    }
+}
+
 const NotRunInfo = struct {
     reason: markers.NotRunReason,
     cli_kind: markers.CliErrorKind,
     detail: []const u8,
     vercel_missing: bool = false,
+    dirty_lines: []const []const u8 = &.{},
+    dirty_total: usize = 0,
+};
+
+const ExecDone = struct {
+    code: u8,
+    changed: bool,
 };
 
 const ExecResult = union(enum) {
-    exited: u8,
+    exited: ExecDone,
     stopped,
     unknown: markers.UnknownReason,
     not_run: NotRunInfo,
@@ -554,192 +737,35 @@ const ExecResult = union(enum) {
 
 fn reportNotRun(arena: Allocator, cb: IoCallbacks, info: NotRunInfo) void {
     if (info.vercel_missing) {
-        writeErr(
+        sync.writeErr(
             cb,
             "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
         );
         return;
     }
     if (info.reason == .stale) {
-        writeErr(
+        sync.writeErr(
             cb,
             "fx: the sandbox copy changed while this run waited, so the command did not run. Run it again.\n",
         );
         return;
     }
     if (info.detail.len > 0) {
-        writeErrFmt(
+        sync.writeErrFmt(
             arena,
             cb,
             "fx: sandbox exec failed, so the command did not run: {f}\n",
             .{text_utils.terminalSafe(info.detail)},
         );
     } else {
-        writeErr(cb, "fx: sandbox exec failed, so the command did not run.\n");
+        sync.writeErr(cb, "fx: sandbox exec failed, so the command did not run.\n");
     }
     if (info.cli_kind == .unauthorized) {
-        writeErr(
+        sync.writeErr(
             cb,
             "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
         );
     }
-}
-
-fn findWorktreeRoot(arena: Allocator, start: []const u8) []const u8 {
-    const zio = io_mod.getIo();
-    var current = start;
-    while (current.len > 0) {
-        var dir = std.Io.Dir.openDirAbsolute(zio, current, .{}) catch return start;
-        defer dir.close(zio);
-        if (dir.access(zio, ".git", .{})) |_| {
-            return arena.dupe(u8, current) catch start;
-        } else |_| {}
-        const parent = std.Io.Dir.path.dirname(current) orelse return start;
-        if (std.mem.eql(u8, parent, current)) return start;
-        current = parent;
-    }
-    return start;
-}
-
-fn prepareFreshBox(
-    alloc: Allocator,
-    arena: Allocator,
-    state_dir: *io_mod.VerifiedDir,
-    vercel_dir: []const u8,
-    box_name: []const u8,
-    owner: []const u8,
-    real_root: []const u8,
-    vcpus: ?u8,
-    helper_script: []const u8,
-    helper_sha: []const u8,
-    remote_helper_path: []const u8,
-    cb: IoCallbacks,
-) !bool {
-    const create_argv = try vercel.createArgv(arena, vercel_dir, box_name, vcpus);
-    const create_res = vercel.runCaptured(alloc, create_argv, vercel.create_timeout_ms) catch |err| {
-        if (err == error.FileNotFound) {
-            writeErr(
-                cb,
-                "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
-            );
-        } else {
-            writeErrFmt(arena, cb, "fx: sandbox create failed, so the command did not run: {s}\n", .{@errorName(err)});
-        }
-        return false;
-    };
-    defer alloc.free(create_res.stdout);
-    defer alloc.free(create_res.stderr);
-
-    const exited_ok = switch (create_res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!exited_ok) {
-        const err_kind = markers.classifyCliError(create_res.stderr);
-        if (err_kind != .already_exists) {
-            const detail = firstNonEmptyLine(create_res.stderr);
-            writeErrFmt(
-                arena,
-                cb,
-                "fx: sandbox create failed, so the command did not run: {f}\n",
-                .{text_utils.terminalSafe(detail)},
-            );
-            if (err_kind == .unauthorized) {
-                writeErr(
-                    cb,
-                    "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
-                );
-            }
-            return false;
-        }
-    }
-
-    if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
-        return false;
-    }
-
-    const now_ms = io_mod.milliTimestamp();
-    const kind: []const u8 = if (state.isGitWorktree(real_root)) "git" else "plain";
-    try state.writeBoxRecord(alloc, state_dir, .{
-        .name = box_name,
-        .owner = owner,
-        .root = real_root,
-        .kind = kind,
-        .created_ms = now_ms,
-        .used_ms = now_ms,
-        .helper_sha = helper_sha,
-    });
-    return true;
-}
-
-fn uploadHelper(
-    alloc: Allocator,
-    arena: Allocator,
-    vercel_dir: []const u8,
-    box_name: []const u8,
-    helper_script: []const u8,
-    remote_helper_path: []const u8,
-    cb: IoCallbacks,
-) !bool {
-    const zio = io_mod.getIo();
-    const nonce = state.generateNonce();
-    const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const tmp_path = try arena.print("{s}/fx-sandbox-helper-{s}.sh", .{ std.mem.trimEnd(u8, tmp_base, "/"), nonce });
-
-    {
-        var file = std.Io.Dir.createFileAbsolute(zio, tmp_path, .{
-            .truncate = true,
-            .permissions = .fromMode(0o600),
-        }) catch |err| {
-            writeErrFmt(arena, cb, "fx: could not stage sandbox helper: {s}\n", .{@errorName(err)});
-            return false;
-        };
-        defer file.close(zio);
-        file.writeStreamingAll(zio, helper_script) catch |err| {
-            writeErrFmt(arena, cb, "fx: could not write sandbox helper: {s}\n", .{@errorName(err)});
-            return false;
-        };
-    }
-    // Best-effort removal of the staged local helper temp file after upload.
-    defer std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
-
-    const copy_argv = try vercel.copyArgv(arena, vercel_dir, tmp_path, box_name, remote_helper_path);
-    const copy_res = vercel.runCaptured(alloc, copy_argv, vercel.copy_timeout_ms) catch |err| {
-        writeErrFmt(arena, cb, "fx: sandbox helper upload failed, so the command did not run: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer alloc.free(copy_res.stdout);
-    defer alloc.free(copy_res.stderr);
-
-    const ok = switch (copy_res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) {
-        const detail = firstNonEmptyLine(copy_res.stderr);
-        writeErrFmt(
-            arena,
-            cb,
-            "fx: sandbox helper upload failed, so the command did not run: {f}\n",
-            .{text_utils.terminalSafe(detail)},
-        );
-        return false;
-    }
-    return true;
-}
-
-fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return;
-    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return;
-    alloc.free(res.stdout);
-    alloc.free(res.stderr);
-}
-
-fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    const argv = vercel.removeArgv(arena, vercel_dir, box_name) catch return;
-    const res = vercel.runCaptured(alloc, argv, vercel.remove_timeout_ms) catch return;
-    alloc.free(res.stdout);
-    alloc.free(res.stderr);
 }
 
 fn runRemoteKill(
@@ -765,28 +791,13 @@ fn runRemoteKill(
 fn runSingleExec(
     alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
-    box_name: []const u8,
-    env_names: []const []const u8,
-    remote_helper_path: []const u8,
-    nonce: []const u8,
-    remote_cwd: []const u8,
-    command: []const u8,
+    params: vercel.ExecRunParams,
     grace_ms: i64,
     signal_pipe_r: std.posix.fd_t,
     cb: IoCallbacks,
 ) !ExecResult {
     const zio = io_mod.getIo();
-    const argv = try vercel.execRunArgv(
-        arena,
-        vercel_dir,
-        box_name,
-        env_names,
-        remote_helper_path,
-        nonce,
-        remote_cwd,
-        command,
-    );
+    const argv = try vercel.execRunArgv(arena, params);
 
     const spawned = process_group.spawn(zio, .{
         .argv = argv,
@@ -821,7 +832,7 @@ fn runSingleExec(
         child.kill(zio);
     };
 
-    var filter = markers.StreamFilter.init(nonce);
+    var filter = markers.StreamFilter.init(params.nonce);
     defer filter.deinit(alloc);
     const stdout_sink = ForwardSink{ .callbacks = cb, .is_stdout = true };
     const stderr_sink = ForwardSink{ .callbacks = cb, .is_stdout = false };
@@ -864,7 +875,7 @@ fn runSingleExec(
             const now = io_mod.milliTimestamp();
             if (filter.saw_start and now - last_extend_ms >= heartbeat_extend_interval_ms) {
                 last_extend_ms = now;
-                extendSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+                sync.extendSandboxBestEffort(alloc, arena, params.vercel_dir, params.box_name);
             }
             continue;
         }
@@ -912,7 +923,7 @@ fn runSingleExec(
         }
     }
 
-    try filter.finish(&stderr_sink);
+    try filter.finish(alloc, &stderr_sink);
 
     const stop_requested = g_stop_requested.load(.acquire);
     var kill_succeeded = false;
@@ -920,7 +931,7 @@ fn runSingleExec(
     if (stop_requested) {
         // Always send the remote kill exec (writes .cancel first, then kills -<pgid>)
         // so even a late exec that has not printed fxstart yet is prevented from starting.
-        kill_succeeded = runRemoteKill(alloc, arena, vercel_dir, box_name, remote_helper_path, nonce, grace_ms);
+        kill_succeeded = runRemoteKill(alloc, arena, params.vercel_dir, params.box_name, params.helper_path, params.nonce, grace_ms);
         // Best-effort local CLI group cleanup after remote kill; ESRCH is expected if CLI already exited.
         if (pid > 0) std.posix.kill(-pid, .KILL) catch {};
         process_group.release(slot);
@@ -937,7 +948,7 @@ fn runSingleExec(
         // If stream dropped after start marker and before exit marker, kill remote
         // process group so nothing is left orphaned (`ProviderRun.tla` StreamLost).
         if (filter.saw_start and !filter.saw_exit) {
-            _ = runRemoteKill(alloc, arena, vercel_dir, box_name, remote_helper_path, nonce, grace_ms);
+            _ = runRemoteKill(alloc, arena, params.vercel_dir, params.box_name, params.helper_path, params.nonce, grace_ms);
         }
     }
 
@@ -950,27 +961,29 @@ fn runSingleExec(
         .exit_code = filter.exit_code,
         .saw_cancelled = filter.saw_cancelled,
         .saw_stale = filter.saw_stale,
+        .saw_dirty = filter.saw_dirty,
+        .saw_need_copy = filter.saw_need_copy,
+        .saw_busy = filter.saw_busy,
     });
 
-    return switch (outcome) {
-        .exited => |code| .{ .exited = code },
-        .stopped => .stopped,
-        .unknown => |reason| .{ .unknown = reason },
-        .not_run => |reason| .{ .not_run = .{
-            .reason = reason,
-            .cli_kind = filter.cli_error_kind,
-            .detail = try arena.dupe(u8, filter.firstCliError()),
-        } },
-    };
-}
-
-fn firstNonEmptyLine(text: []const u8) []const u8 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r");
-        if (trimmed.len > 0) return trimmed;
+    switch (outcome) {
+        .exited => |code| return .{ .exited = .{ .code = code, .changed = filter.saw_changed } },
+        .stopped => return .stopped,
+        .unknown => |reason| return .{ .unknown = reason },
+        .not_run => |reason| {
+            var dirty_copy: std.ArrayList([]const u8) = .empty;
+            for (filter.dirty_lines.items) |line| {
+                try dirty_copy.append(arena, try arena.dupe(u8, line));
+            }
+            return .{ .not_run = .{
+                .reason = reason,
+                .cli_kind = filter.cli_error_kind,
+                .detail = try arena.dupe(u8, filter.firstCliError()),
+                .dirty_lines = try dirty_copy.toOwnedSlice(arena),
+                .dirty_total = filter.dirty_total,
+            } };
+        },
     }
-    return "";
 }
 
 test "parseRunArgs handles flags, --env validation, and command formatting" {
@@ -1005,6 +1018,7 @@ test "parseRunArgs handles flags, --env validation, and command formatting" {
     try std.testing.expectError(error.MissingCommand, parseRunArgs(arena, &.{}));
     try std.testing.expectError(error.MissingCommand, parseRunArgs(arena, &.{"--"}));
     try std.testing.expectError(error.UnknownFlag, parseRunArgs(arena, &.{ "--bogus", "--", "true" }));
+    try std.testing.expectError(error.UnknownFlag, parseRunArgs(arena, &.{ "--to", "/tmp", "--", "true" }));
     try std.testing.expectError(error.InvalidEnvName, parseRunArgs(arena, &.{ "--env", "VERCEL_TOKEN", "--", "true" }));
     try std.testing.expectError(error.InvalidEnvName, parseRunArgs(arena, &.{ "--env", "FOO=bar", "--", "true" }));
 }

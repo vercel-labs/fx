@@ -1,0 +1,1364 @@
+//! Worktree sync (`copyWorktree`), `fx sandbox push`, `fx sandbox diff`, and
+//! `fx sandbox pull` (hardened git apply, `bring_back`, and `pull <path>`).
+const std = @import("std");
+const builtin = @import("builtin");
+const builtin_commands = @import("../../builtins/commands.zig");
+const cli_flags = @import("../cli/cli_flags.zig");
+const cold_blob = @import("../shared/cold_blob.zig");
+const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const copy_consent = @import("../runner/copy_consent.zig");
+const sandbox_policy = @import("../runner/policy.zig");
+const archive = @import("archive.zig");
+const git_ops = @import("git_ops.zig");
+const link = @import("link.zig");
+const markers = @import("markers.zig");
+const state = @import("state.zig");
+const vercel = @import("vercel.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const IoCallbacks = struct {
+    ctx: ?*anyopaque = null,
+    write_stdout: *const fn (?*anyopaque, []const u8) anyerror!void,
+    write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
+};
+
+pub const SandboxFlag = enum { force, no_copy, root, cwd, env, to };
+pub const sandbox_flag_ids = cli_flags.idTable(SandboxFlag, builtin_commands.sandbox_options);
+
+pub fn writeErr(cb: IoCallbacks, text: []const u8) void {
+    // Diagnostic stderr writes are best-effort; the process exit code still reports failure.
+    cb.write_stderr(cb.ctx, text) catch {};
+}
+
+pub fn writeErrFmt(arena: Allocator, cb: IoCallbacks, comptime fmt: []const u8, args: anytype) void {
+    const text = arena.print(fmt, args) catch return;
+    writeErr(cb, text);
+}
+
+pub fn firstNonEmptyLine(text: []const u8) []const u8 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return "";
+}
+
+/// Interactive terminal Yes/No asker for `fx sandbox` when run directly by a
+/// person in a TTY on a folder not yet listed in `~/.fx/sandbox/config.json`.
+pub const TtyCopyAsker = struct {
+    callbacks: IoCallbacks,
+
+    pub fn asker(self: *TtyCopyAsker) copy_consent.Asker {
+        return .{ .context = self, .ask_fn = askFn };
+    }
+
+    fn askFn(ctx: *anyopaque, question: copy_consent.Question) copy_consent.Answer {
+        const self: *TtyCopyAsker = @ptrCast(@alignCast(ctx));
+        const zio = io_mod.getIo();
+        const stdin = std.Io.File.stdin();
+        const is_tty = stdin.isTty(zio) catch false;
+        if (!is_tty) return .unavailable;
+
+        var buf: [512]u8 = undefined;
+        const prompt = std.mem.print(
+            &buf,
+            "fx: {s}\n  {s} [y/N]: ",
+            .{ question.prompt, question.explanation },
+        ) catch return .unavailable;
+        self.callbacks.write_stderr(self.callbacks.ctx, prompt) catch return .unavailable;
+
+        var line: [64]u8 = undefined;
+        var pos: usize = 0;
+        while (pos < line.len) {
+            var byte: [1]u8 = undefined;
+            const n = std.c.read(stdin.handle, &byte, 1);
+            if (n <= 0) {
+                if (pos == 0) return .hung_up;
+                break;
+            }
+            if (byte[0] == '\n' or byte[0] == '\r') break;
+            line[pos] = byte[0];
+            pos += 1;
+        }
+        const trimmed = std.mem.trim(u8, line[0..pos], " \t");
+        if (std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes")) {
+            return .yes;
+        }
+        return .no;
+    }
+};
+
+pub fn findWorktreeRoot(arena: Allocator, start: []const u8) []const u8 {
+    const zio = io_mod.getIo();
+    var current = start;
+    while (current.len > 0) {
+        var dir = std.Io.Dir.openDirAbsolute(zio, current, .{}) catch return start;
+        defer dir.close(zio);
+        if (dir.access(zio, ".git", .{})) |_| {
+            return arena.dupe(u8, current) catch start;
+        } else |_| {}
+        const parent = std.Io.Dir.path.dirname(current) orelse return start;
+        if (std.mem.eql(u8, parent, current)) return start;
+        current = parent;
+    }
+    return start;
+}
+
+/// Prints M3 when the sandbox copy holds unpulled changes.
+pub fn reportDirtyBlock(
+    arena: Allocator,
+    cb: IoCallbacks,
+    lines: []const []const u8,
+    total: usize,
+) void {
+    writeErr(cb, "fx: the sandbox copy has changes that are not on this machine, so fx did not copy over them:\n");
+    const shown = @min(lines.len, markers.max_dirty_lines);
+    for (lines[0..shown]) |raw_line| {
+        const clean = replaceTabsWithSpace(arena, raw_line);
+        writeErrFmt(arena, cb, "    {f}\n", .{text_utils.terminalSafe(clean)});
+    }
+    if (total > shown) {
+        writeErrFmt(arena, cb, "    ... and {d} more\n", .{total - shown});
+    }
+    writeErr(
+        cb,
+        "fx: see them with fx sandbox diff, take them with fx sandbox pull, or copy over them with fx sandbox run --force.\n",
+    );
+}
+
+fn replaceTabsWithSpace(arena: Allocator, text: []const u8) []const u8 {
+    const dup = arena.dupe(u8, text) catch return text;
+    for (dup) |*c| {
+        if (c.* == '\t') c.* = ' ';
+    }
+    return dup;
+}
+
+pub fn reportGitInspectFailure(
+    arena: Allocator,
+    cb: IoCallbacks,
+    folder: []const u8,
+    res: git_ops.InspectResult,
+    subcommand_name: ?[]const u8,
+) void {
+    switch (res) {
+        .ok => {},
+        .not_git => {
+            if (subcommand_name) |sub| {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: {f} is not a git worktree, so fx sandbox {s} has nothing to compare; copy files back with fx sandbox pull <path>.\n",
+                    .{ text_utils.terminalSafe(folder), sub },
+                );
+            } else {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: fx sandbox needs a git worktree; {f} is not one.\n",
+                    .{text_utils.terminalSafe(folder)},
+                );
+            }
+        },
+        .no_commits => |top| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: {f} has no commits yet; fx sandbox copies git worktrees that have at least one commit.\n",
+                .{text_utils.terminalSafe(top)},
+            );
+        },
+        .nested_git_repo => |nested_path| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: nested git repository '{f}' cannot be copied automatically; add it to .gitignore or remove its .git folder.\n",
+                .{text_utils.terminalSafe(nested_path)},
+            );
+        },
+        .includes_too_large => |msg| {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+        },
+        .refused => |reason| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: hardened git refused to inspect {f} ({s}).\n",
+                .{ text_utils.terminalSafe(folder), @tagName(reason) },
+            );
+        },
+        .git_failed => |detail| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: could not inspect git worktree {f}: {f}\n",
+                .{ text_utils.terminalSafe(folder), text_utils.terminalSafe(firstNonEmptyLine(detail)) },
+            );
+        },
+    }
+}
+
+pub fn prepareFreshBox(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    owner: []const u8,
+    real_root: []const u8,
+    vcpus: ?u8,
+    helper_script: []const u8,
+    helper_sha: []const u8,
+    remote_helper_path: []const u8,
+    cb: IoCallbacks,
+) !bool {
+    const create_argv = try vercel.createArgv(arena, vercel_dir, box_name, vcpus);
+    const create_res = vercel.runCaptured(alloc, create_argv, vercel.create_timeout_ms) catch |err| {
+        if (err == error.FileNotFound) {
+            writeErr(
+                cb,
+                "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+            );
+        } else {
+            writeErrFmt(arena, cb, "fx: sandbox create failed, so the command did not run: {s}\n", .{@errorName(err)});
+        }
+        return false;
+    };
+    defer alloc.free(create_res.stdout);
+    defer alloc.free(create_res.stderr);
+
+    const exited_ok = switch (create_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!exited_ok) {
+        const err_kind = markers.classifyCliError(create_res.stderr);
+        if (err_kind != .already_exists) {
+            const detail = firstNonEmptyLine(create_res.stderr);
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: sandbox create failed, so the command did not run: {f}\n",
+                .{text_utils.terminalSafe(detail)},
+            );
+            if (err_kind == .unauthorized) {
+                writeErr(
+                    cb,
+                    "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
+                );
+            }
+            return false;
+        }
+    }
+
+    if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
+        return false;
+    }
+
+    const now_ms = io_mod.milliTimestamp();
+    const kind: []const u8 = if (state.isGitWorktree(real_root)) "git" else "plain";
+    try state.writeBoxRecord(alloc, state_dir, .{
+        .name = box_name,
+        .owner = owner,
+        .root = real_root,
+        .kind = kind,
+        .created_ms = now_ms,
+        .used_ms = now_ms,
+        .helper_sha = helper_sha,
+    });
+    state.forgetCopiedRecord(state_dir);
+    return true;
+}
+
+pub fn uploadHelper(
+    alloc: Allocator,
+    arena: Allocator,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    helper_script: []const u8,
+    remote_helper_path: []const u8,
+    cb: IoCallbacks,
+) !bool {
+    const zio = io_mod.getIo();
+    const nonce = state.generateNonce();
+    const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
+    const tmp_path = try arena.print("{s}/fx-sandbox-helper-{s}.sh", .{ std.mem.trimEnd(u8, tmp_base, "/"), nonce });
+
+    {
+        var file = std.Io.Dir.createFileAbsolute(zio, tmp_path, .{
+            .truncate = true,
+            .permissions = .fromMode(0o600),
+        }) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not stage sandbox helper: {s}\n", .{@errorName(err)});
+            return false;
+        };
+        defer file.close(zio);
+        file.writeStreamingAll(zio, helper_script) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not write sandbox helper: {s}\n", .{@errorName(err)});
+            return false;
+        };
+    }
+    // Best-effort removal of the staged local helper temp file after upload.
+    defer std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
+
+    const copy_argv = try vercel.copyArgv(arena, vercel_dir, tmp_path, box_name, remote_helper_path);
+    const copy_res = vercel.runCaptured(alloc, copy_argv, vercel.copy_timeout_ms) catch |err| {
+        writeErrFmt(arena, cb, "fx: sandbox helper upload failed, so the command did not run: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer alloc.free(copy_res.stdout);
+    defer alloc.free(copy_res.stderr);
+
+    const ok = switch (copy_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        const detail = firstNonEmptyLine(copy_res.stderr);
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: sandbox helper upload failed, so the command did not run: {f}\n",
+            .{text_utils.terminalSafe(detail)},
+        );
+        return false;
+    }
+    return true;
+}
+
+pub fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
+    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return;
+    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return;
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
+}
+
+pub fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
+    const argv = vercel.removeArgv(arena, vercel_dir, box_name) catch return;
+    const res = vercel.runCaptured(alloc, argv, vercel.remove_timeout_ms) catch return;
+    alloc.free(res.stdout);
+    alloc.free(res.stderr);
+}
+
+pub const CopyOutcome = union(enum) {
+    copied: u64,
+    dirty,
+    busy,
+    not_found_or_stopped,
+    helper_missing,
+    failed,
+};
+
+const DiscardSink = struct {
+    pub fn writeAll(_: *const DiscardSink, _: []const u8) !void {}
+    pub fn writeByte(_: *const DiscardSink, _: u8) !void {}
+};
+
+/// Copies the Mac git worktree `wt` to the sandbox under the caller's exclusive
+/// lock. Uploads one payload tar (`bundle` + optional `exclude` + optional
+/// `includes`) and invokes `helper.sh apply` (2 CLI calls total).
+pub fn copyWorktree(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    remote_helper_path: []const u8,
+    home: []const u8,
+    wt: git_ops.WorktreeInfo,
+    force: bool,
+    cb: IoCallbacks,
+) !CopyOutcome {
+    const cwip = (try git_ops.buildCopyCommit(arena, wt)) orelse {
+        writeErr(cb, "fx: could not create git copy commit, so nothing was copied.\n");
+        return .failed;
+    };
+    const origin = try git_ops.readOriginUrl(arena, wt);
+    const excludes = try git_ops.readMacExcludes(arena, wt, home);
+
+    var includes_buf: std.Io.Writer.Allocating = .init(arena);
+    for (wt.includes) |rel| {
+        includes_buf.writer.writeAll(rel) catch return error.OutOfMemory;
+        includes_buf.writer.writeByte('\n') catch return error.OutOfMemory;
+    }
+
+    const strategies: []const git_ops.BundleStrategy = if (origin.len > 0)
+        &.{ .remotes, .merge_base, .full }
+    else
+        &.{.full};
+
+    const zio = io_mod.getIo();
+    const scratch_dir = git_ops.createPrivateTempDir(arena) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not create temporary folder for copy: {s}\n", .{@errorName(err)});
+        return .failed;
+    };
+    // Best-effort cleanup of local temp bundle and payload tar.
+    defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
+
+    for (strategies) |strategy| {
+        const nonce_arr = state.generateNonce();
+        const nonce: []const u8 = &nonce_arr;
+        const bundle_local = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "copy.bundle" });
+        // Remove previous strategy's bundle if present.
+        std.Io.Dir.deleteFileAbsolute(zio, bundle_local) catch {};
+
+        const built = try git_ops.createBundle(arena, wt, cwip, strategy, bundle_local, nonce);
+        if (!built) continue;
+
+        const bundle_bytes = git_ops.readBundleFile(arena, bundle_local) catch |err| {
+            if (err == error.StreamTooLong) {
+                writeErr(
+                    cb,
+                    "fx: git copy bundle exceeds the 256 MiB limit; exclude large files with .gitignore or push commits to origin first.\n",
+                );
+            } else {
+                writeErrFmt(arena, cb, "fx: could not read git bundle: {s}\n", .{@errorName(err)});
+            }
+            return .failed;
+        };
+
+        var payload_entries: std.ArrayList(archive.PayloadEntry) = .empty;
+        try payload_entries.append(arena, .{ .name = "bundle", .data = bundle_bytes });
+        if (excludes.len > 0) {
+            try payload_entries.append(arena, .{ .name = "exclude", .data = excludes });
+        }
+        if (includes_buf.written().len > 0) {
+            try payload_entries.append(arena, .{ .name = "includes", .data = includes_buf.written() });
+        }
+
+        const payload_local = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "payload.tar" });
+        archive.writePayloadTar(alloc, payload_local, payload_entries.items) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not pack copy payload: {s}\n", .{@errorName(err)});
+            return .failed;
+        };
+
+        const payload_remote = try arena.print("/tmp/fx-sandbox/in/{s}.tar", .{nonce});
+        const up_argv = try vercel.copyArgv(arena, vercel_dir, payload_local, box_name, payload_remote);
+        const up_res = vercel.runCaptured(alloc, up_argv, vercel.copy_timeout_ms) catch |err| {
+            if (err == error.FileNotFound) {
+                writeErr(
+                    cb,
+                    "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+                );
+            } else {
+                writeErrFmt(arena, cb, "fx: uploading copy to sandbox failed: {s}\n", .{@errorName(err)});
+            }
+            return .failed;
+        };
+        defer alloc.free(up_res.stdout);
+        defer alloc.free(up_res.stderr);
+
+        const up_ok = switch (up_res.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!up_ok) {
+            const kind = markers.classifyCliError(up_res.stderr);
+            if (kind == .not_found_or_stopped) return .not_found_or_stopped;
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: uploading copy to sandbox failed: {f}\n",
+                .{text_utils.terminalSafe(firstNonEmptyLine(up_res.stderr))},
+            );
+            return .failed;
+        }
+
+        const apply_argv = try vercel.execApplyArgv(
+            arena,
+            vercel_dir,
+            box_name,
+            remote_helper_path,
+            nonce,
+            wt.top,
+            wt.head_sha,
+            wt.tree_oid,
+            cwip,
+            origin,
+            payload_remote,
+            force,
+        );
+        const apply_res = vercel.runCaptured(alloc, apply_argv, vercel.apply_timeout_ms) catch |err| {
+            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {s}\n", .{@errorName(err)});
+            return .failed;
+        };
+        defer alloc.free(apply_res.stdout);
+        defer alloc.free(apply_res.stderr);
+
+        var filter = markers.StreamFilter.init(nonce);
+        defer filter.deinit(alloc);
+        const discard = DiscardSink{};
+        try filter.feed(alloc, apply_res.stderr, &discard);
+        try filter.finish(alloc, &discard);
+
+        if (filter.saw_prereq) {
+            // Sandbox lacked base commits for this bundle strategy; try the next strategy.
+            continue;
+        }
+        if (filter.saw_dirty) {
+            state.forgetCopiedRecord(state_dir);
+            reportDirtyBlock(arena, cb, filter.dirty_lines.items, filter.dirty_total);
+            return .dirty;
+        }
+        if (filter.saw_busy) {
+            writeErr(
+                cb,
+                "fx: a command from an earlier run still runs in the sandbox, so fx did not copy over it. Wait for it, or remove the sandbox with fx sandbox remove.\n",
+            );
+            return .busy;
+        }
+        if (filter.saw_applied) {
+            try state.writeCopiedRecord(alloc, state_dir, .{
+                .generation = filter.applied.generation,
+                .sha = wt.head_sha,
+                .tree = wt.tree_oid,
+                .includes_hash = &wt.includes_hash,
+            });
+            return .{ .copied = filter.applied.generation };
+        }
+        if (filter.cli_error_kind == .not_found_or_stopped) return .not_found_or_stopped;
+        if (filter.cli_error_kind == .helper_missing) return .helper_missing;
+
+        state.forgetCopiedRecord(state_dir);
+        const detail = filter.firstCliError();
+        if (detail.len > 0) {
+            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {f}\n", .{text_utils.terminalSafe(detail)});
+        } else {
+            writeErr(cb, "fx: applying copy in sandbox failed.\n");
+        }
+        return .failed;
+    }
+
+    writeErr(cb, "fx: could not build a git bundle for this worktree.\n");
+    return .failed;
+}
+
+/// Shared preamble for `push`, `diff`, and `pull`: checks experimental gate,
+/// deletes `.env.local`, verifies link, loads policy, and resolves paths.
+const CommandContext = struct {
+    owner: []const u8,
+    is_agent: bool,
+    vercel_dir: []const u8,
+    real_cwd: []const u8,
+    real_root: []const u8,
+    policy: *sandbox_policy.Policy,
+    key: [state.state_key_len]u8,
+    box_name: [state.box_name_len]u8,
+    helper_script: []const u8,
+    helper_sha: [12]u8,
+    remote_helper_path: []const u8,
+};
+
+const ContextOutcome = union(enum) {
+    ok: CommandContext,
+    exit: u8,
+};
+
+fn initCommandContext(
+    alloc: Allocator,
+    arena: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    root_opt: ?[]const u8,
+    require_copy_consent: bool,
+    cb: IoCallbacks,
+) !ContextOutcome {
+    link.deleteEnvLocal(fx_home);
+
+    if (!sandbox_execution_enabled) {
+        writeErr(
+            cb,
+            "fx: sandbox execution is experimental; enable it with: fx config set experimental.sandbox_execution true\n",
+        );
+        return .{ .exit = 125 };
+    }
+
+    const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
+    const is_agent = owner_env != null and owner_env.?.len > 0;
+    const owner = state.resolveOwner(owner_env);
+
+    if ((try link.readLink(arena, fx_home)) == null) {
+        const msg = if (is_agent)
+            try link.unlinkedAgentMessage(arena, fx_home)
+        else
+            try link.unlinkedTerminalMessage(arena, fx_home);
+        writeErr(cb, msg);
+        if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
+        return .{ .exit = 125 };
+    }
+
+    const real_cwd = io_mod.realpathAlloc(arena, ".") catch |err| {
+        writeErrFmt(arena, cb, "fx: could not resolve current directory: {s}\n", .{@errorName(err)});
+        return .{ .exit = 125 };
+    };
+    const explicit_root: ?[]const u8 = if (root_opt) |r|
+        io_mod.realpathAlloc(arena, r) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not resolve root {f}: {s}\n", .{ text_utils.terminalSafe(r), @errorName(err) });
+            return .{ .exit = 125 };
+        }
+    else
+        null;
+    // Resolve the canonical git worktree toplevel BEFORE checking copy consent
+    // so consent covers the exact tree that will be bundled (`vercel-labs/fx/68`).
+    const probe_dir = explicit_root orelse real_cwd;
+    const git_top = try git_ops.resolveGitToplevel(arena, probe_dir);
+    const real_root = git_top orelse (explicit_root orelse findWorktreeRoot(arena, real_cwd));
+
+    const policy = try sandbox_policy.load(alloc, fx_home, home);
+    errdefer policy.destroy();
+    if (policy.message().len > 0) {
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: invalid sandbox config: {f}\n",
+            .{text_utils.terminalSafe(policy.message())},
+        );
+        policy.destroy();
+        return .{ .exit = 125 };
+    }
+
+    if (require_copy_consent) {
+        var tty_asker = TtyCopyAsker{ .callbacks = cb };
+        const stdin_tty = if (!is_agent and !builtin.is_test)
+            (std.Io.File.stdin().isTty(io_mod.getIo()) catch false)
+        else
+            false;
+        const consent_outcome = policy.ensureCopyConsent(arena, real_root, .{
+            .asker = if (stdin_tty) tty_asker.asker() else null,
+            .is_subagent = false,
+            .session_key = owner,
+            .turn_id = 1,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled, error.TerminalHungUp => {
+                policy.destroy();
+                return .{ .exit = 143 };
+            },
+        };
+        switch (consent_outcome) {
+            .allowed => {},
+            .refused => |texts| {
+                writeErr(cb, texts.display orelse texts.model);
+                writeErr(cb, "\n");
+                policy.destroy();
+                return .{ .exit = 125 };
+            },
+        }
+    }
+
+    const vercel_dir = try link.vercelDirPath(arena, fx_home);
+    const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
+        policy.destroy();
+        return .{ .exit = 125 };
+    };
+    const key = state.computeStateKey(&host_id, owner, real_root);
+    const box_name = state.computeBoxName(key);
+    const helper_script = cold_blob.sandbox_helper.slice(0);
+    const helper_sha = state.helperSha12(helper_script);
+    const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{&helper_sha});
+
+    return .{ .ok = .{
+        .owner = owner,
+        .is_agent = is_agent,
+        .vercel_dir = vercel_dir,
+        .real_cwd = real_cwd,
+        .real_root = real_root,
+        .policy = policy,
+        .key = key,
+        .box_name = box_name,
+        .helper_script = helper_script,
+        .helper_sha = helper_sha,
+        .remote_helper_path = remote_helper_path,
+    } };
+}
+
+/// Executes `fx sandbox push [--force] [--root <dir>]`.
+pub fn executePush(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    link.deleteEnvLocal(fx_home);
+
+    var force = false;
+    var root_opt: ?[]const u8 = null;
+    var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
+    while (parser.next() catch {
+        writeErr(cb, "fx sandbox push: unknown flag\nusage: fx sandbox push [--force] [--root <dir>]\n");
+        return 2;
+    }) |item| switch (item) {
+        .positional => {
+            writeErr(cb, "fx sandbox push: unexpected argument\nusage: fx sandbox push [--force] [--root <dir>]\n");
+            return 2;
+        },
+        .option => |match| switch (sandbox_flag_ids[match.index].?) {
+            .force => force = true,
+            .root => {
+                const val = match.value orelse {
+                    writeErr(cb, "fx sandbox push: --root requires a value\nusage: fx sandbox push [--force] [--root <dir>]\n");
+                    return 2;
+                };
+                if (val.len == 0) {
+                    writeErr(cb, "fx sandbox push: --root requires a value\n");
+                    return 2;
+                }
+                root_opt = val;
+            },
+            else => {
+                writeErr(cb, "fx sandbox push: unsupported flag\nusage: fx sandbox push [--force] [--root <dir>]\n");
+                return 2;
+            },
+        },
+    };
+
+    const ctx = switch (try initCommandContext(alloc, arena, fx_home, home, sandbox_execution_enabled, root_opt, true, cb)) {
+        .ok => |c| c,
+        .exit => |code| return code,
+    };
+    defer ctx.policy.destroy();
+
+    const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
+    const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
+    const wt = switch (wt_res) {
+        .ok => |info| blk: {
+            if (!std.mem.eql(u8, info.top, ctx.real_root)) {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: resolved git worktree root ({f}) does not match consented root ({f}); refusing to push.\n",
+                    .{ text_utils.terminalSafe(info.top), text_utils.terminalSafe(ctx.real_root) },
+                );
+                return 125;
+            }
+            break :blk info;
+        },
+        else => {
+            reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, null);
+            return 125;
+        },
+    };
+
+    var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer state_dir.close();
+
+    var lock = state.StateLock.acquire(&state_dir, true) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer lock.release();
+
+    const box_name: []const u8 = &ctx.box_name;
+    const helper_sha: []const u8 = &ctx.helper_sha;
+    var existing_box = try state.readBoxRecord(arena, &state_dir);
+    if (existing_box == null) {
+        if (!try prepareFreshBox(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+            return 125;
+        }
+        existing_box = try state.readBoxRecord(arena, &state_dir);
+    } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
+        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+            return 125;
+        }
+        var updated = existing_box.?;
+        updated.helper_sha = helper_sha;
+        updated.used_ms = io_mod.milliTimestamp();
+        // Refreshing box.json metadata is best-effort; helper is already uploaded.
+        state.writeBoxRecord(alloc, &state_dir, updated) catch {};
+    }
+
+    var retried = false;
+    while (true) {
+        const res = try copyWorktree(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, home, wt, force, cb);
+        switch (res) {
+            .copied => {
+                writeErrFmt(arena, cb, "fx: the sandbox copy of {f} matches this machine.\n", .{text_utils.terminalSafe(wt.top)});
+                return 0;
+            },
+            .dirty, .busy, .failed => return 125,
+            .not_found_or_stopped => {
+                if (retried) {
+                    writeErr(cb, "fx: sandbox is not available, so push failed.\n");
+                    return 125;
+                }
+                retried = true;
+                removeSandboxBestEffort(alloc, arena, ctx.vercel_dir, box_name);
+                if (!try prepareFreshBox(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+                    return 125;
+                }
+                continue;
+            },
+            .helper_missing => {
+                if (retried) {
+                    writeErr(cb, "fx: sandbox helper is missing, so push failed.\n");
+                    return 125;
+                }
+                retried = true;
+                if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+                    return 125;
+                }
+                continue;
+            },
+        }
+    }
+}
+
+const PatchFetchResult = union(enum) {
+    ok: struct {
+        patch_bytes: []const u8,
+        files: []const []const u8,
+        now_tree: []const u8,
+    },
+    no_box,
+    failed,
+};
+
+fn fetchSandboxPatch(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    ctx: CommandContext,
+    top: []const u8,
+    cb: IoCallbacks,
+) !PatchFetchResult {
+    const existing_box = (try state.readBoxRecord(arena, state_dir)) orelse return .no_box;
+    const box_name: []const u8 = existing_box.name;
+    const helper_sha: []const u8 = &ctx.helper_sha;
+
+    if (!std.mem.eql(u8, existing_box.helper_sha, helper_sha)) {
+        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+            return .failed;
+        }
+        var updated = existing_box;
+        updated.helper_sha = helper_sha;
+        updated.used_ms = io_mod.milliTimestamp();
+        // Best-effort metadata update after helper upload.
+        state.writeBoxRecord(alloc, state_dir, updated) catch {};
+    }
+
+    var retried_helper = false;
+    while (true) {
+        const nonce_arr = state.generateNonce();
+        const nonce: []const u8 = &nonce_arr;
+        const argv = try vercel.execPatchArgv(arena, ctx.vercel_dir, box_name, ctx.remote_helper_path, nonce, top);
+        const res = vercel.runCapturedLimited(alloc, argv, vercel.patch_timeout_ms, vercel.max_patch_stdout_bytes, 512 * 1024) catch |err| {
+            writeErrFmt(arena, cb, "fx: could not read sandbox diff: {s}\n", .{@errorName(err)});
+            return .failed;
+        };
+        defer alloc.free(res.stdout);
+        defer alloc.free(res.stderr);
+
+        var filter = markers.StreamFilter.init(nonce);
+        defer filter.deinit(alloc);
+        const discard = DiscardSink{};
+        try filter.feed(alloc, res.stderr, &discard);
+        try filter.finish(alloc, &discard);
+
+        if (!retried_helper and filter.cli_error_kind == .helper_missing) {
+            retried_helper = true;
+            if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+                return .failed;
+            }
+            continue;
+        }
+        if (filter.cli_error_kind == .not_found_or_stopped) return .no_box;
+        if (filter.saw_patch_done) {
+            var files: std.ArrayList([]const u8) = .empty;
+            for (filter.pull_files.items) |line| {
+                try files.append(arena, try arena.dupe(u8, line));
+            }
+            return .{ .ok = .{
+                .patch_bytes = try arena.dupe(u8, res.stdout),
+                .files = try files.toOwnedSlice(arena),
+                .now_tree = try arena.dupe(u8, filter.patchTree()),
+            } };
+        }
+        const detail = filter.firstCliError();
+        if (detail.len > 0) {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+        } else {
+            writeErr(cb, "fx: could not read changes from the sandbox.\n");
+        }
+        return .failed;
+    }
+}
+
+/// Executes `fx sandbox diff [--root <dir>]`.
+pub fn executeDiff(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    link.deleteEnvLocal(fx_home);
+
+    var root_opt: ?[]const u8 = null;
+    var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
+    while (parser.next() catch {
+        writeErr(cb, "fx sandbox diff: unknown flag\nusage: fx sandbox diff [--root <dir>]\n");
+        return 2;
+    }) |item| switch (item) {
+        .positional => {
+            writeErr(cb, "fx sandbox diff: unexpected argument\nusage: fx sandbox diff [--root <dir>]\n");
+            return 2;
+        },
+        .option => |match| switch (sandbox_flag_ids[match.index].?) {
+            .root => {
+                const val = match.value orelse {
+                    writeErr(cb, "fx sandbox diff: --root requires a value\nusage: fx sandbox diff [--root <dir>]\n");
+                    return 2;
+                };
+                if (val.len == 0) {
+                    writeErr(cb, "fx sandbox diff: --root requires a value\n");
+                    return 2;
+                }
+                root_opt = val;
+            },
+            else => {
+                writeErr(cb, "fx sandbox diff: unsupported flag\nusage: fx sandbox diff [--root <dir>]\n");
+                return 2;
+            },
+        },
+    };
+
+    const ctx = switch (try initCommandContext(alloc, arena, fx_home, home, sandbox_execution_enabled, root_opt, false, cb)) {
+        .ok => |c| c,
+        .exit => |code| return code,
+    };
+    defer ctx.policy.destroy();
+
+    const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
+    const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
+    const wt = switch (wt_res) {
+        .ok => |info| info,
+        else => {
+            reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, "diff");
+            return 125;
+        },
+    };
+
+    var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer state_dir.close();
+
+    var lock = state.StateLock.acquire(&state_dir, false) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer lock.release();
+
+    const fetched = try fetchSandboxPatch(alloc, arena, &state_dir, ctx, wt.top, cb);
+    switch (fetched) {
+        .no_box => {
+            writeErrFmt(arena, cb, "fx: no sandbox exists for {f}, so there is nothing to diff.\n", .{text_utils.terminalSafe(wt.top)});
+            return 125;
+        },
+        .failed => return 125,
+        .ok => |info| {
+            if (info.files.len == 0 or info.patch_bytes.len == 0) {
+                writeErr(cb, "fx: the sandbox copy has no changes since the last copy.\n");
+                return 0;
+            }
+            try cb.write_stdout(cb.ctx, info.patch_bytes);
+            return 0;
+        },
+    }
+}
+
+/// Executes `fx sandbox pull [--root <dir>] [--to <dir>] [<path>...]`.
+pub fn executePull(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    link.deleteEnvLocal(fx_home);
+
+    var force = false;
+    var root_opt: ?[]const u8 = null;
+    var to_opt: ?[]const u8 = null;
+    var pull_paths: std.ArrayList([]const u8) = .empty;
+
+    var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
+    while (parser.next() catch {
+        writeErr(cb, "fx sandbox pull: unknown flag\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
+        return 2;
+    }) |item| switch (item) {
+        .positional => |pos| try pull_paths.append(arena, pos),
+        .option => |match| switch (sandbox_flag_ids[match.index].?) {
+            .force => force = true,
+            .root => {
+                const val = match.value orelse {
+                    writeErr(cb, "fx sandbox pull: --root requires a value\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
+                    return 2;
+                };
+                if (val.len == 0) {
+                    writeErr(cb, "fx sandbox pull: --root requires a value\n");
+                    return 2;
+                }
+                root_opt = val;
+            },
+            .to => {
+                const val = match.value orelse {
+                    writeErr(cb, "fx sandbox pull: --to requires a value\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
+                    return 2;
+                };
+                if (val.len == 0) {
+                    writeErr(cb, "fx sandbox pull: --to requires a value\n");
+                    return 2;
+                }
+                to_opt = val;
+            },
+            else => {
+                writeErr(cb, "fx sandbox pull: unsupported flag\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
+                return 2;
+            },
+        },
+    };
+
+    if (to_opt != null and pull_paths.items.len == 0) {
+        writeErr(cb, "fx sandbox pull: --to requires at least one path\nusage: fx sandbox pull [--force] [--to <dir>] [<path>...]\n");
+        return 2;
+    }
+
+    const ctx = switch (try initCommandContext(alloc, arena, fx_home, home, sandbox_execution_enabled, root_opt, false, cb)) {
+        .ok => |c| c,
+        .exit => |code| return code,
+    };
+    defer ctx.policy.destroy();
+
+    var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer state_dir.close();
+
+    var lock = state.StateLock.acquire(&state_dir, true) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not acquire sandbox lock: {s}\n", .{@errorName(err)});
+        return 125;
+    };
+    defer lock.release();
+
+    // Path pull mode: `fx sandbox pull [--force] <path>... [--to <dir>]` (works for git and non-git).
+    if (pull_paths.items.len > 0) {
+        const dest_dir = if (to_opt) |d|
+            if (std.Io.Dir.path.isAbsolute(d)) d else try std.Io.Dir.path.join(arena, &.{ ctx.real_cwd, d })
+        else
+            ctx.real_cwd;
+        const ok = try pullArchivePaths(alloc, arena, &state_dir, ctx, ctx.real_cwd, dest_dir, pull_paths.items, false, force, cb);
+        return if (ok) 0 else 125;
+    }
+
+    // Plain `fx sandbox pull`: apply sandbox git patch with hardened git + copy bring_back paths.
+    const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
+    const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
+    const wt = switch (wt_res) {
+        .ok => |info| info,
+        else => {
+            reportGitInspectFailure(arena, cb, ctx.real_root, wt_res, "pull");
+            return 125;
+        },
+    };
+
+    const fetched = try fetchSandboxPatch(alloc, arena, &state_dir, ctx, wt.top, cb);
+    const patch_info = switch (fetched) {
+        .no_box => {
+            writeErrFmt(arena, cb, "fx: no sandbox exists for {f}, so there is nothing to pull.\n", .{text_utils.terminalSafe(wt.top)});
+            return 125;
+        },
+        .failed => return 125,
+        .ok => |info| info,
+    };
+
+    if (patch_info.files.len > 0 and patch_info.patch_bytes.len > 0) {
+        const apply_res = try git_ops.applyPatchHardened(arena, wt.top, patch_info.patch_bytes);
+        switch (apply_res) {
+            .applied => {
+                writeErrFmt(arena, cb, "fx: applied sandbox changes to {f}:\n", .{text_utils.terminalSafe(wt.top)});
+                for (patch_info.files) |line| {
+                    const clean = replaceTabsWithSpace(arena, line);
+                    writeErrFmt(arena, cb, "  {f}\n", .{text_utils.terminalSafe(clean)});
+                }
+            },
+            .conflict => |stderr_text| {
+                var line_it = std.mem.splitScalar(u8, stderr_text, '\n');
+                while (line_it.next()) |raw_line| {
+                    const line = std.mem.trimEnd(u8, raw_line, "\r");
+                    if (line.len == 0) continue;
+                    writeErrFmt(arena, cb, "{f}\n", .{text_utils.terminalSafe(line)});
+                }
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: the patch does not apply cleanly to {f}; nothing changed. See it with fx sandbox diff.\n",
+                    .{text_utils.terminalSafe(wt.top)},
+                );
+                return 125;
+            },
+            .unsafe_patch => |reason| {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: refused unsafe sandbox patch ({s}); nothing changed. See it with fx sandbox diff.\n",
+                    .{reason},
+                );
+                return 125;
+            },
+            .refused => |reason| {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: hardened git refused to apply patch in {f} ({s}); nothing changed.\n",
+                    .{ text_utils.terminalSafe(wt.top), @tagName(reason) },
+                );
+                return 125;
+            },
+            .git_failed => |stderr_text| {
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: failed to apply patch in {f}: {f}\n",
+                    .{ text_utils.terminalSafe(wt.top), text_utils.terminalSafe(firstNonEmptyLine(stderr_text)) },
+                );
+                return 125;
+            },
+        }
+
+        // CAS-mark the sandbox marker as pulled so the next run is unblocked.
+        const box_rec = (try state.readBoxRecord(arena, &state_dir)).?;
+        const mark_nonce = state.generateNonce();
+        const mark_argv = try vercel.execMarkArgv(
+            arena,
+            ctx.vercel_dir,
+            box_rec.name,
+            ctx.remote_helper_path,
+            &mark_nonce,
+            wt.top,
+            patch_info.now_tree,
+        );
+        const mark_res = vercel.runCaptured(alloc, mark_argv, vercel.apply_timeout_ms) catch null;
+        var mark_ok = false;
+        if (mark_res) |mr| {
+            defer alloc.free(mr.stdout);
+            defer alloc.free(mr.stderr);
+            var mf = markers.StreamFilter.init(&mark_nonce);
+            defer mf.deinit(alloc);
+            const discard = DiscardSink{};
+            // Parsing mark response is best-effort; if it fails, mark_ok stays false and copied.json is forgotten below.
+            if (mf.feed(alloc, mr.stderr, &discard)) |_| {
+                mf.finish(alloc, &discard) catch {}; // Same best-effort fallback: mark_ok stays false.
+            } else |_| {}
+            mark_ok = mf.saw_marked and mf.marked_ok;
+        }
+
+        // Refresh copied.json if the Mac's new tree matches the pulled sandbox tree
+        // (so the next run is a 1-call warm run); otherwise forget copied.json so
+        // the next run copies any unpushed non-conflicting Mac edits to the sandbox.
+        const after_res = try git_ops.inspectWorktree(arena, wt.top, include_specs);
+        if (mark_ok and after_res == .ok and std.mem.eql(u8, after_res.ok.tree_oid, patch_info.now_tree)) {
+            const prev_gen = if (try state.readCopiedRecord(arena, &state_dir)) |prev| prev.generation else 0;
+            const rec: state.CopiedRecord = .{
+                .generation = prev_gen,
+                .sha = after_res.ok.head_sha,
+                .tree = after_res.ok.tree_oid,
+                .includes_hash = &after_res.ok.includes_hash,
+            };
+            // Updating copied.json after a clean pull is best-effort; a miss only triggers one sync check.
+            state.writeCopiedRecord(alloc, &state_dir, rec) catch {};
+        } else {
+            state.forgetCopiedRecord(&state_dir);
+        }
+    } else {
+        writeErr(cb, "fx: the sandbox copy has no git changes since the last copy.\n");
+    }
+
+    // Also copy configured `bring_back` paths (never copied automatically after runs, D10).
+    const bring_back = try ctx.policy.bringBackFor(arena, wt.top);
+    if (bring_back.len > 0) {
+        if (!try pullArchivePaths(alloc, arena, &state_dir, ctx, wt.top, wt.top, bring_back, true, true, cb)) {
+            return 125;
+        }
+    }
+    return 0;
+}
+
+fn pullArchivePaths(
+    alloc: Allocator,
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    ctx: CommandContext,
+    remote_base_dir: []const u8,
+    local_dest_dir: []const u8,
+    paths: []const []const u8,
+    optional: bool,
+    allow_overwrite: bool,
+    cb: IoCallbacks,
+) !bool {
+    const existing_box = (try state.readBoxRecord(arena, state_dir)) orelse {
+        writeErrFmt(arena, cb, "fx: no sandbox exists for {f}, so there is nothing to pull.\n", .{text_utils.terminalSafe(ctx.real_root)});
+        return false;
+    };
+    const box_name: []const u8 = existing_box.name;
+    const helper_sha: []const u8 = &ctx.helper_sha;
+
+    // Validate every requested path locally before invoking the sandbox helper.
+    for (paths) |p| {
+        _ = archive.sanitizeEntryPath(arena, p) catch {
+            writeErrFmt(arena, cb, "fx: unsafe pull path: {f}\n", .{text_utils.terminalSafe(p)});
+            return false;
+        };
+    }
+
+    if (!std.mem.eql(u8, existing_box.helper_sha, helper_sha)) {
+        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+            return false;
+        }
+        var updated = existing_box;
+        updated.helper_sha = helper_sha;
+        updated.used_ms = io_mod.milliTimestamp();
+        // Best-effort metadata refresh after uploading helper.
+        state.writeBoxRecord(alloc, state_dir, updated) catch {};
+    }
+
+    const nonce_arr = state.generateNonce();
+    const nonce: []const u8 = &nonce_arr;
+    const remote_tar = try arena.print("/tmp/fx-sandbox/out/{s}.tgz", .{nonce});
+    const tar_argv = try vercel.execTarArgv(
+        arena,
+        ctx.vercel_dir,
+        box_name,
+        ctx.remote_helper_path,
+        nonce,
+        remote_base_dir,
+        remote_tar,
+        optional,
+        paths,
+    );
+
+    const tar_res = vercel.runCaptured(alloc, tar_argv, vercel.tar_timeout_ms) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not archive files in sandbox: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer alloc.free(tar_res.stdout);
+    defer alloc.free(tar_res.stderr);
+
+    var filter = markers.StreamFilter.init(nonce);
+    defer filter.deinit(alloc);
+    const discard = DiscardSink{};
+    try filter.feed(alloc, tar_res.stderr, &discard);
+    try filter.finish(alloc, &discard);
+
+    if (!filter.saw_tar_done) {
+        const detail = filter.firstCliError();
+        if (detail.len > 0) {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+        } else {
+            writeErr(cb, "fx: could not archive requested files in the sandbox.\n");
+        }
+        return false;
+    }
+
+    const got_remote_path = filter.tarRemotePath();
+    if (got_remote_path.len == 0) {
+        // Optional bring_back paths were not present in sandbox yet.
+        return true;
+    }
+
+    defer {
+        // Best-effort cleanup of the remote temporary tarball after download.
+        if (vercel.execRmTmpArgv(arena, ctx.vercel_dir, box_name, ctx.remote_helper_path, got_remote_path)) |rm_argv| {
+            if (vercel.runCaptured(alloc, rm_argv, vercel.remove_timeout_ms)) |rm_res| {
+                alloc.free(rm_res.stdout);
+                alloc.free(rm_res.stderr);
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const zio = io_mod.getIo();
+    const scratch_dir = git_ops.createPrivateTempDir(arena) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not create temp dir for pull: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    // Best-effort cleanup of local temporary tarball after extraction.
+    defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
+
+    const local_tgz = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "pull.tgz" });
+    const down_argv = try vercel.copyFromSandboxArgv(arena, ctx.vercel_dir, box_name, got_remote_path, local_tgz);
+    const down_res = vercel.runCaptured(alloc, down_argv, vercel.copy_timeout_ms) catch |err| {
+        writeErrFmt(arena, cb, "fx: downloading files from sandbox failed: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer alloc.free(down_res.stdout);
+    defer alloc.free(down_res.stderr);
+
+    const down_ok = switch (down_res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!down_ok) {
+        writeErrFmt(
+            arena,
+            cb,
+            "fx: downloading files from sandbox failed: {f}\n",
+            .{text_utils.terminalSafe(firstNonEmptyLine(down_res.stderr))},
+        );
+        return false;
+    }
+
+    var tgz_file = std.Io.Dir.openFileAbsolute(zio, local_tgz, .{}) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not open downloaded archive: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer tgz_file.close(zio);
+    const gz_bytes = io_mod.readFileToEnd(arena, &tgz_file, archive.max_archive_bytes) catch |err| {
+        writeErrFmt(arena, cb, "fx: could not read downloaded archive: {s}\n", .{@errorName(err)});
+        return false;
+    };
+
+    const count = archive.extractGzipTarSafe(alloc, gz_bytes, local_dest_dir, paths, allow_overwrite) catch |err| {
+        if (err == error.FileAlreadyExists) {
+            writeErr(
+                cb,
+                "fx: refusing to overwrite existing files on this machine; nothing changed. Re-run with fx sandbox pull --force <path> to overwrite.\n",
+            );
+        } else {
+            writeErrFmt(arena, cb, "fx: refused unsafe or corrupt archive from sandbox ({s}).\n", .{@errorName(err)});
+        }
+        return false;
+    };
+    writeErrFmt(
+        arena,
+        cb,
+        "fx: copied {d} {s} into {f}.\n",
+        .{ count, if (count == 1) "file" else "files", text_utils.terminalSafe(local_dest_dir) },
+    );
+    return true;
+}

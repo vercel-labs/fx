@@ -272,10 +272,26 @@ if (sub === "create") {
 if (sub === "copy") {
   const src = subArgs[0] ?? "";
   const dst = subArgs[1] ?? "";
-  const colon = dst.indexOf(":");
-  if (colon <= 0) fail(`Error: invalid copy target ${dst}`);
-  const name = dst.slice(0, colon);
-  const remotePath = dst.slice(colon + 1);
+  const srcColon = src.indexOf(":");
+  const dstColon = dst.indexOf(":");
+  if (srcColon > 0 && !existsSync(src) && dstColon <= 0) {
+    // Download from sandbox: `<box>:<remote_path> <local_path>`
+    const name = src.slice(0, srcColon);
+    const remotePath = src.slice(srcColon + 1);
+    if (!existsSync(boxDir(name))) {
+      fail(`Error: Named sandbox '${name}' not found for this project.\nstatus code: 404 Not Found`);
+    }
+    const source = mapSandboxPath(name, remotePath);
+    if (!existsSync(source)) {
+      fail(`Error: remote path not found: ${remotePath}`);
+    }
+    mkdirSync(dirname(resolve(dst)), { recursive: true });
+    copyFileSync(source, dst);
+    process.exit(0);
+  }
+  if (dstColon <= 0) fail(`Error: invalid copy target ${dst}`);
+  const name = dst.slice(0, dstColon);
+  const remotePath = dst.slice(dstColon + 1);
   if (!existsSync(boxDir(name))) {
     fail(`Error: Named sandbox '${name}' not found for this project.\nstatus code: 404 Not Found`);
   }
@@ -379,6 +395,7 @@ if (sub === "exec") {
     HOME: join(dir, "home"),
     FX_SANDBOX_RUNS_DIR: join(dir, "runs"),
     FX_SANDBOX_FAKE_BOX_DIR: dir,
+    FX_SANDBOX_FS_ROOT: join(dir, "fs"),
   };
   for (const name of envNames) {
     const val = process.env[name];

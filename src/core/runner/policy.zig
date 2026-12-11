@@ -275,7 +275,48 @@ pub const Policy = struct {
             .missing, .invalid => null,
         };
     }
+
+    /// The `include` paths configured for `workspace_root` (matching either the
+    /// configured path or its symlink-resolved real path).
+    pub fn includeFor(self: *const Policy, arena: Allocator, workspace_root: []const u8) Allocator.Error![]const []const u8 {
+        const cfg = switch (self.loaded) {
+            .valid => |c| c,
+            .missing, .invalid => return &.{},
+        };
+        return resolvedPathsFor(arena, cfg.include, workspace_root);
+    }
+
+    /// The `bring_back` paths configured for `workspace_root`.
+    pub fn bringBackFor(self: *const Policy, arena: Allocator, workspace_root: []const u8) Allocator.Error![]const []const u8 {
+        const cfg = switch (self.loaded) {
+            .valid => |c| c,
+            .missing, .invalid => return &.{},
+        };
+        return resolvedPathsFor(arena, cfg.bring_back, workspace_root);
+    }
 };
+
+fn resolvedPathsFor(arena: Allocator, lists: anytype, workspace_root: []const u8) Allocator.Error![]const []const u8 {
+    const real_root = io_mod.realpathAlloc(arena, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => workspace_root,
+    };
+    var best_len: usize = 0;
+    var best_paths: []const []const u8 = &.{};
+    for (lists) |entry| {
+        const real_folder = io_mod.realpathAlloc(arena, entry.folder) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => entry.folder,
+        };
+        if (copy_scope.covers(.{ .folders = &.{real_folder} }, real_root)) {
+            if (real_folder.len >= best_len) {
+                best_len = real_folder.len;
+                best_paths = entry.paths;
+            }
+        }
+    }
+    return best_paths;
+}
 
 fn refusalNoChannel(arena: Allocator, display_root: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(

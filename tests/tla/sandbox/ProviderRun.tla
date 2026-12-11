@@ -45,7 +45,8 @@ CONSTANTS
 ASSUME Bug \in {"none", "copy_during_run", "cli_code", "signal_only_stop",
                 "no_cancel_mark", "no_dirty_check", "copy_before_consent",
                 "lost_as_125", "no_remote_lock", "repo_file_grants",
-                "ask_despite_config", "skip_link_check", "late_exec_no_recheck"}
+                "ask_despite_config", "skip_link_check", "late_exec_no_recheck",
+                "pull_loses_mac_edit", "force_keeps_dirty"}
 ASSUME Identity \in {"per_agent", "per_worktree"}
 ASSUME Channel \in {"tui", "headless", "sub_agent"}
 ASSUME CopyConfig \in {"none", "covers"}
@@ -87,20 +88,23 @@ VARIABLES
     killWait,       \* [Calls -> -1..KillTicks]: ticks kill exec in flight, or -1
     cancelled,      \* [Calls -> BOOLEAN]: <nonce>.cancel exists in sandbox
     prog,           \* [Calls -> {"none", "live", "dead"}]
+    force,          \* [Calls -> BOOLEAN]: call runs with --force
     result,         \* [Calls -> Results]
     repCode,        \* [Calls -> -1..1]
-    lostSandbox,    \* copy overwrote unpulled sandbox changes
+    lostSandbox,    \* non-force copy overwrote unpulled sandbox changes
+    lostLocalEdit,  \* pull overwrote a conflicting Mac edit
+    forceKeptDirty, \* --force kept old sandbox changes instead of discarding them
     copiedEarly,    \* copy happened before consent
     treeMoved,      \* copy moved tree while a command ran
     calledUnlinked  \* sandbox CLI called while Linked = FALSE
 
 vars == <<consent, asking, macVer, edits, copyVer, dirty, holders, copier, phase,
           sent, pgidWritten, helperChecked, wantVer, seenVer, started, remote, code,
-          stopReq, term, killWait, cancelled, prog, result, repCode,
-          lostSandbox, copiedEarly, treeMoved, calledUnlinked>>
+          stopReq, term, killWait, cancelled, prog, force, result, repCode,
+          lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
 
 person == <<macVer, edits>>
-marks == <<lostSandbox, copiedEarly, treeMoved, calledUnlinked>>
+marks == <<lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
 stopv == <<stopReq, term, killWait, cancelled>>
 helperv == <<pgidWritten, helperChecked>>
 
@@ -132,9 +136,12 @@ Init ==
     /\ killWait = [c \in Calls |-> -1]
     /\ cancelled = [c \in Calls |-> FALSE]
     /\ prog = [c \in Calls |-> "none"]
+    /\ force = [c \in Calls |-> FALSE]
     /\ result = [c \in Calls |-> "none"]
     /\ repCode = [c \in Calls |-> -1]
     /\ lostSandbox = FALSE
+    /\ lostLocalEdit = FALSE
+    /\ forceKeptDirty = FALSE
     /\ copiedEarly = FALSE
     /\ treeMoved = FALSE
     /\ calledUnlinked = FALSE
@@ -153,6 +160,16 @@ Finish(c, res, rc) ==
 Place(c) ==
     /\ phase[c] = "idle"
     /\ phase' = [phase EXCEPT ![c] = "consent"]
+    /\ force' = [force EXCEPT ![c] = FALSE]
+    /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
+                   helperv, wantVer, seenVer, started, remote, code, stopv, prog,
+                   result, repCode, marks>>
+
+PlaceForce(c) ==
+    /\ phase[c] = "idle"
+    /\ dirty[Box(c)]
+    /\ phase' = [phase EXCEPT ![c] = "consent"]
+    /\ force' = [force EXCEPT ![c] = TRUE]
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
                    helperv, wantVer, seenVer, started, remote, code, stopv, prog,
                    result, repCode, marks>>
@@ -180,7 +197,7 @@ CheckConsent(c) ==
             /\ phase' = [phase EXCEPT ![c] = "asking"]
             /\ UNCHANGED <<consent, result, repCode, holders, copier, prog>>
     /\ UNCHANGED <<person, copyVer, dirty, sent, helperv, wantVer, seenVer, started,
-                   remote, code, stopv, marks>>
+                   remote, code, stopv, force, marks>>
 
 AnswerYes(c) ==
     /\ phase[c] = "asking"
@@ -190,7 +207,7 @@ AnswerYes(c) ==
     /\ asking' = asking \ {c}
     /\ ToLinkCheck(c)
     /\ UNCHANGED <<person, copyVer, dirty, holders, copier, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, result, repCode, marks>>
+                   seenVer, started, remote, code, stopv, force, result, repCode, marks>>
 
 AnswerNo(c) ==
     /\ phase[c] = "asking"
@@ -198,7 +215,7 @@ AnswerNo(c) ==
     /\ asking' = asking \ {c}
     /\ Finish(c, "E8", -1)
     /\ UNCHANGED <<person, copyVer, dirty, sent, helperv, wantVer, seenVer, started,
-                   remote, code, stopv, marks>>
+                   remote, code, stopv, force, marks>>
 
 \* Link check on ~/.fx/sandbox/vercel/.vercel/project.json.
 CheckLink(c) ==
@@ -210,7 +227,7 @@ CheckLink(c) ==
               /\ UNCHANGED <<holders, copier, prog, result, repCode>>
        ELSE Finish(c, "125", -1)
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 -----------------------------------------------------------------------------
 (* Run lock and copy / box prep.                                           *)
@@ -220,6 +237,7 @@ ShareLock(c) ==
     /\ phase[c] = "lock"
     /\ prog[c] = "live"
     /\ ~stopReq[c]
+    /\ ~force[c]
     /\ copyVer[b] = macVer
     /\ ~dirty[b]
     /\ copier[b] = "none"
@@ -229,18 +247,18 @@ ShareLock(c) ==
     /\ sent' = [sent EXCEPT ![c] = TRUE]
     /\ phase' = [phase EXCEPT ![c] = "exec"]
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, copier, helperv, seenVer,
-                   started, remote, code, stopv, prog, result, repCode,
-                   lostSandbox, copiedEarly, treeMoved>>
+                   started, remote, code, stopv, prog, force, result, repCode,
+                   lostSandbox, lostLocalEdit, forceKeptDirty, copiedEarly, treeMoved>>
 
 TakeLockToCopy(c) ==
     LET b == Box(c) IN
     /\ phase[c] = "lock"
     /\ prog[c] = "live"
     /\ ~stopReq[c]
-    /\ copyVer[b] # macVer \/ dirty[b]
+    /\ copyVer[b] # macVer \/ dirty[b] \/ force[c]
     /\ copier[b] = "none"
     /\ holders[b] = {} \/ Bug = "copy_during_run"
-    /\ IF dirty[b] /\ Bug # "no_dirty_check"
+    /\ IF dirty[b] /\ ~force[c] /\ Bug # "no_dirty_check"
          THEN /\ Finish(c, "125", -1)
               /\ UNCHANGED copier
        ELSE IF (\E d \in InBox(b) : remote[d] = "running") /\ Bug # "copy_during_run"
@@ -250,7 +268,7 @@ TakeLockToCopy(c) ==
             /\ phase' = [phase EXCEPT ![c] = "copying"]
             /\ UNCHANGED <<holders, result, repCode, prog>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 Copy(c) ==
     LET b == Box(c) IN
@@ -259,8 +277,11 @@ Copy(c) ==
     /\ ~stopReq[c]
     /\ RemoteGuard => \A d \in InBox(b) : remote[d] # "running"
     /\ copyVer' = [copyVer EXCEPT ![b] = macVer]
-    /\ dirty' = [dirty EXCEPT ![b] = FALSE]
-    /\ lostSandbox' = (lostSandbox \/ dirty[b])
+    /\ dirty' = IF force[c] /\ Bug = "force_keeps_dirty"
+                  THEN dirty
+                  ELSE [dirty EXCEPT ![b] = FALSE]
+    /\ lostSandbox' = (lostSandbox \/ (dirty[b] /\ ~force[c]))
+    /\ forceKeptDirty' = (forceKeptDirty \/ (force[c] /\ dirty[b] /\ Bug = "force_keeps_dirty"))
     /\ copiedEarly' = (copiedEarly \/ ~Granted(Owner(c)))
     /\ treeMoved' = (treeMoved \/ \E d \in InBox(b) : remote[d] = "running")
     /\ calledUnlinked' = (calledUnlinked \/ ~Linked)
@@ -270,7 +291,7 @@ Copy(c) ==
     /\ sent' = [sent EXCEPT ![c] = TRUE]
     /\ phase' = [phase EXCEPT ![c] = "exec"]
     /\ UNCHANGED <<consent, asking, person, helperv, seenVer, started, remote, code,
-                   stopv, prog, result, repCode>>
+                   stopv, prog, force, result, repCode, lostLocalEdit>>
 
 CopyFails(c) ==
     LET b == Box(c) IN
@@ -280,7 +301,7 @@ CopyFails(c) ==
     /\ copyVer' = [copyVer EXCEPT ![b] = -1]
     /\ Finish(c, "125", -1)
     /\ UNCHANGED <<consent, asking, person, dirty, sent, helperv, wantVer, seenVer,
-                   started, remote, code, stopv, marks>>
+                   started, remote, code, stopv, force, marks>>
 
 -----------------------------------------------------------------------------
 (* Remote helper (`helper.sh run`) and Dekker late-exec guard.             *)
@@ -297,7 +318,7 @@ HelperCheckBeforePgid(c) ==
     /\ helperChecked' = [helperChecked EXCEPT ![c] = TRUE]
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
                    sent, pgidWritten, wantVer, seenVer, started, remote, code,
-                   stopv, prog, result, repCode, marks>>
+                   stopv, prog, force, result, repCode, marks>>
 
 \* Correct ordering: helper writes <nonce>.pgid FIRST, then checks <nonce>.cancel.
 \* If .cancel is absent, it emits fxstart and starts the command.
@@ -316,7 +337,7 @@ Start(c) ==
               /\ phase' = [phase EXCEPT ![c] = "running"]
          ELSE UNCHANGED <<started, phase>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, sent,
-                   helperChecked, wantVer, code, stopv, prog, result, repCode, marks>>
+                   helperChecked, wantVer, code, stopv, prog, force, result, repCode, marks>>
 
 \* Late exec arrives after Kill wrote .cancel: helper writes .pgid, sees .cancel,
 \* prints fxcancelled:<nonce> and does NOT start the command.
@@ -330,7 +351,7 @@ CancelledAtStart(c) ==
          THEN Finish(c, "143", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 StaleStart(c) ==
     /\ RemoteGuard
@@ -344,7 +365,7 @@ StaleStart(c) ==
          THEN Finish(c, "125", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 CliFails(c) ==
     /\ Faults
@@ -355,7 +376,7 @@ CliFails(c) ==
     /\ sent' = [sent EXCEPT ![c] = FALSE]
     /\ IF Bug = "cli_code" THEN Finish(c, "ran", 1) ELSE Finish(c, "125", -1)
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 CommandEnds(c) ==
     /\ remote[c] = "running"
@@ -364,7 +385,7 @@ CommandEnds(c) ==
          /\ dirty' = [dirty EXCEPT ![Box(c)] = @ \/ wrote]
     /\ remote' = [remote EXCEPT ![c] = "exited"]
     /\ UNCHANGED <<consent, asking, person, copyVer, holders, copier, phase, sent,
-                   helperv, wantVer, seenVer, started, stopv, prog, result, repCode, marks>>
+                   helperv, wantVer, seenVer, started, stopv, prog, force, result, repCode, marks>>
 
 Report(c) ==
     /\ phase[c] = "running"
@@ -373,7 +394,7 @@ Report(c) ==
     /\ killWait[c] = -1
     /\ Finish(c, "ran", code[c])
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopv, marks>>
+                   seenVer, started, remote, code, stopv, force, marks>>
 
 StreamLost(c) ==
     /\ Faults
@@ -388,7 +409,7 @@ StreamLost(c) ==
             /\ killWait' = [killWait EXCEPT ![c] = 0]
             /\ UNCHANGED <<holders, copier, prog, result, repCode>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopReq, term, cancelled, marks>>
+                   seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 -----------------------------------------------------------------------------
 (* Stop: SIGTERM to fx sandbox run -> remote kill exec -> SIGKILL at Grace *)
@@ -401,7 +422,7 @@ Stop(c) ==
     /\ term' = [term EXCEPT ![c] = 0]
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
                    sent, helperv, wantVer, seenVer, started, remote, code, killWait,
-                   cancelled, prog, result, repCode, marks>>
+                   cancelled, prog, force, result, repCode, marks>>
 
 StopBeforeExec(c) ==
     LET b == Box(c) IN
@@ -411,7 +432,7 @@ StopBeforeExec(c) ==
     /\ copyVer' = [copyVer EXCEPT ![b] = IF phase[c] = "copying" THEN -1 ELSE @]
     /\ Finish(c, "143", -1)
     /\ UNCHANGED <<consent, asking, person, dirty, sent, helperv, wantVer, seenVer,
-                   started, remote, code, stopv, marks>>
+                   started, remote, code, stopv, force, marks>>
 
 StopAfterExec(c) ==
     /\ stopReq[c]
@@ -425,7 +446,7 @@ StopAfterExec(c) ==
               /\ phase' = [phase EXCEPT ![c] = "cleanup"]
               /\ UNCHANGED <<holders, copier, prog, result, repCode>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopReq, term, cancelled, marks>>
+                   seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 \* Kill writes <nonce>.cancel FIRST, then reads <nonce>.pgid and kills the group.
 KillLands(c) ==
@@ -437,7 +458,7 @@ KillLands(c) ==
          THEN Finish(c, IF stopReq[c] THEN "143" ELSE "255", -1)
          ELSE UNCHANGED <<phase, result, repCode, holders, copier, prog>>
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, code, stopReq, term, marks>>
+                   seenVer, started, code, stopReq, term, force, marks>>
 
 KillFails(c) ==
     /\ Faults
@@ -446,7 +467,7 @@ KillFails(c) ==
     /\ killWait' = [killWait EXCEPT ![c] = -1]
     /\ Finish(c, "255", -1)
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopReq, term, cancelled, marks>>
+                   seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 SigKill(c) ==
     /\ term[c] = Grace
@@ -454,7 +475,7 @@ SigKill(c) ==
     /\ killWait' = [killWait EXCEPT ![c] = -1]
     /\ Finish(c, "forced", -1)
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, sent, helperv, wantVer,
-                   seenVer, started, remote, code, stopReq, term, cancelled, marks>>
+                   seenVer, started, remote, code, stopReq, term, cancelled, force, marks>>
 
 Reacting(c) == stopReq[c] /\ prog[c] = "live" /\ killWait[c] = -1
                /\ phase[c] \in {"link", "lock", "copying", "exec", "running"}
@@ -468,7 +489,7 @@ Tick ==
     /\ killWait' = [c \in Calls |-> IF killWait[c] \in 0..(KillTicks - 1) THEN killWait[c] + 1 ELSE killWait[c]]
     /\ UNCHANGED <<consent, asking, person, copyVer, dirty, holders, copier, phase,
                    sent, helperv, wantVer, seenVer, started, remote, code, stopReq,
-                   cancelled, prog, result, repCode, marks>>
+                   cancelled, prog, force, result, repCode, marks>>
 
 -----------------------------------------------------------------------------
 (* Mac edits and explicit pull.                                            *)
@@ -479,25 +500,44 @@ Edit ==
     /\ macVer' = macVer + 1
     /\ UNCHANGED <<consent, asking, copyVer, dirty, holders, copier, phase, sent,
                    helperv, wantVer, seenVer, started, remote, code, stopv, prog,
-                   result, repCode, marks>>
+                   force, result, repCode, marks>>
 
+\* `fx sandbox pull` runs `git apply --check` before `git apply`.
+\* When the Mac has an uncopied edit (`macVer > copyVer[b]`):
+\* - If the patch conflicts, a correct pull refuses and changes nothing on the Mac.
+\* - A buggy pull (`pull_loses_mac_edit`) overwrites the Mac edit without checking.
+\* - If the patch applies cleanly, the Mac keeps its edit + takes the sandbox changes;
+\*   when `macVer = copyVer[b]`, both sides now match so the next run is warm.
 Pull(b) ==
     /\ dirty[b]
     /\ holders[b] = {}
     /\ copier[b] = "none"
     /\ \A d \in InBox(b) : remote[d] # "running"
-    /\ macVer' = macVer + 1
-    /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
-    /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+    /\ IF macVer > copyVer[b] /\ Bug = "pull_loses_mac_edit"
+         THEN /\ lostLocalEdit' = TRUE
+              /\ macVer' = macVer + 1
+              /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
+              /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+       ELSE IF macVer > copyVer[b]
+         THEN \* Either non-conflicting apply (copyVer stays behind macVer so next run pushes Mac edit)
+              \* or conflicting patch refused (both sides unchanged).
+              \/ /\ macVer' = macVer + 1
+                 /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+                 /\ UNCHANGED <<copyVer, lostLocalEdit>>
+              \/ UNCHANGED <<macVer, copyVer, dirty, lostLocalEdit>>
+       ELSE /\ macVer' = macVer + 1
+            /\ copyVer' = [copyVer EXCEPT ![b] = macVer + 1]
+            /\ dirty' = [dirty EXCEPT ![b] = FALSE]
+            /\ UNCHANGED lostLocalEdit
     /\ UNCHANGED <<consent, asking, edits, holders, copier, phase, sent, helperv,
-                   wantVer, seenVer, started, remote, code, stopv, prog, result,
-                   repCode, marks>>
+                   wantVer, seenVer, started, remote, code, stopv, prog, force, result,
+                   repCode, lostSandbox, forceKeptDirty, copiedEarly, treeMoved, calledUnlinked>>
 
 AllDone == \A c \in Calls : phase[c] = "done" /\ remote[c] # "running"
 
 Next ==
     \/ \E c \in Calls :
-        \/ Place(c) \/ CheckConsent(c) \/ AnswerYes(c) \/ AnswerNo(c) \/ CheckLink(c)
+        \/ Place(c) \/ PlaceForce(c) \/ CheckConsent(c) \/ AnswerYes(c) \/ AnswerNo(c) \/ CheckLink(c)
         \/ ShareLock(c) \/ TakeLockToCopy(c) \/ Copy(c) \/ CopyFails(c)
         \/ HelperCheckBeforePgid(c) \/ Start(c) \/ CancelledAtStart(c) \/ StaleStart(c)
         \/ CliFails(c) \/ CommandEnds(c) \/ Report(c) \/ StreamLost(c)
@@ -529,6 +569,7 @@ TypeOK ==
     /\ consent \in [Owners -> {"none", "yes", "declined"}]
     /\ asking \subseteq Calls
     /\ phase \in [Calls -> Phases]
+    /\ force \in [Calls -> BOOLEAN]
     /\ result \in [Calls -> Results]
     /\ remote \in [Calls -> {"none", "running", "exited", "killed"}]
     /\ holders \in [Boxes -> SUBSET Calls]
@@ -553,6 +594,8 @@ NoOrphanAfterStop ==
 SeesOwnTree == \A c \in Calls : started[c] => seenVer[c] = wantVer[c]
 TreeStableDuringRun == ~treeMoved
 NoSandboxWorkLost == ~lostSandbox
+NoLostLocalEdit == ~lostLocalEdit
+ForceDiscardsDirty == ~forceKeptDirty
 
 NoRunWithoutQuestionHeadless == Channel = "headless" => \A c \in Calls : result[c] # "ran"
 NeverBlocked == \A c \in Calls : result[c] # "125"

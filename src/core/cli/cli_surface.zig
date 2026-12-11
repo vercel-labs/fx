@@ -4241,10 +4241,15 @@ fn sandboxWriteStderr(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
 
 fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
     if (rest.len == 1 and (std.mem.eql(u8, rest[0], "--help") or std.mem.eql(u8, rest[0], "-h"))) return true;
-    if (rest.len == 2 and std.mem.eql(u8, rest[0], "run") and
-        (std.mem.eql(u8, rest[1], "--help") or std.mem.eql(u8, rest[1], "-h")))
-    {
-        return true;
+    if (rest.len == 2 and (std.mem.eql(u8, rest[1], "--help") or std.mem.eql(u8, rest[1], "-h"))) {
+        const sub: []const u8 = rest[0];
+        if (std.mem.eql(u8, sub, "run") or
+            std.mem.eql(u8, sub, "push") or
+            std.mem.eql(u8, sub, "diff") or
+            std.mem.eql(u8, sub, "pull"))
+        {
+            return true;
+        }
     }
     return false;
 }

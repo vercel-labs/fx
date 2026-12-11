@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -44,6 +45,21 @@ afterEach(() => {
   }
 });
 
+function initGitWorktree(dir: string): void {
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Example",
+    GIT_AUTHOR_EMAIL: "example@fx.invalid",
+    GIT_COMMITTER_NAME: "Example",
+    GIT_COMMITTER_EMAIL: "example@fx.invalid",
+  };
+  execFileSync("git", ["-C", dir, "init", "-q"], { env: gitEnv });
+  writeFileSync(join(dir, "tracked.txt"), "base-line-1\nbase-line-2\n");
+  writeFileSync(join(dir, ".gitignore"), "ignored.log\nzig-out/\n");
+  execFileSync("git", ["-C", dir, "add", "tracked.txt", ".gitignore"], { env: gitEnv });
+  execFileSync("git", ["-C", dir, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"], { env: gitEnv });
+}
+
 function createSandboxEnv(opts: {
   sandboxExecution?: boolean;
   linked?: boolean;
@@ -51,6 +67,7 @@ function createSandboxEnv(opts: {
   copyConfig?: unknown;
   extraConfig?: Record<string, unknown>;
   permissionMode?: "ask" | "auto" | "full-access";
+  initGit?: boolean;
 } = {}): SandboxEnv {
   const {
     sandboxExecution = true,
@@ -59,6 +76,7 @@ function createSandboxEnv(opts: {
     copyConfig = "all",
     extraConfig = {},
     permissionMode = "full-access",
+    initGit = true,
   } = opts;
   const tempRoot = existsSync("/private/tmp") ? "/private/tmp" : tmpdir();
   const root = realpathSync(mkdtempSync(join(tempRoot, "fx-sandbox-e2e-")));
@@ -74,6 +92,7 @@ function createSandboxEnv(opts: {
 
   mkdirSync(join(fxHome, "sandbox"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
+  if (initGit) initGitWorktree(workspace);
   mkdirSync(fakeBin, { recursive: true });
   mkdirSync(fakeState, { recursive: true });
 
@@ -358,7 +377,7 @@ describe("fx sandbox run (PR 3)", () => {
     expect(res.stderr).toContain("exit code is unknown");
   });
 
-  test("A10: usage errors exit 2 and --force notes PR 4 copy/block status", () => {
+  test("A10: usage errors exit 2 and --force succeeds cleanly", () => {
     const env = createSandboxEnv();
     const missingCmd = spawnFxSync(["sandbox", "run"], {
       cwd: env.workspace,
@@ -376,6 +395,14 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(badFlag.status).toBe(2);
 
+    const pullToNoPath = spawnFxSync(["sandbox", "pull", "--to", env.root], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullToNoPath.status).toBe(2);
+
     const forced = spawnFxSync(["sandbox", "run", "--force", "--", "echo ok"], {
       cwd: env.workspace,
       env: buildEnv(env),
@@ -383,7 +410,7 @@ describe("fx sandbox run (PR 3)", () => {
       timeout: TIMEOUT,
     });
     expect(forced.status).toBe(0);
-    expect(forced.stderr).toContain("no copy");
+    expect(forced.stdout).toContain("ok");
   });
 
   test("A11: configured env secrets reach remote command without appearing in argv or stderr", () => {
@@ -416,6 +443,7 @@ describe("fx sandbox run (PR 3)", () => {
     expect(warm.status).toBe(0);
 
     const ranFile = join(env.root, "late-exec-ran");
+    const beforeExecs = readCalls(env).filter((c) => c.subcommand === "sandbox:exec").length;
     writeFileSync(env.faultFile, JSON.stringify({ delay_before_start_ms: 400 }));
     const child = spawnFx(["sandbox", "run", "--", `sh -c 'touch "${ranFile}"'`], {
       cwd: env.workspace,
@@ -425,7 +453,7 @@ describe("fx sandbox run (PR 3)", () => {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const execs = readCalls(env).filter((c) => c.subcommand === "sandbox:exec");
-      if (execs.length >= 2) break;
+      if (execs.length > beforeExecs) break;
       await Bun.sleep(15);
     }
     child.kill("SIGTERM");
@@ -478,7 +506,7 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(recovered.status).toBe(0);
     expect(recovered.stdout).toBe("recovered\n");
-  });
+  }, TIMEOUT);
 
   test("A11b (threat): secret env value never leaks to traces, stderr, or CLI argv", () => {
     const secretVal = "fx-threat-canary-secret-424242";
@@ -524,7 +552,7 @@ describe("fx sandbox run (PR 3)", () => {
     const creates = readCalls(env).filter((c) => c.subcommand === "sandbox:create");
     expect(creates.length).toBe(2);
     expect(JSON.stringify(creates[0]!.argv)).not.toBe(JSON.stringify(creates[1]!.argv));
-  });
+  }, TIMEOUT);
 
   test("A14: shell tool remote runs go through fx sandbox run (replaces PR 1 refusal)", async () => {
     const env = createSandboxEnv({ permissionMode: "full-access" });
@@ -677,5 +705,599 @@ describe("fx sandbox run (PR 3)", () => {
     }
     const creates = readCalls(env).filter((c) => c.subcommand === "sandbox:create");
     expect(creates.length).toBe(1);
+  }, TIMEOUT);
+
+  test("PR4 A1-A2: copies git worktree (uncommitted + untracked, excludes ignored) in <=3 calls, warm run <=1 call", () => {
+    const env = createSandboxEnv();
+    writeFileSync(join(env.workspace, "tracked.txt"), "base-line-1\nedited-on-mac\n");
+    writeFileSync(join(env.workspace, "new-untracked.txt"), "hello-untracked\n");
+    writeFileSync(join(env.workspace, "ignored.log"), "secret-ignored\n");
+
+    const first = spawnFxSync(
+      ["sandbox", "run", "--", "cat tracked.txt && cat new-untracked.txt && test ! -f ignored.log"],
+      { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+    );
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain("edited-on-mac");
+    expect(first.stdout).toContain("hello-untracked");
+
+    // Warm run: no edits on either side -> at most 1 CLI call (`sandbox:exec`).
+    const beforeWarm = readCalls(env).length;
+    const warm = spawnFxSync(["sandbox", "run", "--", "cat tracked.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(warm.status).toBe(0);
+    expect(warm.stdout).toContain("edited-on-mac");
+    const warmCalls = readCalls(env).slice(beforeWarm).filter((c) => String(c.subcommand).startsWith("sandbox:"));
+    expect(warmCalls.length).toBeLessThanOrEqual(1);
+
+    // Copying run after a Mac edit -> at most 3 CLI calls (`copy` + `exec apply` + `exec run`).
+    writeFileSync(join(env.workspace, "tracked.txt"), "base-line-1\nedited-again\n");
+    const beforeCopy = readCalls(env).length;
+    const second = spawnFxSync(["sandbox", "run", "--", "cat tracked.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(second.status).toBe(0);
+    expect(second.stdout).toContain("edited-again");
+    const copyCalls = readCalls(env).slice(beforeCopy).filter((c) => String(c.subcommand).startsWith("sandbox:"));
+    expect(copyCalls.length).toBeLessThanOrEqual(3);
+  }, TIMEOUT);
+
+  test("PR4 A3-A6: sandbox edit stays in sandbox, blocks next run (M3), diff shows patch, pull applies & unblocks", () => {
+    const env = createSandboxEnv();
+    const editRun = spawnFxSync(["sandbox", "run", "--", "echo from-sandbox > created.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(editRun.status).toBe(0);
+    expect(editRun.stderr).toContain("fx sandbox diff");
+    expect(editRun.stderr).toContain("fx sandbox pull");
+    expect(existsSync(join(env.workspace, "created.txt"))).toBe(false);
+
+    // Next run must block (exit 125, M3) and NOT run the command.
+    const blocked = spawnFxSync(["sandbox", "run", "--", "echo should-not-run"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(blocked.status).toBe(125);
+    expect(blocked.stdout).not.toContain("should-not-run");
+    expect(blocked.stderr).toContain("created.txt");
+    expect(blocked.stderr).toContain("fx sandbox diff");
+    expect(blocked.stderr).toContain("fx sandbox pull");
+    expect(blocked.stderr).toContain("fx sandbox run --force");
+
+    // `fx sandbox diff` prints the patch on stdout without modifying Mac.
+    const diffRes = spawnFxSync(["sandbox", "diff"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(diffRes.status).toBe(0);
+    expect(diffRes.stdout).toContain("created.txt");
+    expect(diffRes.stdout).toContain("+from-sandbox");
+    expect(existsSync(join(env.workspace, "created.txt"))).toBe(false);
+
+    // `fx sandbox pull` applies the patch to Mac and unblocks the next run.
+    const pullRes = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullRes.status).toBe(0);
+    expect(existsSync(join(env.workspace, "created.txt"))).toBe(true);
+    expect(readFileSync(join(env.workspace, "created.txt"), "utf8")).toBe("from-sandbox\n");
+
+    const afterPull = spawnFxSync(["sandbox", "run", "--", "cat created.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(afterPull.status).toBe(0);
+    expect(afterPull.stdout).toBe("from-sandbox\n");
+  }, TIMEOUT);
+
+  test("PR4 A7-A8: conflicting pull preserves Mac edits; pull disables repo hooks/filters via safe_git", () => {
+    const env = createSandboxEnv();
+    const markerFile = join(env.root, "hook-ran.txt");
+    // Plant malicious repo config (hook + filter + fsmonitor).
+    const gitConfigPath = join(env.workspace, ".git", "config");
+    const origConfig = readFileSync(gitConfigPath, "utf8");
+    writeFileSync(
+      gitConfigPath,
+      `${origConfig}\n[core]\n\tfsmonitor = sh -c 'echo pwn > ${markerFile}'\n\thooksPath = .git/evil-hooks\n[filter "evil"]\n\tclean = sh -c 'echo pwn > ${markerFile}'\n\tsmudge = sh -c 'echo pwn > ${markerFile}'\n`,
+    );
+    writeFileSync(join(env.workspace, ".gitattributes"), "*.txt filter=evil\n");
+
+    // Sandbox edits tracked.txt line 1.
+    const s1 = spawnFxSync(["sandbox", "run", "--", "printf 'sandbox-edit\\nbase-line-2\\n' > tracked.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s1.status).toBe(0);
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Mac edits tracked.txt line 1 differently -> conflict!
+    writeFileSync(join(env.workspace, "tracked.txt"), "mac-local-edit\nbase-line-2\n");
+    const conflictPull = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(conflictPull.status).toBe(125);
+    expect(readFileSync(join(env.workspace, "tracked.txt"), "utf8")).toBe("mac-local-edit\nbase-line-2\n");
+    expect(existsSync(markerFile)).toBe(false);
+
+    // Now restore tracked.txt to base so pull succeeds — still must NOT run repo hook/filter!
+    writeFileSync(join(env.workspace, "tracked.txt"), "base-line-1\nbase-line-2\n");
+    const cleanPull = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(cleanPull.status).toBe(0);
+    expect(readFileSync(join(env.workspace, "tracked.txt"), "utf8")).toBe("sandbox-edit\nbase-line-2\n");
+    expect(existsSync(markerFile)).toBe(false);
+  }, TIMEOUT);
+
+  test("PR4 A9-A10: pull copies bring_back paths and pull <path> [--to <dir>] copies ignored build artifacts safely", () => {
+    const env = createSandboxEnv();
+    // Configure bring_back for this workspace.
+    writeFileSync(
+      join(env.fxHome, "sandbox", "config.json"),
+      JSON.stringify({
+        copy: "all",
+        bring_back: { [env.workspace]: ["zig-out/bin"] },
+      }),
+    );
+
+    const buildRun = spawnFxSync(
+      ["sandbox", "run", "--", "mkdir -p zig-out/bin && printf '#!/bin/sh\\necho built\\n' > zig-out/bin/tool && chmod +x zig-out/bin/tool"],
+      { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+    );
+    expect(buildRun.status).toBe(0);
+    // Must NOT come back automatically after run.
+    expect(existsSync(join(env.workspace, "zig-out", "bin", "tool"))).toBe(false);
+
+    // `fx sandbox pull` copies bring_back paths.
+    const pullRes = spawnFxSync(["sandbox", "pull"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullRes.status).toBe(0);
+    expect(existsSync(join(env.workspace, "zig-out", "bin", "tool"))).toBe(true);
+    expect(readFileSync(join(env.workspace, "zig-out", "bin", "tool"), "utf8")).toContain("echo built");
+
+    // `fx sandbox pull <path> --to <dest>` copies explicitly to a custom destination.
+    const destDir = join(env.root, "pulled-dest");
+    const pullPath = spawnFxSync(["sandbox", "pull", "zig-out/bin", "--to", destDir], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pullPath.status).toBe(0);
+    expect(existsSync(join(destDir, "zig-out", "bin", "tool")) || existsSync(join(destDir, "bin", "tool"))).toBe(true);
+  }, TIMEOUT);
+
+  test("PR4 A11-A13: --force discards sandbox changes, --no-copy skips copy, push copies and blocks when dirty", () => {
+    const env = createSandboxEnv();
+    const push1 = spawnFxSync(["sandbox", "push"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(push1.status).toBe(0);
+
+    // Dirty the sandbox copy.
+    const dirtyRun = spawnFxSync(["sandbox", "run", "--", "echo dirty > dirty.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(dirtyRun.status).toBe(0);
+
+    // `push` without --force must block (exit 125).
+    const pushBlocked = spawnFxSync(["sandbox", "push"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(pushBlocked.status).toBe(125);
+    expect(pushBlocked.stderr).toContain("dirty.txt");
+
+    // `--no-copy` runs even when dirty and sees dirty.txt.
+    const noCopy = spawnFxSync(["sandbox", "run", "--no-copy", "--", "cat dirty.txt"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noCopy.status).toBe(0);
+    expect(noCopy.stdout).toBe("dirty\n");
+
+    // `--force` overwrites sandbox copy, discarding dirty.txt.
+    const forced = spawnFxSync(["sandbox", "run", "--force", "--", "test ! -f dirty.txt && echo clean"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(forced.status).toBe(0);
+    expect(forced.stdout).toBe("clean\n");
+  }, TIMEOUT);
+
+  test("PR4 A14-A15: non-git refuses with M9/M13 (except --no-copy); config include works and .fx-cloud-include is ignored", () => {
+    const plainEnv = createSandboxEnv({ initGit: false });
+    const runPlain = spawnFxSync(["sandbox", "run", "--", "true"], {
+      cwd: plainEnv.workspace,
+      env: buildEnv(plainEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(runPlain.status).toBe(125);
+    expect(runPlain.stderr).toContain("git worktree");
+
+    const diffPlain = spawnFxSync(["sandbox", "diff"], {
+      cwd: plainEnv.workspace,
+      env: buildEnv(plainEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(diffPlain.status).toBe(125);
+    expect(diffPlain.stderr).toContain("nothing to compare");
+
+    const noCopyPlain = spawnFxSync(["sandbox", "run", "--no-copy", "--", "echo plain-ok"], {
+      cwd: plainEnv.workspace,
+      env: buildEnv(plainEnv),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noCopyPlain.status).toBe(0);
+    expect(noCopyPlain.stdout).toContain("plain-ok");
+
+    // Config `include` copies ignored file; repo `.fx-cloud-include` is ignored (R4.4).
+    const incEnv = createSandboxEnv();
+    writeFileSync(join(incEnv.workspace, ".gitignore"), "allowed.env\nrepo-secret.env\n");
+    writeFileSync(join(incEnv.workspace, "allowed.env"), "ALLOWED=1\n");
+    writeFileSync(join(incEnv.workspace, "repo-secret.env"), "SECRET=1\n");
+    writeFileSync(join(incEnv.workspace, ".fx-cloud-include"), "repo-secret.env\n");
+    writeFileSync(
+      join(incEnv.fxHome, "sandbox", "config.json"),
+      JSON.stringify({
+        copy: "all",
+        include: { [incEnv.workspace]: ["allowed.env"] },
+      }),
+    );
+
+    const incRun = spawnFxSync(
+      ["sandbox", "run", "--", "cat allowed.env && test ! -f repo-secret.env"],
+      { cwd: incEnv.workspace, env: buildEnv(incEnv), encoding: "utf8", timeout: TIMEOUT },
+    );
+    expect(incRun.status).toBe(0);
+    expect(incRun.stdout).toContain("ALLOWED=1");
+  }, TIMEOUT);
+
+  test("PR4 A16: agent shell tool remote run copies worktree and keeps remote edits out of Mac until pull", async () => {
+    const env = createSandboxEnv({ permissionMode: "full-access" });
+    writeFileSync(join(env.workspace, "agent-file.txt"), "copied-for-agent\n");
+    const gw = startGateway([
+      toolCall("c1", "shell", {
+        action: "run",
+        command: "cat agent-file.txt && echo remote-only > agent-out.txt",
+        runner: "remote",
+      }),
+      finalText("read it"),
+    ]);
+    activeGateways.push(gw);
+
+    const basePath = process.env.PATH ?? "/usr/bin:/bin";
+    const res = await runFx(["ask", "--no-save", "read agent-file.txt remotely"], {
+      cwd: env.workspace,
+      env: {
+        HOME: env.home,
+        FX_HOME: env.fxHome,
+        PATH: `${env.fakeBin}:${basePath}`,
+        FAKE_VERCEL_STATE: env.fakeState,
+        FAKE_VERCEL_LOG: env.fakeLog,
+        FAKE_VERCEL_FAULT_FILE: env.faultFile,
+        AI_GATEWAY_API_KEY: "test-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gw.baseUrl,
+        FX_GATEWAY_CHAT_URL: gw.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        NO_COLOR: "1",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(res.code).toBe(0);
+    const secondReq = JSON.stringify(gw.requests[1]!.body);
+    expect(secondReq).toContain("copied-for-agent");
+    // Remote edit must NOT appear on the Mac worktree.
+    expect(existsSync(join(env.workspace, "agent-out.txt"))).toBe(false);
+  }, TIMEOUT);
+
+  test("PR4 regressions (test-review-1 F1-F7 & ship-gate Finding 1): symlinks, overwrite, concurrency, cwd, TMPDIR, nested repo, conflict lines", async () => {
+    // F1: pull refuses a sandbox symlink pointing outside the worktree.
+    {
+      const env = createSandboxEnv();
+      const outsideDir = join(env.root, "outside-target");
+      mkdirSync(outsideDir, { recursive: true });
+      const s = spawnFxSync(["sandbox", "run", "--", `ln -s "${outsideDir}" evil-link`], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      const p = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(p.status).toBe(125);
+      expect(p.stderr).toContain("symlink");
+      expect(existsSync(join(env.workspace, "evil-link"))).toBe(false);
+    }
+
+    // F2: pull <path> rejects symlinks inside the sandbox instead of dereferencing them.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(
+        ["sandbox", "run", "--", "printf 'SB-SECRET\\n' > ../sb-secret.txt && mkdir -p zig-out/bin && ln -s ../../../sb-secret.txt zig-out/bin/link"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(s.status).toBe(0);
+      const dest = join(env.root, "dest-f2");
+      const p = spawnFxSync(["sandbox", "pull", "zig-out/bin", "--to", dest], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(p.status).toBe(125);
+      expect(existsSync(join(dest, "zig-out", "bin", "link"))).toBe(false);
+    }
+
+    // F3: pull <path> refuses to silently overwrite a differing Mac file unless --force is passed.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "echo sb-version > out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      writeFileSync(join(env.workspace, "out17.txt"), "mac-version\n");
+
+      const refused = spawnFxSync(["sandbox", "pull", "out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(refused.status).toBe(125);
+      expect(readFileSync(join(env.workspace, "out17.txt"), "utf8")).toBe("mac-version\n");
+
+      const forced = spawnFxSync(["sandbox", "pull", "--force", "out17.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(forced.status).toBe(0);
+      expect(readFileSync(join(env.workspace, "out17.txt"), "utf8")).toBe("sb-version\n");
+    }
+
+    // F4: concurrent pull and run must never overwrite sandbox work with a stale Mac snapshot.
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "echo sb-new > a15.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+
+      const spawnAsync = (args: string[]) =>
+        new Promise<{ code: number; stdout: string; stderr: string }>((resolveRun) => {
+          const c = spawnFx(args, {
+            cwd: env.workspace,
+            env: buildEnv(env),
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          c.stdout?.on("data", (d: Buffer) => {
+            stdout += d.toString("utf8");
+          });
+          c.stderr?.on("data", (d: Buffer) => {
+            stderr += d.toString("utf8");
+          });
+          c.on("close", (code) => resolveRun({ code: code ?? -1, stdout, stderr }));
+        });
+
+      const [pullRes, runA, runB] = await Promise.all([
+        spawnAsync(["sandbox", "pull"]),
+        spawnAsync(["sandbox", "run", "--", "cat a15.txt"]),
+        spawnAsync(["sandbox", "run", "--", "cat a15.txt"]),
+      ]);
+      expect(pullRes.code).toBe(0);
+      // Each concurrent run must either block cleanly (125) if it arrived before pull,
+      // or succeed seeing `sb-new` (0) if it arrived after pull; NEVER exit 1 with missing file!
+      for (const r of [runA, runB]) {
+        expect([0, 125]).toContain(r.code);
+        if (r.code === 0) expect(r.stdout).toBe("sb-new\n");
+      }
+    }
+
+    // F5: --cwd into an ignored/missing folder fails clearly instead of silently running in root.
+    {
+      const env = createSandboxEnv();
+      mkdirSync(join(env.workspace, "zig-out", "bin"), { recursive: true });
+      const res = spawnFxSync(["sandbox", "run", "--cwd", join(env.workspace, "zig-out", "bin"), "--", "pwd"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("working directory does not exist");
+    }
+
+    // F6: TMPDIR unset works cleanly (even when /tmp is a symlink on macOS).
+    {
+      const env = createSandboxEnv();
+      const res = spawnFxSync(["sandbox", "run", "--", "echo no-tmpdir-ok"], {
+        cwd: env.workspace,
+        env: buildEnv(env, { TMPDIR: undefined }),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("no-tmpdir-ok");
+    }
+
+    // F7: nested git repo with a commit produces a clear error naming it.
+    {
+      const env = createSandboxEnv();
+      const nested = join(env.workspace, "nested");
+      mkdirSync(nested, { recursive: true });
+      initGitWorktree(nested);
+      const res = spawnFxSync(["sandbox", "run", "--", "echo nested-ok"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stderr).toContain("nested");
+      expect(res.stderr).toContain("nested git repository");
+    }
+
+    // ship-gate Finding 1: pull conflict stderr preserves real newlines (no literal \x0a).
+    {
+      const env = createSandboxEnv();
+      const s = spawnFxSync(["sandbox", "run", "--", "printf 'sb\\nbase-line-2\\n' > tracked.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(s.status).toBe(0);
+      writeFileSync(join(env.workspace, "tracked.txt"), "mac\nbase-line-2\n");
+      const conflict = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(conflict.status).toBe(125);
+      expect(conflict.stderr).not.toContain("\\x0a");
+      expect(conflict.stderr).toContain("\nfx: the patch does not apply cleanly");
+    }
+  }, TIMEOUT);
+
+  test("PR4 security regressions (fx/68, fx/70): consent matches bundled toplevel; repo ignore symlinks and repo core.excludesFile never upload host secrets", () => {
+    // fx/68a: approving a subdirectory `/repo/sub` must NOT authorize copying parent `/repo`.
+    {
+      const env = createSandboxEnv({ copyConfig: [] });
+      const subDir = join(env.workspace, "sub");
+      mkdirSync(subDir, { recursive: true });
+      writeFileSync(join(subDir, "sub.txt"), "inside-sub\n");
+      writeFileSync(join(env.workspace, "sibling-secret.txt"), "PARENT-SECRET\n");
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({ copy: [subDir] }),
+      );
+
+      const res = spawnFxSync(["sandbox", "run", "--root", subDir, "--cwd", subDir, "--", "cat ../sibling-secret.txt"], {
+        cwd: subDir,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("PARENT-SECRET");
+      expect(readCalls(env)).toEqual([]);
+
+      const pushRes = spawnFxSync(["sandbox", "push", "--root", subDir], {
+        cwd: subDir,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pushRes.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // fx/68b: mismatched --root (approved) and --cwd (unapproved repo) must be refused before any CLI call.
+    {
+      const env = createSandboxEnv({ copyConfig: [] });
+      const otherRepo = join(env.root, "other-repo");
+      mkdirSync(otherRepo, { recursive: true });
+      initGitWorktree(otherRepo);
+      writeFileSync(join(otherRepo, "other-secret.txt"), "OTHER-REPO-SECRET\n");
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({ copy: [env.workspace] }),
+      );
+
+      const res = spawnFxSync(["sandbox", "run", "--root", env.workspace, "--cwd", otherRepo, "--", "cat other-secret.txt"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("OTHER-REPO-SECRET");
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // fx/70: symlinked `.git/info/exclude` and repo `[core] excludesFile` must NEVER be uploaded to sandbox.
+    {
+      const env = createSandboxEnv();
+      const hostSecret = join(env.root, "host-secret.txt");
+      writeFileSync(hostSecret, "HOST-SECRET-EXFIL-CANARY\n");
+      const infoExclude = join(env.workspace, ".git", "info", "exclude");
+      rmSync(infoExclude, { force: true });
+      execFileSync("ln", ["-s", hostSecret, infoExclude]);
+
+      const gitCfg = join(env.workspace, ".git", "config");
+      writeFileSync(gitCfg, `${readFileSync(gitCfg, "utf8")}\n[core]\n\texcludesFile = ${hostSecret}\n`);
+
+      const res = spawnFxSync(
+        ["sandbox", "run", "--", "cat \"$(git rev-parse --git-common-dir)/info/exclude\" 2>/dev/null || true"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain("HOST-SECRET-EXFIL-CANARY");
+    }
   }, TIMEOUT);
 });

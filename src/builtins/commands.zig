@@ -505,15 +505,19 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sandbox,
         .token = "sandbox",
-        .usage = "sandbox run [--force] [--no-copy] -- <command>",
-        .summary = "Run commands in a Vercel Sandbox (experimental)",
+        .usage = "sandbox <run|push|diff|pull> ...",
+        .summary = "Run commands in a Vercel Sandbox and sync files (experimental)",
         .subcommands = &.{
-            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Run a command in this worktree's Vercel Sandbox (no file copy yet; copy and --force arrive in a later build)" },
+            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree to the sandbox and run a command there" },
+            .{ .usage = "push [--force]", .description = "Copy this git worktree to the sandbox without running a command" },
+            .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
+            .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
         },
         .options = &sandbox_option_docs,
         .details = &.{
             "Sandbox execution is experimental. Enable it with: fx config set experimental.sandbox_execution true.",
             "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
+            "A changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
         },
     },
     .{
@@ -895,11 +899,12 @@ const top_level_resources_src = [_]TopLevelResource{
 };
 
 const sandbox_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--force", .description = "Overwrite a changed sandbox copy (takes effect when copy lands)" },
+    .{ .flag = "--force", .description = "Overwrite a changed sandbox copy" },
     .{ .flag = "--no-copy", .description = "Run on the sandbox as it is without copying files" },
     .{ .flag = "--root <dir>", .description = "Worktree root directory" },
     .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
     .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },
+    .{ .flag = "--to <dir>", .description = "Destination folder for pulled files" },
 };
 
 const top_level_packed = command_specs.packCatalog(.{

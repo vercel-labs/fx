@@ -5,7 +5,7 @@
 // against ProviderRun's invariants (`NoCallWithoutLink`, `ExitTruth`,
 // `NoOrphanAfterStop`).
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -43,6 +43,20 @@ type DriverEnv = {
   faultFile: string;
 };
 
+function initGit(dir: string): void {
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Example",
+    GIT_AUTHOR_EMAIL: "example@fx.invalid",
+    GIT_COMMITTER_NAME: "Example",
+    GIT_COMMITTER_EMAIL: "example@fx.invalid",
+  };
+  execFileSync("git", ["-C", dir, "init", "-q"], { env: gitEnv });
+  writeFileSync(join(dir, "tracked.txt"), "base-line\n");
+  execFileSync("git", ["-C", dir, "add", "tracked.txt"], { env: gitEnv });
+  execFileSync("git", ["-C", dir, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init"], { env: gitEnv });
+}
+
 function makeEnv(linked = true): DriverEnv {
   const tempRoot = existsSync("/private/tmp") ? "/private/tmp" : tmpdir();
   const root = realpathSync(mkdtempSync(join(tempRoot, "fx-tla-sandbox-")));
@@ -58,6 +72,7 @@ function makeEnv(linked = true): DriverEnv {
 
   mkdirSync(join(fxHome, "sandbox"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
+  initGit(workspace);
   mkdirSync(fakeBin, { recursive: true });
   mkdirSync(fakeState, { recursive: true });
 
@@ -133,6 +148,9 @@ type ObservedOutcome = {
   code: number;
   result: "ran" | "125" | "143" | "255";
   repCode: number;
+  lostSandbox?: boolean;
+  lostLocalEdit?: boolean;
+  forceKeptDirty?: boolean;
 };
 
 async function checkObservationsWithTlc(observations: ObservedOutcome[]): Promise<void> {
@@ -146,7 +164,10 @@ async function checkObservationsWithTlc(observations: ObservedOutcome[]): Promis
         `stopReq |-> ${o.stopReq ? "TRUE" : "FALSE"}, ` +
         `sent |-> ${o.sent ? "TRUE" : "FALSE"}, ` +
         `wantVer |-> ${o.wantVer}, remote |-> "${o.remote}", code |-> ${o.code}, ` +
-        `result |-> "${o.result}", repCode |-> ${o.repCode}]`,
+        `result |-> "${o.result}", repCode |-> ${o.repCode}, ` +
+        `lostSandbox |-> ${o.lostSandbox ? "TRUE" : "FALSE"}, ` +
+        `lostLocalEdit |-> ${o.lostLocalEdit ? "TRUE" : "FALSE"}, ` +
+        `forceKeptDirty |-> ${o.forceKeptDirty ? "TRUE" : "FALSE"}]`,
     )
     .join(",\n    ");
 
@@ -167,6 +188,9 @@ ExitTruth ==
     /\\ Obs.result = "255" => Obs.wantVer >= 0
 NoOrphanAfterStop ==
     Obs.result \\in {"143", "125"} => Obs.remote # "running"
+NoSandboxWorkLost == ~Obs.lostSandbox
+NoLostLocalEdit == ~Obs.lostLocalEdit
+ForceDiscardsDirty == ~Obs.forceKeptDirty
 ====
 `;
   const cfg = `INIT Init
@@ -175,6 +199,9 @@ INVARIANTS
     NoCallWithoutLink
     ExitTruth
     NoOrphanAfterStop
+    NoSandboxWorkLost
+    NoLostLocalEdit
+    ForceDiscardsDirty
 `;
   writeFileSync(join(dir, "ObservedCheck.tla"), tla);
   writeFileSync(join(dir, "ObservedCheck.cfg"), cfg);
@@ -341,6 +368,7 @@ describe("ProviderRun TLA+ driver (PR 3)", () => {
         timeout: TIMEOUT,
       });
       const ranFile = join(env.root, "must-not-exist");
+      const beforeExecs = readCalls(env).filter((c) => c.subcommand === "sandbox:exec").length;
       writeFileSync(env.faultFile, JSON.stringify({ delay_before_start_ms: 400 }));
       const child = spawn(bin, ["sandbox", "run", "--", `sh -c 'touch "${ranFile}"'`], {
         cwd: env.workspace,
@@ -351,7 +379,7 @@ describe("ProviderRun TLA+ driver (PR 3)", () => {
       const execDeadline = Date.now() + 5000;
       while (Date.now() < execDeadline) {
         const execs = readCalls(env).filter((c) => c.subcommand === "sandbox:exec");
-        if (execs.length >= 2) break;
+        if (execs.length > beforeExecs) break;
         await Bun.sleep(15);
       }
       child.kill("SIGTERM");
@@ -434,6 +462,135 @@ describe("ProviderRun TLA+ driver (PR 3)", () => {
         code: 0,
         result: "255",
         repCode: -1,
+      });
+    }
+
+    // 8-11 (PR 4): Dirty block (NoSandboxWorkLost), conflicting pull (NoLostLocalEdit),
+    // clean pull unblocks, and --force discards dirty changes (ForceDiscardsDirty).
+    {
+      const env = makeEnv(true);
+      const editSandbox = spawnSync(bin, ["sandbox", "run", "--", "echo sandbox-change > tracked.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(editSandbox.status).toBe(0);
+
+      // 8. Non-force run on dirty copy must block (exit 125) and keep sandbox work.
+      const blocked = spawnSync(bin, ["sandbox", "run", "--", "echo should-not-run"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(blocked.status).toBe(125);
+      expect(blocked.stdout).not.toContain("should-not-run");
+      const diffStillThere = spawnSync(bin, ["sandbox", "diff"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(diffStillThere.status).toBe(0);
+      expect(diffStillThere.stdout).toContain("+sandbox-change");
+      observations.push({
+        name: "dirty_block",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: false,
+        wantVer: 0,
+        remote: "none",
+        code: 0,
+        result: "125",
+        repCode: -1,
+        lostSandbox: !diffStillThere.stdout.includes("+sandbox-change"),
+      });
+
+      // 9. Conflicting pull must refuse (exit 125) and preserve Mac's edit.
+      writeFileSync(join(env.workspace, "tracked.txt"), "mac-conflicting-edit\n");
+      const conflictPull = spawnSync(bin, ["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(conflictPull.status).toBe(125);
+      const macAfterConflict = readFileSync(join(env.workspace, "tracked.txt"), "utf8");
+      expect(macAfterConflict).toBe("mac-conflicting-edit\n");
+      observations.push({
+        name: "pull_conflict_preserves_mac",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: false,
+        wantVer: 1,
+        remote: "none",
+        code: 0,
+        result: "125",
+        repCode: -1,
+        lostLocalEdit: macAfterConflict !== "mac-conflicting-edit\n",
+      });
+
+      // 10. Clean pull applies sandbox edit and unblocks next run.
+      writeFileSync(join(env.workspace, "tracked.txt"), "base-line\n");
+      const cleanPull = spawnSync(bin, ["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(cleanPull.status).toBe(0);
+      expect(readFileSync(join(env.workspace, "tracked.txt"), "utf8")).toBe("sandbox-change\n");
+      const afterPullRun = spawnSync(bin, ["sandbox", "run", "--", "cat tracked.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(afterPullRun.status).toBe(0);
+      expect(afterPullRun.stdout).toBe("sandbox-change\n");
+      observations.push({
+        name: "pull_clean_unblocks",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: true,
+        wantVer: 2,
+        remote: "exited",
+        code: 0,
+        result: "ran",
+        repCode: afterPullRun.status ?? -1,
+      });
+
+      // 11. `--force` discards dirty sandbox changes cleanly.
+      const dirtyAgain = spawnSync(bin, ["sandbox", "run", "--", "echo temp-dirty > extra.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(dirtyAgain.status).toBe(0);
+      const forced = spawnSync(bin, ["sandbox", "run", "--force", "--", "test ! -f extra.txt"], {
+        cwd: env.workspace,
+        env: childEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(forced.status).toBe(0);
+      observations.push({
+        name: "force_discards_dirty",
+        linked: true,
+        calledUnlinked: false,
+        stopReq: false,
+        sent: true,
+        wantVer: 2,
+        remote: "exited",
+        code: 0,
+        result: "ran",
+        repCode: forced.status ?? -1,
+        forceKeptDirty: forced.status !== 0,
       });
     }
 
