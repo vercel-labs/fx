@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -350,7 +352,8 @@ function sandboxSetupPrompt(options: {
 }
 
 // Starts fx in a fresh profile whose settings set experimental.sandbox_execution
-// to `sandboxExecution`, and points it at the module's `gateway`.
+// to `sandboxExecution`, and points it at the module's `gateway`. `command`
+// starts another fx than the built one.
 async function launchSandboxSession(
   sandboxExecution: boolean,
   extras: {
@@ -358,6 +361,7 @@ async function launchSandboxSession(
     sandboxProject?: string;
     lastDestination?: { teamSlug: string; projectName: string };
     workspaceFxJson?: string;
+    command?: string;
   } = {},
 ): Promise<string> {
   const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
@@ -396,6 +400,7 @@ async function launchSandboxSession(
     );
   }
   session = await TmuxSession.create({
+    cmd: extras.command,
     cwd: workspace,
     env: {
       HOME: home,
@@ -1821,6 +1826,40 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    async () => {
+      const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
+      workDirs.push(installDir);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true, { command: shellQuote(installedFx) });
+      // An update writes the new fx beside the old one and renames it over it
+      // (`upgrade_helpers.replaceBinary`), so the file this fx runs from is gone.
+      const staged = join(installDir, "fx.new");
+      copyFileSync(FX_BIN, staged);
+      chmodSync(staged, 0o755);
+      renameSync(staged, installedFx);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      const setup = prompt.slice(prompt.indexOf("Help me choose where fx runs remote shell commands"));
+      expect(setup).not.toContain("(deleted)");
+      expect(setup).toContain(sandboxSetupPrompt({ fxBin: installedFx }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
     },
     TEST_TIMEOUT,
@@ -4732,7 +4771,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("Keep this model turn active.");
-        await session.waitForText("Thinking", 10_000);
+        await session.waitForText("Working", 10_000);
 
         await session.sendLiteralText("/model");
         await session.sendKeys("Tab");
@@ -6067,7 +6106,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("Request the catalog approval fixture.");
-      await session.waitForText("Thinking", 10_000);
+      await session.waitForText("Working", 10_000);
       await session.sendLiteralText("$");
       await waitForSkillsMenu(session, 4);
 
