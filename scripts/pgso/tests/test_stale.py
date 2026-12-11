@@ -299,7 +299,7 @@ class FakeSize:
 
 
 class RunCandidateTests(unittest.TestCase):
-    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int):
+    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int, target: str = "aarch64-linux"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
@@ -309,6 +309,8 @@ class RunCandidateTests(unittest.TestCase):
         toolchain = types.SimpleNamespace(platform=types.SimpleNamespace(read_control_identity=lambda *_: "control"))
         candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
         apply_profile = mock.Mock()
+        self.read_text = mock.Mock(return_value="core.startup_cold\n")
+        self.probe = mock.Mock(return_value=found)
         with contextlib.ExitStack() as stack:
             for name, value in {
                 "load_night_profile": mock.Mock(return_value=night),
@@ -316,8 +318,8 @@ class RunCandidateTests(unittest.TestCase):
                 "emit_bitcode": mock.Mock(return_value="b" * 64),
                 "copy_file": mock.Mock(),
                 "profiled_function_count": mock.Mock(return_value=profiled_functions),
-                "read_text": mock.Mock(return_value=""),
-                "probe_profile_use": mock.Mock(return_value=found),
+                "read_text": self.read_text,
+                "probe_profile_use": self.probe,
                 "add_zero_records": mock.Mock(return_value=(len(found.unusable), [])),
                 "apply_profile": apply_profile,
                 "link_candidate": mock.Mock(),
@@ -327,7 +329,7 @@ class RunCandidateTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(stale, name, value))
             stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=toolchain))
             arguments = types.SimpleNamespace(
-                output_dir=root / "out", profile_dir=root / "night", target="aarch64-linux", zig="zig", llvm_bin=root / "llvm"
+                output_dir=root / "out", profile_dir=root / "night", target=target, zig="zig", llvm_bin=root / "llvm"
             )
             try:
                 return stale.run_candidate(arguments), apply_profile
@@ -339,6 +341,19 @@ class RunCandidateTests(unittest.TestCase):
         drifted = records(missing_names=[f"f{index}" for index in range(11)])
         with self.assertRaisesRegex(PgsoError, "11 of 100 profiled functions drifted"):
             self.run_candidate(drifted, 100)
+
+    def test_only_a_target_with_startup_scenarios_uses_the_startup_lists(self) -> None:
+        # macOS trains no startup scenarios, so its night writes no startup
+        # lists, and its nightly passes none to profile use.
+        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-macos")
+        self.assertFalse(self.read_text.called)
+        self.assertEqual(frozenset(), self.probe.call_args.args[2])
+        self.assertIsNone(apply_profile.call_args.kwargs["opt_size_functions"])
+        self.assertIsNone(apply_profile.call_args.kwargs["no_outline_functions"])
+        _, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100, target="aarch64-linux")
+        self.assertEqual(frozenset({"core.startup_cold"}), self.probe.call_args.args[2])
+        self.assertIsNotNone(apply_profile.call_args.kwargs["opt_size_functions"])
+        self.assertIsNotNone(apply_profile.call_args.kwargs["no_outline_functions"])
 
     def test_the_manifest_is_never_eligible(self) -> None:
         manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)
