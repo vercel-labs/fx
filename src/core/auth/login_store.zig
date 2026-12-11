@@ -82,6 +82,13 @@ pub fn validKey(key: []const u8) bool {
     return types.validGatewayTeam(key[0..split]) and types.validGatewayTeam(key[split + 1 ..]);
 }
 
+/// Whether `key` names no team, with or without its account: the key a
+/// sign-in files its login under before its team pick.
+pub fn namesNoTeam(key: []const u8) bool {
+    const team = if (std.mem.findScalar(u8, key, account_separator)) |split| key[split + 1 ..] else key;
+    return std.mem.eql(u8, team, no_team);
+}
+
 /// Whether `key` names an account as well as a team.
 pub fn hasAccount(key: []const u8) bool {
     return std.mem.findScalar(u8, key, account_separator) != null;

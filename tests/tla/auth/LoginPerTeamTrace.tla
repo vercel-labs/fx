@@ -135,7 +135,7 @@ M == INSTANCE LoginPerTeam WITH
     ReplaceWholeStore <- FALSE, KeyLockSharedItem <- FALSE, StaleIndex <- FALSE,
     WatchOneKey <- FALSE, CopyLegacy <- FALSE, KeyedInOldItem <- FALSE,
     UnreadableIsEnded <- FALSE, SwitchAllEveryChat <- FALSE,
-    TeamPickCopies <- FALSE, SignInWritesOther <- FALSE,
+    TeamPickCopies <- FALSE, SignInWritesOther <- FALSE, LegacyFallbackAnyKey <- FALSE,
     store <- [k \in ObsKeys |-> Absent], entry <- MEntry, cred <- MCred,
     famAcct <- famAcct, index <- MIndex, legacy <- legacy,
     lock <- [l \in ObsKeys \cup {"auth"} \cup ObsCreds |-> None],

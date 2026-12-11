@@ -85,6 +85,9 @@ const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_MCP_OAUTH_CREDENTIALS_V1",
   "FX_TEST_MOD_HEADER_UNSET",
   "FX_TEST_MOD_VAULT_UNSET",
+  // The Keychain service prefix of the login store's items in unit tests
+  // (`native_keychain.zig` `test_login_entry_service_prefix`), not a switch.
+  "FX_TEST_OAUTH_LOGIN_V2",
   "FX_TEST_SETTINGS_TEAM",
   "FX_TEST_SHELL_PARITY_ALL_SHELLS",
   "FX_TEST_SNAPSHOT_MARKER",

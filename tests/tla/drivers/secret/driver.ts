@@ -71,6 +71,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { anyFxLoginStored, fxLoginStoreSnapshot, storedKeyedFxLogin } from "../../../e2e/fx-login-store";
 import { REPO_ROOT, TLA_ROOT, fxBin, outDir, runTlc, writeJson } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "secret");
@@ -151,7 +152,9 @@ class Run {
   constructor(readonly name: string) {
     this.root = join(out, name);
     this.home = join(this.root, "home");
-    this.fxHome = join(this.root, "fx-home");
+    // FX_HOME is the profile folder under HOME, so the fx login store's
+    // helpers (tests/e2e/fx-login-store.ts) read the files fx writes.
+    this.fxHome = join(this.home, ".fx");
     this.binDir = join(this.root, "bin");
     for (const dir of [this.root, this.home, this.fxHome, this.binDir]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(this.fxHome, 0o700);
@@ -183,6 +186,19 @@ class Run {
   saved(file: string): string {
     const path = join(this.fxHome, file);
     return existsSync(path) ? readFileSync(path, "utf8") : "";
+  }
+
+  // The fx login fx reads now: the login store's last key, else the old
+  // record a new fx has not moved yet; "" when there is none.
+  savedFxLogin(): string {
+    const keyed = storedKeyedFxLogin(this.home);
+    return keyed ? JSON.stringify(keyed) : this.saved("auth.json");
+  }
+
+  // No fx login is left: no old record, no key in the index, no credential.
+  noFxLogin(): boolean {
+    return !anyFxLoginStored(this.home) &&
+      !Object.keys(fxLoginStoreSnapshot(this.home)).some((path) => path.startsWith("credentials/"));
   }
 
   // A secret the run carried in a request or a saved session.
@@ -631,7 +647,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["login"], vercelEnv(issuer.base, gateway));
         const poll = issuer.requests.find((r) => r.path === "/oauth/token");
         run.expect("the token poll carried the device code", poll?.body.includes(tokens.device) ?? false);
-        run.expect("the saved session holds the refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the refresh token", run.savedFxLogin().includes(tokens.refresh));
         return result;
       } finally {
         gateway.stop();
@@ -651,7 +667,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], vercelEnv(issuer.base, gateway));
         const refresh = issuer.requests.find((r) => r.path === "/oauth/token");
         run.expect("the refresh request carried the saved refresh token", refresh?.body.includes(old.refresh) ?? false);
-        run.expect("the saved session holds the new refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the new refresh token", run.savedFxLogin().includes(tokens.refresh));
         run.expect("the gateway answered a model request with the new token",
           gateway.requests.some((r: { headers: Headers }) => r.headers.get("authorization") === `Bearer ${tokens.access}`));
         return result;
@@ -698,12 +714,12 @@ const scenarios: Scenario[] = [
           () => issuer.requests.some((r) => r.path === "/oauth/token"));
         release();
         run.expect("the first fx was killed while it refreshed", killed.code !== 0);
-        run.expect("the saved login survived the kill", run.saved("auth.json").includes(old.refresh));
+        run.expect("the saved login survived the kill", run.savedFxLogin().includes(old.refresh));
         // The next fx refreshes the same saved login and saves the new one.
         const result = await run.fx(["ask", "--json", "--no-save", "Answer directly."], env);
         const refreshes = issuer.requests.filter((r) => r.path === "/oauth/token" && r.body.includes(old.refresh));
         run.expect("the next fx sent the saved refresh token again", refreshes.length === 2);
-        run.expect("the saved session holds the new refresh token", run.saved("auth.json").includes(tokens.refresh));
+        run.expect("the saved session holds the new refresh token", run.savedFxLogin().includes(tokens.refresh));
         return result;
       } finally {
         release();
@@ -723,7 +739,7 @@ const scenarios: Scenario[] = [
         const result = await run.fx(["logout"], vercelEnv(issuer.base, gateway));
         const revoke = issuer.requests.find((r) => r.path === "/oauth/revoke" && r.body.includes(old.refresh));
         run.expect("a revocation carried the saved refresh token", revoke !== undefined);
-        run.expect("the session was removed", !existsSync(join(run.fxHome, "auth.json")));
+        run.expect("the session was removed", run.noFxLogin());
         return result;
       } finally {
         gateway.stop();

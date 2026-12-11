@@ -13,6 +13,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { bearer, unauthorized } from "./fx-login-fakes";
+import { anyFxLoginStored, signInKeyedFxLogin } from "./fx-login-store";
 import { rootSessionIds } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -86,7 +87,9 @@ function startIssuer(teams: Team[]) {
   const codes: Array<{ deviceCode: string; userCode: string; grant?: Grant; redeemed: boolean }> = [];
   const refreshes: string[] = [];
   const reusedRefreshTokens: string[] = [];
+  const requests: Array<{ path: string; authorization: string }> = [];
   let refreshMode: "rotate" | "refuse" = "rotate";
+  let revocationsFail = false;
 
   const issue = (login: string, account?: string) => {
     const generation = (generations.get(login) ?? 0) + 1;
@@ -104,6 +107,7 @@ function startIssuer(teams: Team[]) {
     async fetch(request) {
       const url = new URL(request.url);
       const base = `http://127.0.0.1:${server.port}`;
+      requests.push({ path: url.pathname, authorization: request.headers.get("authorization") ?? "" });
       switch (url.pathname) {
         case "/.well-known/openid-configuration":
           return Response.json({
@@ -159,6 +163,7 @@ function startIssuer(teams: Team[]) {
         case "/v2/teams":
           return Response.json({ teams });
         case "/oauth/revoke":
+          if (revocationsFail) return Response.json({ error: "server_error" }, { status: 500 });
           return Response.json({ revoked: true });
         default:
           return new Response("not found", { status: 404 });
@@ -169,6 +174,8 @@ function startIssuer(teams: Team[]) {
     url: `http://127.0.0.1:${server.port}`,
     refreshes,
     reusedRefreshTokens,
+    /** Every request, by path, with the bearer token it carried. */
+    requests,
     /** A login saved before the test starts, as `fx login` issued it. */
     seed(login: string) {
       return issue(login);
@@ -180,6 +187,10 @@ function startIssuer(teams: Team[]) {
     },
     refuseRenewals() {
       refreshMode = "refuse";
+    },
+    /** The issuer answers every revocation with a 500, as when it is down. */
+    failRevocations() {
+      revocationsFail = true;
     },
     stop() {
       server.stop(true);
@@ -199,16 +210,24 @@ function startWorld(teams: Team[]) {
   // the test refused, as AI Gateway refuses an expired or revoked one.
   const acceptedLogins = new Set<string>();
   const refusedTokens = new Set<string>();
-  const gateway = startDynamicFakeGateway((body) => {
+  // The first request of a prompt in `holds` waits for its promise before
+  // the gateway answers, so the test can change the store meanwhile.
+  const holds = new Map<string, Promise<void>>();
+  const gateway = startDynamicFakeGateway(async (body) => {
     const request = gateway.requests.at(-1)!;
     const prompt = body.match(PROMPT_MARK)?.at(-1) ?? "?";
     const token = bearer(request.headers);
     sent.push({ prompt, token, team: request.headers.get("x-vercel-ai-gateway-team") ?? "-" });
+    const hold = holds.get(prompt);
+    if (hold) {
+      holds.delete(prompt);
+      await hold;
+    }
     const login = loginOf(token);
     const live = login !== undefined && acceptedLogins.has(login) && !refusedTokens.has(token);
     return live ? fakeGatewayFinalText(answerOf(prompt)) : unauthorized();
   });
-  const world = { home, issuer, gateway, sent, acceptedLogins, refusedTokens, sessions: [] as TmuxSession[], stderrPaths: [] as string[] };
+  const world = { home, issuer, gateway, sent, acceptedLogins, refusedTokens, holds, sessions: [] as TmuxSession[], stderrPaths: [] as string[] };
   worlds.push(world);
   return world;
 }
@@ -257,6 +276,29 @@ function writeOldRecord(
   }) + "\n", { mode: 0o600 });
   chmodSync(staged, 0o600);
   renameSync(staged, path);
+}
+
+/** Saves `login` for `team` in the login store, as a new fx's sign-in does. */
+function seedKeyedLogin(world: World, login: { access: string; refresh: string }, team: Team): void {
+  signInKeyedFxLogin(world.home, {
+    issuer: world.issuer.url,
+    client_id: CLIENT_ID,
+    access_token: login.access,
+    refresh_token: login.refresh,
+    expires_at_ms: Date.now() + 60 * 60 * 1000,
+    scope: "openid offline_access use:ai-gateway",
+    token_type: "Bearer",
+    team_id: team.id,
+    team_slug: team.slug,
+  });
+}
+
+/** A file where the login store's entries folder belongs: fx can neither
+ * open the login store nor move an old record into it. */
+function makeLoginStoreUnopenable(world: World): void {
+  const logins = join(world.home, ".fx", "logins");
+  renameSync(logins, `${logins}.aside`);
+  writeFileSync(logins, "not a folder\n", { mode: 0o600 });
 }
 
 async function startChat(world: World, name: string, args: string[] = []): Promise<TmuxSession> {
@@ -358,7 +400,7 @@ function storedLogins(world: World): StoredLogin[] {
   if (existsSync(join(fx, "auth.json"))) logins.push({ file: "auth.json", ...read("auth.json") });
   const index = existsSync(join(fx, "logins.json")) ? read("logins.json") : null;
   const listed = new Set<string>(index?.keys ?? []);
-  if (!existsSync(join(fx, "logins"))) return logins;
+  if (!existsSync(join(fx, "logins")) || !statSync(join(fx, "logins")).isDirectory()) return logins;
   for (const name of readdirSync(join(fx, "logins")).sort()) {
     if (!name.endsWith(".json") || !listed.has(name.slice(0, -".json".length))) continue;
     const entry = read(join("logins", name));
@@ -830,6 +872,121 @@ tmuxTest(
       console.log(`case 10 after /login: ${signedInAgain ? "signed in again (new login a3)" : "took team A's saved login"}; answered ${prompt}`);
       expect(lastSent(world, prompt)).toEqual(expected);
       expect(world.sent.filter((entry) => entry.token === "tok-b1-1" || entry.team === TEAM_B.id)).toEqual([]);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+// An old fx's one-login record for another team never reaches a chat, even
+// when the login store cannot open and fx reads that record instead: fx
+// never moves a chat to another team or account the person did not choose.
+const TEAM_B_SENT = (world: World) => world.sent.filter((entry) => entry.token === "tok-b1-1" || entry.team === TEAM_B.id);
+
+tmuxTest(
+  "a chat on team A never sends an old fx's team B record when the login store cannot open",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_A);
+      world.acceptedLogins.add("a1");
+      world.acceptedLogins.add("b1");
+      const chat = await startChat(world, "chat1");
+      expect(await sendAndWait(chat, "Q-c1-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // An old fx signs in to team B and saves its one record, the login
+      // store stops opening, and AI Gateway refuses team A's token.
+      writeOldRecord(world, world.issuer.seed("b1"), { team_id: TEAM_B.id, team_slug: TEAM_B.slug });
+      makeLoginStoreUnopenable(world);
+      world.acceptedLogins.delete("a1");
+      await chat.sendText("Q-c1-2 answer on team A only.");
+      await chat.waitForPane(
+        (pane) => pane.includes("ANSWER-c1-2") || WAITING_FOR_SIGN_IN.test(pane) || /auth:|sign in/i.test(pane),
+        TIMEOUT,
+      );
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(TEAM_B_SENT(world)).toEqual([]);
+      expect(await chat.capturePane()).not.toContain("ANSWER-c1-2");
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "fx ask on team A never sends an old fx's team B record when the login store cannot open",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_A);
+      world.acceptedLogins.add("a1");
+      world.acceptedLogins.add("b1");
+      let release!: () => void;
+      world.holds.set("Q-c1-1", new Promise<void>((resolve) => { release = resolve; }));
+      const ask = runFx(["ask", "--no-save", "Q-c1-1 answer on team A only."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(await waitUntil(() => sentFor(world, "Q-c1-1").length > 0, TIMEOUT)).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+
+      // While the first request waits: an old fx saves its team B record,
+      // the login store stops opening, and AI Gateway refuses team A's token.
+      writeOldRecord(world, world.issuer.seed("b1"), { team_id: TEAM_B.id, team_slug: TEAM_B.slug });
+      makeLoginStoreUnopenable(world);
+      world.acceptedLogins.delete("a1");
+      release();
+      const result = await ask;
+      expect(TEAM_B_SENT(world)).toEqual([]);
+      expect(result.stdout).not.toContain("ANSWER-c1-1");
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+tmuxTest(
+  "a first sign-in of an account, a team pick, and a sign-out the issuer cannot revoke leave no usable login",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      world.acceptedLogins.add("x1");
+      world.issuer.failRevocations();
+      const chat = await startChat(world, "chat1");
+      // The first sign-in: no team is remembered, and the token reply names
+      // the account in its id_token.
+      await chat.sendText("/login");
+      await chat.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
+      await chat.sendKeys("Enter");
+      await chat.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+      await chat.sendKeys("Enter");
+      const shown = await chat.waitForText(/CODE-\d+/, TIMEOUT);
+      world.issuer.approve(shown.match(/(CODE-\d+)/)![1]!, { login: "x1", account: "acct_x" });
+      // The team list after a sign-in names the teams and starts on the first.
+      await chat.waitForPane((pane) => pane.includes("Vercel team · Search:") && /›\s*Team A/.test(pane) && pane.includes("Team B"), TIMEOUT);
+      await chat.sendKeys("Enter");
+      await chat.waitForPane((pane) => !pane.includes("Vercel team · Search:"), TIMEOUT);
+      expect(await sendAndWait(chat, "Q-c1-1 answer on team A.")).toBe(true);
+      expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-x1-1", team: TEAM_A.id });
+
+      await chat.sendText("/logout");
+      await chat.waitForText("Signed out of fx.", TIMEOUT);
+      const fx = join(world.home, ".fx");
+      const index = existsSync(join(fx, "logins.json")) ? JSON.parse(readFileSync(join(fx, "logins.json"), "utf8")) : { keys: [] };
+      const credentials = existsSync(join(fx, "credentials")) ? readdirSync(join(fx, "credentials")).filter((name) => name.endsWith(".json")) : [];
+      const state = `index: ${JSON.stringify(index)}, credentials: ${JSON.stringify(credentials)}`;
+      expect(anyFxLoginStored(world.home), state).toBe(false);
+      expect(credentials).toEqual([]);
+      expect(index.keys ?? []).not.toContain("acct_x._");
+      expect(existsSync(join(fx, "logins", "acct_x._.json"))).toBe(false);
+
+      // A signed-out profile cannot reach the login through `fx teams`.
+      const issuerBefore = world.issuer.requests.length;
+      const modelsBefore = world.gateway.modelRequests.length;
+      const teams = await runFx(["teams"], { env: fxEnv(world, "teams"), stdin: "\n", timeoutMs: TIMEOUT });
+      const used = [
+        ...world.issuer.requests.slice(issuerBefore).map((request) => `issuer ${request.path} ${request.authorization}`),
+        ...world.gateway.modelRequests.slice(modelsBefore).map((request) => `models ${request.headers.get("authorization") ?? ""}`),
+      ].filter((line) => line.includes("tok-x1-"));
+      expect(used).toEqual([]);
+      expect(teams.code, `stdout: ${teams.stdout}\nstderr: ${teams.stderr}`).not.toBe(0);
+      expect(`${teams.stdout}\n${teams.stderr}`).toMatch(/fx login|sign in/i);
     });
   },
   TEST_TIMEOUT,

@@ -15,6 +15,7 @@ import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } = await targetHelpers();
 const { startFakeIssuer } = await targetModule("fx-login-fakes.ts");
+const { fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } = await targetModule("fx-login-store.ts");
 const PYTHON = Bun.which("python3");
 
 type ModelState = {
@@ -290,25 +291,21 @@ function writeSampleTape(path: string) {
   writeFileSync(path, Buffer.concat([magic, header, ver, frames]));
 }
 
-function writeAuthJson(home: string, teamId: string, issuer: string) {
-  const fxDir = join(home, ".fx");
-  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(fxDir, "auth.json"),
-    JSON.stringify({
-      version: 1,
-      issuer,
-      client_id: "test-client",
-      access_token: "seeded-token",
-      refresh_token: "seeded-refresh",
-      expires_at_ms: Date.now() + 3600_000,
-      scope: "openid",
-      token_type: "Bearer",
-      team_id: teamId,
-      team_slug: "team-old",
-    }),
-    { mode: 0o600 },
-  );
+/// Saves an fx login for `teamId` in the login store, as a sign-in in a new
+/// fx does, and makes it the last key, so `fx teams` starts from it with no
+/// old record to move.
+function writeKeyedLogin(home: string, teamId: string, issuer: string) {
+  signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: "seeded-token",
+    refresh_token: "seeded-refresh",
+    expires_at_ms: Date.now() + 3600_000,
+    scope: "openid",
+    token_type: "Bearer",
+    team_id: teamId,
+    team_slug: "team-old",
+  });
 }
 
 describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
@@ -373,7 +370,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         },
       });
       try {
-        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        writeKeyedLogin(home, "team_old", `http://127.0.0.1:${issuer.port}`);
         mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
         const openTeams = await runPty({
           mode: "open",
@@ -389,10 +386,14 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           },
         });
         expect(openTeams).toEqual({ status: 0, stderr: "" });
-        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_two");
+        // The pick is the last key now, on the same login: no new token.
+        expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_two", access_token: "seeded-token" });
+        // The team it left keeps its own entry.
+        expect(storedKeyedFxLogin(home, "team_old")?.team_id).toBe("team_old");
         mark({ termState: "open", phase: "done", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "ok_0", msgPrinted: "none" });
 
-        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        writeKeyedLogin(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        const before = fxLoginStoreSnapshot(home);
         const closedTeams = await runPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -405,7 +406,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           },
         });
         expect(closedTeams).toEqual({ status: 129, stderr: "" });
-        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_old");
+        // The hung-up pick saved nothing: every stored login file is as it was.
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
+        expect(storedKeyedFxLogin(home)?.team_id).toBe("team_old");
         mark({ termState: "hung_up", phase: "subcmd_catch", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
       } finally {

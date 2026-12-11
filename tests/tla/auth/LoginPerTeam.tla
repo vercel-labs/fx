@@ -18,7 +18,11 @@
 \* its own under auth.lock, reads it back, and only then deletes the old
 \* record: a stated exception to RULES.md R3.5, the same as the file-to-
 \* Keychain move, since two live copies of one rotating login redeem one
-\* refresh token twice (NoSpentRefresh, planted bug CopyLegacy).
+\* refresh token twice (NoSpentRefresh, planted bug CopyLegacy). When the
+\* store cannot open, or the move failed, a new fx reads the old record in
+\* place, but only for a chat whose own key the record is (LegacyServe;
+\* planted bug LegacyFallbackAnyKey: a team-A chat replays with team B's
+\* old record).
 \* Design "current" is fx before that store; design "A" is the rejected
 \* alternative, kept as it was compared. Still design, not landed: the
 \* "ended" fact (a refused renewal still removes the key's entry), renewal
@@ -100,7 +104,8 @@ CONSTANTS
     UnreadableIsEnded,  \* a failed store read marks the login ended
     SwitchAllEveryChat, \* switch-all moves every chat on the key
     TeamPickCopies,     \* B: a team pick copies the token into a credential of its own
-    SignInWritesOther   \* B: a sign-in of account Y writes account X's credential
+    SignInWritesOther,  \* B: a sign-in of account Y writes account X's credential
+    LegacyFallbackAnyKey  \* B: the old record read in place serves a chat on any key
 
 None == "none"
 Shell == "shell"
@@ -115,8 +120,11 @@ NoOp == [kind |-> "none", k |-> None, by |-> None, c |-> None]
 EntryNone == [cred |-> None, limited |-> FALSE]
 CredIds == Accounts \cup OwnIds
 AllItem == "all"
+\* The keyed store itself, as an item whose read fails: busy while the store
+\* cannot open ("B", with an old fx on the profile).
+StoreItem == "store"
 \* Keychain items: the credentials in "B", the one item otherwise.
-Items == IF Design = "B" THEN CredIds ELSE {AllItem}
+Items == IF Design = "B" THEN CredIds \cup (IF WithLegacy THEN {StoreItem} ELSE {}) ELSE {AllItem}
 \* A lock per key only in A's planted bug; one lock otherwise ("B" locks
 \* credentials, see OpLocks).
 KeyLocked == Design = "A" /\ KeyLockSharedItem
@@ -142,7 +150,7 @@ VARIABLES
     chosen,     \* chat -> the key the person chose for it (ghost)
     cst,        \* chat -> "run" | "wait_ended" | "wait_limit"
     lines,      \* chat -> lines it shows for its problem
-    busy,       \* items whose next read fails (Keychain timeout)
+    busy,       \* items whose next read fails (Keychain timeout; StoreItem: the store cannot open)
     nextFam,    \* the next login family a sign-in creates
     spent,      \* redeemed refresh tokens
     wanted,     \* keys the person signed in to and did not sign out (ghost)
@@ -633,12 +641,30 @@ TeamPick(c, k) ==
     /\ UNCHANGED <<store, famAcct, legacy, lock, wop, snap, snapIndex, cst, lines, busy, nextFam,
                    spent, needs, acts, reused, falseEnded>>
 
+\* "B": the store cannot open, or the old record's move failed, so a new fx
+\* reads the old record in place. It serves chat c only when the record's key
+\* is c's own key (team, and account where known): c goes on with the
+\* record's login. With the planted bug it serves a chat on any key, which
+\* then sends under the record's key (NoSilentMove).
+LegacyServe(c) ==
+    /\ Design = "B"
+    /\ StoreItem \in busy
+    /\ legacy.k # None
+    /\ LegacyFallbackAnyKey \/ legacy.k = ckey[c]
+    /\ ckey[c] # legacy.k \/ cst[c] # "run"
+    /\ ckey' = [ckey EXCEPT ![c] = legacy.k]
+    /\ cst' = [cst EXCEPT ![c] = "run"]
+    /\ lines' = [lines EXCEPT ![c] = 0]
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, chosen,
+                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed>>
+
 \* The Keychain times out one read of an item, and later answers again. In
-\* "B" only a credential some entry uses is read.
+\* "B" only a credential some entry uses is read, and the store itself can
+\* fail to open.
 KeychainBusy(i) ==
     /\ EnvOk
     /\ i \notin busy
-    /\ Design = "B" => \E k \in Keys : entry[k].cred = i
+    /\ Design = "B" => (i = StoreItem \/ \E k \in Keys : entry[k].cred = i)
     /\ busy' = busy \cup {i}
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
@@ -659,7 +685,7 @@ Next ==
     \/ \E k \in Keys : StartOld("oldsignin", k) \/ Reset(k)
     \/ StartOld("oldrefresh", None)
     \/ \E w \in Writers : Commit(w)
-    \/ \E c \in Chats : Stop(c)
+    \/ \E c \in Chats : Stop(c) \/ LegacyServe(c)
     \/ \E c \in Chats, k \in Keys : SwitchOne(c, k) \/ Setup(c, k) \/ TeamPick(c, k)
     \/ \E k \in Keys : \E from \in Keys : SwitchAll(from, k)
     \/ \E i \in Items : KeychainBusy(i) \/ KeychainBack(i)

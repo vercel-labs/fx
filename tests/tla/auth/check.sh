@@ -43,6 +43,8 @@
 #                         of its own, so two teams redeem it                 NoSpentRefresh
 #   b-sign-in-writes-other-account  a sign-in of account Y writes account X's
 #                         credential                                         NoLostLogin
+#   b-legacy-fallback-any-key  the old record read in place, while the store
+#                         cannot open, serves a chat on another key          NoSilentMove
 #
 # tests/tla/drivers/auth/login-per-team.test.ts runs the built fx along
 # LoginPerTeamTrace.tla.
@@ -112,7 +114,8 @@ LPT=LoginPerTeam
 LPT_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
 $LPT-mutant-b-stale-index $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
 $LPT-mutant-b-copy-legacy $LPT-mutant-b-unreadable-ended $LPT-mutant-b-switch-all-every-chat
-$LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account"
+$LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
+$LPT-mutant-b-legacy-fallback-any-key"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
     pr) configs="$LPT-design-b $LPT-design-b-limit $LPT_MUTANTS" ;;
@@ -163,6 +166,7 @@ LoginPerTeamMC LoginPerTeam-mutant-b-unreadable-ended NoFalseEnded
 LoginPerTeamMC LoginPerTeam-mutant-b-switch-all-every-chat NoSilentMove
 LoginPerTeamMC LoginPerTeam-mutant-b-team-pick-copies-token NoSpentRefresh
 LoginPerTeamMC LoginPerTeam-mutant-b-sign-in-writes-other-account NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-b-legacy-fallback-any-key NoSilentMove
 LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -

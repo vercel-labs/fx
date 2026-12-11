@@ -38,7 +38,8 @@ cfg() {
         echo "    WithLimit = $limit"
         echo "    WithLegacy = $legacy"
         for m in ReplaceWholeStore KeyLockSharedItem StaleIndex WatchOneKey CopyLegacy \
-                 KeyedInOldItem UnreadableIsEnded SwitchAllEveryChat TeamPickCopies SignInWritesOther; do
+                 KeyedInOldItem UnreadableIsEnded SwitchAllEveryChat TeamPickCopies SignInWritesOther \
+                 LegacyFallbackAnyKey; do
             case " $mutants " in *" $m "*) v=TRUE ;; *) v=FALSE ;; esac
             echo "    $m = $v"
         done
@@ -85,6 +86,7 @@ cfg mutant-b-unreadable-ended B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE Unre
 cfg mutant-b-switch-all-every-chat B MCStartMixed MCAcctOne none 3 1 TRUE FALSE SwitchAllEveryChat -- NoSilentMove
 cfg mutant-b-team-pick-copies-token B MCStartMixed MCAcctOne two 3 1 FALSE FALSE TeamPickCopies -- NoSpentRefresh
 cfg mutant-b-sign-in-writes-other-account B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE SignInWritesOther -- NoLostLogin
+cfg mutant-b-legacy-fallback-any-key B MCStartMixed MCAcctOne two 3 1 FALSE TRUE LegacyFallbackAnyKey -- NoSilentMove
 
 # Random runs, longer and with more events than the exhaustive configs.
 cfg simulate-ideal B MCStartMixed MCAcctOne two 4 2 TRUE TRUE -- $ALL

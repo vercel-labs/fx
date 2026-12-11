@@ -1330,9 +1330,14 @@ fn takeCredentialFromSession(session: *oauth_session.Session, refreshed_at_ms: ?
     session.team_id = null;
     const team_slug = session.team_slug;
     session.team_slug = null;
+    // The Vercel account the login was saved under, when the sign-in named
+    // one: a login of another account is another authority.
+    const account_id = session.account_id;
+    session.account_id = null;
     return .{
         .token = token,
         .source = .fx_login,
+        .account_id = account_id,
         .team_id = team_id,
         .team_slug = team_slug,
         .refresh_after_ms = credentialRefreshAfterMs(session.expires_at_ms, refreshed_at_ms),
