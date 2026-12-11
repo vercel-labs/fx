@@ -48,6 +48,8 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const secret = @import("../auth/secret.zig");
 const types = @import("../shared/types.zig");
 const permissions = @import("../permissions/permissions.zig");
 const continuation = @import("../continuation/continuation.zig");
@@ -266,11 +268,11 @@ fn handoffField(word: ?[]const u8, name: []const u8) error{ControlKeyInvalid}!u6
 /// the handoff line, and `seen`'s digests. The caller owns the result and
 /// zeroes it before it frees it.
 fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_id: u64, seen: *const SeenSet) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer {
-        std.crypto.secureZero(u8, out.writer.buffer);
-        out.deinit();
-    }
+    // The writer gives back each block it grows out of, and the key is in
+    // each, so every block is wiped (R4.8). The result comes from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+    errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll(&std.fmt.bytesToHex(key.*, .lower));
     try w.print("\n{s} wait_seq={d} next_request_id={d} seen={d}\n", .{ handoff_label, wait_seq, next_request_id, seen.count() });
@@ -1711,6 +1713,22 @@ test "the key reads once from its fd as 64 hex digits, and the fd is closed afte
     const open = try writeKeySocket(hex, false);
     defer _ = std.c.close(open[1]);
     try std.testing.expectError(error.ControlKeyUnreadable, testReadKey(open[0], 50));
+}
+
+test "an upgrade relaunch's handoff gives back no block that still holds the key" {
+    const key = testKey(0xab);
+    const hex = std.fmt.bytesToHex(key, .lower);
+    // The key is written first and the seen ids after it, so the writer grows after it holds the key.
+    var seen: SeenSet = .empty;
+    defer seen.deinit(std.testing.allocator);
+    var digest: u64 = 0;
+    while (digest < 512) : (digest += 1) try seen.put(std.testing.allocator, digest, {});
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = &hex };
+    const bytes = try encodeHandoff(scan.allocator(), &key, 7, 42, &seen);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, &hex));
+    secret.zeroAndFree(scan.allocator(), bytes);
+    try scan.expectWiped();
 }
 
 test "an upgrade relaunch hands the same key, the counts, and the seen ids to the next fx through one close-on-exec socket" {
