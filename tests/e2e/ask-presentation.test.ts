@@ -605,7 +605,8 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // A URL inside the query or fragment shows by the same rule, so its user info stays hidden (FXC-3349).
+  // An `@` after the authority hides the whole URL, so the user info of a URL inside the query or fragment never
+  // shows (FXC-3349).
   test("a FX_GATEWAY_BASE_URL warning hides the user info of a URL inside its query or fragment", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -624,45 +625,46 @@ describe("fx ask presentation", () => {
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toStartWith(
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1?next=https://[redacted]@other.com/x#HTTP://[redacted]@o.com/ is ignored:",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=[redacted URL] is ignored:",
     );
     expect(result.stderr).not.toContain("tok_test_");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
   // A host that holds a `;`, a credential `;` parameter in a nested path, and nested user info that holds a `&`
-  // never show their secret (FXC-3429).
+  // never show their secret (FXC-3429). A value that is not plain hides the rest of the URL from there, and an `@`
+  // after the authority hides the whole URL.
   test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
     const cases = [
       { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "[redacted URL]" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
       // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
       // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
       { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
-      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
-      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
-      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
-      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
-      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
-      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "[redacted URL]" },
+      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "[redacted URL]" },
+      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "[redacted URL]" },
+      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "[redacted URL]" },
+      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "[redacted URL]" },
+      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "[redacted URL]" },
       // Nested user info that a `&` cuts runs past a `/` or `?` to an `@` in the fragment, or past an earlier `@` to
       // the last one (FXC-3596).
-      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/p?next=[redacted]" },
-      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "[redacted URL]" },
+      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "[redacted URL]" },
+      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "[redacted URL]" },
+      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "[redacted URL]" },
+      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "[redacted URL]" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -706,10 +708,11 @@ describe("fx ask presentation", () => {
 
   // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
   // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
-  // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
+  // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads, but a
+  // segment that holds it is not plain, so it shows as `[redacted]`.
   for (const [name, path, shownPath] of [
     ["a CR LF", "/v1\r\nX-Injected: 1", null],
-    ["a space", "/v1 x", "/v1 x"],
+    ["a space", "/v1 x", "/[redacted]"],
   ] as const) {
     test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
       const root = createRoot();
@@ -3687,8 +3690,9 @@ describe("fx ask shell startup files", () => {
 });
 
 describe("fx ask web_fetch URLs", () => {
-  // Each URL shows as the one URL reader shows it in every line fx ask writes: no user info, no credential value,
-  // and none of a URL no reader reads the same way.
+  // fx ask is an exit door: it masks each line it writes, at its writer, with JSON kept valid. The free text mask
+  // shows a URL by the one URL rule, so each line names its URL as `shown`: no marker shows, and the rest reads as
+  // written.
   const calls = [
     { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
     { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]&state=x" },
@@ -3697,44 +3701,45 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
     { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
     { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
-    // A URL inside a query or fragment value shows by the same rule (FXC-3349).
-    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
-    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
-    // A url that is not a string shows none of it, and its error names no URL (FXC-3432).
-    { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "[redacted URL]", errorNamesUrl: false },
-    { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "[redacted URL]", errorNamesUrl: false },
+    // An `@` after the authority hides the whole URL, so a URL inside a query or fragment value never shows its user
+    // info (FXC-3349).
+    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "[redacted URL]" },
+    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "[redacted URL]" },
+    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "[redacted URL]" },
+    // A url that is not a string names no URL, so its start shows none of it and its error names none (FXC-3432).
+    { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "", errorNamesUrl: false },
+    { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "", errorNamesUrl: false },
     // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
-    // `&` never show their secret (FXC-3429).
+    // `&` never show their secret (FXC-3429). A value that is not plain hides the rest of the URL from there.
     { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
-    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
-    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "[redacted URL]" },
+    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "[redacted URL]" },
+    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "[redacted URL]" },
+    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "[redacted URL]" },
     { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
     // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
     // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
     { id: "fetch_byp1", url: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
-    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
-    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
-    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
-    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
-    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
-    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
-    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
-    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "https://example.com:443/[redacted]" },
+    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "[redacted URL]" },
+    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "[redacted URL]" },
+    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "[redacted URL]" },
     // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@` (FXC-3596).
-    { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-    { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+    { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "[redacted URL]" },
+    { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "[redacted URL]" },
   ];
 
   function fetchGateway() {
@@ -3769,6 +3774,7 @@ describe("fx ask web_fetch URLs", () => {
       expect(result.stdout, mode).not.toContain("tok_test_");
       expect(result.stderr, mode).not.toContain("tok_test_");
       if (mode !== "--stream-events") continue;
+      // Each line parses: the writer masks JSON strings, never raw JSON bytes.
       const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
       for (const call of calls) {
         const start = events.find((event) => event.type === "tool_start" && event.call_id === call.id);
@@ -3779,4 +3785,102 @@ describe("fx ask web_fetch URLs", () => {
       }
     }
   }, TIMEOUT * 2);
+});
+
+describe("fx ask masks each line at its writer", () => {
+  // The screens show the real text; fx ask's stdout and stderr leave the person's screen, to CI logs and pipes,
+  // so they mask at the writer, once, with JSON kept valid.
+  const command = "true API_KEY=tok_test_EXIT_CMD1 https://user:tok_test_EXIT_CMD2@example.com/x";
+  // web_fetch refuses a URL with a password before it sends anything.
+  const fetchUrl = "https://user:tok_test_EXIT_URL1@example.com/p";
+  // The answer streams a URL and a key in pieces, as a model does.
+  const answer = ["Checked https://user:tok_", "test_EXIT_ANS1@exa", "mple.com/p and API_KEY=tok_te", "st_EXIT_ANS2 ok.\n", "Done.\n"];
+
+  function exitGateway() {
+    return startFakeGateway([
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "exit_cmd", toolName: "shell", input: { request: { action: "run", command, yield_time_ms: 30_000 } } },
+        { type: "tool-call", toolCallId: "exit_fetch", toolName: "web_fetch", input: { url: fetchUrl } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewaySse([
+        ...answer.map((delta) => ({ type: "text-delta", id: "answer_1", delta })),
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } } },
+      ]),
+    ]);
+  }
+
+  for (const mode of ["text", "--json", "--stream-events"]) {
+    test(`fx ask ${mode} writes no secret of a command, a fetch URL, or a streamed answer`, async () => {
+      const root = createRoot();
+      const gateway = exitGateway();
+      gateways.push(gateway);
+      const args = ["ask", "--yolo", "--no-save", "--no-color", ...(mode === "text" ? [] : [mode]), "Check them."];
+      const result = await runFx(args, { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT });
+      expect(result.code, result.stderr).toBe(0);
+      // The model still gets its own calls back as it wrote them.
+      expect(gateway.requests[1]!.body).toContain("tok_test_EXIT_CMD1");
+      expect(result.stdout, mode).not.toContain("tok_test_EXIT");
+      expect(result.stderr, mode).not.toContain("tok_test_EXIT");
+      if (mode === "text") {
+        expect(result.stdout).toContain("Checked https://");
+        expect(result.stdout).toContain("Done.\n");
+        expect(result.stderr).toContain("true API_KEY=[redacted]");
+        return;
+      }
+      if (mode === "--json") {
+        const json = JSON.parse(result.stdout.trim()) as any;
+        const shell = json.tool_calls.find((call: any) => call.name === "shell");
+        expect(shell.command_result.command).toStartWith("true API_KEY=[redacted]");
+        return;
+      }
+      const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+      const target = (id: string) => events.find((event) => event.type === "tool_start" && event.call_id === id)?.target;
+      expect(target("exit_cmd")).toStartWith("true API_KEY=[redacted]");
+      expect(target("exit_fetch")).toStartWith("https://");
+    }, TIMEOUT);
+  }
+
+  test("fx ask masks a command's output line whose secret the command writes in two pieces", async () => {
+    const root = createRoot();
+    // `\137` is `_`, so only the output, never the command, holds `st_SPLIT`. The command runner hands on a line
+    // longer than 4 KiB before it ends, so the 4090 spaces put its cut inside the password.
+    const split = "printf '%4090s' ''; printf ' https://user:tok_te'; sleep 1; printf 'st\\137SPLIT@h.com/\\n'";
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("split_cmd", "shell", { request: { action: "run", command: split, yield_time_ms: 30_000 } }),
+      fakeGatewayFinalText("SPLIT_DONE\n"),
+    ]);
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--yolo", "--no-save", "--no-color", "Print it."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    // The model gets the output as the command wrote it.
+    expect(gateway.requests[1]!.body).toContain("tok_test_SPLIT");
+    expect(result.stderr).toContain("https://[redacted]@h.com/");
+    expect(result.stderr).not.toContain("st_SPLIT");
+  }, TIMEOUT);
+
+  test("a debug trace file masks each line at its writer", async () => {
+    const root = createRoot();
+    // grep_files names a file it skips in the trace (`grep_search.isLineText`).
+    writeFileSync(join(root.workspace, "API_KEY=tok_test_TRACE1.txt"), Buffer.concat([Buffer.from("needle "), Buffer.from([0xff, 0xfe]), Buffer.from("\n")]));
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("exit_grep", "grep_files", { pattern: "needle" }),
+      fakeGatewayFinalText("TRACE_DONE\n"),
+    ]);
+    gateways.push(gateway);
+    const tracePath = join(root.root, "trace.log");
+    const result = await runFx(["ask", "--no-save", "Find the needle."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).toContain("grep_files skipped non-text file");
+    expect(trace).not.toContain("tok_test_TRACE1");
+  }, TIMEOUT);
 });

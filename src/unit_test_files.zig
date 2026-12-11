@@ -515,6 +515,7 @@ test {
     _ = @import("core/session/write_test_controls.zig");
     _ = @import("core/shared/agent_frame.zig");
     _ = @import("core/shared/ascii_case.zig");
+    _ = @import("core/shared/exit_door.zig");
     _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/bounded_process.zig");
     _ = @import("core/shared/cert_der_check.zig");

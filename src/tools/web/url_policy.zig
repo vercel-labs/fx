@@ -5,6 +5,8 @@ const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const url_reader = @import("../../core/shared/url_reader.zig");
+const url_reader_oracle = @import("../../core/shared/url_reader_oracle.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const permissions = @import("../../core/permissions/permissions.zig");
 
 pub const Error = error{
@@ -1005,6 +1007,19 @@ test "url_reader shows no marked secret and only the host fx fetches, on fuzzed 
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "https://user:pw@example.com:8080/p?q=zig&token=x#access_token=y&state=z",
+            // A lax reader takes all before the last `@` as user info, so a
+            // plain segment before it may hold a password: the `@` rule.
+            "https://example.com/u:tok_test_AT1/@b.com/x",
+            // A nested URL's `;token=` path parameter runs past the `&`
+            // that ends the outer pair, so nothing after the first part that
+            // is not plain may show: the stop rule.
+            "https://example.com/p?next=https://a.com/x;token=y&tok_test_ST1",
+            // A URL nested in a path, raw or percent-encoded: each reader
+            // splits its parts on the same `/`, so each part shows by its
+            // own rule.
+            "https://example.com/r/https://%3Atok_test_NP1/x",
+            "https://example.com/r/https%3A%2F%2Fuser:tok_test_NP2%40b.com/x",
+            "https://example.com/r/https%3A//a.com/x%3Ftoken=tok_test_NP3/y?q=1",
         }) ++ @import("fuzz_corpus").url_reader.*),
     });
 }
@@ -1173,6 +1188,97 @@ fn appendMarkedNestedUrl(alloc: Allocator, smith: *std.testing.Smith, out: *std.
     }
 }
 
+/// The schemes of the reader-set oracle's text: the ones fx reads, and ones
+/// that WHATWG, a server or a decoder reads as a URL where fx may not.
+const oracle_schemes = [_][]const u8{ "https://", "http://", "HTTPS://", "hTtP://", "https:", "https:/", "https:\\", "https:\\\\", "https:/\\", "postgres://", "s3://", "https%3A%2F%2F", "https%3a//" };
+const oracle_hosts = [_][]const u8{ "example.com", "a.com", "Example.COM.", "8.8.8.8", "[::1]", "a-b.example" };
+/// What follows the outer host, so that no marker becomes part of it.
+const oracle_host_ends = [_][]const u8{ "/", "?", "#", ":8080/", ":443?", "//", ":/" };
+/// What can sit in the outer user info between two markers: a byte that no
+/// host holds, so the authority still ends after the host.
+const oracle_user_info_breaks = [_][]const u8{ "&", ";", ",", "=", ":", "!", "%40", "%2F", "%3F", "%23" };
+/// The delimiters, words, credential keys and token starts between markers.
+const oracle_pieces = [_][]const u8{
+    "/",             "\\",    "?",             "#",    "@",   "&",          ";",     ",",      "=",    ":",
+    "%40",           "%2F",   "%3A",           "%3B",  "%26", "%23",        "%3F",   "%5C",    "%3D",  "+",
+    " ",             "user",  "pw",            "1234", "p",   "zig",        "a.com", "token=", "sig=", "key=",
+    "access_token=", "next=", "redirect_uri=", "q=",   "x",   "[redacted]", "sk-",
+};
+
+/// Text for the reader-set oracle: an http or https URL whose user info and
+/// later pieces hold markers (`tok_test_M` and a number), mixed with
+/// delimiters, credential keys, nested URLs and escapes. No marker is ever
+/// part of the outer host, which every reader reads the same.
+fn appendOracleText(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    var markers: usize = 0;
+    try out.appendSlice(alloc, oracle_schemes[smith.index(4)]);
+    switch (smith.index(4)) {
+        0 => {},
+        1 => {
+            try appendOracleMarker(alloc, out, &markers);
+            try out.append(alloc, '@');
+        },
+        2 => {
+            try out.appendSlice(alloc, "user:");
+            try appendOracleMarker(alloc, out, &markers);
+            try out.append(alloc, '@');
+        },
+        else => {
+            try out.appendSlice(alloc, "user:");
+            try appendOracleMarker(alloc, out, &markers);
+            try out.appendSlice(alloc, oracle_user_info_breaks[smith.index(oracle_user_info_breaks.len)]);
+            try appendOracleMarker(alloc, out, &markers);
+            try out.append(alloc, '@');
+        },
+    }
+    try out.appendSlice(alloc, oracle_hosts[smith.index(oracle_hosts.len)]);
+    try out.appendSlice(alloc, oracle_host_ends[smith.index(oracle_host_ends.len)]);
+    for (0..smith.valueRangeAtMost(u8, 1, 24)) |_| switch (smith.index(5)) {
+        0 => try appendOracleMarker(alloc, out, &markers),
+        1 => try out.appendSlice(alloc, oracle_schemes[smith.index(oracle_schemes.len)]),
+        else => try out.appendSlice(alloc, oracle_pieces[smith.index(oracle_pieces.len)]),
+    };
+}
+
+fn appendOracleMarker(alloc: Allocator, out: *std.ArrayList(u8), markers: *usize) !void {
+    try out.print(alloc, "{s}M{d}", .{ url_reader_oracle.marker_prefix, markers.* });
+    markers.* += 1;
+}
+
+test "the url_reader oracle's reader models take the parts that each reader reads as secret" {
+    const alloc = std.testing.allocator;
+    const Case = struct { model: url_reader_oracle.Model, text: []const u8, secret: []const u8 };
+    const cases = [_]Case{
+        .{ .model = .rfc3986, .text = "https://u:pw1@h/p?token=v1&q=z", .secret = "u:pw1" },
+        .{ .model = .rfc3986, .text = "https://h/p?q=z&token=v1#a", .secret = "v1" },
+        .{ .model = .rfc3986, .text = "https://h/p;sig=v2/x", .secret = "v2" },
+        .{ .model = .rfc3986, .text = "https://h/p?next=https://u:pw2@b/x", .secret = "u:pw2" },
+        .{ .model = .rfc3986, .text = "https://h/p?next=https%3A%2F%2Fu%3Apw3%40b", .secret = "u%3Apw3" },
+        .{ .model = .whatwg, .text = "https://h/r/https:\\\\u:pw4@b", .secret = "u:pw4" },
+        .{ .model = .whatwg, .text = "https://h/r/https:u:pw5@b", .secret = "u:pw5" },
+        .{ .model = .lax, .text = "https://h/p?q=v6#f@b", .secret = "h/p?q=v6#f" },
+        .{ .model = .lax, .text = "https://h/r/https://u:pw7?x=v7@b", .secret = "u:pw7?x=v7" },
+        .{ .model = .pairs, .text = "https://h/p?a=1;token=v8", .secret = "v8" },
+    };
+    for (cases) |case| {
+        var ranges: url_reader_oracle.Ranges = .empty;
+        defer ranges.deinit(alloc);
+        try url_reader_oracle.secretRanges(alloc, case.model, case.text, &ranges);
+        const start = std.mem.find(u8, case.text, case.secret).?;
+        var found = false;
+        for (ranges.items) |range| found = found or (range.start == start and range.end == start + case.secret.len);
+        errdefer std.debug.print("{t} misses \"{s}\" in {s}\n", .{ case.model, case.secret, case.text });
+        try std.testing.expect(found);
+    }
+    // A plain URL holds no secret for any model.
+    for (std.enums.values(url_reader_oracle.Model)) |model| {
+        var ranges: url_reader_oracle.Ranges = .empty;
+        defer ranges.deinit(alloc);
+        try url_reader_oracle.secretRanges(alloc, model, "https://example.com/docs/a?q=zig&page=2#top", &ranges);
+        try std.testing.expectEqual(@as(usize, 0), ranges.items.len);
+    }
+}
+
 fn fuzzUrlReader(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     const buffer = try alloc.alloc(u8, max_fuzz_reader_bytes);
@@ -1183,9 +1289,68 @@ fn fuzzUrlReader(_: void, smith: *std.testing.Smith) anyerror!void {
     defer built.deinit(alloc);
     try appendMarkedUrl(alloc, smith, &built);
     try expectReaderLaws(alloc, built.items, fuzz_marker);
+
+    var mixed: std.ArrayList(u8) = .empty;
+    defer mixed.deinit(alloc);
+    try appendOracleText(alloc, smith, &mixed);
+    try expectReaderLaws(alloc, mixed.items, null);
+
+    // The same URL in a free-text line, as door 2 (`text_utils.maskSecrets`)
+    // reads it. A byte that ends a URL in free text becomes `+`, so the URL
+    // is one span.
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    try line.appendSlice(alloc, free_text_heads[smith.index(free_text_heads.len)]);
+    const url_start = line.items.len;
+    for (mixed.items) |byte| try line.append(alloc, if (std.mem.findScalar(u8, " \t\r\n\"'<>`", byte) != null) '+' else byte);
+    try line.appendSlice(alloc, free_text_tails[smith.index(free_text_tails.len)]);
+    try expectFreeTextLaws(alloc, line.items, line.items[url_start..][0..mixed.items.len]);
 }
 
-/// F1 to F5 of the FXC-3024 URL reader for one input.
+/// What comes before the URL in a free-text line of the fuzz target.
+const free_text_heads = [_][]const u8{ "", "see ", "url=", "(", "curl -u x ", "API_KEY=", "\"", "{\"url\":\"" };
+/// What comes after it.
+const free_text_tails = [_][]const u8{ "", " now", "\"", ")", "\"}" };
+
+/// The laws of door 2 for a free-text `line` that holds `url_text`: no
+/// marker in it that a reader model takes as secret shows, masking the
+/// masked line again changes nothing, and the crash handler's
+/// `maskSecretsInto` writes a prefix of it at every buffer size.
+fn expectFreeTextLaws(alloc: Allocator, line: []const u8, url_text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try text_utils.maskSecrets(arena, line);
+    try url_reader_oracle.expectMarkersHidden(alloc, url_text, masked);
+    const again = try text_utils.maskSecrets(arena, masked);
+    if (!std.mem.eql(u8, masked, again)) {
+        std.debug.print("masking again changes the line:\n  {s}\n  {s}\n  from: {s}\n", .{ masked, again, line });
+        return error.TestUnexpectedResult;
+    }
+    var buffer: [256]u8 = undefined;
+    for ([_]usize{ 0, 1, 17, 64, 255 }) |size| {
+        const got = text_utils.maskSecretsInto(buffer[0..size], line);
+        if (!std.mem.startsWith(u8, masked, got)) {
+            std.debug.print("maskSecretsInto({d}) is no prefix of maskSecrets:\n  {s}\n  {s}\n  from: \"{f}\"\n", .{ size, got, masked, std.zig.fmtString(line) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // `/trace` masks a tool's text with `maskToolSecrets`, which shows no
+    // marker either. A line that is a JSON document stays one through both,
+    // also where a URL in a string shows through door 1 or as `[redacted URL]`.
+    const tool_text = try text_utils.maskToolSecrets(arena, line);
+    try url_reader_oracle.expectMarkersHidden(alloc, url_text, tool_text);
+    if (!try std.json.validate(arena, line)) return;
+    for ([_][]const u8{ masked, tool_text }) |out| {
+        if (!try std.json.validate(arena, out)) {
+            std.debug.print("the masked JSON document is not JSON:\n  {s}\n  from: \"{f}\"\n", .{ out, std.zig.fmtString(line) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// F1 to F5 of the FXC-3024 URL reader for one input, and the reader-set
+/// oracle (`url_reader_oracle.zig`) for every marker in it.
 fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !void {
     var shown: std.Io.Writer.Allocating = .init(alloc);
     defer shown.deinit();
@@ -1199,11 +1364,25 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
             return error.TestUnexpectedResult;
         }
     }
-    // F5: no control byte, and each byte more than the input is in a `[redacted]`.
+    // No marker shows that a reader model takes as secret, and the display
+    // names the host that `read` reads.
+    try url_reader_oracle.expectMarkersHidden(alloc, text, output);
+    try url_reader_oracle.expectShownHost(text, output);
+    // F5: no control byte, and each byte more than the input is in a
+    // `[redacted]`. A URL that reads can also show as `[redacted URL]`
+    // whole: door 1 hides one with an `@` after its authority, or with a
+    // known token shape in its host and port.
     for (output) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    // No `"` or `\` either, so a URL that door 2 shows inside a JSON string
+    // keeps the string whole.
+    if (std.mem.findAny(u8, output, "\"\\") != null) {
+        std.debug.print("the display holds a quote or a backslash: {s}\n  from: {s}\n", .{ output, text });
+        return error.TestUnexpectedResult;
+    }
     switch (url_reader.read(text)) {
         .unreadable => try std.testing.expectEqualStrings("[redacted URL]", output),
-        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len),
+        .url => try std.testing.expect(std.mem.eql(u8, output, url_reader.unreadable_text) or
+            output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len),
     }
     // F4: showing the output again changes nothing.
     var again: std.Io.Writer.Allocating = .init(alloc);

@@ -5411,9 +5411,11 @@ pub fn markCancelling(session: *ActiveSessionState) void {
 
 fn handleCancel(state: *ServerState, notify_client: bool) void {
     if (state.active_session) |*session| {
-        debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=acp active_tool_known=false", .{});
         session.turn_cancel.store(true, .seq_cst);
         session.cancel_flag.store(true, .seq_cst);
+        // Written once the flags are set, so a trace reader knows that the
+        // turn and its wait for subagent mail stop at their next check.
+        debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=acp active_tool_known=false", .{});
         // A prompt waiting for its subagents' reports stops waiting.
         state.worker.nudgeWaiter();
         // So does a prompt waiting for the Token Pass answer.

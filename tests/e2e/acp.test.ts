@@ -23265,6 +23265,11 @@ describe("acp: model-independent", () => {
   const approvalWaitRegistered = (tracePath: string): boolean =>
     existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("approval_wait_registered");
 
+  /** How many client cancels fx has put in place. fx writes the event once the active turn's cancel flags are
+   * set, so after it the turn and its wait for subagent mail stop at their next check. */
+  const acpCancelsInPlace = (tracePath: string): number =>
+    existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=cancel_requested source=acp").length - 1 : 0;
+
   for (const via of ["session/load", "session/resume"] as const) {
     test(
       `ACP ${via} of the active session keeps a working subagent, whose report arrives once it ends`,
@@ -23671,7 +23676,7 @@ describe("acp: model-independent", () => {
         try {
           acp = await AcpClient.create({
             cwd: root.workspace,
-            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent" },
+            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent,interrupt" },
           });
           const sessionId = await startAutoSession(acp, true);
           sendPrompt(acp, 7501, "Start the writing subagent.");
@@ -23683,9 +23688,14 @@ describe("acp: model-independent", () => {
           await waitForCondition("main's note turn", () => turns().filter((request) => acpLatestPromptText(request.body).includes("I wait for your approval to run")).length === 1, TIMEOUT);
           await waitForCondition("the writer's wait for an approval", () => approvalWaitRegistered(tracePath), TIMEOUT);
 
+          const cancelsBefore = acpCancelsInPlace(tracePath);
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
+          // The note turn ends only once the cancel is in place. fx does not order a client's cancel or load
+          // before a gateway reply that is already on its way; a reply that ends the turn first lets fx ask
+          // the client for the writer's approval.
+          await waitForCondition("the cancel in place", () => acpCancelsInPlace(tracePath) > cancelsBefore, TIMEOUT);
           noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
@@ -27353,7 +27363,7 @@ test(
 );
 
 test(
-  "FXC-2938: ACP live tool_call and session/load replay show each web_fetch URL as the one URL reader shows it, with no secret in any update",
+  "ACP live tool_call and session/load replay send each web_fetch call's own arguments in rawInput: the editor is the person's own screen",
   async () => {
     const root = createIsolatedRoot("fx-acp-fxc2938-");
     // A denied domain never reaches the network, and the tool call still shows its URL.
@@ -27363,69 +27373,24 @@ test(
         permission: { web_fetch: { "domain:example.com": "deny", "domain:other.com": "deny", "domain:medium.com": "deny" } },
       }),
     );
-    // Each URL shows as url_reader.writeDisplay shows it: a URL no reader reads the same way shows none of its
-    // parts, user info and credential values are hidden, and the rest shows as written.
-    const unreadable = "[redacted URL]";
+    // Only the exit doors, such as `fx ask`, mask. Each call's rawInput is its own arguments: user info, credential
+    // values, URLs no reader reads the same way, and a url that is not a string, all as the model wrote them.
     const calls = [
-      { id: "call_cb", url: "user:SECRET@example.com/v1?cb=https://other.com", shown: unreadable },
-      { id: "call_next", url: "https:/example.com/v1?token=SECRET&next=https://other.com", shown: unreadable },
-      { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: unreadable },
-      { id: "call_path", url: "https://example.com/@user/post", shown: "https://example.com/@user/post" },
-      { id: "call_pass", url: "https://user:pass?token=x@host/", shown: unreadable },
-      // The #4187 review forms: an '@' before a port that is not a number.
-      { id: "call_b1", url: "https://alice@corp.invalid:tok_test_B1?token=x@host/", shown: unreadable },
-      { id: "call_b2", url: "alice@corp.invalid:tok_test_B2?x=@host", shown: unreadable },
-      { id: "call_b3", url: "https://user:p@ss:tok_test_B3?x=@host/", shown: unreadable },
-      { id: "call_b4", url: "https://user:pw@host:tok_test_B4/x", shown: unreadable },
-      { id: "call_b5", url: "user@host:tok_test_B5/x", shown: unreadable },
-      // User info runs to the last '@', so a password that holds an '@' never shows.
-      { id: "call_at2", url: "https://user:p@ss@example.com/x?token=tok_test_B6", shown: "https://[redacted]@example.com/x?token=[redacted]" },
-      // A bracket that holds a password, not an IPv6 address.
-      { id: "call_br", url: "https://[user:tok_test_BR]foo?x=@host/", shown: unreadable },
-      // Tokens in the fragment.
-      { id: "call_f1", url: "https://example.com/p#access_token=tok_test_F1", shown: "https://example.com/p#access_token=[redacted]" },
-      { id: "call_f2", url: "https://example.com/p?a=1#token=tok_test_F2", shown: "https://example.com/p?a=1#token=[redacted]" },
-      { id: "call_f3", url: "https://example.com/p#/cb?sig=tok_test_F3&state=x", shown: "https://example.com/p#/cb?sig=[redacted]&state=x" },
-      // A path segment of a known token shape, such as a webhook's key.
-      { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x`, shown: "https://example.com/v1/[redacted]/x" },
-      { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]?q=zig" },
-      // The whole tail after a credential value still shows (FXC-2944).
-      { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
-      // A URL inside a query or fragment value shows by the same rule (FXC-3349).
-      { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-      { id: "call_nest_frag", url: "https://example.com/p#https://user:tok_test_N2@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-      { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", shown: "https://example.com/p?cb=http://[redacted]@other.com/x" },
-      { id: "call_nest_upper", url: "https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig", shown: "https://example.com/p?next=HTTPS://[redacted]@other.com/x&q=zig" },
-      { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
-      { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
-      { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
-      // A url that is not a string shows none of it (FXC-3432).
-      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
-      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
-      // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
-      // a `&` never show their secret (FXC-3429).
-      { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
-      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
-      { id: "call_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-      { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-      { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
-      { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
-      // A host that holds a byte no host name holds, and a path that starts with `//` after an empty port, never show
-      // their secret (FXC-3553).
-      { id: "call_byp_brace", url: "https://a.com}https://user:tok_test_ACP1@b.com/y", shown: unreadable },
-      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: "http://https:/[redacted]" },
-      { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-      // Normal URLs show as written.
-      { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
-      { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },
-      { id: "call_g3", url: "https://[::1]:8080/x", shown: "https://[::1]:8080/x" },
-      { id: "call_g4", url: "https://medium.com/@writer/post", shown: "https://medium.com/@writer/post" },
-      { id: "call_g5", url: "https://host:/x", shown: "https://host:/x" },
-      { id: "call_g6", url: "http://localhost:3000/", shown: "http://localhost:3000/" },
-      { id: "call_g7", url: "https://Example.COM./a", shown: "https://Example.COM./a" },
+      { id: "call_cb", url: "user:SECRET@example.com/v1?cb=https://other.com" },
+      { id: "call_pass", url: "https://user:pass?token=x@host/" },
+      { id: "call_b4", url: "https://user:pw@host:tok_test_B4/x" },
+      { id: "call_at2", url: "https://user:p@ss@example.com/x?token=tok_test_B6" },
+      { id: "call_f1", url: "https://example.com/p#access_token=tok_test_F1" },
+      { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x` },
+      { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y" },
+      { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x" },
+      { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x" },
+      { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"] },
+      { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" } },
+      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y" },
+      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y" },
+      { id: "call_g1", url: "https://example.com/docs" },
+      { id: "call_g4", url: "https://medium.com/@writer/post" },
     ];
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {
@@ -27440,18 +27405,13 @@ test(
     });
     const toolCalls = (messages: any[]) =>
       messages.filter((n: any) => n.params?.update?.sessionUpdate === "tool_call").map((n: any) => n.params.update);
-    const toolUpdates = (messages: any[]) =>
-      messages
-        .filter((n: any) => n.params?.update?.sessionUpdate === "tool_call" || n.params?.update?.sessionUpdate === "tool_call_update")
-        .map((n: any) => n.params.update);
     const expectShown = (messages: any[]) => {
-      // No part of a secret shows anywhere in a call's start or its updates: its title, rawInput, or content.
-      const whole = JSON.stringify(toolUpdates(messages));
-      for (const secret of ["SECRET", "tok_test_", "pass?", "alice", "p@ss"]) expect(whole).not.toContain(secret);
       const updates = toolCalls(messages);
+      expect(JSON.stringify(updates.map((update: any) => update.rawInput))).not.toContain("[redacted");
       for (const call of calls) {
-        const shown = updates.filter((update: any) => update.toolCallId === call.id).map((update: any) => update.rawInput?.url);
-        expect(shown, call.id).toContain(call.shown);
+        const inputs = updates.filter((update: any) => update.toolCallId === call.id).map((update: any) => update.rawInput);
+        expect(inputs.length, call.id).toBeGreaterThan(0);
+        for (const input of inputs) expect(input, call.id).toEqual({ url: call.url, prompt: "extract" });
       }
     };
 

@@ -3,6 +3,7 @@ const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
 const testing_allocator = @import("testing_allocator.zig");
+const url_reader = @import("url_reader.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
@@ -943,14 +944,21 @@ fn writeMaskedSecrets(
     text: []const u8,
     values: ?*SecretValues,
 ) (std.mem.Allocator.Error || std.Io.Writer.Error)!bool {
-    var spans: SecretSpans = .{ .text = text };
+    var spans: DoorSpans = .init(text);
     var written: usize = 0;
     var modified = false;
     while (spans.next()) |span| {
         modified = true;
-        if (values) |collected| try collected.putSpan(arena, text, span);
+        const value = text[span.prefix_end..][0..span.value_len];
         try writer.writeAll(text[written..span.prefix_end]);
-        try writer.writeAll(redaction_marker);
+        switch (span.shows) {
+            .marker => {
+                if (values) |collected| try collected.putSpan(arena, text, span);
+                try writer.writeAll(redaction_marker);
+            },
+            .url_display => try url_reader.writeDisplay(writer, value),
+            .url_hidden => try writer.writeAll(url_reader.unreadable_text),
+        }
         debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
@@ -960,10 +968,10 @@ fn writeMaskedSecrets(
 }
 
 /// Whether `maskSecrets` masks the byte at `index` of `text` as part of a
-/// secret value that starts at or before it, such as the value of an
-/// `API_KEY=` that ends at `index`.
+/// secret value or a URL that starts at or before it, such as the value of
+/// an `API_KEY=` that ends at `index`.
 pub fn secretValueCovers(text: []const u8, index: usize) bool {
-    var spans: SecretSpans = .{ .text = text };
+    var spans: DoorSpans = .init(text);
     while (spans.nextBefore(index + 1)) |span| {
         if (span.prefix_end <= index and index < span.prefix_end + span.value_len) return true;
     }
@@ -994,7 +1002,7 @@ const IntoScan = struct { masked: []const u8, searched_to: usize };
 /// uses `searched_to` to pin the bound: the search never reads past the room
 /// left in `out` for a new secret.
 fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
-    var spans: SecretSpans = .{ .text = text };
+    var spans: DoorSpans = .init(text);
     var used: usize = 0;
     var written: usize = 0;
     while (out.len > used) {
@@ -1004,12 +1012,29 @@ fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
             break;
         };
         if (!copyPrefixInto(out, &used, text[written..span.prefix_end])) break;
-        if (out.len - used < redaction_marker.len) break;
-        @memcpy(out[used..][0..redaction_marker.len], redaction_marker);
-        used += redaction_marker.len;
+        switch (span.shows) {
+            .marker => if (!copyWholeInto(out, &used, redaction_marker)) break,
+            .url_hidden => if (!copyWholeInto(out, &used, url_reader.unreadable_text)) break,
+            // Door 1 writes to a writer and allocates nothing. When its
+            // display does not fit, none of it counts, so no marker is cut.
+            .url_display => {
+                var room: std.Io.Writer = .fixed(out[used..]);
+                url_reader.writeDisplay(&room, text[span.prefix_end..][0..span.value_len]) catch break;
+                used += room.end;
+            },
+        }
         written = span.prefix_end + span.value_len;
     }
-    return .{ .masked = out[0..used], .searched_to = spans.at };
+    return .{ .masked = out[0..used], .searched_to = spans.searchedTo() };
+}
+
+/// Copies all of `bytes` into `out` after `used` when they fit, and returns
+/// whether they did.
+fn copyWholeInto(out: []u8, used: *usize, bytes: []const u8) bool {
+    if (out.len - used.* < bytes.len) return false;
+    @memcpy(out[used.*..][0..bytes.len], bytes);
+    used.* += bytes.len;
+    return true;
 }
 
 /// Copies as much of `bytes` as fits in `out` after `used`, and returns whether
@@ -1160,6 +1185,53 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
     }
 }
 
+// A text rule key at the end of a URL, with a value past the URL's end, is
+// the URL's own: door 1 shows the key, and the bytes after the URL show as
+// text. `maskSecretsInto` finds the URL first when the key lies past the room
+// in `out`, so it must give the same.
+test "maskSecretsInto and maskSecrets agree on a credential key that ends a URL" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // A path long enough that the key lies past the room in a small `out`.
+    const path = "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa" ++ "aaaaaaaaaa";
+    const text = "(https://example.com/" ++ path ++ "?token=\"} tail";
+    const want = try maskSecrets(arena_state.allocator(), text);
+    try std.testing.expectEqualStrings("(https://example.com/" ++ path ++ "?token=[redacted]\"} tail", want);
+    var buf: [160]u8 = undefined;
+    for (0..text.len + 8) |size| {
+        const got = maskSecretsInto(buf[0..size], text);
+        try std.testing.expect(std.mem.startsWith(u8, want, got));
+    }
+}
+
+// A URL in a JSON string shows through door 1 or as `[redacted URL]`, cut
+// to its string, so the masked document stays JSON: an escaped quote or a
+// backslash before the closing quote, and an `@` run that would read on
+// past it, never take the string's end with them.
+test "a URL inside a JSON string keeps the masked document valid JSON at every door" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { input: []const u8, shown: ?[]const u8 }{
+        .{ .input = "{\"output\":\"see https://user:tok_test_J1@h.com/x now\"}", .shown = "https://[redacted]@h.com/x" },
+        .{ .input = "{\"a\":\"https://h.com/tok_test_J2\\\\\",\"b\":\"x\"}", .shown = "https://h.com/[redacted]" },
+        .{ .input = "{\"a\":\"https://h.com/p'tok_test_J3@\\\\\",\"b\":\"https://u:tok_test_J4@h2/\"}", .shown = null },
+        .{ .input = "{\"u\":\"https://a.com/x\\\"tok_test_J5@b\"}", .shown = null },
+        .{ .input = "[\"http://h.com/p?q=1&token=tok_test_J6\",\"ftp://u@tok_test_J7\"]", .shown = "http://h.com/p?q=1&token=[redacted]" },
+    }) |case| {
+        errdefer std.debug.print("input: {s}\n", .{case.input});
+        try std.testing.expect(try std.json.validate(arena, case.input));
+        const masked = try maskSecrets(arena, case.input);
+        var buf: [256]u8 = undefined;
+        for ([_][]const u8{ masked, try maskToolSecrets(arena, case.input), maskSecretsInto(&buf, case.input) }) |out| {
+            errdefer std.debug.print("masked: {s}\n", .{out});
+            try std.testing.expect(std.mem.find(u8, out, "tok_test_") == null);
+            try std.testing.expect(try std.json.validate(arena, out));
+            if (case.shown) |shown| try std.testing.expect(std.mem.find(u8, out, shown) != null);
+        }
+    }
+}
+
 /// Whether `c` can be part of a run of secret bytes. Keys and tokens are
 /// runs of letters, digits, `-`, `_`, and `.`, and an assignment's value
 /// can also hold symbols such as `/`, `+`, and `=`. Whitespace, quotes, and
@@ -1189,6 +1261,8 @@ const secret_run_bytes: [256]bool = blk: {
 const SecretSpans = struct {
     text: []const u8,
     at: usize = 0,
+    /// Whether a URL that hides counts as a secret span (`matchesHidingUrl`).
+    with_urls: bool = true,
     /// Where the password and cookie rules read, set on the first call.
     reader: ?SegmentReader = null,
     /// Where the last span returned ends: a text that stops reading as JSON
@@ -1217,10 +1291,11 @@ const SecretSpans = struct {
                 self.reader = .plainAt(self.text, self.at);
                 continue;
             }
-            const span = reader.memberValue() orelse
+            const rule_span = reader.memberValue() orelse
                 findKnownSecretSpan(self.text, self.at) orelse
                 if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
-            if (span) |whole| {
+            const url_span = if (self.with_urls) matchesHidingUrl(self.text, self.at) else null;
+            if (unionSpan(url_span, rule_span)) |whole| {
                 const covered = if (whole.structured) coverSecrets(reader.seg, whole) else whole;
                 if (reader.inJsonString(covered)) |kept| {
                     self.at = kept.prefix_end + kept.value_len;
@@ -1232,7 +1307,325 @@ const SecretSpans = struct {
         }
         return null;
     }
+
+    /// Moves the search on to `to`, past a span that door 2 wrote over.
+    fn skipTo(self: *SecretSpans, to: usize) void {
+        self.at = @max(self.at, to);
+        self.returned_end = @max(self.returned_end, to);
+    }
+
+    /// `span`, which starts at or after where the search stands, cut to the
+    /// whole units of the JSON string it starts in
+    /// (`SegmentReader.inJsonString`); in plain text `span`. Null when the
+    /// text stops reading as JSON before the span, or the span starts outside
+    /// every string. It changes nothing but how far the reader has read.
+    fn cutInString(self: *SecretSpans, span: SecretSpan) ?SecretSpan {
+        if (self.reader == null) {
+            self.reader = .init(self.text);
+            self.returned_end = self.at;
+        }
+        const reader = &self.reader.?;
+        if (!reader.advanceTo(span.prefix_end)) return null;
+        return reader.inJsonString(span);
+    }
+
+    /// Reads the text again as plain text from the last span's end, as
+    /// `nextBefore` does where the text stops reading as JSON.
+    fn readAsPlainText(self: *SecretSpans) void {
+        self.at = self.returned_end;
+        self.reader = .plainAt(self.text, self.at);
+    }
 };
+
+/// The spans that door 2 writes over, in order: each secret that the text
+/// rules find (`SecretSpans`), and each URL (`UrlSpans`). An http or https
+/// URL shows as `url_reader.writeDisplay` shows it, and a text rule match
+/// that starts inside it is its own, since door 1 is the rule there. A URL
+/// of another scheme shows as written, with the text rules on it, unless it
+/// holds an `@`, `?`, `#`, `;` or `%`: then it shows as `[redacted URL]`. A
+/// secret that covers the start of a URL, such as `API_KEY=https://...`,
+/// hides the whole URL with it.
+///
+/// The next URL is found first, and the text rules look only for a secret
+/// that starts before it, so the search never reads inside an http URL and
+/// a cut-short `maskSecretsInto` finds the same spans. In a JSON document a
+/// URL's span is cut to the string it starts in, as `SecretSpans` cuts its
+/// own, so the masked document stays valid JSON.
+const DoorSpans = struct {
+    text: []const u8,
+    secrets: SecretSpans,
+    urls: UrlSpans,
+    pending_url: ?UrlSpan = null,
+
+    fn init(text: []const u8) DoorSpans {
+        return .{ .text = text, .secrets = .{ .text = text, .with_urls = false }, .urls = .{ .text = text } };
+    }
+
+    fn next(self: *DoorSpans) ?SecretSpan {
+        return self.nextBefore(self.text.len);
+    }
+
+    /// How far the searches read, for `maskSecretsIntoScan`'s bound.
+    fn searchedTo(self: DoorSpans) usize {
+        return @max(self.secrets.at, self.urls.at);
+    }
+
+    /// The next span that starts before `limit`, as `SecretSpans.nextBefore`.
+    fn nextBefore(self: *DoorSpans, limit: usize) ?SecretSpan {
+        while (true) {
+            if (self.pending_url == null) self.pending_url = self.nextUrl(limit);
+            const url = self.pending_url orelse return self.secrets.nextBefore(limit);
+            if (self.secrets.nextBefore(@min(limit, url.start))) |secret| {
+                const secret_end = secret.prefix_end + secret.value_len;
+                if (secret_end <= url.start) return secret;
+                // The secret covers the URL's start, as in
+                // `API_KEY=https://...`, so the URL hides with it.
+                self.pending_url = null;
+                var whole = secret;
+                whole.value_len = @max(secret_end, url.end) - secret.prefix_end;
+                // The secret's own start is in a string, so this cut never
+                // fails; were it to, the whole span hides.
+                const kept = self.secrets.cutInString(whole) orelse whole;
+                const kept_end = kept.prefix_end + kept.value_len;
+                self.secrets.skipTo(kept_end);
+                self.urls.at = @max(self.urls.at, kept_end);
+                return kept;
+            }
+            const whole: SecretSpan = .{
+                .prefix_end = url.start,
+                .value_len = url.end - url.start,
+                .kind = "url",
+                .shows = switch (url.shows) {
+                    .display => .url_display,
+                    .hidden => .url_hidden,
+                    // Door 1 shows it as written, and no text rule reads
+                    // inside it.
+                    .as_written => .marker,
+                },
+            };
+            // Null when the text stops reading as JSON before the URL, or
+            // the URL starts outside every string: the text rules then read
+            // the text again as plain text, up to the URL.
+            const kept = self.secrets.cutInString(whole) orelse {
+                self.secrets.readAsPlainText();
+                continue;
+            };
+            self.pending_url = null;
+            self.secrets.skipTo(kept.prefix_end + kept.value_len);
+            if (url.shows == .as_written) continue;
+            return kept;
+        }
+    }
+
+    /// The next URL that door 2 writes over or whose inside the text rules
+    /// leave to door 1: every http or https URL, and one of another scheme
+    /// that hides. One of another scheme that shows as written is text.
+    fn nextUrl(self: *DoorSpans, limit: usize) ?UrlSpan {
+        while (self.urls.nextBefore(limit)) |url| {
+            if (url.shows == .as_written and !url.http) continue;
+            return url;
+        }
+        return null;
+    }
+};
+
+/// Where a URL that hides (`matchesHidingUrl`) and a text rule both match at
+/// one place, the span that covers both, so the larger one wins. It keeps the
+/// rule's fields, which the passes after it read, but a quote that ends the
+/// rule's value no longer ends a span that the URL runs on past.
+fn unionSpan(url: ?SecretSpan, rule: ?SecretSpan) ?SecretSpan {
+    const found = rule orelse return url;
+    const hiding = url orelse return found;
+    const found_end = found.prefix_end + found.value_len;
+    const hiding_end = hiding.prefix_end + hiding.value_len;
+    var both = found;
+    both.prefix_end = @min(found.prefix_end, hiding.prefix_end);
+    both.value_len = @max(found_end, hiding_end) - both.prefix_end;
+    if (hiding_end > found_end) both.quote = null;
+    return both;
+}
+
+/// The bytes that end a URL in free text.
+const url_end_bytes = " \t\r\n\"'<>`";
+
+/// Where the run after a URL's end byte ends: at the next space, or at the
+/// next `"` that no `\` escapes. In a JSON payload such a `"` opens the next
+/// string, so a URL never takes in the fields after its own string. The run
+/// starts after the end byte, and a URL that a space ends has none.
+fn urlRunEnd(text: []const u8, from: usize) usize {
+    var at = from;
+    while (at < text.len) : (at += 1) {
+        if (isUrlSpace(text[at])) return at;
+        if (text[at] == '"' and text[at - 1] != '\\') return at;
+    }
+    return text.len;
+}
+
+fn isUrlSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
+}
+
+const UrlShows = enum { display, hidden, as_written };
+
+const UrlSpan = struct {
+    start: usize,
+    end: usize,
+    /// An `http` or `https` URL, which door 1 reads.
+    http: bool,
+    shows: UrlShows,
+};
+
+/// The URLs of a free text, in order. One starts at `http:` or `https:` in
+/// any case, anywhere, or at any other scheme followed by `://`, and runs to
+/// the first byte of `url_end_bytes`. When an `@` follows in the run after
+/// that byte (`urlRunEnd`), it runs to the run's end, so a quote in user
+/// info, as in `https://user:12'ss@host`, cannot cut it. Each byte is read a
+/// few times at most.
+const UrlSpans = struct {
+    text: []const u8,
+    at: usize = 0,
+    next_run_end: ?usize = null,
+    next_at_sign: ?usize = null,
+
+    fn nextBefore(self: *UrlSpans, limit: usize) ?UrlSpan {
+        const text = self.text;
+        const end_limit = @min(limit, text.len);
+        while (self.at < end_limit) : (self.at += 1) {
+            const http = urlStartAt(text, self.at) orelse continue;
+            const start = self.at;
+            var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
+            var runs_on = false;
+            if (end < text.len and !isUrlSpace(text[end])) {
+                const run_end = self.runEnd(end + 1);
+                if (nextOf(text, end, "@", &self.next_at_sign) < run_end) {
+                    end = run_end;
+                    runs_on = true;
+                }
+            }
+            if (!runs_on) end = proseUrlEnd(text, start, end);
+            self.at = end;
+            const span = text[start..end];
+            if (isBareScheme(span)) continue;
+            const shows: UrlShows = if (http)
+                (if (url_reader.showsAsWritten(span)) .as_written else .display)
+            else if (std.mem.findAny(u8, span, "@?#;%") != null)
+                .hidden
+            else
+                .as_written;
+            return .{ .start = start, .end = end, .http = http, .shows = shows };
+        }
+        return null;
+    }
+
+    /// `urlRunEnd`, kept for the next URL as `nextOf` keeps its answer.
+    fn runEnd(self: *UrlSpans, from: usize) usize {
+        if (self.next_run_end) |known| {
+            if (known >= from) return known;
+        }
+        const found = urlRunEnd(self.text, from);
+        self.next_run_end = found;
+        return found;
+    }
+};
+
+/// Where a URL that prose ends at `end` ends: before the punctuation that
+/// closes a sentence or a bracket around it, such as the `.` of
+/// `http://127.0.0.1:8080.` or the `)` of a Markdown link
+/// `[docs](https://example.com)`. A `)`, `]` or `}` stays when the URL opens
+/// one, as in `https://en.wikipedia.org/wiki/Zig_(language)`, and a run of
+/// dots stays, since it marks a cut (`maskSecretsCutShort`). The bytes it
+/// leaves out are text again, and the text rules read them.
+fn proseUrlEnd(text: []const u8, start: usize, end: usize) usize {
+    var cut = end;
+    while (cut > start) {
+        const byte = text[cut - 1];
+        if (byte == '.' and cut - start >= 2 and text[cut - 2] == '.') break;
+        const open: ?u8 = switch (byte) {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            '.', ',', ';', ':', '!', '?' => null,
+            else => break,
+        };
+        if (open) |opener| {
+            const span = text[start..cut];
+            if (std.mem.count(u8, span, &.{opener}) >= std.mem.count(u8, span, &.{byte})) break;
+        }
+        cut -= 1;
+    }
+    return cut;
+}
+
+/// Whether a URL in prose is only its scheme and `://`, such as the
+/// `http://` of "an http:// address": a word, with nothing to mask.
+fn isBareScheme(url: []const u8) bool {
+    const at = std.mem.find(u8, url, "://") orelse return false;
+    return at + "://".len == url.len;
+}
+
+test "maskSecrets leaves prose punctuation around a URL out of it, and a bare scheme as a word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "it is not an http:// address",
+        "such as http://127.0.0.1:8080.",
+        "**bold** and [docs](https://example.com)",
+        "see https://en.wikipedia.org/wiki/Zig_(language), then go on!",
+        "Use an http:// proxy URL.",
+    }) |text| {
+        errdefer std.debug.print("text: {s}\n", .{text});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+    const Case = struct { text: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .text = "(see https://user:tok_test_P1@h.com/x).", .shown = "(see https://[redacted]@h.com/x)." },
+        .{ .text = "at https://h.com/p?token=tok_test_P2.", .shown = "at https://h.com/p?token=[redacted]." },
+        // An `@` after the end byte still takes the run in, so nothing is cut.
+        .{ .text = "x https://user:12'ss@h.com/y.", .shown = "x https://[redacted]@h.com/y." },
+    }) |case| {
+        errdefer std.debug.print("text: {s}\n", .{case.text});
+        try std.testing.expectEqualStrings(case.shown, try maskSecrets(arena, case.text));
+    }
+    // A URL that ends in a nested scheme is no bare scheme (the fuzz
+    // oracle's find).
+    const nested = "(HTTPS://user:tok_test_P3@a.com//\\%3Bs3://pHTTPS:// now";
+    try std.testing.expect(std.mem.find(u8, try maskSecrets(arena, nested), "tok_test_P3") == null);
+}
+
+/// Whether a URL starts at `at` in free text, and if so, whether it is an
+/// `http` or `https` one. A scheme of another name starts at a letter that
+/// no scheme byte comes before, and needs `://` after it. A bare `http:` with
+/// nothing after it is a word, not a URL.
+fn urlStartAt(text: []const u8, at: usize) ?bool {
+    const rest = text[at..];
+    for ([_][]const u8{ "http:", "https:" }) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(rest, scheme)) {
+            return if (rest.len > scheme.len and std.mem.findScalar(u8, url_end_bytes, rest[scheme.len]) == null) true else null;
+        }
+    }
+    if (!std.ascii.isAlphabetic(rest[0]) or (at > 0 and isUriSchemeByte(text[at - 1]))) return null;
+    var end: usize = 0;
+    while (end < rest.len and isUriSchemeByte(rest[end])) end += 1;
+    return if (std.mem.startsWith(u8, rest[end..], "://")) false else null;
+}
+
+fn isUriSchemeByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '+' or byte == '-' or byte == '.';
+}
+
+/// The first index at or after `from` in `text` that holds one of `bytes`,
+/// or `text.len`. `cache` holds the answer for an earlier `from` no larger
+/// than this one, which is still the answer while it is at or after `from`,
+/// so a walk with growing starts reads each byte once.
+fn nextOf(text: []const u8, from: usize, bytes: []const u8, cache: *?usize) usize {
+    if (cache.*) |known| {
+        if (known >= from) return known;
+    }
+    const found = std.mem.findAnyPos(u8, text, from, bytes) orelse text.len;
+    cache.* = found;
+    return found;
+}
 
 /// The public prefix of a `Bearer` token, which holds a space.
 const bearer_prefix = "Bearer ";
@@ -1296,8 +1689,10 @@ pub const SecretValues = struct {
     /// masked copy would be thrown away. Like `put`, the values are slices of
     /// `text`.
     pub fn collect(self: *SecretValues, arena: std.mem.Allocator, text: []const u8) !void {
-        var spans: SecretSpans = .{ .text = text };
-        while (spans.next()) |span| try self.putSpan(arena, text, span);
+        var spans: DoorSpans = .init(text);
+        while (spans.next()) |span| {
+            if (span.shows == .marker) try self.putSpan(arena, text, span);
+        }
     }
 };
 
@@ -2163,7 +2558,8 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
         const kept = reader.inJsonString(whole) orelse continue;
         try tails.append(arena, .{ .start = kept.prefix_end, .end = kept.prefix_end + kept.value_len, .closes_quote = tail.closes_quote });
     }
-    var spans: SecretSpans = .{ .text = text };
+    // Door 2's spans, so a URL shows as `url_reader.writeDisplay` shows it.
+    var spans: DoorSpans = .init(text);
     var next_span = spans.next();
     var t: usize = 0;
     var out: std.ArrayList(u8) = .empty;
@@ -2171,20 +2567,25 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
     while (true) {
         const span_range: ?MaskRange = if (next_span) |span| .{ .start = span.prefix_end, .end = span.prefix_end + span.value_len } else null;
         const tail_range: ?MaskRange = if (t < tails.items.len) tails.items[t] else null;
-        var range = if (span_range != null and (tail_range == null or span_range.?.start <= tail_range.?.start)) span_range.? else tail_range orelse break;
+        const from_span = span_range != null and (tail_range == null or span_range.?.start <= tail_range.?.start);
+        const first_span = if (from_span) next_span else null;
+        var range = if (from_span) span_range.? else tail_range orelse break;
         // Join every part, of either kind, that starts before this one ends.
+        var parts: usize = 0;
         var grew = true;
         while (grew) {
             grew = false;
             while (t < tails.items.len and tails.items[t].start <= range.end) : (t += 1) {
                 range.end = @max(range.end, tails.items[t].end);
                 range.closes_quote = range.closes_quote or tails.items[t].closes_quote;
+                parts += 1;
                 grew = true;
             }
             while (next_span) |span| {
                 if (span.prefix_end > range.end) break;
                 range.end = @max(range.end, span.prefix_end + span.value_len);
                 next_span = spans.next();
+                parts += 1;
                 grew = true;
             }
         }
@@ -2192,6 +2593,16 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
         if (range.end <= range.start) continue;
         const start = range.start;
         try out.appendSlice(arena, text[written..start]);
+        // A URL that no other part joins shows as door 1 shows it; joined,
+        // the larger part hides whole.
+        if (first_span) |span| {
+            if (parts == 1 and span.prefix_end == start and span.shows != .marker) {
+                const url_text = text[start..range.end];
+                try out.appendSlice(arena, if (span.shows == .url_display) try url_reader.displayAlloc(arena, url_text) else url_reader.unreadable_text);
+                written = range.end;
+                continue;
+            }
+        }
         try out.appendSlice(arena, redaction_marker);
         if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try out.append(arena, '\'');
         written = @max(range.end, start);
@@ -2570,9 +2981,10 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
         for ([_][]const u8{ "1Q", "2Q" }) |marker| try std.testing.expect(std.mem.find(u8, out, marker) == null);
         try std.testing.expect(std.mem.find(u8, out, "KP") != null or std.mem.find(u8, out, "./run") != null);
     }
-    // A URL's credentials read on to their `@` over what reads as a break.
+    // A URL reads on to its end over what reads as a break, and hides whole
+    // when door 1 would hide any part of it.
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
+        "{\"command\":\"echo ok # [redacted]\\n[redacted]\"}",
         try maskToolSecrets(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}"),
     );
     // In transcript text a backslash and an `n` are two bytes, not a break,
@@ -2738,9 +3150,11 @@ test "a URL's credentials never take in the next line's secret" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "https://");
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "https://");
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "https://");
+    // An escaped break is no end of a URL, so a URL that an `@` follows on the
+    // next line hides whole, with that line's secret in it.
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "echo ok");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "echo ok");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "echo ok");
     try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com\\nPASSWORD=p:1@LEAK_COLON_AT\"}"), &.{"LEAK_COLON_AT"}, "echo ok");
 }
 
@@ -2982,6 +3396,17 @@ const SecretSpan = struct {
     /// between them. Either way a wrapped row can hold a piece of it that
     /// matches no edge of the value.
     inexact: bool = false,
+    /// What masking writes in the span's place.
+    shows: SpanShows = .marker,
+};
+
+const SpanShows = enum {
+    /// `[redacted]`.
+    marker,
+    /// The URL as `url_reader.writeDisplay` shows it.
+    url_display,
+    /// `[redacted URL]`.
+    url_hidden,
 };
 
 const TerminalSafeToken = struct {
@@ -3215,14 +3640,46 @@ test "terminal-safe text shows tag characters and supplementary variation select
 /// The secret that starts at `start` in `text`, read as plain text.
 /// `SecretSpans` reads a JSON document's strings instead.
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
+    return findSecretSpanWith(text, start, true);
+}
+
+/// `findSecretSpan`, which with `with_urls` false leaves out URLs, for door 2
+/// (`DoorSpans`), which shows each URL with `url_reader.writeDisplay`.
+fn findSecretSpanWith(text: []const u8, start: usize, with_urls: bool) ?SecretSpan {
+    if (with_urls) {
+        if (matchesHidingUrl(text, start)) |span| return span;
+    }
     if (findKnownSecretSpan(text, start)) |span| return span;
     const span = matchesPasswordOrCookie(.plain(text, start)) orelse return null;
     return coverSecrets(.plain(text), span);
 }
 
-/// The keys, tokens, and URL credentials that need no context around them.
+/// A URL that starts at `start` and that door 2 would not show as written,
+/// as one secret span, so the passes that mask a secret that a line break or
+/// a cut splits (`maskSecretTailsAfterBreaks`, `joinLinesInsideSecrets`,
+/// `secretSafeSuffixStart`) see it whole. It ends as `UrlSpans` ends one.
+fn matchesHidingUrl(text: []const u8, start: usize) ?SecretSpan {
+    const http = urlStartAt(text, start) orelse return null;
+    var end = std.mem.findAnyPos(u8, text, start, url_end_bytes) orelse text.len;
+    var runs_on = false;
+    if (end < text.len and !isUrlSpace(text[end])) {
+        const run_end = urlRunEnd(text, end + 1);
+        if (std.mem.findScalar(u8, text[end..run_end], '@') != null) {
+            end = run_end;
+            runs_on = true;
+        }
+    }
+    if (!runs_on) end = proseUrlEnd(text, start, end);
+    const url = text[start..end];
+    if (isBareScheme(url)) return null;
+    const hides = if (http) !url_reader.showsAsWritten(url) else std.mem.findAny(u8, url, "@?#;%") != null;
+    if (!hides) return null;
+    return .{ .prefix_end = start, .value_len = end - start, .kind = "url_credentials" };
+}
+
+/// The keys and tokens that need no context around them. URLs are not
+/// here: door 2 (`DoorSpans`) shows each one with `url_reader.writeDisplay`.
 fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
-    if (matchesBasicAuthUrl(text, start)) |span| return span;
     if (matchesAwsAccessKey(text, start)) |span| return span;
     if (matchesSensitiveAssignment(text, start)) |span| return span;
     if (start + 3 < text.len) {
@@ -3350,25 +3807,6 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
         if (start > 0 and isTokenChar(text[start - 1])) return null;
         if (start + 20 < text.len and isTokenChar(text[start + 20])) return null;
         return .{ .prefix_end = start, .value_len = 20, .kind = "aws_access_key" };
-    }
-    return null;
-}
-
-fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
-    const prefix = "https://";
-    if (!std.mem.startsWith(u8, text[start..], prefix)) return null;
-    const credential_start = start + prefix.len;
-    var i = credential_start;
-    var colon: ?usize = null;
-    while (i < text.len and text[i] != '\n' and text[i] != '\r' and !std.ascii.isWhitespace(text[i])) : (i += 1) {
-        if (text[i] == '/' or text[i] == '?' or text[i] == '#') return null;
-        if (text[i] == ':' and colon == null) colon = i;
-        if (text[i] == '@') {
-            if (colon != null and i > credential_start) {
-                return .{ .prefix_end = credential_start, .value_len = i - credential_start, .kind = "url_credentials" };
-            }
-            return null;
-        }
     }
     return null;
 }
@@ -4487,6 +4925,43 @@ const SegmentReader = struct {
         return .{ .seg = self.seg, .at = self.pos, .prev = self.prev, .line_start = line_start, .command_start = self.command.near(self.pos) };
     }
 };
+
+/// `json`, a JSON document, with the value of each member whose key names a
+/// password or a cookie (`memberValueSpan`) written as `[redacted]`: the one
+/// rule that reads a key and its value together, which a mask of each string
+/// alone cannot. Only string contents change, so the document stays JSON.
+/// Returns `json` when it masks nothing; otherwise the result is in `arena`.
+pub fn maskJsonMemberSecrets(arena: std.mem.Allocator, json: []const u8) std.mem.Allocator.Error![]const u8 {
+    var reader: SegmentReader = .init(json);
+    if (!reader.json) return json;
+    var out: std.ArrayList(u8) = .empty;
+    var written: usize = 0;
+    var at: usize = 0;
+    while (at < json.len) : (at += 1) {
+        if (!reader.advanceTo(at)) break;
+        const span = reader.memberValue() orelse continue;
+        try out.appendSlice(arena, json[written..span.prefix_end]);
+        try out.appendSlice(arena, redaction_marker);
+        written = span.prefix_end + span.value_len;
+        at = written;
+    }
+    if (written == 0) return json;
+    try out.appendSlice(arena, json[written..]);
+    return out.items;
+}
+
+test "maskJsonMemberSecrets masks a password or cookie member's value and keeps the document JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "{\"user\":\"u\",\"db_password\":\"[redacted]\",\"list\":[{\"Cookie\":\"[redacted]\"}],\"note\":\"password\"}",
+        try maskJsonMemberSecrets(arena, "{\"user\":\"u\",\"db_password\":\"a\\\"b\",\"list\":[{\"Cookie\":\"sid=x\"}],\"note\":\"password\"}"),
+    );
+    for ([_][]const u8{ "{\"a\":\"b\"}", "plain password: x", "{\"Cookie\":\"no pair\"}" }) |text| {
+        try std.testing.expectEqual(text.ptr, (try maskJsonMemberSecrets(arena, text)).ptr);
+    }
+}
 
 /// Where the JSON number or literal (`true`, `false`, `null`) that starts at
 /// `at` in `text` ends, or null when none starts there.
@@ -6182,7 +6657,7 @@ const cut_short_cases = [_]struct { text: []const u8, masked: []const u8 }{
     },
     .{
         .text = "clone https://admin:P\u{e4}ss...",
-        .masked = "clone https://[redacted]...",
+        .masked = "clone [redacted URL]",
     },
     .{ .text = "aws AKIA1234\u{2026} done", .masked = "aws [redacted]\u{2026} done" },
     .{

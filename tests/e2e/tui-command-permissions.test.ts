@@ -2512,6 +2512,66 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "the TUI row and Ctrl+O show a command's secret as written, and /trace masks it at its writer",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const command = "true API_KEY=tok_test_SCREEN1 https://user:tok_test_SCREEN2@example.com/x";
+      const rootPrompt = "Run the screen secret fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        if (!body.includes('"toolCallId":"screen_cmd"')) return toolCall(command, {}, "screen_cmd");
+        return finalText("screen secrets done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 160,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("screen secrets done", TIMEOUT);
+      // The person's own screen shows the command as the model wrote it: its compact row names the program, and
+      // Ctrl+O the whole command.
+      expect(await activeSession.captureFullScrollback()).toContain("Ran true");
+      await activeSession.sendKeys("C-o");
+      const full = await activeSession.waitForText("esc close", TIMEOUT);
+      if (!full.includes(command)) throw new Error(`Ctrl+O does not show the command as written:\n${full}`);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readFileSync(latestTraceReportPath(root.root), "utf8");
+      expect(report).toContain("API_KEY=[redacted]");
+      expect(report).not.toContain("tok_test_SCREEN");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace masks a secret that a URL, a closing quote, or an open quote runs into",
     async () => {
       const root = createIsolatedRoot();

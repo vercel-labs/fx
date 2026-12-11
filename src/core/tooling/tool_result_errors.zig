@@ -10,10 +10,10 @@ const Allocator = std.mem.Allocator;
 
 pub const DetailValue = union(enum) {
     string: []const u8,
-    /// A URL as `url_reader.writeDisplay` already shows it. It is written as
-    /// it is: a `maskSecrets` pass would cut its tail after a credential key
-    /// it already hides.
-    shown_url: []const u8,
+    /// A URL the model wrote, such as a fetch's. It is written as it is: the
+    /// model and the person's screens read it as written, and each exit door,
+    /// such as `fx ask`, masks it at its writer.
+    url: []const u8,
     integer: i64,
     unsigned: u64,
     boolean: bool,
@@ -591,7 +591,7 @@ fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
 fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue) !void {
     switch (value) {
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        .shown_url => |url| try text_utils.writeJsonCompact(url, writer),
+        .url => |url| try text_utils.writeJsonCompact(url, writer),
         .integer => |number| try writer.print("{d}", .{number}),
         .unsigned => |number| try writer.print("{d}", .{number}),
         .boolean => |flag| try writer.writeAll(if (flag) "true" else "false"),
@@ -604,16 +604,18 @@ fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []cons
     try text_utils.writeJsonCompact(masked, writer);
 }
 
-test "a failure writes a shown URL detail as it is and masks every other string detail" {
+test "a failure writes a URL detail as the model wrote it and masks every other string detail" {
     const alloc = std.testing.allocator;
-    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const url = "https://user:tok_test_ERR1@example.com/p?a&token=tok_test_ERR2&b=1#x&y";
     const details = [_]Detail{
-        .{ .name = "url", .value = .{ .shown_url = shown } },
+        .{ .name = "url", .value = .{ .url = url } },
         .{ .name = "note", .value = .{ .string = "MY_NOTE_" ++ "TOKEN=abcdefgh" } },
     };
     const body = try toolExecutionFailureJson(alloc, .{ .tool_name = "web_fetch", .message = "web_fetch failed", .details = &details });
     defer alloc.free(body);
-    try std.testing.expect(std.mem.find(u8, body, "\"url\":\"" ++ shown ++ "\"") != null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(url, parsed.value.object.get("error").?.object.get("details").?.object.get("url").?.string);
     try std.testing.expect(std.mem.find(u8, body, "abcdefgh") == null);
 }
 

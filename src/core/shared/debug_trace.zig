@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
+const text_utils = @import("text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -810,9 +811,17 @@ const TraceLine = struct {
     noinline fn end(line: *TraceLine) void {
         defer line.out.deinit();
         if (line.failed) return;
+        // A trace leaves the machine in bug reports, so every line goes
+        // through the free text door here, once, whatever wrote it. The
+        // door allocates nothing and logs nothing, so it never writes a
+        // trace line of its own. A line it cannot mask is dropped.
+        const raw = line.out.written();
+        const masked_buffer = std.heap.c_allocator.alloc(u8, @min(raw.len * 2 + 64, max_trace_line_bytes)) catch return;
+        defer std.heap.c_allocator.free(masked_buffer);
+        const masked = text_utils.maskSecretsInto(masked_buffer, raw);
         var safe: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
         defer safe.deinit();
-        writeTerminalSafeTraceLine(&safe.writer, line.out.written()) catch return;
+        writeTerminalSafeTraceLine(&safe.writer, masked) catch return;
         safe.writer.writeByte('\n') catch return;
         writeLine(safe.written());
     }

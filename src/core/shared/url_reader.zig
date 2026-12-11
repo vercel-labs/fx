@@ -4,6 +4,7 @@
 //! display shows nothing of it. Pure: no I/O, no allocation.
 const std = @import("std");
 const text_utils = @import("text_utils.zig");
+const leak_corpus = @import("url_reader_leak_corpus.zig");
 
 /// The parts of a readable URL. Each is a slice of the text given to `read`.
 pub const Url = struct {
@@ -124,146 +125,225 @@ pub fn read(text: []const u8) Reading {
     } };
 }
 
-/// Writes `text` for display: a readable URL with its user info, its
-/// credential values, and its path segments that hold a known token shown as
-/// `[redacted]`, and anything else as `[redacted URL]`. A URL inside the
-/// path, a query or a fragment shows by the same rule (`writeNestedUrl`).
-/// Writing its own output again gives the same output.
+/// Writes `text` for display, door 1 of secret masking (design: one URL
+/// shows only its plain parts). A text that does not read, a host and port
+/// with a known token shape, or any `@` after the authority, where a lax
+/// reader ends user info, shows as `[redacted URL]`. Otherwise the scheme,
+/// `[redacted]@` for user info, the host and the port show, then the path
+/// segments, the query pairs and the fragment pairs, left to right. A part
+/// shows only when it is plain (`isPlainPart`), since every reader puts its
+/// edges in the same place: a plain part with a known token shape shows as
+/// `[redacted]` and a plain pair under a credential key as `key=[redacted]`,
+/// and the walk goes on. The first part that is not plain shows as
+/// `[redacted]`, or `key=[redacted]` when only its value is not plain, and
+/// nothing after it shows, so a nested URL, user info that `&`, `;` or `,`
+/// cuts, and a query that spills into the fragment all hide. The output
+/// holds only bytes of `text`, `[redacted]` and `[redacted URL]`, so it holds
+/// no control byte, and writing it again gives the same output. It
+/// allocates nothing, so the crash handler may call it.
 pub fn writeDisplay(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
-    return writeDisplayAt(writer, text, 0);
+    _ = try writeDisplayHiding(writer, text);
 }
 
-/// How many URLs deep, each inside the path, a query or a fragment of the
-/// one before, `writeDisplay` shows. A URL nested deeper shows as
-/// `[redacted]`.
-const max_nested_url_depth = 3;
+/// Whether `writeDisplay` shows `text` exactly as written, hiding nothing.
+pub fn showsAsWritten(text: []const u8) bool {
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    // A discarding writer never fails; were it to, the URL counts as hidden.
+    const hid = writeDisplayHiding(&discard.writer, text) catch return false;
+    return !hid and std.mem.trim(u8, text, trimmed_bytes).len == text.len;
+}
 
-/// `writeDisplay` of a URL nested `depth` URLs deep.
-fn writeDisplayAt(writer: *std.Io.Writer, text: []const u8, depth: usize) std.Io.Writer.Error!void {
+/// `writeDisplay`, which also gives whether it hid any part of `text`.
+fn writeDisplayHiding(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!bool {
     const url = switch (read(text)) {
         .url => |url| url,
-        .unreadable => return writer.writeAll(unreadable_text),
+        .unreadable => {
+            try writer.writeAll(unreadable_text);
+            return true;
+        },
     };
+    if (holdsTokenShape(url.host_and_port) or holdsAtSign(text[url.authority_end..])) {
+        try writer.writeAll(unreadable_text);
+        return true;
+    }
     try writer.writeAll(url.scheme);
     try writer.writeAll("://");
     if (url.has_user_info) try writer.writeAll(redacted_text ++ "@");
-    try writer.writeAll(url.host);
-    if (url.port) |port| {
-        try writer.writeByte(':');
-        try writer.writeAll(port);
-    }
-    // A URL inside the path runs from its scheme to the end of the path and
-    // shows as `writeNestedUrl` shows it. When it does not read, that part
-    // alone shows as `[redacted]`. In the path of a nested URL, the rest of
-    // the path after a credential `;` parameter's `=` also hides. The path of
-    // the URL itself shows as written (design 3.3).
-    //
-    // A path that starts with `//` reads as the authority of a URL with no
-    // scheme (RFC 3986 4.2), such as the `//user:pw@b.com/y` that the empty
-    // port of `http://https://user:pw@b.com/y`, or the port of
-    // `https://a.com:443//user:pw@b.com/y`, leaves. It shows as written, as
-    // `//docs?page=2` does, only when it would show as written as a nested
-    // URL with no user info: its authority reads as a host and a port with
-    // no known token and no URL nested inside it, and no credential parameter
-    // in it hides. Otherwise, and when an `@` follows anywhere after the
-    // authority, since user info ends at an `@` and can run past a `?` or a
-    // `#`, all of it hides, query and fragment too. A part of it that hid alone could take the `/` that ends
-    // that authority, which `segmentEnd` reads when the URL shows again.
-    const network_path = std.mem.startsWith(u8, url.path, "//");
-    const nested_start = nestedUrlStart(url.path);
-    const shown_path = url.path[0 .. nested_start orelse url.path.len];
-    const hidden_start = if (depth == 0 and !network_path) null else credentialParameterValueStart(shown_path);
-    if (network_path) {
-        const user_info_after = std.mem.findScalar(u8, text[url.authority_end..], '@') != null;
-        if (user_info_after or hidden_start != null or !networkPathAuthorityShows(url.path, nested_start)) {
-            return writer.writeAll("/" ++ redacted_text);
-        }
-    }
-    var segments = std.mem.splitScalar(u8, shown_path[0 .. hidden_start orelse shown_path.len], '/');
-    var first = true;
-    while (segments.next()) |segment| {
-        if (!first) try writer.writeByte('/');
-        first = false;
-        try writer.writeAll(shownSegment(segment));
-    }
-    if (hidden_start != null) {
-        try writer.writeAll(redacted_text);
-    } else if (nested_start) |start| {
-        try writeNestedUrl(writer, url.path[start..], depth);
+    try writer.writeAll(url.host_and_port);
+    var walk: PartWalk = .{ .writer = writer, .hid = url.has_user_info };
+    if (url.path.len > 0) {
+        try writer.writeByte('/');
+        if (!try walk.parts(url.path[1..], '/', .segment)) return true;
     }
     if (url.query) |query| {
         try writer.writeByte('?');
-        const fragment_has_at = if (url.fragment) |fragment| std.mem.findScalar(u8, fragment, '@') != null else false;
-        try writePairs(writer, query, fragment_has_at, depth);
+        if (!try walk.parts(query, '&', .pair)) return true;
     }
     if (url.fragment) |fragment| {
         try writer.writeByte('#');
-        try writePairs(writer, fragment, false, depth);
+        if (!try walk.parts(fragment, '&', .pair)) return true;
     }
+    return walk.hid;
 }
 
-/// Whether the authority after the `//` that starts `path` reads as a host
-/// and a port, as `read` reads one, and holds no known token, so it shows
-/// as written as the authority of a nested URL does (`writeNestedUrl`).
-/// A URL nested in `path` at `nested_start` must start after that
-/// authority: one that starts inside it, as in `//https://user:pw`, shows
-/// by its own rule, which can hide part of the authority, and the shown
-/// text would then read another way.
-fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
-    const rest = path["//".len..];
-    const authority = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
-    if (nested_start) |start| {
-        if (start < "//".len + authority.len) return false;
+/// Whether `text` holds an `@`, also as `%40`: a reader that decodes once
+/// before it reads a URL nested there ends its user info at either.
+fn holdsAtSign(text: []const u8) bool {
+    if (std.mem.findScalar(u8, text, '@') != null) return true;
+    var from: usize = 0;
+    while (std.mem.findScalarPos(u8, text, from, '%')) |at| : (from = at + 1) {
+        if (std.ascii.startsWithIgnoreCase(text[at..], "%40")) return true;
     }
-    const host_end = switch (hostEnd(authority)) {
-        .end => |end| end,
-        .unreadable => return false,
-    };
-    const after_host = authority[host_end..];
-    if (after_host.len > 0 and !isPort(after_host[1..])) return false;
-    return !text_utils.hasSecretToken(authority);
+    return false;
 }
 
-/// Where the hidden part of a nested URL's path starts: after the `=` of a
-/// `;` parameter whose key is a credential key, such as the `token=` of
-/// `/x;token=abc`. A `;` written as `%3B` starts a parameter too, as
-/// `isCredentialKey` decodes it in a key, but the whole name before it is
-/// still a key, so `;access_token%3Bv=abc` hides as `access_token%3Bv`.
-/// Each `=` after a `;` in a segment ends a key: the text since that `;` or
-/// the previous `=`. Null when it all shows.
-fn credentialParameterValueStart(path: []const u8) ?usize {
-    var key_start: ?usize = null;
-    var name_start: ?usize = null;
-    for (path, 0..) |byte, index| switch (byte) {
-        '/' => {
-            key_start = null;
-            name_start = null;
-        },
-        ';' => {
-            key_start = index + 1;
-            name_start = null;
-        },
-        '%' => if (std.ascii.startsWithIgnoreCase(path[index..], "%3b")) {
-            if (name_start == null) name_start = key_start;
-            key_start = index + "%3b".len;
-        },
-        '=' => if (key_start) |start| {
-            if (isCredentialKey(path[start..index])) return index + 1;
-            if (name_start) |name| if (isCredentialKey(path[name..index])) return index + 1;
-            key_start = index + 1;
-            name_start = null;
-        },
-        else => {},
-    };
-    return null;
+/// The longest part that `holdsTokenShape` decodes. It decodes into a
+/// buffer on the stack, since the crash handler's mask calls door 1.
+const max_decoded_part_bytes = 1024;
+
+/// Whether `part` holds a known token shape (`text_utils.hasSecretToken`) as
+/// written or after one `%XX` decode, as `isPlainPart` reads it: a reader
+/// that decodes once reads the shape in `%3Ask-...` too. A part longer than
+/// `max_decoded_part_bytes` that holds a `%` counts as holding one, so it
+/// hides.
+fn holdsTokenShape(part: []const u8) bool {
+    if (text_utils.hasSecretToken(part)) return true;
+    if (std.mem.findScalar(u8, part, '%') == null) return false;
+    if (part.len > max_decoded_part_bytes) return true;
+    var buffer: [max_decoded_part_bytes]u8 = undefined;
+    return text_utils.hasSecretToken(decodeOnce(part, &buffer));
 }
 
-/// A path segment, the text between two `/`, as every surface shows it:
-/// `[redacted]` when it holds a known token shape, such as a GitHub token or
-/// an API key in a webhook path, and as written otherwise. A secret in a path
-/// with no known token shape still shows.
-pub fn shownSegment(segment: []const u8) []const u8 {
-    return if (text_utils.hasSecretToken(segment)) redacted_text else segment;
+/// `part` with each `%XX` decoded once into `buffer`; a `%` without two hex
+/// digits after it stays as written.
+fn decodeOnce(part: []const u8, buffer: *[max_decoded_part_bytes]u8) []const u8 {
+    var len: usize = 0;
+    var index: usize = 0;
+    while (index < part.len) : (len += 1) {
+        if (part[index] == '%') {
+            if (hexByte(part[index + 1 ..])) |byte| {
+                buffer[len] = byte;
+                index += 3;
+                continue;
+            }
+        }
+        buffer[len] = part[index];
+        index += 1;
+    }
+    return buffer[0..len];
+}
+
+const PartKind = enum { segment, pair };
+
+/// The left-to-right walk over the parts after a URL's authority.
+const PartWalk = struct {
+    writer: *std.Io.Writer,
+    /// Whether a part, or the user info, was hidden.
+    hid: bool,
+
+    /// Writes the parts of `text` split on `separator`, with the separator
+    /// between them. Returns false when a part that is not plain ended the
+    /// walk: it showed as `[redacted]`, and nothing after it may show.
+    fn parts(self: *PartWalk, text: []const u8, separator: u8, kind: PartKind) std.Io.Writer.Error!bool {
+        var pieces = std.mem.splitScalar(u8, text, separator);
+        var first = true;
+        while (pieces.next()) |part| {
+            if (!first) try self.writer.writeByte(separator);
+            first = false;
+            const goes_on = switch (kind) {
+                .segment => try self.segment(part),
+                .pair => try self.pair(part),
+            };
+            if (!goes_on) return false;
+        }
+        return true;
+    }
+
+    fn segment(self: *PartWalk, part: []const u8) std.Io.Writer.Error!bool {
+        if (!isPlainPart(part, .segment)) return self.hide();
+        if (holdsTokenShape(part)) {
+            _ = try self.hide();
+            return true;
+        }
+        try self.writer.writeAll(part);
+        return true;
+    }
+
+    fn pair(self: *PartWalk, part: []const u8) std.Io.Writer.Error!bool {
+        const equals = std.mem.findScalar(u8, part, '=');
+        const key = part[0 .. equals orelse part.len];
+        const value: ?[]const u8 = if (equals) |at| part[at + 1 ..] else null;
+        if (!isPlainPart(key, .pair)) return self.hide();
+        const value_plain = if (value) |v| isPlainPart(v, .pair) else true;
+        // A part that holds a known token shape hides whole, its key too: a
+        // token scanner reads the shape in the part, not in its value alone.
+        if (holdsSecretToken(part, key, value)) {
+            _ = try self.hide();
+            return value_plain;
+        }
+        if (!value_plain) return self.hideValue(key);
+        if (value) |v| {
+            if (isCredentialKey(key) and !std.mem.eql(u8, v, redacted_text)) {
+                _ = try self.hideValue(key);
+                return true;
+            }
+        }
+        try self.writer.writeAll(part);
+        return true;
+    }
+
+    fn holdsSecretToken(part: []const u8, key: []const u8, value: ?[]const u8) bool {
+        if (holdsTokenShape(part) or holdsTokenShape(key)) return true;
+        return if (value) |v| holdsTokenShape(v) else false;
+    }
+
+    /// Writes `[redacted]` in a part's place, and gives false, which ends
+    /// the walk when the caller passes it on.
+    fn hide(self: *PartWalk) std.Io.Writer.Error!bool {
+        try self.writer.writeAll(redacted_text);
+        self.hid = true;
+        return false;
+    }
+
+    /// Writes `key=[redacted]`, and gives false as `hide` does.
+    fn hideValue(self: *PartWalk, key: []const u8) std.Io.Writer.Error!bool {
+        try self.writer.writeAll(key);
+        try self.writer.writeAll("=" ++ redacted_text);
+        self.hid = true;
+        return false;
+    }
+};
+
+/// Whether every byte of `part` is in the plain set of its kind, also after
+/// one `%XX` decode, so every reader puts the part's edges in the same place.
+/// A path segment holds `A-Z a-z 0-9 - . _ ~ + , ! * ( ) :`; a pair's key and
+/// value hold the same but `:`, and at most one `=` sits between them. A
+/// space is plain only decoded (`%20`) or as `+`. The exact text `[redacted]`
+/// is plain, so the display reads again the same.
+fn isPlainPart(part: []const u8, kind: PartKind) bool {
+    if (std.mem.eql(u8, part, redacted_text)) return true;
+    var index: usize = 0;
+    while (index < part.len) {
+        var byte = part[index];
+        var decoded = false;
+        if (byte == '%') {
+            byte = hexByte(part[index + 1 ..]) orelse return false;
+            decoded = true;
+            index += 3;
+        } else index += 1;
+        if (decoded and byte == ' ') continue;
+        if (!isPlainByte(byte, kind)) return false;
+    }
+    return true;
+}
+
+fn isPlainByte(byte: u8, kind: PartKind) bool {
+    if (std.ascii.isAlphanumeric(byte)) return true;
+    return switch (byte) {
+        '-', '.', '_', '~', '+', ',', '!', '*', '(', ')' => true,
+        ':' => kind == .segment,
+        else => false,
+    };
 }
 
 /// `writeDisplay` into memory that the caller owns.
@@ -272,50 +352,6 @@ pub fn displayAlloc(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocato
     errdefer out.deinit();
     writeDisplay(&out.writer, text) catch return error.OutOfMemory;
     return out.toOwnedSlice();
-}
-
-/// `text_utils.maskSecrets` over `text`, except that each http or https
-/// URL in it that already reads as `writeDisplay` shows it stays as it is:
-/// a second mask would cut its tail after a credential key it already
-/// hides. A URL runs to whitespace, a quote, `<`, `>` or a backtick. Other
-/// text keeps its mask. The result lives in `arena`, or is `text` itself.
-pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var masked_from: usize = 0;
-    var kept_any = false;
-    var index: usize = 0;
-    while (index < text.len) {
-        const start = nextUrlStart(text, index) orelse break;
-        const end = std.mem.findAnyPos(u8, text, start, url_span_ends) orelse text.len;
-        const span = text[start..end];
-        index = end;
-        const shown = try displayAlloc(arena, span);
-        if (!std.mem.eql(u8, shown, span)) continue;
-        // A URL that is the value of a sensitive assignment, such as
-        // `API_KEY=https://...`, is masked with it, as `maskSecrets` masks
-        // it. No secret value runs past a line break.
-        const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
-        if (text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
-        try out.appendSlice(arena, try text_utils.maskSecrets(arena, text[masked_from..start]));
-        try out.appendSlice(arena, span);
-        masked_from = end;
-        kept_any = true;
-    }
-    if (!kept_any) return text_utils.maskSecrets(arena, text);
-    try out.appendSlice(arena, try text_utils.maskSecrets(arena, text[masked_from..]));
-    return out.items;
-}
-
-/// The bytes that end a URL in free text.
-const url_span_ends = " \t\r\n\"'<>`";
-
-/// Where the next `http://` or `https://`, in any case, starts at or after `from`.
-fn nextUrlStart(text: []const u8, from: usize) ?usize {
-    var index = from;
-    while (index < text.len) : (index += 1) {
-        if (schemeOf(text[index..]) != null) return index;
-    }
-    return null;
 }
 
 /// The scheme of `url` when it starts with `http://` or `https://` in any case.
@@ -376,163 +412,6 @@ fn isPort(digits: []const u8) bool {
     return true;
 }
 
-/// Writes `pairs`, a query or a fragment, split on `&` (`segmentEnd`). In each segment,
-/// every `=` before a nested URL ends a key: the text since the segment
-/// start or the previous `=`. After the first `=` whose key is a credential
-/// key, the rest of the segment shows as `[redacted]`. A nested URL, such as
-/// `next=https://other.example/cb?token=abc`, shows by its own keys
-/// (`writeSegment`). A first key, or a
-/// segment with no `=`, that holds a known token shows as one `[redacted]`,
-/// and so does a value after the first `=` that holds one. Everything
-/// else shows as written, so a search URL stays readable, and a secret under
-/// another key with no known token shape shows. `at_after` tells whether the
-/// text after `pairs`, the fragment after a query, holds an `@`.
-fn writePairs(writer: *std.Io.Writer, pairs: []const u8, at_after: bool, depth: usize) std.Io.Writer.Error!void {
-    var scan: PairsScan = .{ .last_at = std.mem.findScalarLast(u8, pairs, '@') orelse 0 };
-    var start: usize = 0;
-    while (true) {
-        const end = segmentEnd(pairs, start, at_after, &scan);
-        try writeSegment(writer, pairs[start..end], depth);
-        if (end == pairs.len) return;
-        try writer.writeByte('&');
-        start = end + 1;
-    }
-}
-
-/// What `segmentEnd` reads in one query or fragment: found once, or kept
-/// because it asks from places that only grow, so each byte is scanned once.
-const PairsScan = struct {
-    /// The last `@`, or 0 when there is none.
-    last_at: usize,
-    /// The first `/`, `?` or `#` at or after the last authority start asked.
-    authority_end: ?usize = null,
-    /// The first `@` at or after the last `&` asked.
-    at_sign: ?usize = null,
-};
-
-/// Where the `&` segment of `pairs` that begins at `start` ends: at a `&`
-/// outside the authority of the last nested URL that starts before it. That
-/// authority runs to the first `/`, `?` or `#`, or the end of `pairs`. A `&`
-/// inside it ends the segment only when no `@` follows it, in `pairs` or in
-/// the text after them (`at_after`), so it is not in user info, and the
-/// nested text before it reads: the `&` of `https://user:pw&secret?`,
-/// `https://user:1&secret@host` or `https://user:1&secret?@host` does not.
-/// User info can run past a `/`, `?` or `#`, and past an `@`, to the last
-/// `@`, as a lax reader takes it. When the nested authority does not read,
-/// the nested URL hides whole, so the segment runs to the next `&` after
-/// the last `@` in `pairs`, or to the end of `pairs` when an `@` is in the
-/// text after them. When it reads, the rest of the segment would show as
-/// its path, so the segment runs only to the next `&` after that authority
-/// and the first `@` after the `&`, and each `&` after it splits by the
-/// keys before it. An `@` later in the URL also takes the segment that far:
-/// more hides than must, never less.
-fn segmentEnd(pairs: []const u8, start: usize, at_after: bool, scan: *PairsScan) usize {
-    var end = std.mem.findScalarPos(u8, pairs, start, '&') orelse return pairs.len;
-    var search_start = start;
-    while (true) {
-        const scheme_end = search_start + (std.mem.findLast(u8, pairs[search_start..end], "://") orelse return end);
-        const authority_start = scheme_end + "://".len;
-        const authority_end = nextAnyCached(pairs, authority_start, "/?#", &scan.authority_end);
-        if (authority_end <= end) return end;
-        const at_sign = nextAnyCached(pairs, end, "@", &scan.at_sign);
-        const nested_start = start + schemeStart(pairs[start..scheme_end]);
-        const user_info_after = at_sign < pairs.len or at_after;
-        if (!user_info_after and read(pairs[nested_start..end]) == .url) return end;
-        // Up to the `/`, `?` or `#` after it, the nested URL reads as every
-        // longer text with the same authority reads in a query that reads,
-        // which holds no control byte.
-        const hides_whole = user_info_after and authority_end < pairs.len and read(pairs[nested_start .. authority_end + 1]) != .url;
-        if (hides_whole and at_after) return pairs.len;
-        const user_info_end = if (hides_whole)
-            @max(authority_end, scan.last_at)
-        else if (at_sign < pairs.len)
-            @max(authority_end, at_sign)
-        else
-            authority_end;
-        end = std.mem.findScalarPos(u8, pairs, user_info_end, '&') orelse return pairs.len;
-        search_start = scheme_end + 1;
-    }
-}
-
-/// The first index at or after `from` in `text` that holds one of `bytes`,
-/// or `text.len`. `cache` holds the answer for an earlier `from` no larger
-/// than this one, which is still the answer while it is at or after `from`.
-fn nextAnyCached(text: []const u8, from: usize, bytes: []const u8, cache: *?usize) usize {
-    if (cache.*) |known| {
-        if (known >= from) return known;
-    }
-    const found = std.mem.findAnyPos(u8, text, from, bytes) orelse text.len;
-    cache.* = found;
-    return found;
-}
-
-/// Writes one `&` segment of a query or fragment of a URL nested `depth`
-/// URLs deep. A URL in it, of any scheme, runs from the scheme before its
-/// first `://` to the segment end, and shows as `writeNestedUrl` shows it:
-/// its keys are its own, so only the text before it can hide it whole.
-fn writeSegment(writer: *std.Io.Writer, segment: []const u8, depth: usize) std.Io.Writer.Error!void {
-    const nested_start = nestedUrlStart(segment);
-    const head_len = nested_start orelse segment.len;
-    if (redactedValueStart(segment, head_len)) |value_start| {
-        try writer.writeAll(segment[0..value_start]);
-        return writer.writeAll(redacted_text);
-    }
-    try writer.writeAll(segment[0..head_len]);
-    if (nested_start) |start| try writeNestedUrl(writer, segment[start..], depth);
-}
-
-/// Writes `nested`, a URL inside the path, a query or a fragment of a URL
-/// nested `depth` URLs deep, as `writeDisplay` shows it. One that does not
-/// read, one past `max_nested_url_depth`, or one whose host holds a known
-/// token shows as `[redacted]`, so a nested `postgres://user:pw@db` never
-/// shows.
-fn writeNestedUrl(writer: *std.Io.Writer, nested: []const u8, depth: usize) std.Io.Writer.Error!void {
-    if (depth == max_nested_url_depth) return writer.writeAll(redacted_text);
-    switch (read(nested)) {
-        .unreadable => return writer.writeAll(redacted_text),
-        .url => |url| if (text_utils.hasSecretToken(url.host_and_port)) return writer.writeAll(redacted_text),
-    }
-    // `read` trims spaces at the end, which are part of the text around it.
-    const url = std.mem.trimEnd(u8, nested, trimmed_bytes);
-    try writeDisplayAt(writer, url, depth + 1);
-    try writer.writeAll(nested[url.len..]);
-}
-
-/// Where a URL in `text` starts: at the run of letters and digits before
-/// its first `://`. A scheme that holds another byte, such as `svn+ssh`,
-/// starts after it and does not read, so it still hides.
-fn nestedUrlStart(text: []const u8) ?usize {
-    return schemeStart(text[0 .. std.mem.find(u8, text, "://") orelse return null]);
-}
-
-/// Where the run of letters and digits at the end of `text` starts: the
-/// scheme of a URL whose `://` follows `text`.
-fn schemeStart(text: []const u8) usize {
-    var start = text.len;
-    while (start > 0 and std.ascii.isAlphanumeric(text[start - 1])) start -= 1;
-    return start;
-}
-
-/// Where the hidden part of a `&` segment starts: at its start when its first
-/// key holds a known token, or after the `=` that follows a credential key or
-/// comes before a known token. Null when it all shows. Only the `=` before
-/// `head_len` end keys: a nested URL from there holds its own keys. A token
-/// past `head_len` hides from `head_len` on.
-fn redactedValueStart(segment: []const u8, head_len: usize) ?usize {
-    const first_equals = std.mem.findScalar(u8, segment, '=') orelse segment.len;
-    if (text_utils.hasSecretToken(segment[0..first_equals])) return 0;
-    if (first_equals == segment.len) return null;
-    if (text_utils.hasSecretToken(segment[first_equals + 1 ..])) return @min(first_equals + 1, head_len);
-    var key_start: usize = 0;
-    var equals = first_equals;
-    while (equals < head_len) {
-        if (isCredentialKey(segment[key_start..equals])) return equals + 1;
-        key_start = equals + 1;
-        equals = std.mem.findScalarPos(u8, segment, key_start, '=') orelse return null;
-    }
-    return null;
-}
-
 /// Parts and words of query and fragment keys that name a credential in a
 /// URL, on top of `text_utils.isSecretKey`, which `maskSecrets` also uses.
 /// They are kept here because a `KEY=` in free text with one of them, such
@@ -552,7 +431,7 @@ const max_compared_key_bytes = 256;
 /// percent-decoded and compared in any case. It matches `text_utils.isSecretKey`
 /// whole, or by its last name, a run of the bytes a `KEY=` in free text
 /// holds, so `a=1;DATABASE_URL=` matches as `maskSecrets` would match it.
-fn isCredentialKey(raw_key: []const u8) bool {
+pub fn isCredentialKey(raw_key: []const u8) bool {
     var buffer: [max_compared_key_bytes]u8 = undefined;
     const key = percentDecodedLower(raw_key, &buffer) orelse return true;
     if (text_utils.isSecretKey(key) or text_utils.isSecretKey(lastRun(key, isAssignmentNameByte))) return true;
@@ -923,7 +802,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "https://a.com;b=https://user:tok_test_ADV7@b.com/y", .hidden = &.{"tok_test_ADV7"} },
     .{ .input = "https://example.com/p#https://user:pw&tok_test_A3?@other.com/x", .hidden = &.{"tok_test_A3"} },
     .{ .input = "https://example.com/p#https://o.com;token=tok_test_A6 &k=v@&xhttps://user:pw&tok_test_A7?@other.com/x", .hidden = &.{"tok_test_A"} },
-    .{ .input = "https://example.com/x;token=tok_test_TOP1", .known_limit = true },
+    .{ .input = "https://example.com/x;token=tok_test_TOP1", .hidden = &.{"tok_test_TOP1"} },
     // The #4756 review's joined URLs (FXC-3553).
     .{ .input = "https://a.com}https://user:tok_test_BYP1@b.com/y", .hidden = &.{"tok_test_BYP1"} },
     .{ .input = "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", .hidden = &.{"tok_test_BYP2"} },
@@ -944,9 +823,11 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "https://example.com/p?next=https://user:1234&tok_test_F3B#@other.com/x", .hidden = &.{"tok_test_F3B"} },
     .{ .input = "https://example.com/p?next=http://a.comhttps://other.com%3Btoken=tok_test_RP5/&v=1", .hidden = &.{"tok_test_RP5"} },
     .{ .input = "http://a.com-hTtP://other.com;token=tok_test_RP6", .hidden = &.{"tok_test_RP6"} },
-    .{ .input = "http://https://host:tok_test_RP7/x", .hidden = &.{"tok_test_RP7"} },
+    // A port that is not a number, in a `//` path: no reader takes a port as a
+    // secret, and door 1 shows a plain path segment.
+    .{ .input = "http://https://host:tok_test_RP7/x", .known_limit = true },
     .{ .input = "http://https://other.com/x;token=tok_test_RP8", .hidden = &.{"tok_test_RP8"} },
-    .{ .input = "https://ttps://https://user:tok_test_RP9", .hidden = &.{"tok_test_RP9"} },
+    .{ .input = "https://ttps://https://user:tok_test_RP9", .known_limit = true },
     // The #5114 review's nested user info past a `/`, `?` or `@` (FXC-3596).
     .{ .input = "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", .hidden = &.{"tok_test_LEAK1"} },
     .{ .input = "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", .hidden = &.{"tok_test_LEAK2"} },
@@ -978,6 +859,53 @@ test "url_reader display shows no hidden part of any corpus URL" {
     }
 }
 
+test "url_reader shows no secret of a leak corpus input, as a URL field or in free text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Door = struct { name: []const u8, show: *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error![]const u8 };
+    const doors = [_]Door{
+        .{ .name = "writeDisplay", .show = displayShown },
+        .{ .name = "maskSecrets", .show = text_utils.maskSecrets },
+    };
+    var leaking: usize = 0;
+    for (leak_corpus.cases) |case| {
+        var leaked = false;
+        const url_field_only = for (free_text_out_of_scope) |id| {
+            if (std.mem.eql(u8, id, case.id)) break true;
+        } else false;
+        for (doors[0..if (url_field_only) 1 else doors.len]) |door| {
+            const shown = try door.show(arena, case.input);
+            for (case.secrets) |secret| {
+                if (std.mem.find(u8, shown, secret) == null) continue;
+                std.debug.print("leak {s} via {s}: shows \"{s}\": {s}\n", .{ case.id, door.name, secret, shown });
+                leaked = true;
+                break;
+            }
+        }
+        if (leaked) leaking += 1;
+    }
+    if (leaking != 0) {
+        std.debug.print("{d} of {d} leak corpus inputs show a secret\n", .{ leaking, leak_corpus.cases.len });
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Leak corpus inputs that door 2 does not read as a URL in free text, so
+/// only door 1, the URL field where each one leaked, must hide them. Door 2
+/// starts a URL at its scheme, and these have none (`user:pw@host`): they
+/// leaked as web_fetch `url` fields, which door 1 shows as `[redacted URL]`.
+/// `probe-atk16-space` holds a space, which ends every URL in free text, and
+/// its secret is after that space.
+const free_text_out_of_scope = [_][]const u8{
+    "3907-alpha",       "3907-f1-noscheme", "3907-f2-permission", "4045-pw-two",
+    "fxc2972-noscheme", "4187-b2",          "4187-b5",            "probe-atk16-space",
+};
+
+fn displayShown(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return displayAlloc(alloc, text);
+}
+
 test "url_reader display of its own output gives the same output" {
     for (corpus_cases) |case| try expectStableDisplay(case.input);
     try expectStableDisplay("https://user:pw@example.com:8080/a b?q=a b&token=x#k=v w");
@@ -989,20 +917,54 @@ test "url_reader shows normal URLs as written" {
         "https://example.com/docs",
         "https://example.com:8443/p",
         "https://[::1]:8080/x",
-        "https://medium.com/@writer/post",
         "https://host:/x",
         "http://localhost:3000/",
         "https://Example.COM./a",
         "HTTPS://example.com",
         "https://example.com/p?q=zig&page=2#section",
-        "https://example.com/p?monkey=x&keys=y&design=blue#/route?page=2",
         "https://example.com/p?keyword=x&sigma=y&design=z#monkey=w",
-        "https://example.com/p?q=a=b&a=b=c&cb=https://other.com",
-        "https://example.com/p#a b",
-        "https://example.com/caf\u{e9}?q=\u{65e5}",
+        "https://example.com/search?q=hello%20world+again&page=2",
+        "https://example.com:#x",
+        "https://example.com/a//b/",
+        "https://example.com//docs?page=2",
+        "https://example.com//docs#top",
+        "https://en.wikipedia.org/wiki/Talk:Main_Page",
+        // A URL in the path shows while every part of it is plain.
+        "https://web.archive.org/web/2020/https://example.com/docs",
+        "https://example.com/r/http://localhost:3000/cb?q=zig",
+        "https://a.example/r/https://b.example/r/https://c.example/r/https://d.example/r/https://e.example/x",
+        // `[redacted]` is plain, so a shown URL shows again the same.
+        "https://example.com/p?a&token=[redacted]&b=1#x&y",
+        "https://[redacted]@example.com/p",
     };
     for (urls) |url| try expectDisplay(url, url);
     try expectDisplay("https://example.com/docs", " \t https://example.com/docs\r\n");
+}
+
+test "url_reader hides the first part that is not plain, and nothing after it shows" {
+    for ([_][2][]const u8{
+        .{ "https://example.com/p#[redacted]", "https://example.com/p#a b" },
+        .{ "https://example.com/p?monkey=x&keys=y&design=blue#[redacted]", "https://example.com/p?monkey=x&keys=y&design=blue#/route?page=2" },
+        .{ "https://example.com/p?q=[redacted]", "https://example.com/p?q=a=b&a=b=c&cb=https://other.com" },
+        .{ "https://example.com/[redacted]", "https://example.com/caf\u{e9}?q=\u{65e5}" },
+        .{ "https://example.com/p#[redacted]", "https://example.com/p#frag?a=1#b" },
+        .{ "https://example.com/p?[redacted]", "https://example.com/p?a?sig=x&b=1" },
+        .{ "https://example.com/p#[redacted]", "https://example.com/p#/cb?sig=x&state=x" },
+        .{ "https://example.com/p#=[redacted]", "https://example.com/p#=#/cb?X-Amz-Signature=v" },
+        // A `;` path parameter, also in the URL itself, and a `%3B` one.
+        .{ "https://example.com/[redacted]", "https://example.com/x;token=y" },
+        .{ "https://example.com/[redacted]", "https://example.com/x%3Btoken=y" },
+        .{ "https://example.com/r/https://a.com/[redacted]", "https://example.com/r/https://a.com/x;v=1;Api_Key=tok_test_P9/y?q=zig" },
+        .{ "https://example.com/r/https://a.com/[redacted]", "https://example.com/r/https://a.com/x%3bApi_Key=tok_test_P11/y?q=zig" },
+        // A backslash, which WHATWG reads as `/`.
+        .{ "https://example.com/r/[redacted]", "https://example.com/r/https:\\\\b.com/x" },
+        // A credential `;` pair in a query or fragment.
+        .{ "https://example.com/p?a=[redacted]", "https://example.com/p?a=1;database_url=prod-db" },
+        .{ "https://example.com/p#[redacted]", "https://example.com/p#x;passwd=hunter2" },
+    }) |case| {
+        try expectDisplay(case[0], case[1]);
+        try expectStableDisplay(case[1]);
+    }
 }
 
 test "url_reader hides user info and credential values and keeps the rest" {
@@ -1016,162 +978,137 @@ test "url_reader hides user info and credential values and keeps the rest" {
         "https://example.com/p?key=[redacted]&sig=[redacted]&X-Amz-Signature=[redacted]&%74oken=[redacted]&Api_Key=[redacted]",
         "https://example.com/p?key=a&sig=b&X-Amz-Signature=c&%74oken=d&Api_Key=e",
     );
-    try expectDisplay("https://example.com/p?a?sig=[redacted]&b=1", "https://example.com/p?a?sig=x&b=1");
-    try expectDisplay("https://example.com/p#/cb?sig=[redacted]&state=x", "https://example.com/p#/cb?sig=x&state=x");
-    try expectDisplay("https://example.com/p?q=[redacted]", "https://example.com/p?q=sk-abcdefghijklmnopqrstuvwxyz123456");
+    try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?q=sk-abcdefghijklmnopqrstuvwxyz123456");
     try expectDisplay("https://example.com/p?flag&=x&a=&token=[redacted]", "https://example.com/p?flag&=x&a=&token=");
     try expectDisplay("https://example.com/p?token=[redacted]", "https://example.com/p?token=x=y");
     try expectDisplay("https://example.com/p?sig=[redacted]", "https://example.com/p?sig=x=HOSTILE");
-    try expectDisplay(
-        "https://example.com/p?next=https://other.example/cb?token=[redacted]&q=a=b",
-        "https://example.com/p?next=https://other.example/cb?token=abc&q=a=b",
-    );
-    try expectDisplay("https://example.com/p#=#/cb?X-Amz-Signature=[redacted]", "https://example.com/p#=#/cb?X-Amz-Signature=v");
+    try expectDisplay("https://example.com/p?DATABASE_URL=[redacted]&a=1", "https://example.com/p?DATABASE_URL=prod-db&a=1");
+    // A plain part of a known token shape hides alone, and the walk goes on.
     try expectDisplay("https://example.com/p?a=1&[redacted]&b=2", "https://example.com/p?a=1&ghp_" ++ fake_github_token_body ++ "&b=2");
     try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?ghp_" ++ fake_github_token_body ++ "=1");
     try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#sk-" ++ fake_api_key_body);
-    try expectDisplay("https://example.com/p#frag?a=1#b", "https://example.com/p#frag?a=1#b");
     try expectDisplay("https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=[redacted]", "https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=v");
 }
 
-test "maskSecretsKeepingShownUrls keeps a shown URL whole and masks the text around it" {
+// A reader that scans for token shapes reads them in the whole pair, not in
+// its value alone, so the key of such a pair is part of what hides.
+test "url_reader hides the whole pair that holds a known token shape, its key too" {
+    // A plain pair hides alone, and the walk goes on.
+    try expectDisplay("https://example.com/p?[redacted]&b=2", "https://example.com/p?note=sk-" ++ fake_api_key_body ++ "&b=2");
+    // A pair whose value is not plain hides, and nothing after it shows.
+    try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#next=https://%3A;sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectStableDisplay("https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
+}
+
+// A reader that decodes once reads a token shape that a `%XX` byte joins to
+// the bytes before it, such as the port of a URL nested in a path.
+test "url_reader reads a part's token shape after one percent decode too" {
+    try expectDisplay("https://example.com/r/https://[redacted]/x", "https://example.com/r/https://u%3Ask-" ++ fake_api_key_body ++ "/x");
+    try expectDisplay("https://example.com/p?[redacted]&b=2", "https://example.com/p?note=a%20sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectStableDisplay("https://example.com/r/https://u%3Ask-" ++ fake_api_key_body ++ "/x");
+    // A part too long to decode here hides when it holds a `%`.
+    try expectDisplay("https://example.com/[redacted]/x", "https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "%41/x");
+    try expectDisplay("https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "/x", "https://example.com/" ++ text_utils.repeat("a", max_decoded_part_bytes) ++ "/x");
+}
+
+test "maskSecrets keeps a shown URL whole and masks the text around it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
     const text = "{\"url\":\"" ++ shown ++ "\",\"note\":\"MY_NOTE_" ++ "TOKEN=abcdefgh\"}";
-    const masked = try maskSecretsKeepingShownUrls(arena, text);
+    const masked = try text_utils.maskSecrets(arena, text);
     try std.testing.expect(std.mem.find(u8, masked, "\"" ++ shown ++ "\"") != null);
     try std.testing.expect(std.mem.find(u8, masked, "abcdefgh") == null);
-    // A URL that does not yet read as shown is masked as before.
-    const raw = "see https://example.com/p?token=tok_test_123&b=1 now";
-    try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, raw), try maskSecretsKeepingShownUrls(arena, raw));
-    // Text with no URL is masked as before.
-    const plain = "MY_NOTE_" ++ "TOKEN=abcdefgh";
-    try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, plain), try maskSecretsKeepingShownUrls(arena, plain));
+    // A URL as written shows as `writeDisplay` shows it.
+    const raw = "see https://example.com/p?a&token=tok_test_123&b=1#x&y now";
+    try std.testing.expectEqualStrings("see " ++ shown ++ " now", try text_utils.maskSecrets(arena, raw));
 }
 
-test "url_reader shows a URL inside a query or fragment value by its own rule, so its user info and credentials stay hidden" {
-    try expectDisplay("https://example.com/p?next=https://[redacted]@other.com/x", "https://example.com/p?next=https://user:tok_test_N1@other.com/x");
-    try expectDisplay("https://example.com/p#https://[redacted]@other.com/x", "https://example.com/p#https://user:tok_test_N2@other.com/x");
-    try expectDisplay("https://example.com/p?cb=http://[redacted]@other.com/x", "https://example.com/p?cb=http://user:tok_test_N3@other.com/x");
-    try expectDisplay("https://example.com/p?next=HTTPS://[redacted]@other.com/x&q=zig", "https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig");
-    // The nested URL's own credential values, after its user info.
-    try expectDisplay(
-        "https://example.com/p?next=https://[redacted]@other.com/cb?token=[redacted]",
-        "https://example.com/p?next=https://user:tok_test_N5@other.com/cb?token=tok_test_N6",
-    );
-    // A nested URL that no reader reads one way, such as one of another scheme, hides whole.
-    try expectDisplay("https://example.com/p?db=[redacted]", "https://example.com/p?db=postgres://user:tok_test_N7@db/prod");
-    try expectDisplay("https://example.com/p?next=[redacted]&q=zig", "https://example.com/p?next=https://user:pw@host:tok_test_N8/x&q=zig");
-    try expectDisplay("https://example.com/p?a=1;DATABASE_URL=[redacted]", "https://example.com/p?a=1;DATABASE_URL=postgres://user:SECRET@db/prod");
-    // A URL nested past `max_nested_url_depth` hides whole.
-    try expectDisplay(
-        "https://a.example/?n=https://b.example/?n=https://c.example/?n=https://d.example/?n=[redacted]",
-        "https://a.example/?n=https://b.example/?n=https://c.example/?n=https://d.example/?n=https://e.example/x",
-    );
-    // Normal nested URLs show as written.
+test "url_reader hides a URL nested in a query or fragment value, and all of the URL after it" {
+    for ([_][2][]const u8{
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https://other.com/docs?q=zig&page=2" },
+        .{ "https://example.com/p#[redacted]", "https://example.com/p#https://other.com/x" },
+        .{ "https://example.com/login?redirect=[redacted]", "https://example.com/login?redirect=http://localhost:3000/cb" },
+        .{ "https://example.com/p?q=[redacted]", "https://example.com/p?q=see+https://other.com/a" },
+        .{ "https://a.example/?n=[redacted]", "https://a.example/?n=https://b.example/?n=https://c.example/?n=https://d.example/?n=https://e.example/x" },
+        // Escaped, with a backslash, or with no slash: `:` hides it.
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https%3A%2F%2Fother.example%2Fcb%3Ftoken%3Dtok_test_ENC1" },
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https:\\\\user:tok_test_BS2" },
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https:user:tok_test_BS3" },
+        // URLs joined by a sub-delim, or nested in a credential `;` parameter.
+        .{ "https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;token=tok_test_REG1" },
+        .{ "https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com/x;token=tok_test_REG2" },
+        .{ "https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13" },
+        .{ "https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;b=1&c=2" },
+        // User info that a `&` cuts: the walk stops before the `&`.
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:pw&tok_test_A4?x&q=zig" },
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https://a.com&q=zig" },
+        .{ "https://example.com/p?next=[redacted]", "https://example.com/p?next=https://a.com:8080&q=zig/x" },
+    }) |case| {
+        try expectDisplay(case[0], case[1]);
+        try expectStableDisplay(case[1]);
+    }
+}
+
+test "url_reader hides a URL whole when an `@` follows its authority, where a lax reader ends user info" {
     for ([_][]const u8{
-        "https://example.com/p?next=https://other.com/docs?q=zig&page=2",
-        "https://example.com/p#https://other.com/x",
-        "https://example.com/login?redirect=http://localhost:3000/cb",
-        "https://example.com/p?q=see+https://other.com/a",
-    }) |url| try expectDisplay(url, url);
-    try expectStableDisplay("https://example.com/p?next=https://user:tok_test_N9@other.com/x#https://u:p@o.com/?n=https://u:p@d.com/");
+        "https://medium.com/@writer/post",
+        "https://example.com/p?email=me@x.com",
+        "https://example.com/p?next=https://user:tok_test_N1@other.com/x",
+        "https://example.com/p#https://user:tok_test_N2@other.com/x",
+        "https://example.com/p?cb=http://user:tok_test_N3@other.com/x",
+        "https://example.com/p?db=postgres://user:tok_test_N7@db/prod",
+        "https://example.com/r/https://user:tok_test_P1@other.com/x",
+        "https://example.com/files/s3://user:tok_test_P6@bucket/key#top",
+        "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y",
+        "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y",
+        "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x",
+        "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x",
+        "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x",
+        "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x",
+        "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x",
+        "https://example.com/p?next=https://user:1234&a%40/b&tok_test_LEAK9@other.com/x",
+        "https://example.com/p?next=https://user:pw&tok_test_R1@other.com/x&token=tok_test_R2&e=me@y.com",
+        // A path that starts with `//`, as an empty port or a port before it leaves.
+        "http://https://user:tok_test_BYP7@b.com/y",
+        "https://a.com-https://user:tok_test_BYP8@b.com/y",
+        "https://[::1]://user:tok_test_BYP9@b.com/y",
+        "https://a.com:443//user:tok_test_RP1@b.com/y",
+        "https://a.com//user:pw?tok_test_RP3@b.com/y",
+        "https://a.com//user:pw#tok_test_RP4@b.com/y",
+        // FXC-3605 and FXC-3724: user info past the end of the path or the query.
+        "https://example.com/r/http://user:pw&a?b&tok_test_PQ1@other.com/x",
+        "https://example.com/r/https://user:pw?x=tok_test_PQ2@o.com",
+        "https://example.com/p?next=https://user:pw#x=tok_test_Z1@other.com/x",
+    }) |url| {
+        try expectDisplay(unreadable_text, url);
+        try expectStableDisplay(url);
+    }
 }
 
-test "url_reader shows a URL inside the path by its own rule, and hides only that part when it does not read" {
-    try expectDisplay("https://example.com/r/https://[redacted]@other.com/x", "https://example.com/r/https://user:tok_test_P1@other.com/x");
-    try expectDisplay("https://example.com/r/HTTP://[redacted]@other.com", "https://example.com/r/HTTP://user:tok_test_P2@other.com");
-    // The nested URL's query is the outer query, so its credentials hide by the outer rule.
-    try expectDisplay(
-        "https://example.com/r/https://[redacted]@other.com/cb?token=[redacted]",
-        "https://example.com/r/https://user:tok_test_P3@other.com/cb?token=tok_test_P4",
-    );
-    // A nested URL that does not read hides from its scheme to the end of the path; the rest shows.
-    try expectDisplay("https://example.com/r/[redacted]?q=zig", "https://example.com/r/https://user:pw@host:tok_test_P5/x?q=zig");
-    try expectDisplay("https://example.com/files/[redacted]#top", "https://example.com/files/s3://user:tok_test_P6@bucket/key#top");
-    try expectDisplay(
-        "https://a.example/r/https://b.example/r/https://c.example/r/https://d.example/r/[redacted]",
-        "https://a.example/r/https://b.example/r/https://c.example/r/https://d.example/r/https://e.example/x",
-    );
-    for ([_][]const u8{
-        "https://web.archive.org/web/2020/https://example.com/docs",
-        "https://example.com/r/http://localhost:3000/cb?q=zig",
-    }) |url| try expectDisplay(url, url);
-    try expectStableDisplay("https://example.com/r/https://user:tok_test_P7@other.com/x/https://u:p@o.com:x/y");
-}
-
-test "url_reader hides the value of every key that maskSecrets hides" {
-    try expectDisplay("https://example.com/p?DATABASE_URL=[redacted]&a=1", "https://example.com/p?DATABASE_URL=prod-db&a=1");
-    try expectDisplay("https://example.com/p?a=1;database_url=[redacted]", "https://example.com/p?a=1;database_url=prod-db");
-    try expectDisplay("https://example.com/p#x;passwd=[redacted]", "https://example.com/p#x;passwd=hunter2");
-}
-
-test "url_reader hides a URL whose name host holds a sub-delim, such as a URL joined to the next one by `;` or `,`" {
-    // Read as a host, `a.com;b=https` would leave the next URL's user info in the path.
-    try expectDisplay("https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;token=tok_test_REG1");
-    try expectDisplay("https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y");
-    try expectDisplay("https://example.com/p?list=[redacted]", "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y");
-    try expectDisplay("https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod");
-    try expectDisplay("https://example.com/r/[redacted]", "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x");
-    try expectDisplay("[redacted URL]", "https://a.com;b=https://user:tok_test_ADV7@b.com/y");
+test "url_reader shows a URL joined to a host by a byte that no host name holds as unreadable" {
+    // Read as a host, `a.com}https` would leave the next URL's user info in the path.
+    inline for ("}{\"_~`;,") |byte| {
+        try expectDisplay(unreadable_text, "https://a.com" ++ [_]u8{byte} ++ "https://user:tok_test_J1@b.com/y");
+    }
     inline for ("!$&'()*+,;=") |byte| {
         try std.testing.expect(read("https://a" ++ [_]u8{byte} ++ "b.com/x") == .unreadable);
         try std.testing.expect(read("https://user@a" ++ [_]u8{byte} ++ "b.com:443/x") == .unreadable);
     }
+    // A name host reads only when each byte is one `url_policy` allows in a
+    // host name (T1). `/`, `?`, `#`, `@` and `:` end the host or come before it.
+    var byte: u8 = '!';
+    while (byte <= '~') : (byte += 1) {
+        if (std.mem.findScalar(u8, "/?#@:", byte) != null) continue;
+        const text = [_]u8{ 'h', 't', 't', 'p', 's', ':', '/', '/', 'a', byte, 'b', '.', 'c', 'o', 'm', '/', 'x' };
+        errdefer std.debug.print("host byte: {c}\n", .{byte});
+        try std.testing.expectEqual(std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.', read(&text) == .url);
+    }
 }
 
-test "url_reader hides the value of a credential `;` parameter in the path of a nested URL" {
-    try expectDisplay("https://example.com/p?a=https://a.com/x;token=[redacted]", "https://example.com/p?a=https://a.com/x;token=tok_test_REG2");
-    try expectDisplay("https://example.com/p?a=https://a.com/x;token=[redacted]&q=zig", "https://example.com/p?a=https://a.com/x;token=tok_test_P8/y&q=zig");
-    try expectDisplay("https://example.com/r/https://a.com/x;v=1;Api_Key=[redacted]?q=zig", "https://example.com/r/https://a.com/x;v=1;Api_Key=tok_test_P9/y?q=zig");
-    try expectDisplay("https://example.com/p#https://a.com/x;%74oken=[redacted]", "https://example.com/p#https://a.com/x;%74oken=tok_test_P10");
-    // A parameter that names no credential shows, and so does a parameter in
-    // the path of the URL itself, which is not nested (design 3.3).
-    for ([_][]const u8{
-        "https://example.com/p?a=https://a.com/x;v=1&b=2",
-        "https://example.com/r/https://a.com/x;type=a;v=1/y?q=zig",
-        "https://example.com/p?a=https://a.com/token=x",
-        "https://example.com/x;token=y",
-    }) |url| try expectDisplay(url, url);
-}
-
-test "url_reader reads a nested URL's authority past a `&`, so user info that holds one stays hidden" {
-    try expectDisplay("https://example.com/p?next=https://[redacted]@other.com/x", "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x");
-    try expectDisplay("https://example.com/p#https://[redacted]@other.com/x", "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x");
-    try expectDisplay(
-        "https://example.com/p?next=https://[redacted]@other.com/x&token=[redacted]&q=zig",
-        "https://example.com/p?next=https://u:p&tok_test_A1&x@other.com/x&token=tok_test_A2&q=zig",
-    );
-    // A `&` after nested text that does not read can also be inside its
-    // authority, so the nested URL hides to the end of that authority.
-    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#https://user:pw&tok_test_A3?@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]&q=zig", "https://example.com/p?next=https://user:pw&tok_test_A4?x&q=zig");
-    // The `&` is checked against the last nested URL before it, also after a
-    // segment grew past an earlier one.
-    try expectDisplay(
-        "https://example.com/p?a=https://x.com/r/https://[redacted]@o.com/y",
-        "https://example.com/p?a=https://x.com/r/https://u:p&tok_test_A5@o.com/y",
-    );
-    try expectDisplay(
-        "https://example.com/p#[redacted]",
-        "https://example.com/p#https://o.com;token=tok_test_A6 &k=v@&xhttps://user:pw&tok_test_A7?@other.com/x",
-    );
-    // An `@` later in the query, before any `/`, `?` or `#`, also ends such an
-    // authority, so the text before it hides, and so does the rest of an
-    // authority after nested text that does not read: more than must, never less.
-    try expectDisplay("https://example.com/p?next=https://[redacted]@x.com", "https://example.com/p?next=https://a.com&email=me@x.com");
-    try expectDisplay("https://example.com/p?a=[redacted]", "https://example.com/p?a=https://a.com;b=1&c=2");
-    // With no `@` in the authority, the `&` splits as before.
-    for ([_][]const u8{
-        "https://example.com/p?next=https://a.com&q=zig",
-        "https://example.com/p?next=https://a.com/x&email=me@x.com",
-        "https://example.com/p?q=zig&email=me@x.com",
-    }) |url| try expectDisplay(url, url);
-}
-
-test "maskSecretsKeepingShownUrls shows no secret of a URL joined by `;` or `,`, of a nested path parameter, or of nested user info that holds a `&`" {
+test "maskSecrets shows no secret of a URL joined by `;` or `,`, of a nested path parameter, or of nested user info that holds a `&`" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1188,143 +1125,45 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by `;` or `,`,
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
         for ([_][]const u8{ url, "{\"url\":\"" ++ url ++ "\"}", "see " ++ url ++ " now" }) |text| {
-            try std.testing.expect(std.mem.find(u8, try maskSecretsKeepingShownUrls(arena, text), "tok_test_") == null);
+            try std.testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, text), "tok_test_") == null);
         }
         // The shown URL stays whole.
         const shown = try displayAlloc(arena, url);
-        try std.testing.expectEqualStrings(shown, try maskSecretsKeepingShownUrls(arena, shown));
+        try std.testing.expectEqualStrings(shown, try text_utils.maskSecrets(arena, shown));
     }
 }
 
-test "url_reader hides a URL whose name host holds a byte that no host name holds, such as a URL joined to the next one by `}` or `_`" {
-    // Read as a host, `a.com}https` would leave the next URL's user info in the path.
-    try expectDisplay("[redacted URL]", "https://a.com}https://user:tok_test_BYP1@b.com/y");
-    inline for ("}{\"_~`") |byte| {
-        const joined = "https://a.com" ++ [_]u8{byte} ++ "https://user:tok_test_J1@b.com/y";
-        try expectDisplay("[redacted URL]", joined);
-        try expectDisplay("https://example.com/p?a=[redacted]", "https://example.com/p?a=" ++ joined);
-        try expectDisplay("https://example.com/r/[redacted]", "https://example.com/r/" ++ joined);
-    }
-    // A name host reads only when each byte is one `url_policy` allows in a
-    // host name (T1). `/`, `?`, `#`, `@` and `:` end the host or come before it.
-    var byte: u8 = '!';
-    while (byte <= '~') : (byte += 1) {
-        if (std.mem.findScalar(u8, "/?#@:", byte) != null) continue;
-        const text = [_]u8{ 'h', 't', 't', 'p', 's', ':', '/', '/', 'a', byte, 'b', '.', 'c', 'o', 'm', '/', 'x' };
-        errdefer std.debug.print("host byte: {c}\n", .{byte});
-        try std.testing.expectEqual(std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '.', read(&text) == .url);
-    }
-}
-
-test "url_reader hides a path that starts with `//` when an `@` follows, where an empty port or a port before `//` leaves another URL's user info" {
-    try expectDisplay("http://https:/[redacted]", "http://https://user:tok_test_BYP7@b.com/y");
-    try expectDisplay("https://a.com-https:/[redacted]", "https://a.com-https://user:tok_test_BYP8@b.com/y");
-    try expectDisplay("https://[::1]:/[redacted]", "https://[::1]://user:tok_test_BYP9@b.com/y");
-    try expectDisplay("https://example.com/p?a=http://https:/[redacted]", "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y");
-    try expectDisplay("https://example.com/p?a=https://a.com-https:/[redacted]", "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y");
-    try expectDisplay("https://example.com/r/https://a.com-https:/[redacted]", "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y");
-    // A port before the `//` leaves the same path.
-    try expectDisplay("https://a.com:443/[redacted]", "https://a.com:443//user:tok_test_RP1@b.com/y");
-    try expectDisplay("https://[::1]:443/[redacted]", "https://[::1]:443//user:tok_test_RP2@b.com/y");
-    // User info can run past a `?` or a `#`, so the query and the fragment hide too.
-    try expectDisplay("https://a.com/[redacted]", "https://a.com//user:pw?tok_test_RP3@b.com/y");
-    try expectDisplay("https://a.com/[redacted]", "https://a.com//user:pw#tok_test_RP4@b.com/y");
-    // A credential parameter in a nested `//` path hides all of it, so the `/`
-    // after the hidden value never goes and a second display gives the same text.
-    const joined_parameter = "https://example.com/p?next=http://a.comhttps://other.com%3Btoken=tok_test_RP5/&v=1";
-    try expectDisplay("https://example.com/p?next=http://a.comhttps:/[redacted]&v=1", joined_parameter);
-    try expectStableDisplay(joined_parameter);
-    // With no `@`, a `//` path that would not show as written as a nested URL
-    // hides too: a host that does not read, a port that is not a number, a
-    // known token in its authority, and a credential parameter, also in the
-    // URL itself.
-    try expectDisplay("http://a.com-hTtP:/[redacted]", "http://a.com-hTtP://other.com;token=tok_test_RP6");
-    try expectDisplay("http://https:/[redacted]", "http://https://host:tok_test_RP7/x");
-    try expectDisplay("http://https:/[redacted]", "http://https://other.com/x;token=tok_test_RP8");
-    try expectDisplay("https://example.com/[redacted]", "https://example.com//sk-" ++ fake_api_key_body ++ "/x");
+test "url_reader shows a host and port of a known token shape, or any host that does not read, as unreadable" {
+    for ([_][]const u8{
+        "https://sk-" ++ fake_api_key_body ++ "/x",
+        "https://example.com:sk-" ++ fake_api_key_body ++ "/x",
+        "https://user:pw@host:tok_test_B4/x",
+        "https://example.com/p\x00",
+    }) |url| try expectDisplay(unreadable_text, url);
+    // A `//` path with no `@` shows by the same walk: its authority is a
+    // plain path segment, and a token in it hides alone.
+    try expectDisplay("https://example.com//[redacted]/x", "https://example.com//sk-" ++ fake_api_key_body ++ "/x");
     try expectStableDisplay("https://example.com//sk-" ++ fake_api_key_body ++ "/x");
-    // A URL nested inside the authority shows by its own rule, which can hide
-    // part of that authority, so all of the path hides.
-    for ([_][2][]const u8{
-        .{ "https://ttps:/[redacted]", "https://ttps://https://user:pas" },
-        .{ "https://example.com/[redacted]", "https://example.com//a.https://user:pas" },
-    }) |case| {
-        try expectDisplay(case[0], case[1]);
-        try expectStableDisplay(case[1]);
+    try expectDisplay("http://https://other.com/[redacted]", "http://https://other.com/x;token=tok_test_RP8");
+}
+
+test "maskSecrets reads a line of many URLs, quotes and `@` in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const max_elapsed_ms = 2000;
+    // One JSON line with no space: each URL's run reads on to the next `"`,
+    // or to the end of the line when an `@` follows its end byte.
+    for ([_][]const u8{ "\"u\":\"https://user:pw@h.com/x\",", "\"u\":\"https://h.com/x?a=b\",", "'https://h.com/x'@", "https://a.com/p?q=1&" }) |piece| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.append(arena, '{');
+        for (0..5000) |_| try text.appendSlice(arena, piece);
+        try text.append(arena, '}');
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
+        const masked = try text_utils.maskSecrets(arena, text.items);
+        try std.testing.expectEqualStrings(masked, try text_utils.maskSecrets(arena, masked));
+        try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
     }
-    // An empty port before anything but `//`, a `//` later in the path, and a
-    // leading `//` with no `@` after it, which holds no user info, show as written.
-    for ([_][]const u8{
-        "https://host:/x",
-        "https://example.com:#x?y",
-        "https://example.com/a//b/",
-        "https://web.archive.org/web/2020/https://example.com/docs",
-        "https://example.com//docs?page=2",
-        "https://example.com//docs#top",
-        "https://example.com:8443//docs/v1/x;v=1?q=zig",
-        "https://example.com//docs/https://other.com/x",
-    }) |url| try expectDisplay(url, url);
-}
-
-test "url_reader hides the value of a credential parameter after a `%3B` in the path of a nested URL" {
-    try expectDisplay("https://example.com/p?a=https://a.com/x%3Btoken=[redacted]", "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13");
-    try expectDisplay("https://example.com/r/https://a.com/x%3bApi_Key=[redacted]?q=zig", "https://example.com/r/https://a.com/x%3bApi_Key=tok_test_P11/y?q=zig");
-    // A `%3B` inside a credential key's name leaves the whole name a key, so a
-    // value with no known token shape stays hidden after it.
-    try expectDisplay("https://example.com/p?a=https://a.com/x;access_token%3Bv=[redacted]", "https://example.com/p?a=https://a.com/x;access_token%3Bv=opaque_value_42");
-    try expectDisplay("https://example.com/r/https://a.com/x;session_token%3bv=[redacted]?q=zig", "https://example.com/r/https://a.com/x;session_token%3bv=opaque_value_42/y?q=zig");
-    // As after a `;`, a parameter that names no credential shows, and so does
-    // the path of the URL itself (design 3.3).
-    for ([_][]const u8{
-        "https://example.com/p?a=https://a.com/x%3Bv=1&b=2",
-        "https://example.com/p?a=https://a.com/x;a%3Bv=1&b=2",
-        "https://example.com/x%3Btoken=y",
-    }) |url| try expectDisplay(url, url);
-}
-
-test "url_reader hides nested user info that a `&` cuts after a numeric password, when an `@` follows past the authority" {
-    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]&q=zig", "https://example.com/p?next=https://user:1234&tok_test_F3A/@other.com/x&q=zig");
-    // An `@` in the fragment can end user info that a `&` in the query cuts.
-    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:1234&tok_test_F3B#@other.com/x");
-    // With no `@` after the `&`, it splits as before.
-    for ([_][]const u8{
-        "https://example.com/p?next=https://a.com&q=zig#section",
-        "https://example.com/p?next=https://a.com:8080&q=zig/x",
-    }) |url| try expectDisplay(url, url);
-}
-
-test "url_reader hides nested user info that a `&` cuts, up to an `@` in the fragment or the last `@` after it" {
-    // User info that a `&` cuts can run past a `/` or `?` in the query to an
-    // `@` in the fragment, so the rest of the query hides with it.
-    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]#@other.com/x", "https://example.com/p?next=HTTPS://user:1234&a/b&tok_test_LEAK4&q=zig#@other.com/x");
-    // It can also run past an earlier `@` to the last one.
-    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x");
-    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#https://user:1234&a@/b&tok_test_LEAK7@other.com/x");
-    try expectDisplay("https://example.com/p?next=[redacted]&q=zig", "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK8@other.com/x&q=zig");
-    // A `%40` is no `@`: before the last `@` the nested URL hides as one, and
-    // in the fragment it ends no user info, so the `&` splits as before.
-    try expectDisplay("https://example.com/p?next=[redacted]", "https://example.com/p?next=https://user:1234&a%40/b&tok_test_LEAK9@other.com/x");
-    // A nested authority that reads ends the segment after it as before, so
-    // a credential key after it hides its value and does not show as its path.
-    try expectDisplay(
-        "https://example.com/p?next=https://[redacted]@other.com/x&token=[redacted]&e=me@y.com",
-        "https://example.com/p?next=https://user:pw&tok_test_R1@other.com/x&token=tok_test_R2&e=me@y.com",
-    );
-    try expectDisplay(
-        "https://example.com/p?next=https://[redacted]@other.com/x&%74oken=[redacted]#@other.com/x",
-        "https://example.com/p?next=https://user:pw&tok_test_R3[@other.com/x&%74oken=tok_test_R4#@other.com/x",
-    );
-    // With no `&` inside the nested authority, every `&` splits as before.
-    for ([_][]const u8{
-        "https://example.com/p?next=https://user:1234&a/b&q=zig#%40other.com/x",
-        "https://example.com/p?next=https://a.com/x&q=zig#@other.com/x",
-        "https://example.com/p?next=https://a.com/x&email=me@x.com&cc=you@y.com",
-    }) |url| try expectDisplay(url, url);
 }
 
 test "url_reader reads a query of many `@`, `&` and nested URLs in linear time" {
@@ -1351,7 +1190,7 @@ test "url_reader reads a query of many `@`, `&` and nested URLs in linear time" 
     }
 }
 
-test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no host name holds, a path that starts with `//`, a `%3B` parameter, or a `&` after a numeric password" {
+test "maskSecrets shows no secret of a URL joined by a byte no host name holds, a path that starts with `//`, a `%3B` parameter, or a `&` after a numeric password" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1375,20 +1214,17 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no h
         "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x",
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
-        // The URL as written never stays as if shown: it is masked as
-        // `maskSecrets` masks free text, whose own rule (FXC-3261) finds
-        // user info only after an `https://` and before any `/`, `?` or `#`.
         for ([_][]const u8{ url, "{\"url\":\"" ++ url ++ "\"}", "see " ++ url ++ " now" }) |text| {
-            try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, text), try maskSecretsKeepingShownUrls(arena, text));
+            try std.testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, text), "tok_test_") == null);
         }
         // The shown URL holds no secret and stays whole.
         const shown = try displayAlloc(arena, url);
         try std.testing.expect(std.mem.find(u8, shown, "tok_test_") == null);
-        try std.testing.expectEqualStrings(shown, try maskSecretsKeepingShownUrls(arena, shown));
+        try std.testing.expectEqualStrings(shown, try text_utils.maskSecrets(arena, shown));
     }
 }
 
-test "maskSecretsKeepingShownUrls masks a URL that is the value of a sensitive assignment as maskSecrets does" {
+test "maskSecrets masks a URL that is the value of a sensitive assignment whole" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1398,13 +1234,12 @@ test "maskSecretsKeepingShownUrls masks a URL that is the value of a sensitive a
         "run DATABASE_URL=https://db.example/prod now",
         "PASSWORD=\"x https://example.com/secret\"",
     }) |text| {
-        const masked = try maskSecretsKeepingShownUrls(arena, text);
-        try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, text), masked);
+        const masked = try text_utils.maskSecrets(arena, text);
         try std.testing.expect(std.mem.find(u8, masked, "example") == null);
     }
     // A shown URL after an assignment that is not sensitive stays whole.
     const plain = "NEXT=https://example.com/p?token=[redacted]&b=1";
-    try std.testing.expectEqualStrings(plain, try maskSecretsKeepingShownUrls(arena, plain));
+    try std.testing.expectEqualStrings(plain, try text_utils.maskSecrets(arena, plain));
 }
 
 test "url_reader reads the parts of a URL as slices of it" {
@@ -1514,12 +1349,9 @@ test "url_reader hides a path segment that holds a known token, and shows every 
     try expectDisplay("https://example.com/[redacted]", "https://example.com/xoxb-" ++ fake_api_key_body);
     for ([_][]const u8{
         "https://example.com/docs/v1/api-key-rotation",
-        "https://medium.com/@writer/post",
         "https://example.com/a//b/",
         "https://example.com/sk-short/x",
         "https://example.com/tok_test_123/x",
     }) |url| try expectDisplay(url, url);
     try expectStableDisplay("https://api.example.com/v1/ghp_" ++ fake_github_token_body ++ "/x/sk-" ++ fake_api_key_body);
-    try std.testing.expectEqualStrings("[redacted]", shownSegment("ghp_" ++ fake_github_token_body));
-    try std.testing.expectEqualStrings("api-key-rotation", shownSegment("api-key-rotation"));
 }

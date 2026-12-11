@@ -5,9 +5,6 @@ const io_mod = @import("../core/shared/io.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_reader = @import("../core/shared/url_reader.zig");
-const execution_memory = @import("../core/agent/execution_memory.zig");
-const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
@@ -7765,37 +7762,6 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
-/// A fetch's arguments as ACP and `fx ask` show them
-/// (`execution_memory.redactToolArgumentsJson`): each `url`, at any depth,
-/// as `url_reader.writeDisplay` shows it, and none of one that is not a
-/// string or of arguments no reader can tell a URL in (RULES.md R4.8). Other
-/// calls' arguments show as written. The record keeps the call's own
-/// arguments. The result is `arguments_json` or lives in `scratch`.
-fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
-    if (!isFetchTool(detail.tool_name)) return arguments_json;
-    return execution_memory.redactToolArgumentsJson(scratch, detail.tool_name, arguments_json);
-}
-
-/// Puts the arguments a toolbox run of a fetch carries in `arguments`, as a
-/// direct fetch's show (`shownArgumentsJson`). `scratch` owns what it puts
-/// there.
-fn showCarriedFetchArguments(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
-    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
-    if (!isFetchTool(run.name)) return;
-    const carried = arguments.getPtr("arguments") orelse return;
-    const shown = try execution_memory.redactToolArgumentsJson(scratch, run.name, run.arguments_json);
-    carried.* = std.json.parseFromSliceLeaky(std.json.Value, scratch, shown, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The walk writes JSON (its fuzz target `tool_arguments_redaction`);
-        // were it ever not, none of the run's arguments shows.
-        else => .{ .string = url_reader.unreadable_text },
-    };
-}
-
-fn isFetchTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
-}
-
 /// One `arguments:` row that shows `arguments_json` as it was written.
 fn appendArgumentsAsText(
     writer: *std.Io.Writer,
@@ -7824,11 +7790,10 @@ fn appendFullSemanticArguments(
     // A call that streams in already has its whole arguments for the compact
     // row, but Ctrl+O shows them only once the call starts.
     if (detail.streaming) return false;
-    const own_arguments_json = detail.arguments_json orelse return false;
-    if (own_arguments_json.len == 0) return false;
-    var shown_state = std.heap.ArenaAllocator.init(alloc);
-    defer shown_state.deinit();
-    const arguments_json = try shownArgumentsJson(shown_state.allocator(), detail, own_arguments_json);
+    // The person's own screen: the call's arguments as the model wrote
+    // them. Only the exit doors, such as `fx ask`, mask.
+    const arguments_json = detail.arguments_json orelse return false;
+    if (arguments_json.len == 0) return false;
     // The rows below write parsed values back with std.json.Stringify, which
     // aborts past `json_depth.stringify_max_depth` levels in safe builds.
     if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) {
@@ -7858,8 +7823,6 @@ fn appendFullSemanticArguments(
             return true;
         },
     };
-
-    try showCarriedFetchArguments(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -10616,97 +10579,19 @@ test "viewport selector keeps pinned command line past row cap and refreshes pla
     try std.testing.expect(std.mem.find(u8, lines.first(), "C3 000011") != null);
 }
 
-test "full projection shows none of a fetch's arguments that do not parse, as ACP shows them, and other calls' as written" {
+test "full projection shows a fetch's arguments, its own or a toolbox run's, as the model wrote them" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_C1/x\"", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"http://user:tok_test_C2@example.com/p\",", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "web_fetch", .arguments_json = "[\"https://user:tok_test_C3@example.com/p\"]", .row = "arguments: \"[redacted URL]\"" },
-        .{ .tool_name = "read_file", .arguments_json = "{\"path\":\"a.txt\"", .row = "arguments: {\"path\":\"a.txt\"" },
+    const url = "https://user:tok_test_FULL1@example.com/p?token=tok_test_FULL2&b=1";
+    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, heading: []const u8, row: []const u8 }{
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com\",\"extra\":{\"url\":[\"" ++ url ++ "\"]}}", .heading = "⊘ Denied https://example.com\n", .row = "extra: {\"url\":[\"" ++ url ++ "\"]}" },
+        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\",", .heading = "⊘ Failed web_fetch\n", .row = "arguments: {\"url\":\"" ++ url ++ "\"," },
+        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}", .heading = "⊘ Denied " ++ url ++ "\n", .row = "arguments: {\"url\":\"" ++ url ++ "\"}" },
     };
     const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
     for (cases) |case| {
         const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
             .id = 1,
-            .bytes = @constCast("⊘ Failed [redacted URL]\n"),
-            .class = .tool_status,
-        } }};
-        var details = [_]ToolDetailRecord{.{
-            .entry_id = 1,
-            .tool_name = try alloc.dupe(u8, case.tool_name),
-            .activity_kind = .read,
-            .arguments_json = try alloc.dupe(u8, case.arguments_json),
-            .outcome = .failed,
-        }};
-        defer details[0].deinit(alloc);
-        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
-        defer projection.deinit(alloc);
-        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
-        defer alloc.free(painted);
-        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
-        try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
-        try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
-    }
-}
-
-test "full projection shows a fetch's url that is not a string, its own or a toolbox run's, as [redacted URL]" {
-    const alloc = std.testing.allocator;
-    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":[\"https://user:pw@host:tok_test_NONSTR1/x\"]}", .row = "url: [redacted URL]" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":{\"u\":\"https://user:tok_test_NONSTR2@host/x\"}}", .row = "url: [redacted URL]" },
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":[\"https://user:pw@host:tok_test_NONSTR3/x\"]}}", .row = "arguments: {\"url\":\"[redacted URL]\"}" },
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":{\"u\":\"https://user:tok_test_NONSTR4@host/x\"}}}", .row = "arguments: {\"url\":\"[redacted URL]\"}" },
-    };
-    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
-    for (cases) |case| {
-        // Core's status names no URL for a `url` that is not a string
-        // (`tool_dispatch.presentationLabelValue`).
-        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
-            .id = 1,
-            .bytes = @constCast("⊘ Failed web_fetch\n"),
-            .class = .tool_status,
-        } }};
-        var details = [_]ToolDetailRecord{.{
-            .entry_id = 1,
-            .tool_name = try alloc.dupe(u8, case.tool_name),
-            .activity_kind = .read,
-            .arguments_json = try alloc.dupe(u8, case.arguments_json),
-            .outcome = .failed,
-        }};
-        defer details[0].deinit(alloc);
-        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
-        defer projection.deinit(alloc);
-        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
-        defer alloc.free(painted);
-        errdefer std.debug.print("{s}:\n{s}\n", .{ case.arguments_json, painted });
-        try std.testing.expect(std.mem.find(u8, painted, "tok_test_") == null);
-        try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
-    }
-}
-
-test "full projection hides a url nested in a fetch's arguments, its own or a toolbox run's, as ACP does" {
-    const alloc = std.testing.allocator;
-    const top = "\"url\":\"https://example.com\"";
-    // The `\u0074` and `\u0075` escapes are JSON for `t` and `u`, so the
-    // parsed value holds the plain marker.
-    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: []const u8 }{
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X1/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X2/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://user:pw@host:tok_test_X3/x\"}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":[{\"a\":{\"url\":{\"u\":\"https://user:pw@host:tok_test_X4/x\"}}}]}", .row = "extra: [{\"a\":{\"url\":\"[redacted URL]\"}}]" },
-        // A nested URL that a reader reads keeps all but its secret.
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]&b=1\"}" },
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X6/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X7/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
-        // Arguments the model wrote as JSON text.
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"https://example.com\\\",\\\"extra\\\":{\\\"url\\\":[\\\"https://\\\\u0075ser:pw@host:\\\\u0074ok_test_X8/x\\\"]}}\"}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
-    };
-    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
-    var failed_cases: usize = 0;
-    for (cases) |case| {
-        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
-            .id = 1,
-            .bytes = @constCast("⊘ Denied https://example.com\n"),
+            .bytes = @constCast(case.heading),
             .class = .tool_status,
         } }};
         var details = [_]ToolDetailRecord{.{
@@ -10717,16 +10602,14 @@ test "full projection hides a url nested in a fetch's arguments, its own or a to
             .outcome = .denied,
         }};
         defer details[0].deinit(alloc);
-        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 160, null);
+        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 200, null);
         defer projection.deinit(alloc);
-        const painted = try paintProjectionRowsForTest(alloc, &projection, 160);
+        const painted = try paintProjectionRowsForTest(alloc, &projection, 200);
         defer alloc.free(painted);
-        const hidden = std.mem.find(u8, painted, "tok_test_") == null and std.mem.find(u8, painted, "user:pw") == null;
-        if (hidden and std.mem.find(u8, painted, case.row) != null) continue;
-        failed_cases += 1;
-        std.debug.print("case {s} {s} shows:\n{s}\n", .{ case.tool_name, case.arguments_json, painted });
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.arguments_json, painted });
+        try std.testing.expect(std.mem.find(u8, painted, case.row) != null);
+        try std.testing.expect(std.mem.find(u8, painted, "[redacted") == null);
     }
-    try std.testing.expectEqual(@as(usize, 0), failed_cases);
 }
 
 test "full projection shows a url nested in another tool's arguments as written" {
@@ -10821,45 +10704,4 @@ test "full projection shows a call's arguments nested exactly to the stringify l
     try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
     try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
     try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
-}
-
-test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
-    const alloc = std.testing.allocator;
-    const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
-    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
-    const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: ?[]const u8 }{
-        // The heading names the URL, so it gets no row of its own.
-        .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\"}", .row = null },
-        .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"}}", .row = "arguments: {\"url\":\"" ++ shown ++ "\"}" },
-    };
-    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
-    for (cases) |case| {
-        // Core's status names the URL without the token
-        // (`tool_presentation.statusLabelValue`); the record keeps the
-        // call's own arguments.
-        const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
-            .id = 1,
-            .bytes = @constCast("⊘ Denied " ++ shown ++ "\n"),
-            .class = .tool_status,
-        } }};
-        var details = [_]ToolDetailRecord{.{
-            .entry_id = 1,
-            .tool_name = try alloc.dupe(u8, case.tool_name),
-            .activity_kind = .read,
-            .arguments_json = try alloc.dupe(u8, case.arguments_json),
-            .outcome = .denied,
-        }};
-        defer details[0].deinit(alloc);
-        var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 120, null);
-        defer projection.deinit(alloc);
-        const painted = try paintProjectionRowsForTest(alloc, &projection, 120);
-        defer alloc.free(painted);
-        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool_name, painted });
-        try std.testing.expect(std.mem.find(u8, painted, "tok_test_123") == null);
-        try std.testing.expect(std.mem.find(u8, painted, "Denied " ++ shown) != null);
-        if (case.row) |row| try std.testing.expect(std.mem.find(u8, painted, row) != null);
-        try std.testing.expect(std.mem.find(u8, painted, "url: ") == null);
-        // The record still holds the call's own arguments.
-        try std.testing.expect(std.mem.find(u8, details[0].arguments_json.?, url) != null);
-    }
 }

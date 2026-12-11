@@ -509,7 +509,10 @@ fn formatHttpDiagnostic(
         message,
     );
     defer alloc.free(raw);
-    return sanitizeExternalText(alloc, raw, max_bytes);
+    const shown = try sanitizeExternalText(alloc, raw, max_bytes);
+    const hint = tokenPassHint(@backingInt(status), message) orelse return shown;
+    defer alloc.free(shown);
+    return alloc.print("{s} · {s}", .{ shown, hint });
 }
 
 fn formatParsedHttpMessage(
@@ -541,14 +544,16 @@ fn formatParsedHttpMessage(
     } else if (message) |message_text| {
         try out.writer.print(" · {s}", .{message_text});
     }
-    if (status_code == 403) {
-        if (message) |message_text| {
-            if (token_pass.deniedCause(message_text)) |cause| {
-                try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
-            }
-        }
-    }
     return out.toOwnedSlice();
+}
+
+/// fx's own next step for a Token Pass 403, or null. It is fx's text, not
+/// the provider's, so it joins the message after the mask: the mask would
+/// hide its dashboard link, whose query holds an encoded path.
+fn tokenPassHint(status_code: u16, message: ?[]const u8) ?[]const u8 {
+    if (status_code != 403) return null;
+    const cause = token_pass.deniedCause(message orelse return null) orelse return null;
+    return token_pass.deniedHint(cause);
 }
 
 test "a Token Pass 403 names what to do next" {

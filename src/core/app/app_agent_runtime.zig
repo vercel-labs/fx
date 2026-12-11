@@ -4997,7 +4997,7 @@ test "app agent runtime formats shell run labels for remote, isolated, local, an
     try std.testing.expect(std.mem.startsWith(u8, try app.describeToolActionCompleted(app.agent(), arena, base_call), "● Ran\x1b[0m "));
 }
 
-test "a fetch's status names its URL without a password or a credential's value in every state, live and on resume" {
+test "a fetch's status names its URL as the model wrote it in every state, live and on resume" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -5008,13 +5008,12 @@ test "a fetch's status names its URL without a password or a credential's value 
     app.tool_registry = test_builtin_tools.registry;
 
     const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
-        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
-        // The '/' ends the authority before the '@', so "tok" reads as a
-        // port that is not a number, and none of the URL shows.
-        .{ .url = "https://user:tok/test_123@example.com/p", .shown = "[redacted URL]" },
-        .{ .url = "https://alice@corp.invalid:tok_test_123?token=x@host/", .shown = "[redacted URL]" },
-        // An '@' after the host is the path's, and the host still shows.
+        // The person's own screen: each exit door masks these lines at its
+        // writer, such as `fx ask` (`cli_ask.exitDoorText`).
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=tok_test_123&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://user:tok_test_123@example.com/p" },
+        .{ .url = "https://user:tok/test_123@example.com/p", .shown = "https://user:tok/test_123@example.com/p" },
+        .{ .url = "https://alice@corp.invalid:tok_test_123?token=x@host/", .shown = "https://alice@corp.invalid:tok_test_123?token=x@host/" },
         .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
     };
     const labels = [_][]const u8{ "Fetching", "Fetched", "Denied", "Failed", "Cancelled" };

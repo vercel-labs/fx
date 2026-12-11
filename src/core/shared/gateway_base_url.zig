@@ -204,11 +204,12 @@ test "warningText redacts a user name or password that holds a slash" {
 }
 
 test "warningText reads the text before a question mark as the host, as every URL reader does" {
-    // The '?' ends the authority, so "user" is the host and the rest is a query segment with no '='.
+    // The '?' ends the authority, so "user" is the host, and the '@' after it,
+    // where a lax reader ends user info, hides the whole URL.
     try expectWarning(
         "http://user?x@127.0.0.1:8080",
         .host_not_loopback,
-        "FX_GATEWAY_BASE_URL=http://user?x@127.0.0.1:8080 is ignored: its host is not a loopback address." ++ warning_tail,
+        "FX_GATEWAY_BASE_URL=[redacted URL] is ignored: its host is not a loopback address." ++ warning_tail,
         &.{},
     );
 }
@@ -289,8 +290,10 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
     const alloc = std.testing.allocator;
     var value: std.ArrayList(u8) = .empty;
     defer value.deinit(alloc);
+    // A path of 2-byte characters is not plain, so the display hides it and
+    // shows only ASCII; a long plain path is what reaches the cap.
     try value.appendSlice(alloc, "http://127.0.0.1:8080/a");
-    for (0..500) |_| try value.appendSlice(alloc, "é");
+    for (0..500) |_| try value.appendSlice(alloc, "b");
 
     const text = try warningText(alloc, value.items, .host_not_loopback);
     defer alloc.free(text);
@@ -298,9 +301,7 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
     const start = "FX_GATEWAY_BASE_URL=".len;
     const end = std.mem.find(u8, text, " is ignored:") orelse return error.TestExpectedReason;
     const shown = text[start..end];
-    // "http://127.0.0.1:8080/a" is 23 bytes; the 2-byte characters in the path after it fill 176 bytes of the
-    // cap, and the 200th byte is a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
-    try std.testing.expectEqual(@as(usize, 199 + "…".len), shown.len);
+    try std.testing.expectEqual(@as(usize, 200 + "…".len), shown.len);
     try std.testing.expect(std.mem.endsWith(u8, shown, "…"));
 }
 
