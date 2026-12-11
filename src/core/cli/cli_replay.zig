@@ -1122,3 +1122,120 @@ test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving re
     master = null;
     try testing.expectEqual(@as(anyerror, error.TerminalHungUp), ProcessOutput.classifyWriteError(slave.handle, error.InputOutput));
 }
+
+/// The most bytes of a tape that the replay fuzz target reads.
+const replay_fuzz_buffer_bytes = 4096;
+
+/// Whether a replay's grid takes a size: both sides above zero, and within
+/// the grid limits (`terminal_contracts.gridSizeFits`).
+fn replaySizeFits(cols: u16, rows: u16) bool {
+    return cols > 0 and rows > 0 and terminal_contracts.gridSizeFits(cols, rows);
+}
+
+fn seedTapeHeader(comptime cols: u16, comptime rows: u16) []const u8 {
+    return record_tape.magic ++
+        std.mem.toBytes(std.mem.nativeToLittle(u16, cols)) ++
+        std.mem.toBytes(std.mem.nativeToLittle(u16, rows)) ++
+        std.mem.toBytes(std.mem.nativeToLittle(i64, 1_700_000_000_000)) ++
+        "\x01v";
+}
+
+fn seedTapeFrame(comptime kind: u8, comptime payload: []const u8) []const u8 {
+    return std.mem.toBytes(std.mem.nativeToLittle(i32, 10)) ++
+        [_]u8{kind} ++
+        std.mem.toBytes(std.mem.nativeToLittle(u32, payload.len)) ++
+        payload;
+}
+
+/// A tape is bytes from outside (R3.2). What parses writes back the same,
+/// and a replay of it keeps each size its grid fits and ends at the first it
+/// does not, as `runWithOutput` reads the header, resize, and stdout frames.
+fn fuzzReplayTape(_: void, smith: *testing.Smith) anyerror!void {
+    const alloc = testing.allocator;
+    var buffer: [replay_fuzz_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    var parser = record_tape.Parser.init(bytes) catch |err| switch (err) {
+        error.TapeTooShort, error.BadTapeMagic, error.TruncatedVersion => return,
+    };
+    const header = parser.header;
+
+    var again: std.Io.Writer.Allocating = .init(alloc);
+    defer again.deinit();
+    try again.writer.writeAll(record_tape.magic);
+    try again.writer.writeInt(u16, header.cols, .little);
+    try again.writer.writeInt(u16, header.rows, .little);
+    try again.writer.writeInt(i64, header.epoch_ms, .little);
+    try again.writer.writeByte(@intCast(header.version.len));
+    try again.writer.writeAll(header.version);
+
+    var grid: ?vt_emulator.Grid = vt_emulator.Grid.init(alloc, header.cols, header.rows) catch |err| switch (err) {
+        error.InvalidGridSize => null,
+        else => return err,
+    };
+    defer if (grid) |*live| live.deinit();
+    try testing.expectEqual(replaySizeFits(header.cols, header.rows), grid != null);
+    if (grid) |*live| live.over_limit = .drop;
+
+    while (true) {
+        const frame = (parser.next() catch |err| switch (err) {
+            error.TruncatedFrameHeader, error.TruncatedFramePayload => break,
+        }) orelse break;
+        try again.writer.writeInt(i32, frame.delta_ms, .little);
+        try again.writer.writeByte(@backingInt(frame.kind));
+        try again.writer.writeInt(u32, @intCast(frame.payload.len), .little);
+        try again.writer.writeAll(frame.payload);
+
+        const live = if (grid) |*kept| kept else continue;
+        switch (frame.kind) {
+            .stdout => try live.feed(frame.payload),
+            .resize => if (frame.payload.len >= 4) {
+                const cols = std.mem.readInt(u16, frame.payload[0..2], .little);
+                const rows = std.mem.readInt(u16, frame.payload[2..4], .little);
+                live.resize(cols, rows) catch |err| switch (err) {
+                    error.InvalidGridSize => {
+                        try testing.expect(!replaySizeFits(cols, rows));
+                        live.deinit();
+                        grid = null;
+                        continue;
+                    },
+                    else => return err,
+                };
+                try testing.expect(replaySizeFits(cols, rows));
+            },
+            else => {},
+        }
+    }
+    // The bytes up to a cut final frame are the header and the whole frames.
+    try testing.expectEqualSlices(u8, bytes[0..parser.pos], again.written());
+    if (grid) |*live| {
+        var snapshot: std.ArrayList(u8) = .empty;
+        defer snapshot.deinit(alloc);
+        try live.snapshot(&snapshot);
+    }
+}
+
+test "a replayed tape parses or is refused on fuzzed bytes, what parses writes back the same, and its grid keeps each size that fits" {
+    try testing.fuzz({}, fuzzReplayTape, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            seedTapeHeader(80, 24),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "hi \x1b[31mred\x1b[0m\r\n"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\x78\x00\x1e\x00") ++ seedTapeFrame(1, "wide \u{4f60}"),
+            // A wide character in the last of the most columns, with and
+            // without autowrap (#5419).
+            seedTapeHeader(65534, 4) ++ seedTapeFrame(1, "\x1b[1;65534H\u{4f60}\x1b[?7l\x1b[3;65534H\u{4f60}"),
+            seedTapeHeader(4, 65534) ++ seedTapeFrame(1, "\x1b[65534;1Hlast"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\xff\xff\x04\x00") ++ seedTapeFrame(1, "after"),
+            seedTapeHeader(65535, 4),
+            seedTapeHeader(4, 65535),
+            seedTapeHeader(0, 24),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(5, "marker") ++ seedTapeFrame(99, "unknown") ++ seedTapeFrame(4, "") ++ seedTapeFrame(2, "typed"),
+            seedTapeHeader(80, 24) ++ seedTapeFrame(1, "cut")[0..7],
+            "FXTP\x02" ++ seedTapeHeader(80, 24)[5..],
+        }) ++ @import("fuzz_corpus").replay_tape.*),
+    });
+}
+
+test "every saved input of the replay_tape fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").replay_tape, replay_fuzz_buffer_bytes);
+}
