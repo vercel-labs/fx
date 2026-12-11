@@ -7667,6 +7667,127 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S1m: Ctrl+X over the card that covers main's /provider key field closes the field with its line, so the agent list keeps no key line as main's draft",
+    async () => {
+      const childWaits = held();
+      const profileKey = "fxsentinel-s1m-profile-key";
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1m"')) {
+            return toolCall("main_s1m", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1M_CHILD" } });
+          }
+          return text("main_s1m_done", "WAIT_S1M_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1M_MAIN_DONE", 30_000);
+          await waitForSent(session, "reviewer");
+          await session.sendText("/provider vercel api-key new");
+          await session.waitForText("Paste or type a key", 10_000);
+          await session.sendLiteral("sk-half");
+
+          // The card covers the field, so Ctrl+X reaches the agent list.
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys("C-x");
+          const list = await session.waitForPane((pane) => pane.includes(LIST_HINT), 10_000);
+          expect(list).not.toContain("Paste or type a key");
+
+          // The list gives main's draft back as it closes: no key line.
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
+          expect(composerContains(back, "/provider")).toBe(false);
+          expect(back).not.toContain("Paste or type a key");
+          expect(readFileSync(join(context.home, ".fx", "api-key"), "utf8")).toBe(profileKey);
+        },
+        (home) => writeFileSync(join(home, ".fx", "api-key"), profileKey, { mode: 0o600 }),
+        false,
+        { FX_DISABLE_KEYCHAIN: "1" },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S1n: the card's Open screen while main's key saves takes the key line out of main's draft, and the save's end leaves the subagent's composer alone",
+    async () => {
+      const childWaits = held();
+      const keyCheck = held();
+      const newKey = "fxsentinel-s1n-new-key";
+      let checkStarted = false;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1n"')) {
+            return toolCall("main_s1n", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1N_CHILD" } });
+          }
+          return text("main_s1n_done", "WAIT_S1N_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1N_MAIN_DONE", 30_000);
+          await waitForSent(session, "reviewer");
+          // Main saves a key, and the Gateway's check of it waits.
+          await session.sendText("/provider vercel api-key new");
+          await session.waitForText("Paste or type a key", 10_000);
+          await session.sendLiteral(newKey);
+          await session.sendKeys("Enter");
+          await session.waitForPane(() => checkStarted, 10_000);
+
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          await session.waitForPane(
+            (pane) => pane.includes("WAIT_S1N_CHILD") && (pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 ")),
+            15_000,
+          );
+
+          // The subagent's own `/provider` command, typed before the save ends.
+          await session.sendLiteral("/provider vercel");
+          await session.waitForPane((pane) => composerContains(pane, "/provider vercel"), 10_000);
+          keyCheck.release();
+          const saved = await session.waitForText("Saved the API key to profile file", 15_000);
+          expect(composerContains(saved, "/provider vercel")).toBe(true);
+          expect(readFileSync(join(context.home, ".fx", "api-key"), "utf8")).toBe(newKey);
+          await session.sendKeys("C-u");
+          await session.waitForPane((pane) => !composerContains(pane, "/provider vercel"), 10_000);
+
+          // Main's draft lost the key line as the screen switched.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
+          expect(composerContains(back, "/provider")).toBe(false);
+          expect(back).not.toContain("saving the key");
+          expect(await session.captureFullScrollback()).not.toContain(newKey);
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1" },
+        {
+          models: async (request) => {
+            if (request.headers.get("authorization") === `Bearer ${newKey}`) {
+              checkStarted = true;
+              await keyCheck.promise;
+            }
+            return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+          },
+        },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2: the out-of-credits picker changes the subagent's model, and main's stays",
     async () => {
       const secondModel = "openai/gpt-5-mini";
