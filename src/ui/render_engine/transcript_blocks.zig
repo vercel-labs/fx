@@ -1180,13 +1180,15 @@ fn appendDiffContinuation(
 }
 
 /// `text` with each character wider than `cols` drawn as `?`, in its style and
-/// link, as assistant and tool rows draw one; null when it has none, or at
-/// zero columns, where nothing draws. For rows that reach the terminal
-/// unwrapped: no row holds such a character, so the terminal engine drops it
-/// while the row count gives it a row, and the frame fails (FXC-3620). Its
-/// marks go with it, and escape sequences stay. The caller owns the result.
+/// link, as assistant and tool rows draw one; null when it has none, at zero
+/// columns, where nothing draws, or at `display_width.max_cell_width` columns
+/// or more, where a row holds every character, so it reads no text then. For
+/// rows that reach the terminal unwrapped: no row holds such a character, so
+/// the terminal engine drops it while the row count gives it a row, and the
+/// frame fails (FXC-3620). Its marks go with it, and escape sequences stay.
+/// The caller owns the result.
 pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
-    if (cols == 0) return null;
+    if (cols == 0 or cols >= display_width.max_cell_width) return null;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var copied: usize = 0;
@@ -10034,6 +10036,33 @@ test "only a character that no row holds draws as ?" {
         defer block.deinit(alloc);
         try std.testing.expect(try markUnfitCharacters(alloc, block.bytes, 1) == null);
     };
+}
+
+// From #5268's deep review (FXC-3646): every raw entry, diff, notice, and
+// answered question goes through `markUnfitCharacters` at every width.
+test "from two columns on, a row holds every character, so nothing reads the text for one it cannot hold" {
+    const alloc = std.testing.allocator;
+    const text = "日本 e\u{301} 👍🏽 🇯🇵 1\u{fe0f}\u{20e3}";
+    for ([_]u16{ 0, 2, 3, 80, std.math.maxInt(u16) }) |cols| {
+        errdefer std.debug.print("cols {d}\n", .{cols});
+        const reads = display_width.unitReadsForTest();
+        try std.testing.expect(try markUnfitCharacters(alloc, text, cols) == null);
+        try std.testing.expectEqual(reads, display_width.unitReadsForTest());
+    }
+    // One column reads it, and draws each character as `?`.
+    const marked = (try markUnfitCharacters(alloc, text, 1)).?;
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings("?? e\u{301} ? ? ?", marked);
+}
+
+// From #5268's deep review (FXC-3646): text that ends early or holds no
+// UTF-8 is kept as it is at one column.
+test "at one column, empty text, a byte that is not UTF-8, and a cut escape stay as they are" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "\xff", "\x1b", "\x1b[", "\x1b]8;;https://x.example" }) |text| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        try std.testing.expect(try markUnfitCharacters(alloc, text, 1) == null);
+    }
 }
 
 /// The most bytes the `sgr_ends_styles` fuzz target reads.
