@@ -1108,6 +1108,10 @@ fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) vo
         debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
         return;
     };
+    // A tape replays its frames at the size its last resize frame names, so
+    // a new size goes on it, as a live resize records it
+    // (`resize_runtime.applyResizeWithLayoutResolved`).
+    if (layout.cols != shell.layout.cols or layout.rows != shell.layout.rows) record_tape.recordResize(layout.cols, layout.rows);
     shell.layout = layout;
     shell.terminal_dimensions_invalid = false;
 }
@@ -2342,6 +2346,45 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
     terminal.disableRawMode();
     try std.testing.expect(!shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
+}
+
+test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
+    // From #5419's review: a session recorded with FX_RECORD and resized while
+    // fx was stopped replayed the frames after `fg` at the old size.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const tape_path = try std.Io.Dir.path.join(alloc, &.{ dir, "resume.fxtape" });
+    defer alloc.free(tape_path);
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), "resume.out", .{ .truncate = true });
+    defer out_file.close(io_mod.getIo());
+
+    record_tape.shutdown();
+    defer record_tape.shutdown();
+    try record_tape.configure(alloc, tape_path, 120, 30, "vtest");
+
+    const footer_rows: u16 = 4;
+    var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = try ui_terminal.layoutFromSize(30, 120, footer_rows) };
+    defer shell.deinit(alloc);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(30, 120, footer_rows));
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(65535, 4, footer_rows));
+    try std.testing.expect(shell.terminal_dimensions_invalid);
+    adoptResumedLayout(&shell, ui_terminal.layoutFromSize(40, 100, footer_rows));
+    record_tape.shutdown();
+
+    var tape = try tmp.dir.openFile(io_mod.getIo(), "resume.fxtape", .{});
+    defer tape.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &tape, 4096);
+    defer alloc.free(bytes);
+    var parser = try record_tape.Parser.init(bytes);
+    const frame = (try parser.next()) orelse return error.TestExpectedResizeFrame;
+    try std.testing.expectEqual(record_tape.Kind.resize, frame.kind);
+    try std.testing.expectEqual(@as(usize, 4), frame.payload.len);
+    try std.testing.expectEqual(@as(u16, 100), std.mem.readInt(u16, frame.payload[0..2], .little));
+    try std.testing.expectEqual(@as(u16, 40), std.mem.readInt(u16, frame.payload[2..4], .little));
+    try std.testing.expect((try parser.next()) == null);
 }
 
 test "exit and suspend restoration clear the program status record" {

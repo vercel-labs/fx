@@ -18222,9 +18222,6 @@ describe.skipIf(!tmuxAvailable())("tui: a prompt sent while resumed history is w
 /// since the composer holds only `$s1`.
 const RESTORE_SKILL = "s1r-skill";
 
-/// Saves a one-turn session, adds `prompt` to its log as a prompt fx
-/// accepted and never delivered, and resumes it with `RESTORE_SKILL`
-/// installed, so the resume puts `prompt` back in the empty composer.
 /// A fresh profile with `RESTORE_SKILL` installed, and a fake Gateway that
 /// answers each request with `respond`.
 function restoreSkillProfile(prefix: string, respond: (body: string) => Response | Promise<Response>) {
@@ -18254,6 +18251,9 @@ function fxCommandWithEnv(env: Record<string, string>, args: string[]): string {
   return `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${[FX_BIN, ...args].map(shellQuote).join(" ")}`;
 }
 
+/// Saves a one-turn session, adds `prompt` to its log as a prompt fx
+/// accepted and never delivered, and resumes it with `RESTORE_SKILL`
+/// installed, so the resume puts `prompt` back in the empty composer.
 async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
   const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-resume-restore-skill-", () => fakeGatewayFinalText("SEED_DONE"));
   const stderrPath = join(root, "resume.stderr");
