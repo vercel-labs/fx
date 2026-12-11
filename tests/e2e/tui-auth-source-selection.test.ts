@@ -14961,3 +14961,56 @@ tmuxTest(
   },
   90_000,
 );
+
+test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
+  "macOS TUI launch with provider google defers Keychain credential reads until after bootstrap",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-macos-google-defer-"));
+    stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({ experimental: { google: true }, provider: "google" }) + "\n",
+      { mode: 0o600 },
+    );
+    gateway = startFakeGateway([]);
+    // Isolated USER keeps Keychain lookups off the host user's real items.
+    const isolatedUser = `fx-e2e-p1-google-${process.pid}-${Date.now()}`;
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        HOME: home,
+        USER: isolatedUser,
+        FX_PROVIDER: "google",
+        FX_DISABLE_KEYCHAIN: undefined,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        GEMINI_API_KEY: undefined,
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+      },
+      stderrPath,
+      width: 110,
+      height: 30,
+    });
+
+    await session.waitForComposer(TIMEOUT);
+    const deadline = Date.now() + TIMEOUT;
+    let trace = "";
+    while (Date.now() < deadline) {
+      trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      if (trace.includes("startup credential settled")) break;
+      await Bun.sleep(50);
+    }
+    expect(trace).toContain("startup credential settled");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
