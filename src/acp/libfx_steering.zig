@@ -133,16 +133,19 @@ pub const Runtime = struct {
         return self.claimInterruptLocked(cancel_flag);
     }
 
-    /// Records tool call `call_id` starting. If it cannot be tracked, the
-    /// current step counts as working on tools, so no steer cuts it short.
+    /// Records tool call `call_id` starting. The current step works on tools
+    /// from here, also when the model sent the call whole, with no streamed
+    /// arguments before it, so no steer cuts the step short between its
+    /// calls. A call that cannot be tracked changes nothing more.
     pub fn noteToolStarted(self: *Runtime, alloc: Allocator, call_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        self.phase = .tools;
         for (self.tool_calls.items) |id| if (std.mem.eql(u8, id, call_id)) return;
-        const owned = alloc.dupe(u8, call_id) catch return self.untrackedToolLocked();
+        const owned = alloc.dupe(u8, call_id) catch return traceUntrackedTool();
         self.tool_calls.append(alloc, owned) catch {
             alloc.free(owned);
-            return self.untrackedToolLocked();
+            return traceUntrackedTool();
         };
     }
 
@@ -154,9 +157,8 @@ pub const Runtime = struct {
         if (self.step != null) self.phase = .tools;
     }
 
-    fn untrackedToolLocked(self: *Runtime) void {
+    fn traceUntrackedTool() void {
         debug_trace.logf("acp", "libfx steering could not track a tool call; the step waits for its boundary", .{});
-        self.phase = .tools;
     }
 
     /// Records tool call `call_id` ending. A call never started is ignored.
@@ -770,6 +772,30 @@ test "a libfx steer waits while the step works on tool calls or a tool runs" {
     // The boundary before the next request takes the steer; with it queued
     // instead, the next streaming reply is cut short.
     try std.testing.expect(runtime.notePhase(3, .reply, &cancel_flag));
+    try std.testing.expect(cancel_flag.load(.seq_cst));
+}
+
+test "a libfx steer or handoff waits between the calls of a step whose tool calls came whole" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    runtime.open(alloc);
+
+    // No streamed arguments moved the step to tools before its first call.
+    _ = runtime.notePhase(1, .reply, &cancel_flag);
+    runtime.noteToolStarted(alloc, "call-1");
+    try runtime.enqueueInput(alloc, "use tabs", "in_1");
+    runtime.noteToolEnded(alloc, "call-1");
+    // The pulse before the step's next call cuts nothing short: the steer and
+    // the handoff wait for the step's boundary.
+    try std.testing.expect(!runtime.claimInterrupt(&cancel_flag));
+    try std.testing.expect(!runtime.claimHostInterrupt(1, &cancel_flag));
+    try std.testing.expect(!runtime.requestHandoff(&cancel_flag));
+    try std.testing.expect(!cancel_flag.load(.seq_cst));
+    try std.testing.expect(runtime.handoffPending());
+    // The next step's streaming reply is cut short.
+    try std.testing.expect(runtime.notePhase(2, .reply, &cancel_flag));
     try std.testing.expect(cancel_flag.load(.seq_cst));
 }
 

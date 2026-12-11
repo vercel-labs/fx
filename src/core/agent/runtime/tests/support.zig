@@ -731,6 +731,9 @@ pub const FakeAgentRuntimeDeps = struct {
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
     /// A one-thread host's pulse, such as the browser terminal's.
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
+    /// The turn phase the runtime published last, which a host's steering
+    /// reads to decide whether a steer cuts the step short.
+    last_turn_phase: ?types.TurnPhase = null,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -2138,6 +2141,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
             },
+            .turn_phase_update => |update| self.last_turn_phase = update.phase,
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
             .clear_route_recovery_status => {

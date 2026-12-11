@@ -1040,6 +1040,51 @@ test "FXC-3774: a cancel the pulse learns of after a tool's permission keeps the
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
+/// Keeps the turn phase each pulse finds: a web host's steering reads it to
+/// decide whether a steer it holds cuts the step short.
+const PhaseAtPulse = struct {
+    hooks: *const FakeAgentRuntimeDeps,
+    phases: [8]?types.TurnPhase = @splat(null),
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *PhaseAtPulse = @ptrCast(@alignCast(raw));
+        if (self.runs < self.phases.len) self.phases[self.runs] = self.hooks.last_turn_phase;
+        self.runs += 1;
+    }
+};
+
+test "FXC-3794: a step whose tool calls came whole works on tools at each pulse before its calls" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{
+        toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
+        toolCall("call_next", "terminal", "{\"action\":\"exec\",\"command\":\"second\"}"),
+    };
+    // Nothing streams the calls' arguments, which would publish the phase.
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "Both ran." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const plans = [_]FakeExecPlan{ .{ .result = .{ .model_output = "first ran" } }, .{ .result = .{ .model_output = "second ran" } } };
+    hooks.exec_plans = &plans;
+    var pulse: PhaseAtPulse = .{ .hooks = &hooks };
+    hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = PhaseAtPulse.run };
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // Each call pulses before its permission and again before it runs.
+    try std.testing.expectEqual(@as(usize, 4), pulse.runs);
+    for (pulse.phases[0..4]) |phase| try std.testing.expectEqual(@as(?types.TurnPhase, .running), phase);
+    try std.testing.expectEqual(@as(usize, 2), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+}
+
 test "processQueuedPrompt cancellation during permission persists active tool call" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_write", "write_file", "{\"path\":\"test.md\",\"content\":\"x\"}")};
