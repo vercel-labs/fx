@@ -940,7 +940,7 @@ pub fn semicolonColorOperands(rest: []const u8) usize {
 
 /// The most colon-separated parts tmux 3.6 reads in one SGR parameter; it
 /// ignores a parameter with more (`input_csi_dispatch_sgr_colon`).
-pub const max_sgr_subparameters: usize = 7;
+const max_sgr_subparameters: usize = 7;
 
 /// What one SGR parameter with colon subparameters does (`colonParameter`).
 pub const ColonParameter = enum { nothing, underline_off, underline_on, foreground, background, underline_color };
@@ -980,13 +980,7 @@ pub fn colonParameter(parameter: []const u8) ColonParameter {
             if (count < 3) return .nothing;
             switch (parts[1] orelse return .nothing) {
                 5 => {},
-                2 => {
-                    const first_value: usize = if (count == 5) 2 else 3;
-                    if (count < first_value + 3) return .nothing;
-                    for (parts[first_value .. first_value + 3]) |part| {
-                        if ((part orelse return .nothing) > 255) return .nothing;
-                    }
-                },
+                2 => if (!rgbInRange(parts[0..count])) return .nothing,
                 else => return .nothing,
             }
             return switch (introducer) {
@@ -997,6 +991,17 @@ pub fn colonParameter(parameter: []const u8) ColonParameter {
         },
         else => return .nothing,
     }
+}
+
+/// Whether `parts`, a `38:2` form, holds R, G, and B values of at most 255,
+/// right after the 2 when it has five parts, else after a color space.
+fn rgbInRange(parts: []const ?u31) bool {
+    const first_value: usize = if (parts.len == 5) 2 else 3;
+    if (parts.len < first_value + 3) return false;
+    for (parts[first_value .. first_value + 3]) |part| {
+        if ((part orelse return false) > 255) return false;
+    }
+    return true;
 }
 
 /// The closing sequence that fully neutralizes an SGR open: always resets the
