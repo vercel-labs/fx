@@ -5243,6 +5243,63 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  // The check picks the start model on its own, which is no choice of the
+  // person's, so a key save that lands after it still makes the key active.
+  test(
+    "a key save that lands after the Token Pass check picked the start model still makes the key active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-start-model-token-pass-key";
+      const savedKey = "fake-saved-during-check-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const creditsHeld = creditsGate();
+      const saveCheckHeld = creditsGate();
+      let saveCheckStarted = false;
+      // With a credits URL set, the saved key's own check goes there too, so
+      // each key's request waits for its own gate.
+      gateway = startFakeGateway([fakeGatewayFinalText("SAVED_KEY_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url, request) => {
+          const saved = request.headers.get("authorization") === `Bearer ${savedKey}`;
+          if (saved && url.pathname === "/coding-agent/v1/credits") saveCheckStarted = true;
+          return tokenPassCredits(() => true, saved ? saveCheckHeld.wait : creditsHeld.wait)(url);
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_DISABLE_KEYCHAIN: "1" },
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("/provider vercel api-key new");
+      await session.waitForText("Paste or type a key", 10_000);
+      await session.sendLiteralText(savedKey);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => saveCheckStarted, 10_000);
+
+      // The Token Pass check answers while the key's own check waits.
+      creditsHeld.open();
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText("Token Pass is active, so fx uses deepseek/deepseek-v4.1-flash. Change it with /model.", 10_000);
+      saveCheckHeld.open();
+      await session.waitForText("Saved the API key to profile file", 10_000);
+      await session.sendText("Use the saved key.");
+      await session.waitForReplyAndTurnEnd("SAVED_KEY_REPLY", 10_000);
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${savedKey}`);
+      const output = await session.captureFullScrollback();
+      expect(output).toContain("Saved the API key to profile file and made it active.");
+      expect(output).not.toContain(savedKey);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "without a saved answer the first prompt waits at most two seconds for the Token Pass check",
     async () => {

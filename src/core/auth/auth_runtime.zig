@@ -913,10 +913,20 @@ pub const ApiKeySaveResult = union(enum) {
     gemini_reload_failed,
 };
 
-/// The caller's provider choice generation when the person pressed Enter on
-/// a key, and whether they asked the save to switch to its provider.
-pub const ApiKeySaveTicket = struct {
+/// What a key save is checked against when it lands. `choice_generation`
+/// counts the person's provider choices, also ones that changed nothing, and
+/// `routing_stamp` names what the agent runs on (`Runtime.routingStamp`), so
+/// a change that came without a choice, such as a resumed session or a
+/// sign-out, also counts.
+pub const KeySaveContext = struct {
     choice_generation: u64,
+    routing_stamp: u64,
+};
+
+/// The context when the person pressed Enter on a key, and whether they
+/// asked the save to switch to its provider.
+pub const ApiKeySaveTicket = struct {
+    asked: KeySaveContext,
     switch_provider: bool,
 };
 
@@ -1080,6 +1090,13 @@ const ApiKeySaveRuntime = struct {
         if (thread) |handle| handle.join();
         _ = alloc;
         return outcome;
+    }
+
+    fn finished(self: *const Self) bool {
+        const mutable = @constCast(self);
+        mutable.mutex.lockUncancelable(io_mod.getIo());
+        defer mutable.mutex.unlock(io_mod.getIo());
+        return !self.running and self.outcome != null;
     }
 
     fn isSaving(self: *const Self) bool {
@@ -4230,15 +4247,20 @@ pub const Runtime = struct {
         return self.api_key_save.isSaving();
     }
 
+    /// Whether a finished save waits for `takeApiKeySaveResult`, so the
+    /// caller builds its context only then.
+    pub fn apiKeySaveFinished(self: *const Self) bool {
+        return self.api_key_save.finished();
+    }
+
     /// Applies a finished save on the main thread. Adopting the credential here
-    /// keeps `selected_credential` off the worker. `choice_generation` is the
-    /// caller's provider choice generation now: a save whose ticket names an
-    /// older one only stores its key.
-    pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator, choice_generation: ?u64) ?ApiKeySaveResult {
+    /// keeps `selected_credential` off the worker. `now` is the caller's
+    /// context now: a save whose ticket names another only stores its key.
+    pub fn takeApiKeySaveResult(self: *Self, alloc: Allocator, now: ?KeySaveContext) ?ApiKeySaveResult {
         var outcome = self.api_key_save.take(alloc) orelse return null;
         const ticket = self.api_key_save_ticket;
         self.api_key_save_ticket = null;
-        const current = ticketCurrent(ticket, choice_generation);
+        const current = ticketCurrent(ticket, now);
         const switch_provider = current and ticket != null and ticket.?.switch_provider;
         return switch (outcome) {
             .gateway_refused => .gateway_refused,
@@ -4278,11 +4300,31 @@ pub const Runtime = struct {
         };
     }
 
-    /// A save with no ticket keeps no generation, so it always adopts.
-    fn ticketCurrent(ticket: ?ApiKeySaveTicket, choice_generation: ?u64) bool {
+    /// A save with no ticket keeps no context, so it always adopts.
+    fn ticketCurrent(ticket: ?ApiKeySaveTicket, now: ?KeySaveContext) bool {
         const asked = ticket orelse return true;
-        const now = choice_generation orelse return false;
-        return asked.choice_generation == now;
+        const context = now orelse return false;
+        return std.meta.eql(asked.asked, context);
+    }
+
+    /// Changes whenever what a request would be sent with changes: the
+    /// selected credential's authority, but not its token, and whether a
+    /// provider preparation or a sign-in runs. A model change keeps it.
+    pub fn routingStamp(self: *const Self) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        if (self.selected_credential) |credential| {
+            const facts = credentialAuthorityFacts(credential);
+            hasher.update(@tagName(facts.source));
+            hashOptionalBytes(&hasher, facts.account_id);
+            hashOptionalBytes(&hasher, facts.team);
+        } else hasher.update(&.{0});
+        if (self.configured_for) |provider| {
+            hasher.update(@tagName(provider));
+            hasher.update(provider.label());
+        } else hasher.update(&.{0});
+        const sign_in_runs = self.sign_in_flow.snapshot().state == .polling;
+        hasher.update(&.{ @intFromBool(self.provider_preparation != null), @intFromBool(sign_in_runs) });
+        return hasher.final();
     }
 
     pub fn popPickerStage(self: *Self, alloc: Allocator) bool {
@@ -5157,6 +5199,15 @@ fn gatewaySourceAtIndex(sources: SourceSet, wanted_index: usize) ?credentials.So
         index += 1;
     }
     return null;
+}
+
+/// Marks an absent value apart from an empty one, and each value's end, so
+/// two fields never read as one.
+fn hashOptionalBytes(hasher: *std.hash.Wyhash, bytes: ?[]const u8) void {
+    const value = bytes orelse return hasher.update(&.{0});
+    hasher.update(&.{1});
+    hasher.update(std.mem.asBytes(&value.len));
+    hasher.update(value);
 }
 
 fn credentialAuthorityFacts(credential: credentials.Credential) auth_transition.CredentialAuthorityFacts {
@@ -7130,12 +7181,12 @@ test "auth runtime saves and reloads through its injected secret store" {
     defer runtime.deinit(alloc);
 
     try enterTestApiKey(&runtime, alloc, "host-port-test-value");
-    const ticket: ApiKeySaveTicket = .{ .choice_generation = 7, .switch_provider = true };
+    const ticket: ApiKeySaveTicket = .{ .asked = .{ .choice_generation = 7, .routing_stamp = 3 }, .switch_provider = true };
     try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
 
-    const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc, ticket.choice_generation)) |value| break value;
-    };
+    while (!runtime.apiKeySaveFinished()) {}
+    const result = runtime.takeApiKeySaveResult(alloc, ticket.asked).?;
+    try std.testing.expect(!runtime.apiKeySaveFinished());
 
     try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .changed = true, .switch_provider = true } }, result);
     try std.testing.expectEqual(@as(?ApiKeySaveTicket, null), runtime.api_key_save_ticket);
@@ -7146,27 +7197,76 @@ test "auth runtime saves and reloads through its injected secret store" {
     try std.testing.expectEqualStrings("loaded-key", runtime.apiKey().?);
 }
 
-test "a key save that a newer provider choice replaced stores the key and adopts nothing" {
+test "a key save that a newer choice or a change of routing replaced stores the key and adopts nothing" {
     const alloc = std.testing.allocator;
-    var fixture: ApiKeySaveFixture = .{};
-    var runtime = Runtime.init(
-        fixture.validator(),
-        oauth_transport.unavailable_provider,
-        fixture.secretStore(),
-    );
-    defer runtime.deinit(alloc);
-
-    try enterTestApiKey(&runtime, alloc, "host-port-test-value");
-    const ticket: ApiKeySaveTicket = .{ .choice_generation = 7, .switch_provider = true };
-    try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
-
-    const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc, ticket.choice_generation + 1)) |value| break value;
+    const asked: KeySaveContext = .{ .choice_generation = 7, .routing_stamp = 3 };
+    const later = [_]KeySaveContext{
+        .{ .choice_generation = 8, .routing_stamp = 3 },
+        .{ .choice_generation = 7, .routing_stamp = 4 },
     };
+    for (later) |now| {
+        for ([_]ApiKeyTarget{ .gateway, .google }) |target| {
+            var fixture: ApiKeySaveFixture = .{};
+            var runtime = Runtime.init(
+                fixture.validator(),
+                oauth_transport.unavailable_provider,
+                fixture.secretStore(),
+            );
+            defer runtime.deinit(alloc);
 
-    try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .adopted = false } }, result);
-    try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
-    try std.testing.expectEqual(@as(?credentials.Source, null), runtime.credentialSource());
+            try enterTestApiKey(&runtime, alloc, "host-port-test-value");
+            runtime.api_key_target = target;
+            try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySaveWithDeps(alloc, .{
+                .ctx = @ptrCast(&fixture),
+                .target = target,
+                .validator = fixture.validator(),
+                .store = ApiKeySaveFixture.store,
+                .store_gemini = ApiKeySaveFixture.store,
+                .loader = ApiKeySaveFixture.load,
+            }));
+            runtime.api_key_save_ticket = .{ .asked = asked, .switch_provider = true };
+
+            const result = while (true) {
+                if (runtime.takeApiKeySaveResult(alloc, now)) |value| break value;
+            };
+
+            const stored_only: ApiKeySaveResult = switch (target) {
+                .gateway => .{ .saved = .{ .adopted = false } },
+                .google => .{ .gemini_saved = .{ .adopted = false } },
+            };
+            try std.testing.expectEqual(stored_only, result);
+            try std.testing.expectEqual(@as(usize, 1), fixture.store_calls);
+            try std.testing.expectEqual(@as(?credentials.Source, null), runtime.credentialSource());
+        }
+    }
+}
+
+test "the routing stamp follows the credential's authority, a preparation, and a sign-in, but not its token" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const empty = runtime.routingStamp();
+
+    var team_a = try makeTestCredential(alloc, "token-1", .fx_login, "team_a", "a");
+    _ = runtime.adoptCredential(alloc, &team_a);
+    team_a.deinit(alloc);
+    const signed_in = runtime.routingStamp();
+    try std.testing.expect(signed_in != empty);
+
+    // A refreshed token keeps the stamp: the request goes where it went.
+    var rotated = try makeTestCredential(alloc, "token-2", .fx_login, "team_a", "a");
+    _ = runtime.adoptCredential(alloc, &rotated);
+    rotated.deinit(alloc);
+    try std.testing.expectEqual(signed_in, runtime.routingStamp());
+
+    var team_b = try makeTestCredential(alloc, "token-2", .fx_login, "team_b", "b");
+    _ = runtime.adoptCredential(alloc, &team_b);
+    team_b.deinit(alloc);
+    const other_team = runtime.routingStamp();
+    try std.testing.expect(other_team != signed_in);
+
+    runtime.dropSelectedCredential(alloc);
+    try std.testing.expectEqual(empty, runtime.routingStamp());
 }
 
 test "an empty api key entry starts no save worker" {

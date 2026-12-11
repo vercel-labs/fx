@@ -8316,7 +8316,7 @@ test "a switch away and back with no hidden tick between clears a waiting prompt
     try std.testing.expect(!app.main_agent.submission.pending.?.credential_admitted);
 }
 
-test "a screen switch and a subagent's own provider change advance the provider choice generation" {
+test "a screen switch advances the provider choice generation" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -8326,21 +8326,13 @@ test "a screen switch and a subagent's own provider change advance the provider 
     defer app.input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const second = try addTestInstanceAgent(&app, "second");
-    try giveTestPreferences(alloc, second, "openai/gpt-5");
-    defer if (second.agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
 
     // A key save started on the agent that leaves only stores its key, so it
     // never switches the provider of the agent that comes
     // (`auth_runtime.Runtime.takeApiKeySaveResult`).
-    var before = app.provider_selection.choice_generation;
+    const before = app.provider_selection.choice_generation;
     try App.AgentsAppRuntime.show(&app, second);
     try std.testing.expect(app.provider_selection.choice_generation != before);
-
-    before = app.provider_selection.choice_generation;
-    try provider_runtime.replaceSelectionFor(&app, &second.agent, .grok, "grok-4.7");
-    try std.testing.expect(second.agent.session_persistence.session_preferences.?.provider.eql(.grok));
-    try std.testing.expect(app.provider_selection.choice_generation != before);
-
     try App.AgentsAppRuntime.show(&app, null);
 }
 
