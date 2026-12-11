@@ -9,6 +9,7 @@ const browser = @import("../auth/browser_callback.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
+const secret = @import("../auth/secret.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -142,7 +143,8 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     const issued_at = io.milliTimestamp();
     const exchange = try request(alloc, transport, .post_form, token_url, form.written(), null, .runs_once_sent);
     var record = try installation(alloc, exchange, config, origin, if (action == .refresh) previous else null, issued_at);
-    const authorization = try fmt_rt.allocPrint(alloc, "Bearer {s}", .{record.access_token});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{record.access_token});
+    defer secret.zeroAndFree(alloc, authorization);
     const identity = try request(alloc, transport, .post_form, identity_url, "", authorization, .runs_once_sent);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
@@ -489,4 +491,59 @@ test "Slack authorization deadline includes suspended time" {
     try std.testing.expectEqual(0, deadline.durationFromNow(test_io).raw.nanoseconds);
     clock.boot_ns += std.time.ns_per_s;
     try std.testing.expect(deadline.durationFromNow(test_io).raw.nanoseconds < 0);
+}
+
+test "a Slack refresh gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const origin = "http://127.0.0.1:4567";
+    const Answers = struct {
+        authorization_seen: bool = false,
+
+        fn execute(raw: ?*anyopaque, a: Allocator, req: transport_mod.Request) anyerror!transport_mod.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const body: []const u8 = if (std.mem.endsWith(u8, req.url, "/api/slack/install/config"))
+                "{\"client_id\":\"1.2\",\"app_id\":\"AFX\",\"team_id\":\"TVERCEL\",\"redirect_uri\":\"" ++ callback_url ++ "\",\"scope\":\"" ++ bot_scope ++ "\"}"
+            else if (std.mem.endsWith(u8, req.url, "/api/oauth.v2.access"))
+                "{\"ok\":true,\"access_token\":\"SECRET_MARK\",\"refresh_token\":\"new-refresh\",\"expires_in\":43200}"
+            else blk: {
+                self.authorization_seen = std.mem.eql(u8, req.authorization orelse "", "Bearer SECRET_MARK");
+                break :blk "{\"ok\":true,\"bot_id\":\"BBOT\",\"team_id\":\"TVERCEL\",\"user_id\":\"WBOT\"}";
+            };
+            return .{ .disposition = .accepted, .body = try a.dupe(u8, body), .status = 200 };
+        }
+
+        fn neverOpens(_: ?*anyopaque, _: Allocator, _: []const u8) host.UrlOpenError!bool {
+            return false;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environment = std.process.Environ.Map.init(alloc);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+    try environment.put("FX_TEST_SLACK_ORIGIN", origin);
+    io.setEnvironMap(&environment);
+    defer io.resetEnvironForTest();
+    {
+        var home_dir = io.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) };
+        defer home_dir.close();
+        var root = try io.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
+        defer root.close();
+        var dir = try io.openOrCreateVerifiedPrivateDir(&root, "slack");
+        defer dir.close();
+        try io.durableReplaceVerified(alloc, &dir, "installation.json", "{\"version\":1,\"bridge_origin\":\"" ++ origin ++ "\",\"client_id\":\"1.2\",\"app_id\":\"AFX\",\"team_id\":\"TVERCEL\",\"bot_user_id\":\"WBOT\",\"bot_id\":\"BBOT\",\"installed_by\":\"UINSTALLER\",\"scope\":\"" ++ bot_scope ++ "\",\"access_token\":\"old-access\",\"refresh_token\":\"old-refresh\",\"expires_at_ms\":1,\"refresh_expires_at_ms\":99999999999999}");
+    }
+    var answers: Answers = .{};
+    // The arena keeps the token itself (the exchange answer and the saved
+    // record), so the scan looks for the header alone.
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "Bearer SECRET_MARK" };
+    var arena: std.heap.ArenaAllocator = .init(scan.allocator());
+    const refreshed = run(arena.allocator(), .refresh, .{ .context = &answers, .execute_fn = Answers.execute }, .{ .open_fn = Answers.neverOpens });
+    arena.deinit();
+    _ = try refreshed;
+    try std.testing.expect(answers.authorization_seen);
+    try scan.expectWiped();
 }
