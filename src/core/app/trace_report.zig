@@ -3856,17 +3856,16 @@ fn timelineText(
         if (kept.items.len > 0) try kept.append(arena, '\n');
         try kept.appendSlice(arena, trimmed);
     }
-    // The kept lines are masked as one text, once: a password can run on past
-    // a line break, as after a shell line continuation or inside quotes, and
-    // a line masked alone would show its rest. Each line's own values are
-    // collected too, since such a password can hold a key's value, which a
-    // wrapped visible row can show a piece of.
-    var lines_of_kept = std.mem.splitScalar(u8, kept.items, '\n');
-    while (lines_of_kept.next()) |line| try secrets.collect(arena, line);
-    // The pieces and the secrets are both found in the kept text itself, so
-    // a piece's mask never takes away the start a secret's rule reads.
+    // The kept lines are masked once, with the secrets found in them as one
+    // text, where a password can run on past a line break, as after a shell
+    // line continuation or inside quotes, and in each line as a text of its
+    // own, as a JSON line after a line of prose is read, and with the pieces,
+    // all found in the kept text itself (`maskSecretsAndPieces`). Each line's
+    // own values are collected too, since a password across lines can hold
+    // a key's value, which a wrapped visible row can show a piece of.
     if (pieces) |p| return text_utils.maskSecretsAndPieces(arena, kept.items, p.values, &p.masking.budget, secrets);
-    return text_utils.maskSecretsCutShortCollect(arena, kept.items, secrets);
+    var no_compares: usize = 0;
+    return text_utils.maskSecretsAndPieces(arena, kept.items, &.{}, &no_compares, secrets);
 }
 
 fn thematicRuleText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -5504,6 +5503,38 @@ test "trace masks a password whose context a piece of another value would hide" 
     const text = try testString(try trace.one("transcript_entry"), "text");
     try std.testing.expect(std.mem.find(u8, text, "pw word") == null);
     try std.testing.expect(std.mem.find(u8, text, "word") == null);
+}
+
+test "trace masks a JSON line's password after a line of plain text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The JSON line's member name is written with an escape, which only a
+    // read of that line as JSON decodes.
+    var command_lines: CommandLines = .empty;
+    try putCommandLine(arena, &command_lines, 2, "Here is the config:");
+    try putCommandLine(arena, &command_lines, 2, "{\"\\u0070assword\":\"S3cretEscapedPwB\"}");
+    var entries = [_]TestTranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "Here is the config:\n{\"\\u0070assword\":\"S3cretEscapedPwA\"}" } },
+        .{ .raw_bytes = .{
+            .id = 2,
+            .created_at_ms = 1_700_000_000_000,
+            .bytes = "│ Here is the config:\n│ {\"\\u0070assword\":\"S3cretEscapedPwB\"}",
+            .class = .command_output,
+        } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    for (0..2) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "S3cretEscapedPw") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Here is the config:") != null);
+    }
 }
 
 test "trace transcript masks a secret that a line break splits" {
