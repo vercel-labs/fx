@@ -17,6 +17,7 @@ const session_persistence = @import("../session/session_persistence.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const child_run_mod = @import("child_run.zig");
 const mcp_call_agent = @import("mcp_call_agent.zig");
+const routed_model_mod = @import("routed_model.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 
@@ -130,6 +131,7 @@ pub const Agent = struct {
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
     total_web_search_requests: u64 = 0,
+    routed_model: routed_model_mod.RoutedModel = .{},
     /// A top-level instance, every one alike, or a subagent.
     role: Role = .instance,
     /// Names this agent's screen for the app's whole run. Unlike the agent's

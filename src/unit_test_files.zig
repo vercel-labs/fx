@@ -97,6 +97,7 @@ test {
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
     _ = @import("core/agents/mcp_call_agent.zig");
+    _ = @import("core/agents/routed_model.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");

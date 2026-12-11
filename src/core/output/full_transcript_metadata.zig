@@ -104,6 +104,7 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         return;
     }
     try writer.writeAll(model);
+    if (record.routed_model) |routed| try fmt_rt.print(writer, " → {s}", .{bareModel(routed)});
     if (record.served_by) |served_by| try fmt_rt.print(writer, " via {s}", .{served_by});
     try writer.writeAll(" · ");
     try writeDuration(writer, record.elapsed_ms);
@@ -301,6 +302,21 @@ test "full transcript metadata writes a call record's text" {
             "rate limited\ngateway · claude-opus-4.8 · server asked to wait 12 s · no gen ID returned",
         out.written(),
     );
+}
+
+test "a call to an alias names the model it was routed to before the provider" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeModelCallText(&out.writer, .{
+        .at_ms = 1,
+        .elapsed_ms = 2_140,
+        .provider = "gateway",
+        .model = "vmc/team-alias",
+        .served_by = "anthropic",
+        .routed_model = "anthropic/claude-sonnet-4.5",
+        .generation_id = "gen_01JC7P5XQ2M8VZ",
+    });
+    try std.testing.expectEqualStrings("team-alias → claude-sonnet-4.5 via anthropic · 2.1 s · gen_01JC7P5XQ2M8VZ", out.written());
 }
 
 test "a failed call's second line names the server's wait, retried or not, and says retrying nowhere" {

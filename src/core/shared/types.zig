@@ -1953,6 +1953,7 @@ pub const ModelCallRecord = struct {
     /// The model that answered in place of the requested one, when a custom
     /// connection's reply named a different model. Null otherwise.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -2071,6 +2072,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.served_by) |text| alloc.free(text);
     copy.served_model = try dupeOptionalText(alloc, record.served_model);
     errdefer if (copy.served_model) |text| alloc.free(text);
+    copy.routed_model = try dupeOptionalText(alloc, record.routed_model);
+    errdefer if (copy.routed_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -2090,7 +2093,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -3072,6 +3075,7 @@ pub const ModelCompletion = struct {
     /// connection's reply (`config/served_model.zig` `fromReply`). Null when
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.

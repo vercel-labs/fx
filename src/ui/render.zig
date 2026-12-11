@@ -377,6 +377,7 @@ pub const StatuslineItems = struct {
     session_title: ?[]const u8 = null,
     /// The shown instance's running monitors, shown as "1 monitor" or "2 monitors".
     monitor_count: usize = 0,
+    routed_model: ?[]const u8 = null,
 };
 
 /// Cell budget for the session title segment. The title is capped at 8 words
@@ -414,8 +415,15 @@ pub fn compactModelLabel(model: []const u8, out: []u8) []const u8 {
 /// `compactModelLabel` as the status line draws it: a catalog's model id is
 /// outside text, so its escapes show as text (R4.6). Uses `compact_buf` and
 /// `out`.
-fn statusModelLabel(model: []const u8, compact_buf: []u8, out: []u8) []const u8 {
-    return text_utils.writeTerminalSafePrefix(out, compactModelLabel(model, compact_buf));
+fn statusModelLabel(model: []const u8, routed: ?[]const u8, compact_buf: []u8, routed_buf: []u8, out: []u8) []const u8 {
+    const requested = text_utils.writeTerminalSafePrefix(out, compactModelLabel(model, compact_buf));
+    const routed_model = routed orelse return requested;
+    const arrow = " → ";
+    if (requested.len + arrow.len >= out.len) return requested;
+    const served = text_utils.writeTerminalSafePrefix(out[requested.len + arrow.len ..], compactModelLabel(routed_model, routed_buf));
+    if (served.len == 0 or std.mem.eql(u8, requested, served)) return requested;
+    @memcpy(out[requested.len..][0..arrow.len], arrow);
+    return out[0 .. requested.len + arrow.len + served.len];
 }
 
 fn permissionModeStatusLabel(mode: types.PermissionMode, out: []u8) []const u8 {
@@ -575,8 +583,9 @@ fn appendSessionStatusSegments(
     statusline: StatuslineItems,
 ) void {
     var model_buf: [96]u8 = undefined;
+    var routed_model_buf: [96]u8 = undefined;
     var safe_model_buf: [256]u8 = undefined;
-    appendStatusSegment(out, end, statusModelLabel(model, &model_buf, &safe_model_buf));
+    appendStatusSegment(out, end, statusModelLabel(model, statusline.routed_model, &model_buf, &routed_model_buf, &safe_model_buf));
     if (model_supports_effort and !effort.isDefault()) {
         appendStatusSegment(out, end, effort.displayLabel());
     }
@@ -658,8 +667,9 @@ pub fn buildHintLine(
     out: []u8,
 ) []const u8 {
     var model_buf: [96]u8 = undefined;
+    var routed_model_buf: [96]u8 = undefined;
     var safe_model_buf: [256]u8 = undefined;
-    const model_label = statusModelLabel(model, &model_buf, &safe_model_buf);
+    const model_label = statusModelLabel(model, statusline.routed_model, &model_buf, &routed_model_buf, &safe_model_buf);
     var permission_buf: [64]u8 = undefined;
     const permission_label = permissionModeStatusLabel(permission_mode, &permission_buf);
 
@@ -1518,6 +1528,17 @@ test "the hint line cuts a workspace name without the marks of the character it 
     var buf: [256]u8 = undefined;
     const line = buildHintLine(false, true, "m", .ask, false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 12, &buf);
     try std.testing.expectEqualStrings("ask · m · …Z", line);
+}
+
+test "the hint and status lines name the model an alias was routed to after the model" {
+    var buf: [256]u8 = undefined;
+    const routed: StatuslineItems = .{ .routed_model = "anthropic/claude-sonnet-4.5" };
+    try std.testing.expectEqualStrings("ask · team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", .ask, false, .auto, false, routed, 80, &buf));
+    try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildSessionStatusLine("vmc/team-alias", .auto, false, routed, 80, &buf));
+    try std.testing.expectEqualStrings("team-alias", buildSessionStatusLine("vmc/team-alias", .auto, false, .{}, 80, &buf));
+    try std.testing.expectEqualStrings("gpt-5", buildSessionStatusLine("vmc/gpt-5", .auto, false, .{ .routed_model = "openai/gpt-5" }, 80, &buf));
+    try std.testing.expectEqualStrings("team-alias → gpt-5\\x1b[2J", buildSessionStatusLine("vmc/team-alias", .auto, false, .{ .routed_model = "openai/gpt-5\x1b[2J" }, 80, &buf));
+    try std.testing.expectEqualStrings("team-alias → sonnet 4.5", buildHintLine(false, true, "vmc/team-alias", .ask, false, .auto, false, routed, 24, &buf));
 }
 
 test "buildSessionStatusLine reuses model effort and context formatting" {
