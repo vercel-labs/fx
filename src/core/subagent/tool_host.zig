@@ -532,6 +532,12 @@ pub const Runtime = struct {
     /// Broadcast under `admission_mutex` when `busy` and `pending` become
     /// empty (`wakeIfQuietLocked`), which wakes `waitQuiet`.
     quiet_changed: std.Io.Condition = .init,
+    /// A pipe this host writes one byte to each time it goes quiet, after
+    /// `quiet` holds, so an owner that waits for its input too wakes for it,
+    /// as ACP's reader does for a catalog update that waited for the
+    /// subagents (`catalog_update.waitPlan`). The owner keeps it open until
+    /// `deinit` has joined every child.
+    quiet_wake: ?std.posix.fd_t = null,
     /// Signaled under `admission_mutex` when `closing` marks a child settling
     /// or drops it, the two states a close's wait looks for.
     closing_changed: std.Io.Condition = .init,
@@ -1368,7 +1374,11 @@ pub const Runtime = struct {
     }
 
     fn wakeIfQuietLocked(self: *Runtime) void {
-        if (self.quietLocked()) self.quiet_changed.broadcast(io_mod.getIo());
+        if (!self.quietLocked()) return;
+        self.quiet_changed.broadcast(io_mod.getIo());
+        if (comptime host_target.is_wasm) return;
+        // A write that fails finds the pipe full, which already holds a wake.
+        if (self.quiet_wake) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
     }
 
     /// Whether any child is working, or a message waits for one.
@@ -5186,6 +5196,139 @@ const TestThread = struct {
         self.join();
     }
 };
+
+/// Tests only: a host whose subagent's work waits until the test ends it,
+/// for tests outside this file, such as ACP's wake when the tree goes quiet.
+/// It holds one work at a time, and waits only through the worker's own
+/// waits, so it needs none of the fixtures of this file's tests.
+pub const HeldWorksForTest = struct {
+    parent: child_state.TestParent,
+    arena: std.heap.ArenaAllocator,
+    runtime: *Runtime,
+    /// With `fail`, a work fails once the test ends it.
+    fail: bool,
+    mutex: std.Io.Mutex = .init,
+    /// Broadcast under `mutex` when a work starts to hold or stops.
+    changed: std.Io.Condition = .init,
+    /// The worker of the work that holds now, which `release` wakes.
+    holding: ?*worker_runtime.WorkerRuntime = null,
+    released: bool = false,
+
+    pub fn init(self: *HeldWorksForTest, fail: bool) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const alloc = std.testing.allocator;
+        self.* = .{ .parent = undefined, .arena = .init(alloc), .runtime = undefined, .fail = fail };
+        errdefer self.arena.deinit();
+        try self.parent.init(alloc);
+        errdefer self.parent.deinit();
+        self.runtime = try Runtime.create(alloc, &self.parent.children, .{ .resolve_fn = resolveNothing }, .{ .context = self, .run_fn = run });
+        self.runtime.report_sink = .{ .context = self, .post_fn = dropReport };
+    }
+
+    pub fn deinit(self: *HeldWorksForTest) void {
+        // A held work ends before the host joins it.
+        self.release();
+        self.runtime.deinit();
+        self.arena.deinit();
+        self.parent.deinit();
+    }
+
+    /// Sends `agent` a work, and waits until it holds.
+    pub fn startWork(self: *HeldWorksForTest, agent: []const u8) !void {
+        _ = try callTool(self.runtime, self.arena.allocator(), .{ .message = .{ .agent = agent, .message = "work" } }, "call-held", null);
+        const io = io_mod.getIo();
+        const deadline = test_wait_limit.toDeadline(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.holding == null) try self.changed.waitTimeout(io, &self.mutex, deadline);
+    }
+
+    /// Lets the held work end: completed, or failed with `fail`.
+    pub fn release(self: *HeldWorksForTest) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.released = true;
+        // A nudge sent before the work's wait starts still ends it.
+        if (self.holding) |worker| worker.nudgeWaiter();
+    }
+
+    fn isReleased(self: *HeldWorksForTest) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.released;
+    }
+
+    fn resolveNothing(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+        return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn dropReport(_: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {}
+
+    /// Holds until `release` or the work's cancel, which a stop sets and
+    /// wakes the worker for, for at most `test_hold_limit`.
+    fn run(raw: ?*anyopaque, turn: *execution.TurnContext, message: domain.QueuedMessage, _: domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+        const self: *HeldWorksForTest = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        const worker = turn.workerRuntime();
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.holding = worker;
+            self.changed.broadcast(io);
+        }
+        defer {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.holding = null;
+            self.changed.broadcast(io);
+        }
+        while (!self.isReleased() and !cancel.load(.seq_cst)) {
+            _ = worker.waitForPostOrNudgeTimeout(test_hold_limit) orelse return error.ProviderFailed;
+        }
+        if (cancel.load(.seq_cst)) return error.Cancelled;
+        if (self.fail) return error.ProviderFailed;
+        turn.commit(turn.active_work_id.?, .{ .assistant = .{ .user = .{ .text = message.content }, .assistant = @constCast("DONE") } }) catch return error.ProviderFailed;
+        return .completed;
+    }
+
+    /// Stops `agent`'s work, as its parent's stop does.
+    pub fn stop(self: *HeldWorksForTest, agent: []const u8) !void {
+        _ = try callTool(self.runtime, self.arena.allocator(), .{ .stop = .{ .agent = agent } }, "call-stop", null);
+    }
+};
+
+test "the host writes one byte to its quiet wake when its last work completes, fails, or is stopped" {
+    const End = enum { completes, fails, stopped };
+    for ([_]End{ .completes, .fails, .stopped }) |end| {
+        var held: HeldWorksForTest = undefined;
+        try held.init(end == .fails);
+        defer held.deinit();
+        const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+        defer _ = std.c.close(wake[0]);
+        defer _ = std.c.close(wake[1]);
+        held.runtime.quiet_wake = wake[1];
+        try held.startWork("reviewer");
+        // What the start wrote, before the work ran, is not the end's wake.
+        var drained: [16]u8 = undefined;
+        while (std.c.read(wake[0], &drained, drained.len) > 0) {}
+        try std.testing.expect(!held.runtime.quiet());
+
+        switch (end) {
+            .completes, .fails => held.release(),
+            .stopped => try held.stop("reviewer"),
+        }
+        try waitUntilQuiet(held.runtime);
+        var fds = [_]std.posix.pollfd{.{ .fd = wake[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0)) catch |err| {
+            std.debug.print("no quiet wake when the work {t}\n", .{end});
+            return err;
+        };
+        // The host ends with no pipe it could write after its owner closes it.
+        held.runtime.quiet_wake = null;
+    }
+}
 
 test "waitQuiet waits while a child works and returns once its work ends" {
     const alloc = std.testing.allocator;

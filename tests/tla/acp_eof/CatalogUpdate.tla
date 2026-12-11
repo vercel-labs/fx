@@ -18,8 +18,8 @@
 (*               (`input_watch`).                                          *)
 (*   "update"  - fx for a client that lists `configOptionUpdates`         *)
 (*               (`clientCapabilities._meta.fx`). The reply lists what fx  *)
-(*               holds at once. When the load was still running, the      *)
-(*               reader waits for the input and for the                    *)
+(*               holds at once. While the load it waits for is not taken,  *)
+(*               ended or not, the reader waits for the input and for the  *)
 (*               load together (a wake pipe the load writes), takes the    *)
 (*               load once it ends while no prompt runs, and sends one     *)
 (*               `config_option_update` when it changes what the client    *)
@@ -30,7 +30,9 @@
 (*               While subagents work, the prompt skips the wait and its   *)
 (*               turn holds the follow-up; the reader then waits for the   *)
 (*               turn's end too, which the turn's thread writes to the     *)
-(*               same pipe.                                                *)
+(*               same pipe. Subagents can go on after the turn; the        *)
+(*               reader takes no load while they work, and their quiet     *)
+(*               writes the pipe too.                                      *)
 (*                                                                         *)
 (* Mutants of "update":                                                    *)
 (*   "load-thread-sends"   - the load's thread sends the update when it    *)
@@ -38,6 +40,16 @@
 (*   "unchanged"           - the update goes out though nothing changed.   *)
 (*   "send-on-failure"     - a failed load sends the options again.        *)
 (*   "no-wake"             - the reader waits for input only.              *)
+(*   "lost-wake"           - the reader chooses its wait from whether the  *)
+(*                           load still runs, after its take found it      *)
+(*                           running (fx before it): a load that ends in   *)
+(*                           between leaves it waiting for input only.     *)
+(*   "no-quiet-wake"       - the subagents' quiet does not wake the        *)
+(*                           reader, so an update that waited for them     *)
+(*                           waits for the next line.                      *)
+(*   "busy-reads-input"    - the reader waits for input only while the     *)
+(*                           ended load waits for working subagents (fx    *)
+(*                           before it).                                   *)
 (*   "adopt-during-prompt" - the reader takes the load while a prompt's    *)
 (*                           turn reads the catalog.                       *)
 (*   "cancel-ignored"      - a `session/cancel` does not end the prompt's  *)
@@ -61,6 +73,7 @@ CONSTANTS Design,   \* "current" | "update"
                     \* | "send-on-failure" | "no-wake" | "adopt-during-prompt"
                     \* | "cancel-ignored" | "no-wake-after-turn"
                     \* | "turn-after-wait-ended" | "cancel-after-load-missed"
+                    \* | "lost-wake" | "no-quiet-wake" | "busy-reads-input"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -74,10 +87,15 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
           log,       \* what fx wrote: replies and updates, in order
           shown,     \* the options the client last got
           tookDuringPrompt,
-          subagentsBusy \* subagents work, so the prompt does not refresh
-                        \* the catalog (`mayRefreshCatalog`)
+          subagentsBusy, \* subagents work, so neither the prompt nor the
+                         \* reader refreshes the catalog (`mayRefreshCatalog`)
+          waitsFor,  \* "none" (the reader is at the top of its loop) |
+                     \* "input" | "both" (input and the wake pipe): the
+                     \* wait the reader chose after its take
+                     \* (`catalog_update.waitForInputOrLoad`)
+          wake       \* a byte waits in the wake pipe
 
-vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake>>
 
 Kinds == {"setup", "prompt", "cancel", "eof"}
 Options == {"none", "current", "full"}
@@ -98,6 +116,8 @@ TypeOK ==
     /\ shown \in Options
     /\ tookDuringPrompt \in BOOLEAN
     /\ subagentsBusy \in BOOLEAN
+    /\ waitsFor \in {"none", "input", "both"}
+    /\ wake \in BOOLEAN
 
 Init ==
     /\ pipe = <<>>
@@ -111,11 +131,16 @@ Init ==
     /\ shown = "none"
     /\ tookDuringPrompt = FALSE
     /\ subagentsBusy \in BOOLEAN
+    /\ waitsFor = "none"
+    /\ wake = FALSE
 
 Sent(k) == \E i \in 1..Len(sentKinds) : sentKinds[i] = k
 TurnRuns == prompt \in {"running", "running_after_wait_ended"}
 \* The reader is not inside a prompt's wait for the load.
 ReaderFree == rphase = "reading" /\ prompt /= "waiting"
+\* The reader reads a line only from a wait; each line brings it back to the
+\* top of its loop.
+ReaderReads == ReaderFree /\ waitsFor \in {"input", "both"}
 EofSent == Sent("eof")
 
 Write(kind, options) ==
@@ -123,7 +148,10 @@ Write(kind, options) ==
     /\ shown' = options
 
 -----------------------------------------------------------------------------
-(* The client and the load. Neither is fair. *)
+(* The client, the load, and the subagents. None is fair but the subagents, *)
+(* whose works end. Each of the load and the subagents' quiet writes a byte *)
+(* to the wake pipe after its change, but with "no-wake" or                 *)
+(* "no-quiet-wake".                                                         *)
 
 Send(k) ==
     /\ ~EofSent
@@ -133,7 +161,7 @@ Send(k) ==
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
-    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake>>
 
 LoadEnds(result) ==
     /\ load = "running"
@@ -141,7 +169,23 @@ LoadEnds(result) ==
     /\ IF Mutant = "load-thread-sends" /\ result = "ok"
        THEN Write("update", "full")
        ELSE UNCHANGED <<log, shown>>
-    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy>>
+    /\ wake' = (wake \/ Mutant /= "no-wake")
+    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy, waitsFor>>
+
+\* A prompt's turn hands work to a subagent, which can go on after the turn.
+SubagentsStart ==
+    /\ TurnRuns
+    /\ ~subagentsBusy
+    /\ subagentsBusy' = TRUE
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor, wake>>
+
+\* The last subagent's work completes, fails or is stopped
+\* (`tool_host.Runtime.quiet_wake`).
+SubagentsQuiet ==
+    /\ subagentsBusy
+    /\ subagentsBusy' = FALSE
+    /\ wake' = (wake \/ Mutant /= "no-quiet-wake")
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -158,7 +202,7 @@ TakeLoad ==
        ELSE UNCHANGED <<log, shown>>
 
 HandleSetup ==
-    /\ ReaderFree
+    /\ ReaderReads
     /\ pipe /= <<>> /\ Head(pipe) = "setup"
     /\ pipe' = Tail(pipe)
     /\ IF Design = "current"
@@ -171,21 +215,56 @@ HandleSetup ==
        ELSE /\ held' = IF load /= "running" THEN load ELSE held
             /\ Write("reply", OptionsOf(held'))
             /\ followUp' = (load = "running" \/ Mutant = "unchanged")
-    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy>>
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy, wake>>
 
-\* The load a follow-up waits for ended. The reader wakes for it while it
-\* waits for input, or, with "no-wake", only when a line arrives.
+\* At the top of its loop the reader takes the load a follow-up waits for
+\* once it ended, while no turn runs and no subagent works (`sendLanded`).
 HandleLanded ==
     /\ Design = "update"
     /\ ReaderFree
+    /\ waitsFor = "none"
     /\ followUp
     /\ load /= "running"
     /\ ~TurnRuns \/ Mutant = "adopt-during-prompt"
-    /\ Mutant /= "no-wake" \/ pipe /= <<>>
-    /\ Mutant /= "no-wake-after-turn" \/ prompt /= "done" \/ pipe /= <<>>
+    /\ ~subagentsBusy
     /\ TakeLoad
     /\ followUp' = FALSE
-    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy, waitsFor, wake>>
+
+\* Then it chooses its wait (`catalog_update.waitPlan`). While a follow-up
+\* waits for a load it has not taken, ended or not, it waits for the wake
+\* pipe too: the load, the turn's end and the subagents' quiet each write it
+\* after their change. A load it can take now sends it round the loop at
+\* once, and empties the pipe. Mutants:
+\*   "lost-wake"        - chooses from whether the load still runs, which
+\*                        can have ended since its take (fx before it).
+\*   "busy-reads-input" - waits for input only when the ended load waits
+\*                        for working subagents (fx before it).
+ChooseWait ==
+    /\ ReaderFree
+    /\ waitsFor = "none"
+    /\ LET takeNow == followUp /\ load /= "running" /\ ~TurnRuns /\ ~subagentsBusy
+           choice ==
+               CASE Design = "current" \/ ~followUp -> "input"
+                 [] TurnRuns \/ load = "running" -> "both"
+                 [] Mutant = "lost-wake" -> "input"
+                 [] subagentsBusy -> IF Mutant = "busy-reads-input" THEN "input" ELSE "both"
+                 [] OTHER -> "none"
+       IN /\ ~(takeNow /\ choice = "none" /\ ~wake)
+          /\ waitsFor' = choice
+          /\ wake' = IF choice = "none" THEN FALSE ELSE wake
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+
+\* A byte in the pipe ends a wait for both; the reader empties the pipe and
+\* goes back to the top of its loop.
+Wake ==
+    /\ ReaderFree
+    /\ waitsFor = "both"
+    /\ wake
+    /\ wake' = FALSE
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
 \* first. While the load runs, the reader waits in the prompt (`waiting`),
@@ -194,7 +273,7 @@ HandleLanded ==
 WaitEnds == EofSent \/ (Sent("cancel") /\ Mutant /= "cancel-ignored")
 
 HandlePrompt ==
-    /\ ReaderFree
+    /\ ReaderReads
     /\ pipe /= <<>> /\ Head(pipe) = "prompt"
     /\ pipe' = Tail(pipe)
     /\ IF Design = "update" /\ followUp /\ ~subagentsBusy
@@ -206,7 +285,8 @@ HandlePrompt ==
                  /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
        ELSE /\ prompt' = "running"
             /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
-    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy>>
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy, wake>>
 
 \* The prompt's wait ends: the load ended, or the watch read the prompt's
 \* `session/cancel` or EOF. A cancel or EOF the watch read ends the prompt
@@ -228,29 +308,34 @@ PromptWaitEnds ==
        ELSE /\ TakeLoad
             /\ followUp' = FALSE
             /\ prompt' = "running"
-    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy>>
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy, wake>>
 
 \* The reader reads the `session/cancel`; a running turn ends cancelled.
 ReadCancel ==
-    /\ ReaderFree
+    /\ ReaderReads
     /\ pipe /= <<>> /\ Head(pipe) = "cancel"
     /\ pipe' = Tail(pipe)
     /\ prompt' = IF TurnRuns THEN "done" ELSE prompt
-    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, wake>>
 
-\* The prompt's own thread.
+\* The prompt's own thread; its end writes the wake pipe (`wakeReader`),
+\* but with "no-wake-after-turn".
 PromptEnds ==
     /\ TurnRuns
     /\ prompt' = "done"
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ wake' = (wake \/ Mutant /= "no-wake-after-turn")
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor>>
 
 \* The reader reads EOF, and fx ends.
 ReadEof ==
-    /\ ReaderFree
+    /\ ReaderReads
     /\ pipe /= <<>> /\ Head(pipe) = "eof"
     /\ pipe' = Tail(pipe)
     /\ rphase' = "exited"
-    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy, wake>>
 
 Done ==
     /\ rphase = "exited"
@@ -260,8 +345,12 @@ Next ==
     \/ \E k \in Kinds : Send(k)
     \/ LoadEnds("ok")
     \/ LoadEnds("failed")
+    \/ SubagentsStart
+    \/ SubagentsQuiet
     \/ HandleSetup
     \/ HandleLanded
+    \/ ChooseWait
+    \/ Wake
     \/ HandlePrompt
     \/ PromptWaitEnds
     \/ PromptEnds
@@ -269,16 +358,20 @@ Next ==
     \/ ReadEof
     \/ Done
 
-\* fx's threads are fair; the client and the load are not.
+\* fx's threads are fair, and so is a subagent's work, which ends; the
+\* client and the load are not.
 FairSpec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(HandleSetup)
     /\ WF_vars(HandleLanded)
+    /\ WF_vars(ChooseWait)
+    /\ WF_vars(Wake)
     /\ WF_vars(HandlePrompt)
     /\ WF_vars(PromptWaitEnds)
     /\ WF_vars(PromptEnds)
     /\ WF_vars(ReadCancel)
     /\ WF_vars(ReadEof)
+    /\ WF_vars(SubagentsQuiet)
 
 -----------------------------------------------------------------------------
 (* Invariants & Properties *)

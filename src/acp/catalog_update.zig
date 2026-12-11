@@ -16,8 +16,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host_target = @import("../core/hosts/target.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const io_mod = @import("../core/shared/io.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const server = @import("server.zig");
+const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const sessions = @import("sessions.zig");
 
 const Allocator = std.mem.Allocator;
@@ -88,6 +90,18 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
     };
     state.catalog_wake = .{ .fds = fds };
 }
+
+/// The file the subagent host writes to when its tree goes quiet, so an
+/// update that waited for the subagents goes out then
+/// (`tool_host.Runtime.quiet_wake`). Null for a client that does not apply
+/// `config_option_update`, which gets no update.
+pub fn subagentsQuietWakeFd(state: *const server.ServerState) ?std.posix.fd_t {
+    return loadEndedFd(state, state.client_config_option_updates);
+}
+
+/// Tests only: set just before the reader polls in `waitForInputOrLoad`, so
+/// a test ends what the reader waits for only once it waits.
+pub var test_poll_entered: ?*std.Io.Event = null;
 
 /// The file catalog loads write to when they end, for a client that applies
 /// `config_option_update` (`ServerState.client_config_option_updates`).
@@ -190,17 +204,102 @@ pub fn noteSent(state: *server.ServerState, sent: []const u8) void {
     follow_up.sent = copy;
 }
 
-/// Whether the reader waits for the load, or for the turn that holds the
-/// follow-up, as well as for input. While a turn runs only its thread reads
-/// the resolver, so the reader waits for the turn's end (`wakeReader`).
-fn waitsForLoad(state: *const server.ServerState) bool {
-    if (!state.catalog_wake.isOpen()) return false;
-    // The launch credential read writes the pipe when it ends, so the reader
-    // takes it then, not at the next line.
-    if (server.startupReadRunning(state)) return true;
-    if (state.catalog_follow_up == null) return false;
-    if (state.active_prompt != null) return true;
-    return state.capability_resolver.loadRunning();
+/// Where a launch credential read or a catalog load is: none that the reader
+/// has not taken, one that runs, or one that ended and waits for the reader.
+pub const Progress = enum { none, running, ended };
+
+/// What the reader does before it reads the next line.
+const WaitPlan = enum {
+    /// Read the line: nothing else can need the reader.
+    read_input,
+    /// Go round the loop now: what the reader would wait for has ended, and
+    /// its wake byte may already be gone (`tests/tla/acp_eof/CatalogUpdate.tla`
+    /// mutant lost-wake).
+    take_now,
+    /// Wait for the input and the wake pipe together.
+    wait_both,
+};
+
+/// What `waitPlan` decides on. Only the reader's thread takes a read or a
+/// load, so one that it has not taken stays there until it does, and each
+/// writes its wake byte after it ended. So waiting while one is untaken can
+/// miss no wake, where waiting only while one runs could: it can end between
+/// the loop's take and this check.
+const WaitFacts = struct {
+    wake_open: bool,
+    startup_read: Progress,
+    follow_up: bool,
+    prompt_runs: bool,
+    load: Progress,
+    /// `sendLanded` would take an ended load now. When subagents work it
+    /// would not, and the host writes the pipe when they go quiet
+    /// (`tool_host.Runtime.quiet_wake`).
+    may_take_load: bool,
+};
+
+/// Pure: whether the reader waits for more than input. A launch credential
+/// read the reader has not taken needs it whether or not a follow-up waits.
+/// While a turn runs only its thread reads the resolver, so the reader waits
+/// for the turn's end (`wakeReader`).
+fn waitPlan(facts: WaitFacts) WaitPlan {
+    if (!facts.wake_open) return .read_input;
+    switch (facts.startup_read) {
+        .running => return .wait_both,
+        .ended => return if (facts.prompt_runs) .wait_both else .take_now,
+        .none => {},
+    }
+    if (!facts.follow_up) return .read_input;
+    if (facts.prompt_runs) return .wait_both;
+    return switch (facts.load) {
+        .running => .wait_both,
+        .ended => if (facts.may_take_load) .take_now else .wait_both,
+        .none => .read_input,
+    };
+}
+
+test "the reader waits for every read or load it has not taken, and loops at once for one that already ended" {
+    const base: WaitFacts = .{ .wake_open = true, .startup_read = .none, .follow_up = false, .prompt_runs = false, .load = .none, .may_take_load = true };
+    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(base));
+    var read = base;
+    read.startup_read = .running;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(read));
+    read.startup_read = .ended;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(read));
+    var follow = base;
+    follow.follow_up = true;
+    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(follow));
+    follow.load = .running;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
+    follow.load = .ended;
+    try std.testing.expectEqual(WaitPlan.take_now, waitPlan(follow));
+    // `sendLanded` would not take it, so a loop at once would spin; the
+    // subagents' quiet wakes the reader instead.
+    follow.may_take_load = false;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
+    follow.prompt_runs = true;
+    try std.testing.expectEqual(WaitPlan.wait_both, waitPlan(follow));
+    var closed = read;
+    closed.wake_open = false;
+    try std.testing.expectEqual(WaitPlan.read_input, waitPlan(closed));
+}
+
+fn loadProgress(resolver: *const gateway_provider.CapabilityResolver) Progress {
+    // Running first: a load the reader has not taken stays, so one that ends
+    // between the two checks reads as ended.
+    if (resolver.loadRunning()) return .running;
+    if (resolver.loadEnded()) return .ended;
+    return .none;
+}
+
+fn waitFacts(state: *const server.ServerState) WaitFacts {
+    return .{
+        .wake_open = state.catalog_wake.isOpen(),
+        .startup_read = server.startupReadProgress(state),
+        .follow_up = state.catalog_follow_up != null,
+        .prompt_runs = state.active_prompt != null,
+        .load = loadProgress(&state.capability_resolver),
+        .may_take_load = server.mayRefreshCatalog(state) and !server.startupCredentialPending(state),
+    };
 }
 
 /// From a prompt's thread once its turn is answered: wakes a reader that
@@ -215,19 +314,33 @@ pub fn wakeReader(state: *const server.ServerState) void {
     _ = std.c.write(state.catalog_wake.fds[1], &[1]u8{0}, 1);
 }
 
-/// Waits until the client's input can be read, or the load a follow-up
-/// waits for or the turn that holds it ends. Returns true when the pipe woke
-/// it, so the reader sends the update before it reads on. It returns false
-/// at once when nothing waits or a whole line is already buffered.
+/// Waits until the client's input can be read, or the launch credential
+/// read, the load a follow-up waits for, or the turn that holds it ends
+/// (`waitPlan`). Returns true when the pipe woke it, or when what it would
+/// wait for has already ended, so the reader takes it before it reads on.
+/// It returns false at once when nothing waits or a whole line is already
+/// buffered.
 pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Reader) bool {
     if (comptime host_target.is_wasm or builtin.single_threaded) return false;
-    if (!waitsForLoad(state)) return false;
+    switch (waitPlan(waitFacts(state))) {
+        .read_input => return false,
+        .take_now => {
+            // A wake byte that comes after this drain wakes one later wait,
+            // which finds nothing new and waits again.
+            state.catalog_wake.drain();
+            return true;
+        },
+        .wait_both => {},
+    }
     const fd = reader.fd orelse return false;
     if (reader.ended or std.mem.findScalar(u8, reader.unread(), '\n') != null) return false;
     var fds = [_]std.posix.pollfd{
         .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
         .{ .fd = state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 },
     };
+    if (comptime builtin.is_test) {
+        if (test_poll_entered) |entered| entered.set(io_mod.getIo());
+    }
     _ = std.posix.poll(&fds, -1) catch |err| {
         // The read that follows blocks as before; the update goes out at the
         // next line instead.
@@ -237,6 +350,12 @@ pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Rea
     if (fds[1].revents == 0) return false;
     state.catalog_wake.drain();
     return true;
+}
+
+/// Tests only: empties the wake pipe, as a wait that read the wake does.
+pub fn drainWakeForTest(state: *const server.ServerState) void {
+    comptime std.debug.assert(builtin.is_test);
+    state.catalog_wake.drain();
 }
 
 /// Sends the update once the load a follow-up waits for has ended, if no
