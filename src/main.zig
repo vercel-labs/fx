@@ -10938,6 +10938,73 @@ test "a $ list keeps its skill, not its row, when the catalog changes, and a new
     try expectTextNamed("new $ word back", "highlight", "sk-alpha", shownSkillHighlight(&app));
 }
 
+/// When a catalog refresh that drops the skill main's `$` list highlights
+/// lands: while main is on screen, right after main came back from a
+/// subagent's screen, or while main is off screen.
+const SkillDropped = enum { on_screen, after_return, while_hidden };
+
+/// Main's `$` list highlights sk-gamma, and a refresh drops sk-gamma at
+/// `when`: the list highlights its first row, sk-alpha, never the skill that
+/// took sk-gamma's row, and keeps sk-alpha through the next switch.
+fn expectDroppedSkillHighlightsFirstRow(when: SkillDropped) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.skills.items = &.{};
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const child = try addTestChildAgent(&app, "child-1");
+    const label = @tagName(when);
+    const without_gamma = [_]skill_runtime.Skill{ sk_skills[0], sk_skills[1] };
+    app.skills.items = @constCast(&sk_skills);
+    try sendTerminalBytes(&app, "use $sk\x1b[B\x1b[B");
+    try expectTextNamed(label, "moved", "sk-gamma", shownSkillHighlight(&app));
+
+    switch (when) {
+        .on_screen => {
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+        },
+        .after_return => {
+            try App.AgentsAppRuntime.show(&app, child);
+            try App.AgentsAppRuntime.show(&app, null);
+            try expectTextNamed(label, "back before the refresh", "sk-gamma", shownSkillHighlight(&app));
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+        },
+        .while_hidden => {
+            try App.AgentsAppRuntime.show(&app, child);
+            app.skills.items = @constCast(&without_gamma);
+            App.InputAppRuntime.skillCatalogChanged(&app);
+            try App.AgentsAppRuntime.show(&app, null);
+        },
+    }
+    try expectTextNamed(label, "after the refresh", "sk-alpha", shownSkillHighlight(&app));
+    // The draft keeps the first row, not the skill that took sk-gamma's row.
+    try App.AgentsAppRuntime.show(&app, child);
+    try App.AgentsAppRuntime.show(&app, null);
+    try expectTextNamed(label, "after the next switch", "sk-alpha", shownSkillHighlight(&app));
+}
+
+test "a $ list whose highlighted skill leaves the catalog highlights its first row, on screen and after a switch" {
+    const alloc = std.testing.allocator;
+    // Every row runs, and the check names each one that kept another skill.
+    var failed: std.ArrayList(u8) = .empty;
+    defer failed.deinit(alloc);
+    for (std.enums.values(SkillDropped)) |when| {
+        expectDroppedSkillHighlightsFirstRow(when) catch |err| {
+            if (err != error.TestExpectedEqual) return err;
+            try failed.print(alloc, "{t} ", .{when});
+        };
+    }
+    try std.testing.expectEqualStrings("", failed.items);
+}
+
 test "a /copy list whose agent got a new reply while another agent was on screen says its targets changed" {
     const alloc = std.testing.allocator;
     const rt = input_completion_runtime.CompletionRuntime(App);

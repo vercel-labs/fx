@@ -3977,21 +3977,22 @@ pub fn Runtime(comptime App: type) type {
             const kept = app.input_runtime.picker.skillHighlight();
             const target = app.skills.menu.target;
             if (kept != null and target != null and kept.?.start == target.?.start) {
-                _ = app.skills.highlightMenuSkill(app.input_runtime.edit_state.input.items, kept.?.path, kept.?.window_start);
+                app.skills.highlightMenuSkill(app.input_runtime.edit_state.input.items, kept.?.path, kept.?.window_start);
             }
             keepSkillHighlightWithDraft(app);
         }
 
         /// A new skill catalog came in: the open skills menu lists its rows
         /// for the composer text, and a `$` list goes on highlighting the
-        /// skill its draft keeps while the catalog still lists it, so a
-        /// catalog that adds or removes skills never moves it to another.
+        /// skill its draft keeps while the catalog still lists it, and its
+        /// first row once the catalog drops it, so a catalog that adds or
+        /// removes skills never moves the highlight to a neighbour.
         pub fn skillCatalogChanged(app: *App) void {
             if (comptime !@hasField(App, "skills")) return;
             const text = app.input_runtime.edit_state.input.items;
             app.skills.menuTextChanged(text);
             if (!app.skills.menu.active or !app.skills.menu.origin.isMention()) return;
-            if (app.input_runtime.picker.skillHighlight()) |kept| _ = app.skills.highlightMenuSkill(text, kept.path, kept.window_start);
+            if (app.input_runtime.picker.skillHighlight()) |kept| app.skills.highlightMenuSkill(text, kept.path, kept.window_start);
             keepSkillHighlightWithDraft(app);
         }
 
