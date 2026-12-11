@@ -1639,10 +1639,12 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes the menus that hold `agent`'s composer but those that keep
-        /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening does.
+        /// their own draft (`composer_menu.own_draft_menus`), and the panels
+        /// a typed command opens, as the sign-in picker opening does: a panel
+        /// left open would draw over the picker and take its Esc.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+            closePanelsIfPresent(app);
         }
 
         /// Closes what the footer shows for `agent` before it leaves the
