@@ -1201,7 +1201,7 @@ pub fn executeShell(
     }
 
     const connect_argv = try vercel.connectArgv(arena, vercel_dir, real_cwd, box_name);
-    const exit_code = runInteractiveConnect(arena, connect_argv, cb);
+    const exit_code = runInteractiveConnect(arena, connect_argv, real_root, cb);
 
     // Best-effort refresh of `used_ms` after the interactive shell closes.
     if (state.readBoxRecord(arena, &state_dir) catch null) |rec| {
@@ -1214,9 +1214,9 @@ pub fn executeShell(
     return exit_code;
 }
 
-fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, cb: IoCallbacks) u8 {
+fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, extra_forbidden_root: []const u8, cb: IoCallbacks) u8 {
     const zio = io_mod.getIo();
-    const argv = vercel.resolveArgv(arena, raw_argv) catch |err| {
+    const prepared = vercel.prepareCommand(arena, raw_argv, extra_forbidden_root) catch |err| {
         if (err == error.FileNotFound) {
             sync.writeErr(
                 cb,
@@ -1243,8 +1243,9 @@ fn runInteractiveConnect(arena: Allocator, raw_argv: []const []const u8, cb: IoC
     };
 
     const spawned = process_group.spawn(zio, .{
-        .argv = argv,
-        .cwd = vercel.safeSpawnCwd(argv),
+        .argv = prepared.argv,
+        .cwd = prepared.cwd,
+        .environ_map = &prepared.environ_map,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,

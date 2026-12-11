@@ -12,7 +12,7 @@ const copy_scope = @import("../runner/copy_scope.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const vercel_bin = "vercel";
+const vercel_bin = "vercel";
 pub const default_timeout_arg = "30m";
 pub const create_timeout_ms: i64 = 60_000;
 pub const copy_timeout_ms: i64 = 300_000;
@@ -527,6 +527,44 @@ pub fn whoamiArgv(arena: Allocator) Allocator.Error![]const []const u8 {
     return arena.dupe([]const u8, &.{ vercel_bin, "whoami" });
 }
 
+/// Filters a `PATH` string, dropping empty (POSIX `.`), relative, and
+/// checkout-controlled entries so neither `vercel` lookup nor `#!/usr/bin/env`
+/// inside `vercel` can run a repository-local binary (`vercel-labs/fx/83`, R4.4).
+pub fn sanitizePath(
+    arena: Allocator,
+    path_env: ?[]const u8,
+    forbidden_roots: []const []const u8,
+) Allocator.Error![]const u8 {
+    const raw_path = path_env orelse return "";
+    var real_forbidden: std.ArrayList([]const u8) = .empty;
+    for (forbidden_roots) |root| {
+        if (root.len == 0) continue;
+        const real = io_mod.realpathAlloc(arena, root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => root,
+        };
+        if (real.len > 0 and real[0] == '/') {
+            try real_forbidden.append(arena, real);
+        }
+    }
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var first = true;
+    var it = std.mem.splitScalar(u8, raw_path, ':');
+    while (it.next()) |entry| {
+        if (entry.len == 0 or entry[0] != '/') continue;
+        const real_entry = io_mod.realpathAlloc(arena, entry) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (isInsideForbidden(real_forbidden.items, real_entry)) continue;
+        if (!first) out.writer.writeByte(':') catch return error.OutOfMemory;
+        out.writer.writeAll(real_entry) catch return error.OutOfMemory;
+        first = false;
+    }
+    return out.toOwnedSlice();
+}
+
 /// Resolves `vercel` to a trusted absolute executable path outside the current
 /// workspace/checkout (`vercel-labs/fx/83`, R4.4).
 /// Rejects empty, relative (`./bin`, `node_modules/.bin`), and workspace-local
@@ -537,7 +575,8 @@ pub fn resolveTrustedVercelBin(
     forbidden_roots: []const []const u8,
 ) error{ FileNotFound, OutOfMemory }![]const u8 {
     if (comptime builtin.target.os.tag == .wasi) return error.FileNotFound;
-    const raw_path = path_env orelse return error.FileNotFound;
+    const safe_path = try sanitizePath(arena, path_env, forbidden_roots);
+    if (safe_path.len == 0) return error.FileNotFound;
 
     var real_forbidden: std.ArrayList([]const u8) = .empty;
     for (forbidden_roots) |root| {
@@ -552,17 +591,9 @@ pub fn resolveTrustedVercelBin(
     }
 
     const zio = io_mod.getIo();
-    var it = std.mem.splitScalar(u8, raw_path, ':');
-    while (it.next()) |entry| {
-        // Reject empty (POSIX `.`) and relative PATH entries so cwd-local bins never run.
-        if (entry.len == 0 or entry[0] != '/') continue;
-
-        const real_entry = io_mod.realpathAlloc(arena, entry) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        if (isInsideForbidden(real_forbidden.items, real_entry)) continue;
-
+    var it = std.mem.splitScalar(u8, safe_path, ':');
+    while (it.next()) |real_entry| {
+        if (real_entry.len == 0 or real_entry[0] != '/') continue;
         const candidate = try std.Io.Dir.path.join(arena, &.{ real_entry, vercel_bin });
         const real_candidate = io_mod.realpathAlloc(arena, candidate) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -583,12 +614,22 @@ fn isInsideForbidden(forbidden_roots: []const []const u8, path: []const u8) bool
     return copy_scope.covers(.{ .folders = forbidden_roots }, path);
 }
 
-/// Resolves `argv[0]` (`"vercel"`) to a trusted absolute executable outside the
-/// current directory and git checkout (`vercel-labs/fx/83`). Returns a new argv
-/// slice allocated in `arena`.
-pub fn resolveArgv(arena: Allocator, argv: []const []const u8) error{ FileNotFound, OutOfMemory }![]const []const u8 {
+pub const PreparedCommand = struct {
+    argv: []const []const u8,
+    cwd: std.process.Child.Cwd,
+    environ_map: std.process.Environ.Map,
+};
+
+/// Prepares a hardened Vercel CLI invocation: resolves `argv[0]` to a trusted
+/// absolute binary outside the checkout, sets a safe cwd (`~/.fx/sandbox/vercel`
+/// or `/tmp`), and strips empty/relative/workspace entries from child `PATH` so
+/// `#!/usr/bin/env node` inside `vercel` cannot execute a repo-local binary.
+pub fn prepareCommand(
+    arena: Allocator,
+    argv: []const []const u8,
+    extra_forbidden_root: ?[]const u8,
+) error{ FileNotFound, OutOfMemory }!PreparedCommand {
     if (argv.len == 0) return error.FileNotFound;
-    if (!std.mem.eql(u8, argv[0], vercel_bin)) return argv;
 
     var forbidden: std.ArrayList([]const u8) = .empty;
     if (io_mod.realpathAlloc(arena, ".")) |cwd_real| {
@@ -602,12 +643,43 @@ pub fn resolveArgv(arena: Allocator, argv: []const []const u8) error{ FileNotFou
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
+    if (extra_forbidden_root) |extra| {
+        if (extra.len > 0) {
+            const extra_real = io_mod.realpathAlloc(arena, extra) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => extra,
+            };
+            try forbidden.append(arena, extra_real);
+            if (findGitRootNoSubprocess(extra_real)) |git_root| {
+                if (!std.mem.eql(u8, git_root, extra_real)) {
+                    try forbidden.append(arena, git_root);
+                }
+            }
+        }
+    }
 
-    const trusted = try resolveTrustedVercelBin(arena, io_mod.getenv("PATH"), forbidden.items);
-    const out = try arena.alloc([]const u8, argv.len);
-    out[0] = trusted;
-    if (argv.len > 1) @memcpy(out[1..], argv[1..]);
-    return out;
+    const raw_path = io_mod.getenv("PATH");
+    const safe_path = try sanitizePath(arena, raw_path, forbidden.items);
+
+    const out_argv = if (std.mem.eql(u8, argv[0], vercel_bin)) blk: {
+        const trusted = try resolveTrustedVercelBin(arena, safe_path, forbidden.items);
+        const duped = try arena.alloc([]const u8, argv.len);
+        duped[0] = trusted;
+        if (argv.len > 1) @memcpy(duped[1..], argv[1..]);
+        break :blk duped;
+    } else argv;
+
+    var env_map = io_mod.cloneEnvironMap(arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.process.Environ.Map.init(arena),
+    };
+    try env_map.put("PATH", safe_path);
+
+    return .{
+        .argv = out_argv,
+        .cwd = safeSpawnCwd(out_argv),
+        .environ_map = env_map,
+    };
 }
 
 /// Walks up parent directories looking for `.git` without spawning git.
@@ -655,10 +727,11 @@ pub fn runCapturedLimited(
 ) !std.process.RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const resolved_argv = try resolveArgv(arena_state.allocator(), argv);
+    const prepared = try prepareCommand(arena_state.allocator(), argv, null);
     return process_group.run(alloc, io_mod.getIo(), .{
-        .argv = resolved_argv,
-        .cwd = safeSpawnCwd(resolved_argv),
+        .argv = prepared.argv,
+        .cwd = prepared.cwd,
+        .environ_map = &prepared.environ_map,
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(stdout_limit),
         .stderr_limit = .limited(stderr_limit),
@@ -750,6 +823,10 @@ test "resolveTrustedVercelBin rejects empty, relative, and checkout-local PATH e
     try tmp.dir.symLink(zio, repo_vercel, "symlink-bin/vercel", .{ .is_directory = false });
 
     const hostile_path = try arena.print(":.:./node_modules/.bin:{s}:{s}:{s}", .{ repo_bin, sym_bin, trusted_bin });
+    const cleaned = try sanitizePath(arena, hostile_path, &.{repo_root});
+    try std.testing.expect(std.mem.find(u8, cleaned, repo_bin) == null);
+    try std.testing.expect(std.mem.find(u8, cleaned, "./node_modules") == null);
+    try std.testing.expect(std.mem.find(u8, cleaned, trusted_bin) != null);
     const resolved = try resolveTrustedVercelBin(arena, hostile_path, &.{repo_root});
     try std.testing.expectEqualStrings(trusted_vercel, resolved);
 

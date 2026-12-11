@@ -1005,7 +1005,7 @@ fn runSingleExec(
     else
         try vercel.execRunArgv(arena, params);
 
-    const argv = vercel.resolveArgv(arena, raw_argv) catch |err| {
+    const prepared = vercel.prepareCommand(arena, raw_argv, params.top) catch |err| {
         if (err == error.FileNotFound) {
             return .{ .not_run = .{
                 .reason = .cli_failed,
@@ -1018,8 +1018,9 @@ fn runSingleExec(
     };
 
     const spawned = process_group.spawn(zio, .{
-        .argv = argv,
-        .cwd = vercel.safeSpawnCwd(argv),
+        .argv = prepared.argv,
+        .cwd = prepared.cwd,
+        .environ_map = &prepared.environ_map,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
