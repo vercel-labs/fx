@@ -1092,6 +1092,13 @@ const ApiKeySaveRuntime = struct {
         return outcome;
     }
 
+    fn finished(self: *const Self) bool {
+        const mutable = @constCast(self);
+        mutable.mutex.lockUncancelable(io_mod.getIo());
+        defer mutable.mutex.unlock(io_mod.getIo());
+        return !self.running and self.outcome != null;
+    }
+
     fn isSaving(self: *const Self) bool {
         const mutable = @constCast(self);
         mutable.mutex.lockUncancelable(io_mod.getIo());
@@ -4240,6 +4247,12 @@ pub const Runtime = struct {
         return self.api_key_save.isSaving();
     }
 
+    /// Whether a finished save waits for `takeApiKeySaveResult`, so the
+    /// caller builds its context only then.
+    pub fn apiKeySaveFinished(self: *const Self) bool {
+        return self.api_key_save.finished();
+    }
+
     /// Applies a finished save on the main thread. Adopting the credential here
     /// keeps `selected_credential` off the worker. `now` is the caller's
     /// context now: a save whose ticket names another only stores its key.
@@ -7171,9 +7184,9 @@ test "auth runtime saves and reloads through its injected secret store" {
     const ticket: ApiKeySaveTicket = .{ .asked = .{ .choice_generation = 7, .routing_stamp = 3 }, .switch_provider = true };
     try std.testing.expectEqual(ApiKeySaveStart.started, runtime.beginApiKeySave(alloc, ticket));
 
-    const result = while (true) {
-        if (runtime.takeApiKeySaveResult(alloc, ticket.asked)) |value| break value;
-    };
+    while (!runtime.apiKeySaveFinished()) {}
+    const result = runtime.takeApiKeySaveResult(alloc, ticket.asked).?;
+    try std.testing.expect(!runtime.apiKeySaveFinished());
 
     try std.testing.expectEqual(ApiKeySaveResult{ .saved = .{ .changed = true, .switch_provider = true } }, result);
     try std.testing.expectEqual(@as(?ApiKeySaveTicket, null), runtime.api_key_save_ticket);

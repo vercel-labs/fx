@@ -1705,6 +1705,9 @@ pub fn Runtime(comptime App: type) type {
             // Runs every tick: the key column has to retire whenever its entry
             // ended, whether it was saved, cancelled, or replaced.
             defer provider_picker_runtime.Runtime(App).settleKeyColumn(app);
+            // The context reads the sign-in's state under its lock, so it is
+            // built only when a save finished, not on every tick.
+            if (!app.auth.apiKeySaveFinished()) return;
             const result = app.auth.takeApiKeySaveResult(app.alloc, keySaveContext(app, agent)) orelse return;
             try applyApiKeySaveResult(app, agent, result);
         }
