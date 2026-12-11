@@ -532,10 +532,11 @@ pub fn Handlers(comptime App: type) type {
 
         fn handleFeedback(app: *App) !void {
             try app.flushBeforeBlockingExternalWork();
-            const opened = if (comptime @hasDecl(App, "urlOpener"))
-                app.urlOpener().open(app.alloc, feedback_runtime.url) catch false
-            else
-                false;
+            const opened = if (comptime @hasDecl(App, "urlOpener")) blk: {
+                const known = input_loop_guard.beginKnownWait(.feedback_browser);
+                defer known.end();
+                break :blk app.urlOpener().open(app.alloc, feedback_runtime.url) catch false;
+            } else false;
             if (opened) {
                 try app.writeDomainNotice(.{
                     .topic = "",

@@ -23,6 +23,8 @@ threadlocal var known_wait: ?KnownWait = null;
 threadlocal var known_wait_waited: bool = false;
 threadlocal var reports_for_test: u32 = 0;
 threadlocal var stale_reports_for_test: u32 = 0;
+// Tests only: every report, seen from any thread.
+var report_count_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The waits on the input loop that fx has today, each named by the one site
 /// that wraps it in `beginKnownWait`, with the board bug that tracks its fix.
@@ -34,6 +36,8 @@ pub const KnownWait = enum {
     tmux_reset_clear,
     /// N903: a sign-in runs the browser opener and waits for it.
     sign_in_browser,
+    /// N919: `/feedback` runs the browser opener and waits for it.
+    feedback_browser,
     /// N904: `/copy` runs the clipboard tool.
     copy_command_clipboard,
     /// N904: a clipboard text read runs the clipboard tool.
@@ -81,7 +85,10 @@ pub fn noteBlockingWork(kind: []const u8) void {
         debug_trace.logf("input_loop", "listed wait on input loop site={t} kind={s}", .{ site, kind });
         return;
     }
-    if (comptime builtin.is_test) reports_for_test += 1;
+    if (comptime builtin.is_test) {
+        reports_for_test += 1;
+        _ = report_count_for_test.fetchAdd(1, .release);
+    }
     debug_trace.logf("input_loop", "blocking work on input loop kind={s}", .{kind});
     if (strict()) std.debug.panic("blocking work on the input loop: {s}", .{kind});
 }
@@ -203,6 +210,16 @@ test "input loop guard reports each task and group wait on the input loop, but n
     const io = io_mod.getIo();
     const Work = struct {
         fn run() void {}
+
+        // A group whose tasks all ended has nothing to wait for, so its
+        // await and cancel never reach the vtable. This task ends only once
+        // the guard reported the wait.
+        fn runUntilReported(seen: u32) void {
+            // Bounded, so a guard that never reports fails the count below
+            // instead of holding the test forever.
+            var spins: u64 = 0;
+            while (report_count_for_test.load(.acquire) == seen and spins < 1 << 31) : (spins += 1) std.atomic.spinLoopHint();
+        }
     };
     enter();
     defer leave();
@@ -217,10 +234,10 @@ test "input loop guard reports each task and group wait on the input loop, but n
     try std.testing.expectEqual(before + 2, reports_for_test);
 
     var group: std.Io.Group = .init;
-    try group.concurrent(io, Work.run, .{});
+    try group.concurrent(io, Work.runUntilReported, .{report_count_for_test.load(.acquire)});
     try group.await(io);
     try std.testing.expectEqual(before + 3, reports_for_test);
-    try group.concurrent(io, Work.run, .{});
+    try group.concurrent(io, Work.runUntilReported, .{report_count_for_test.load(.acquire)});
     group.cancel(io);
     try std.testing.expectEqual(before + 4, reports_for_test);
 
