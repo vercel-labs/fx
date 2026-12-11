@@ -1165,6 +1165,7 @@ test "built-in slash commands register exact active order" {
         "/workspace",
         "/shell",
         "/sandbox",
+        "/monitor",
         "/trust",
         "/version",
         "/quit",
