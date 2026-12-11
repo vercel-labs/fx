@@ -151,6 +151,14 @@ const FileListingWait = struct {
     }
 };
 
+/// The row a draft's `$` list highlights: the skill at `path`, in the list
+/// of the `$` word that starts at `start`, with the list's first row shown.
+pub const SkillHighlight = struct {
+    start: usize,
+    path: []const u8,
+    window_start: usize,
+};
+
 /// What the lists of one draft hold: the row the person moved each list's
 /// highlight to, and the replies and files its `/copy` and `@` lists are
 /// bound to. It belongs to the draft, so it moves with the draft wherever
@@ -194,6 +202,14 @@ pub const DraftLists = struct {
     team_column_window_start: usize = 0,
     key_source_column_index: usize = 0,
     key_source_column_window_start: usize = 0,
+    /// The skill the draft's `$` list highlights, by its path, which names one
+    /// row even when two sources hold skills of the same name; empty while
+    /// no `$` list shows. A list that opens again on the same `$` word finds
+    /// it among the rows the catalog lists then. Owned.
+    skill_highlight_path: std.ArrayList(u8) = .empty,
+    /// Where the `$` word starts whose list highlights `skill_highlight_path`.
+    skill_highlight_start: usize = 0,
+    skill_window_start: usize = 0,
     file_completion: file_completion_state.State = .{},
     // The ordinal is meaningful only within file_completion's presented rows.
     file_completion_index: usize = 0,
@@ -215,6 +231,7 @@ pub const DraftLists = struct {
         self.file_completion.deinit(alloc);
         if (self.recent_files) |storage| alloc.destroy(storage);
         self.model_highlight.deinit(alloc);
+        self.skill_highlight_path.deinit(alloc);
         const lists_info = @typeInfo(DraftLists).@"struct";
         inline for (lists_info.field_names, lists_info.field_types, lists_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
@@ -500,6 +517,31 @@ pub const State = struct {
     pub fn highlightModel(self: *State, alloc: Allocator, model: []const u8) Allocator.Error!void {
         self.draft.model_highlight.clearRetainingCapacity();
         try self.draft.model_highlight.appendSlice(alloc, model);
+    }
+
+    /// The row the draft's `$` list highlights, or null while none shows.
+    /// `path` borrows this state until the next change of the highlight.
+    pub fn skillHighlight(self: *const State) ?SkillHighlight {
+        if (self.draft.skill_highlight_path.items.len == 0) return null;
+        return .{
+            .start = self.draft.skill_highlight_start,
+            .path = self.draft.skill_highlight_path.items,
+            .window_start = self.draft.skill_window_start,
+        };
+    }
+
+    /// Keeps `highlight` as the row the draft's `$` list highlights.
+    pub fn keepSkillHighlight(self: *State, alloc: Allocator, highlight: SkillHighlight) Allocator.Error!void {
+        self.draft.skill_highlight_path.clearRetainingCapacity();
+        try self.draft.skill_highlight_path.appendSlice(alloc, highlight.path);
+        self.draft.skill_highlight_start = highlight.start;
+        self.draft.skill_window_start = highlight.window_start;
+    }
+
+    pub fn forgetSkillHighlight(self: *State) void {
+        self.draft.skill_highlight_path.clearRetainingCapacity();
+        self.draft.skill_highlight_start = 0;
+        self.draft.skill_window_start = 0;
     }
 
     /// Every `/model` and `/effort ` column highlights the value in use again.

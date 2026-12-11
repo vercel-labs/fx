@@ -6742,7 +6742,7 @@ test "consumeSseStream captures Gateway-applied service tiers" {
         var cancel_flag = std.atomic.Value(bool).init(false);
         var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
         defer deinitGatewayCompletion(alloc, &completion);
-        try std.testing.expectEqual(case.expected, completion.service_tier.?);
+        try std.testing.expectEqual(@as(?types.ProviderServiceTier, case.expected), completion.service_tier);
     }
 }
 
@@ -7824,7 +7824,6 @@ test "Gateway replay preserves restarted reasoning and text segments" {
         defer payload.deinit();
         const labels = [_][]const u8{ "A", "B", "C" };
         for (labels) |label| {
-            errdefer std.debug.print("failed case: {s}\n", .{label});
             const id = if (reuse_ids) "0" else label;
             try Fixture.event(&payload.writer, .{ .type = "reasoning-start", .id = id });
             try Fixture.event(&payload.writer, .{ .type = "reasoning-delta", .id = id, .delta = "" });
@@ -9654,7 +9653,7 @@ test "consumeSseStream records malformed provider result correlation identity" {
         var completion = try consumeSseStream(std.testing.allocator, &reader, undefined, Noop.chunk, null, &cancel_flag);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
-        try std.testing.expectEqual(case.expected, completion.provider_result_identity_failure.?);
+        try std.testing.expectEqual(@as(?types.ProviderResultIdentityFailure, case.expected), completion.provider_result_identity_failure);
     }
 }
 

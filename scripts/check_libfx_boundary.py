@@ -118,6 +118,12 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     return found
 
 
+def missing_banned(repo: Path, banned: tuple[str, ...] = BANNED) -> list[str]:
+    """Each banned folder that is not a folder in `repo`: a folder that moved
+    would leave the check nothing to guard. The real-tree test fails on one."""
+    return [folder for folder in banned if not (repo / folder).is_dir()]
+
+
 def chain_to(parent: dict[str, str | None], path: str) -> tuple[str, ...]:
     """The imports from an entry point down to `path`, entry point first."""
     chain = []

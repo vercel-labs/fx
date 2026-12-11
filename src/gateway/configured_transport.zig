@@ -612,6 +612,7 @@ test "model list ids keep the server's order, drop repeats, and skip entries wit
     try std.testing.expectEqual(@as(usize, 0), empty.ids.items.len);
 
     for ([_][]const u8{ "", "{", "{\"object\":\"list\",\"data\":", "null", "\"models\"", "7", "{}", "{\"data\":{}}", "{\"data\":\"a\"}", "{\"models\":[{\"id\":\"a\"}]}" }) |body| {
+        errdefer std.debug.print("failed case: \"{s}\"\n", .{body});
         try std.testing.expectEqual(ModelsFailure.malformed, (try parseModelIds(alloc, body)).failure);
     }
 }
@@ -881,6 +882,7 @@ test "a configured connection wipes the unmasked failure detail that a late canc
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     inline for (.{ false, true }) |completed| {
+        errdefer std.debug.print("failed case: completed {}\n", .{completed});
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "data: {}\n\n");
         defer alloc.free(answer);
         var server = try CaptureServer.start(alloc, &.{answer});
@@ -915,6 +917,7 @@ test "a configured connection masks the key and a header value that a reply's er
         "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK hdr=HEADER_MARK\"}}}",
         "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK hdr=\\u0048EADER_MARK\"}}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         const wire = try alloc.print("data: {s}\n\n", .{event});
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
@@ -961,6 +964,7 @@ test "a configured connection's detail shows none of the bytes of a key or a hea
     const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
     const before_cut = 9;
     for ([_][]const u8{ token, header }) |quoted| for ([_]bool{ false, true }) |escaped| {
+        errdefer std.debug.print("failed case: {s}, escaped {}\n", .{ quoted, escaped });
         const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, quoted, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
         defer alloc.free(wire);
         const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
@@ -1309,6 +1313,7 @@ test "a configured connection wipes the error body that echoes its key, over the
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const alloc = std.testing.allocator;
     for ([_]usize{ 16 * 1024, max_error_bytes }) |pad| {
+        errdefer std.debug.print("failed case: {d}\n", .{pad});
         const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", pad);
         defer alloc.free(body);
         const answer = try raw_answer_testing.httpAnswer(alloc, "429 Too Many Requests", body);
