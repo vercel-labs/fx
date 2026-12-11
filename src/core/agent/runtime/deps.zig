@@ -530,8 +530,11 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_context_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
+        // A host ends a notice's line itself, so a notice written as a line,
+        // such as the skill description one, does not end it twice.
+        const line = std.mem.trimEnd(u8, text, "\n");
+        if (self.push_context_notice) |push| return push(self.ctx, line);
+        return self.push_system_notice(self.ctx, line);
     }
 
     /// A warning in the transcript where the host shows one, else the plain system notice.

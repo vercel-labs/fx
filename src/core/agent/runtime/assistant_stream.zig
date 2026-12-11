@@ -172,6 +172,10 @@ pub const StreamChunkContext = struct {
     alloc: Allocator = std.heap.c_allocator,
     saw_visible_text: bool = false,
     saw_tool_start: bool = false,
+    /// A tool with no row of its own, such as a provider's code execution,
+    /// started after text. That text stays buffered as it was; the next text
+    /// starts a new answer after it (`streamAssistantChunk`).
+    answer_after_tool_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
@@ -505,11 +509,22 @@ pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_
     }
 }
 
+/// Text after a tool starts a new answer. A provider-run tool sends no start
+/// of its own before the reply ends, so this is the only place a host learns
+/// of it.
+fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
+    if (!stream_ctx.saw_visible_text) return;
+    stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .answer_break) catch |err| {
+        debug_trace.logf("agent", "dropped the answer break after a tool start: {s}", .{@errorName(err)});
+    };
+}
+
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
     recordStreamToolStart(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+        if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
         publishTurnPhase(stream_ctx, .running);
         return;
     };
@@ -519,6 +534,7 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
         stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = "\n" }) catch {};
         stream_ctx.recordTextOutput("\n");
     }
+    startAnswerAfterTool(stream_ctx);
     if (first_tool_in_step and
         stream_ctx.saw_visible_text and
         stream_ctx.turn_id != 0 and
@@ -566,6 +582,11 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
 
 fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !void {
     if (chunk.len == 0) return;
+    if (stream_ctx.answer_after_tool_pending) {
+        stream_ctx.answer_after_tool_pending = false;
+        try flushAssistantStream(stream_ctx);
+        startAnswerAfterTool(stream_ctx);
+    }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
     if (stream_ctx.response_language_staging()) {
