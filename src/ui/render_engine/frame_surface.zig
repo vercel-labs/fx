@@ -2,9 +2,11 @@ const std = @import("std");
 const activity_overlay = @import("activity_overlay.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const frame_layout = @import("frame_layout.zig");
+const frame_recolor = @import("frame_recolor.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const paint_plan = @import("paint_plan.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -367,6 +369,23 @@ pub const FrameSurface = struct {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;
             cell.style = .{};
+        }
+    }
+
+    /// Shows fx-owned cells in `recolor`'s theme. `retained` rows came from
+    /// the terminal's shadow, which already shows them in the screen's
+    /// colors, so they stay.
+    pub fn recolorFxOwnedPresentation(self: *FrameSurface, recolor: *const frame_recolor.Recolor, retained: ?frame_layout.FrameRect) void {
+        var row: u16 = 1;
+        while (row <= self.rows) : (row += 1) {
+            if (retained) |area| {
+                if (!area.isEmpty() and row >= area.top and row <= area.bottom) continue;
+            }
+            const start = (@as(usize, row) - 1) * self.cols;
+            for (self.cells[start..][0..self.cols]) |*cell| {
+                if (cell.owner == .preserved_shell) continue;
+                cell.style = recolor.style(cell.style);
+            }
         }
     }
 
@@ -737,6 +756,29 @@ test "frame surface presentation neutralization preserves shell cells and fx geo
     try std.testing.expectEqual(fx_before.combining_suffix_id, fx_after.combining_suffix_id);
     try std.testing.expectEqual(fx_before.owner, fx_after.owner);
     try std.testing.expect(fx_after.style.eql(.{}));
+}
+
+test "a frame recolor changes fx's painted cells and leaves shell cells and retained rows" {
+    const alloc = std.testing.allocator;
+    var shadow = try shadowGrid(alloc, 8, 6);
+    defer shadow.deinit();
+    try shadow.feed("\x1b[1;1H\x1b[31mS\x1b[0m");
+    var surface = try FrameSurface.initFromShadow(alloc, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(2, 2, "\x1b[31mR\x1b[0m\r\n\x1b[31mP\x1b[0m", .transcript, .same_owner);
+
+    var from = shared_theme.fx_dark;
+    from.name = "from";
+    from.red_style = "\x1b[31m";
+    var to = from;
+    to.name = "to";
+    to.red_style = "\x1b[38;5;99m";
+    const recolor = try frame_recolor.Recolor.between(alloc, from, to, null);
+    surface.recolorFxOwnedPresentation(&recolor, .{ .top = 2, .bottom = 2 });
+
+    try std.testing.expect(surface.cellAt(1, 1).?.style.fg.eql(.{ .indexed = 1 }));
+    try std.testing.expect(surface.cellAt(2, 1).?.style.fg.eql(.{ .indexed = 1 }));
+    try std.testing.expect(surface.cellAt(3, 1).?.style.fg.eql(.{ .indexed = 99 }));
 }
 
 test "frame surface initializes transcript footer and activity owners" {

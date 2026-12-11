@@ -161,6 +161,10 @@ const FileListingWait = struct {
 pub const DraftLists = struct {
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
+    /// The arrows moved the slash list's highlight since the text changed,
+    /// so a list that starts on a row of its own, as `/theme` starts on the
+    /// theme in use, keeps the row the person chose.
+    slash_completion_moved: bool = false,
     copy_completion_index: usize = 0,
     copy_completion_window_start: usize = 0,
     copy_completion_moved: bool = false,
@@ -293,6 +297,7 @@ pub const State = struct {
         self.draft.file_completion.invalidate();
         self.draft.slash_completion_index = 0;
         self.draft.slash_completion_window_start = 0;
+        self.draft.slash_completion_moved = false;
         self.draft.copy_completion_index = 0;
         self.draft.copy_completion_window_start = 0;
         self.draft.copy_completion_moved = false;
@@ -330,6 +335,7 @@ pub const State = struct {
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
         self.draft.slash_completion_index = 0;
         self.draft.slash_completion_window_start = 0;
+        self.draft.slash_completion_moved = false;
         // The highlights belong to the `/model` or `/effort ` command they
         // were made in, so a text that is no longer one forgets them.
         if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
@@ -702,6 +708,20 @@ fn expectDeclaredDefaults(comptime T: type, value: *const T) !void {
             try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(value.*, field_name));
         }
     }
+}
+
+test "a slash list forgets the person's move when its text changes or a new list opens" {
+    var state: State = .{};
+    var editor: editor_state.State = .{};
+    state.draft.slash_completion_index = 3;
+    state.draft.slash_completion_moved = true;
+    state.reconcileInlinePickerAfterEdit(&editor);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.slash_completion_index);
+    try std.testing.expect(!state.draft.slash_completion_moved);
+
+    state.draft.slash_completion_moved = true;
+    state.resetInlinePickerEpisode();
+    try std.testing.expect(!state.draft.slash_completion_moved);
 }
 
 test "a draft's lists leave the composer with it and come back with it" {

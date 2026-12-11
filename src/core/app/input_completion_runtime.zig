@@ -187,6 +187,69 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
             const rows = try slashCompletionVisibleRows(app, agent, count);
             list_window.advanceSelectionWithin(&app.input_runtime.picker.draft.slash_completion_index, &app.input_runtime.picker.draft.slash_completion_window_start, count, delta, rows);
+            app.input_runtime.picker.draft.slash_completion_moved = true;
+        }
+
+        /// The `/theme` list the composer shows: its rows, the one it
+        /// highlights, and the filter typed after `/theme `.
+        pub const ThemeList = struct {
+            registry: command_specs.SlashRegistry,
+            prefix: []const u8,
+            count: usize,
+            index: usize,
+            /// The arrows moved the highlight since the text last changed.
+            moved: bool,
+            query: []const u8,
+
+            /// The theme the highlighted row names. Borrows the registry.
+            pub fn highlighted(self: ThemeList) ?[]const u8 {
+                return self.nameAt(self.index);
+            }
+
+            /// The row that names `name`, or null.
+            pub fn rowOf(self: ThemeList, name: []const u8) ?usize {
+                if (name.len == 0) return null;
+                for (0..self.count) |row| {
+                    if (std.mem.eql(u8, self.nameAt(row) orelse continue, name)) return row;
+                }
+                return null;
+            }
+
+            fn nameAt(self: ThemeList, row: usize) ?[]const u8 {
+                const full = command_specs.nthSlashCompletion(self.registry, self.prefix, row) orelse return null;
+                return command_specs.themeArgCompletionPrefix(full);
+            }
+        };
+
+        pub fn themeList(app: *App, agent: *AppAgent) ?ThemeList {
+            const count = visibleSlashCompletionCount(app, agent);
+            if (count == 0) return null;
+            const registry = app.slashRegistry();
+            const prefix = command_specs.slashCompletionPrefix(registry, app.input_runtime.edit_state.input.items) orelse return null;
+            const query = command_specs.themeArgCompletionPrefix(prefix) orelse return null;
+            const draft = &app.input_runtime.picker.draft;
+            return .{
+                .registry = registry,
+                .prefix = prefix,
+                .count = count,
+                .index = draft.slash_completion_index % count,
+                .moved = draft.slash_completion_moved,
+                .query = query,
+            };
+        }
+
+        /// Highlights slash list row `row` and scrolls the list to show it,
+        /// as the arrows would, without counting as a move.
+        pub fn highlightSlashCompletion(app: *App, agent: *AppAgent, row: usize) void {
+            const count = visibleSlashCompletionCount(app, agent);
+            if (row >= count) return;
+            const draft = &app.input_runtime.picker.draft;
+            if (draft.slash_completion_index == row) return;
+            // Without a footer to measure, the highlight stays where it is.
+            const rows = slashCompletionVisibleRows(app, agent, count) catch return;
+            draft.slash_completion_index = row;
+            draft.slash_completion_window_start = list_window.updateEdgeStart(draft.slash_completion_window_start, count, row, rows);
+            app.shell.render_requests.request(.footer);
         }
 
         /// The rows the footer shows slash completions in now, so the window
