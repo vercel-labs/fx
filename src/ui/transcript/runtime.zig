@@ -6491,6 +6491,34 @@ pub const TranscriptRuntime = struct {
         }
     }
 
+    /// The pacer shows the first `words` word pieces of a staged tail while it
+    /// reveals; the staged tail stays until it is due. Staged tails before it
+    /// are freed, as `applyStagedAssistantTail` frees them.
+    pub fn applyStagedAssistantTailCut(self: *TranscriptRuntime, alloc: Allocator, id: u64, words: usize) void {
+        var older: usize = 0;
+        while (older < self.staged_assistant_tails.items.len and self.staged_assistant_tails.items[older].id < id) : (older += 1) {
+            const stale = self.staged_assistant_tails.items[older];
+            assistant_presentation.freeEventSlice(stale.alloc, stale.events);
+        }
+        if (older > 0) {
+            const remaining = self.staged_assistant_tails.items.len - older;
+            @memmove(self.staged_assistant_tails.items[0..remaining], self.staged_assistant_tails.items[older..]);
+            self.staged_assistant_tails.items.len = remaining;
+        }
+        if (self.staged_assistant_tails.items.len == 0 or self.staged_assistant_tails.items[0].id != id) return;
+        const staged = self.staged_assistant_tails.items[0];
+        const cut = assistant_presentation.cutToWords(alloc, staged.events, words) catch |err| {
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail cut dropped kind=staged_assistant_tail size={d} reason=cut_failed err={s} tail_id={d}",
+                .{ staged.events.len, @errorName(err), id },
+            );
+            return;
+        };
+        defer assistant_presentation.freeEventSlice(alloc, cut);
+        self.applyStagedEvents(alloc, cut);
+    }
+
     fn applyStagedEvents(self: *TranscriptRuntime, alloc: Allocator, events: []const assistant_presentation.Event) void {
         const entries = transcript_store.tailEntriesFromEvents(alloc, events) catch |err| {
             debug_trace.logf(

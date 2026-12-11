@@ -1230,23 +1230,14 @@ pub const UnitOnRow = struct {
 /// is, or as `?` when it is wider than the row, since no row holds it. The
 /// `?` takes the character's place in its style and link, and its zero-width
 /// marks go with it; a mark is never ASCII, so a line break or a tab after it
-/// stays. `markUnfitCharacters` and the full transcript's rows draw one so.
+/// stays. `markUnfitCharacters`, the full transcript's rows, and the rows of
+/// `assistant_wrap` draw one so.
 /// Nothing draws at 0 columns, so there every character stays as it is, as
 /// `markUnfitCharacters` keeps the text then.
 pub fn unitOnRow(text: []const u8, index: usize, unit: display_width.DisplayUnit, cols: u16) UnitOnRow {
     const unit_end = index + unit.byte_len;
     if (cols == 0 or unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
-    return .{ .bytes = "?", .cell_width = 1, .end = marksRunEnd(text, unit_end), .replaced = true };
-}
-
-/// Where the zero-width marks at `text[start..]` end: the ones that go with
-/// the character before them when a row draws it as `?` (`unitOnRow`). A
-/// mark is never ASCII, so a line break, a tab or a sequence ends them.
-pub fn marksRunEnd(text: []const u8, start: usize) usize {
-    const marks_end = display_width.zeroWidthMarksEnd(text, start);
-    var end = start;
-    while (end < marks_end and text[end] >= 0x80) end += 1;
-    return end;
+    return .{ .bytes = "?", .cell_width = 1, .end = display_width.marksRunEnd(text, unit_end), .replaced = true };
 }
 
 test "a row draws a character wider than it as ? and keeps every character at 0 columns" {
