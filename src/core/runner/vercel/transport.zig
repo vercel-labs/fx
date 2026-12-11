@@ -212,7 +212,9 @@ const Operation = struct {
 
         var response = try req.receiveHead(&.{});
         const status: u16 = @backingInt(response.head.status);
+        // It holds the answer's bytes, and an answer can quote the token the request sent.
         var transfer_buffer: [16 * 1024]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer_buffer);
         const reader = response.reader(&transfer_buffer);
         const body = secret.allocRemaining(self.alloc, reader, .limited(self.max_bytes)) catch |err| switch (err) {
             error.StreamTooLong => return error.BodyTooLarge,

@@ -507,45 +507,28 @@ fn startV2Session(
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
     // Every check that can refuse the new session runs before the active
     // prompt stops, so a refused request leaves it running (R2.4, R3.8).
-    var run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
-    defer alloc.free(run_pair.model);
-    const seed_model = try server.seedModelFor(state, alloc, workspace_root);
-    defer alloc.free(seed_model);
-    // A `--provider` session keeps the settings' model it runs. Under
-    // FX_MODEL it keeps the settings' model for that provider, as no run
-    // keeps the environment's, or nothing when they name none
-    // (`session_codec.runChoices`).
-    const settings_model: ?[]u8 = if (state.cfg.provider_override != null and state.process_model_override)
-        server.settingsModelFor(state, alloc, workspace_root, run_pair.provider) catch |err|
-            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
-    else
-        null;
-    defer if (settings_model) |model| alloc.free(model);
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    defer plan.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
-    try server.awaitTokenPassForNewSession(state);
-    if (run_pair.from_initialize) {
-        // Token Pass may have put new sessions on the team's start model.
-        const start_model = try alloc.dupe(u8, state.selected_model);
-        alloc.free(run_pair.model);
-        run_pair.model = start_model;
-    }
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    var pair = try server.finishSessionPair(state, alloc, &plan);
+    defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
-    const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
-        .model = seed_model,
+        .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = state.turn_settings.fast_mode,
+        .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
-        .provider = .{ .value = state.provider, .source = run_sources.provider },
-        .model = .{ .value = run_pair.model, .source = run_sources.model },
-        .durable_provider_model = durable_provider_model,
+        .provider = .{ .value = pair.provider, .source = run_sources.provider },
+        .model = .{ .value = pair.model, .source = run_sources.model },
+        .durable_provider_model = pair.flag_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -567,7 +550,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, run_pair.model);
+    const model_copy = try alloc.dupe(u8, pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -579,9 +562,9 @@ fn startV2Session(
         .sink = sink,
         .run_sources = run_sources,
         .model = model_copy,
-        .provider = run_pair.provider,
-        .fast_mode = state.turn_settings.fast_mode,
-        .ultrafast_mode = state.turn_settings.ultrafast_mode,
+        .provider = pair.provider,
+        .fast_mode = pair.speeds.fast_mode,
+        .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -601,20 +584,35 @@ fn startV2Session(
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
 }
 
-/// `server.sessionRunPair`, or null once it answered `msg` with the
-/// not-selected refusal, which starts or loads nothing. Caller owns the model.
-fn runPairOrRefuse(
+/// `server.planSessionPair`, or null once it answered `msg` with the
+/// not-selected refusal, which starts or loads nothing. Caller deinits it.
+fn planOrRefuse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     workspace_root: []const u8,
     saved: ?session_codec.ProviderModel,
-) !?server.SessionPair {
-    return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
+) !?server.PairPlan {
+    return server.planSessionPair(state, alloc, workspace_root, saved) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
         return null;
     };
+}
+
+/// Both steps of a loaded session's pair, which never waits for the team:
+/// a load keeps its saved model or reads its settings, and never takes the
+/// start model. Null once it answered `msg` with the refusal.
+fn loadedPairOrRefuse(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    workspace_root: []const u8,
+    saved: session_codec.ProviderModel,
+) !?server.SessionPair {
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, saved)) orelse return null;
+    defer plan.deinit(alloc);
+    return try server.finishSessionPair(state, alloc, &plan);
 }
 
 fn writeNewSessionResponse(
@@ -684,7 +682,9 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         if (sameSessionId(active.session_id, session_id)) {
             var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
             defer sources.deinit(alloc);
-            for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, &sources, turn);
+            var scratch = std.heap.ArenaAllocator.init(state.alloc);
+            defer scratch.deinit();
+            for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state, .scratch = &scratch }, alloc, session_id, &sources, turn);
             try sendActiveSessionInfoUpdate(state, alloc);
             setObserverHooks(state, observer_hooks);
             return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks, null);
@@ -706,8 +706,8 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
@@ -749,7 +749,9 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     session_rt_owned = false;
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, &sources, turn);
+    var scratch = std.heap.ArenaAllocator.init(state.alloc);
+    defer scratch.deinit();
+    for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state, .scratch = &scratch }, alloc, session_id, &sources, turn);
     try sendActiveSessionInfoUpdate(state, alloc);
     setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks, null);
@@ -924,8 +926,8 @@ fn handleRestoreSession(
             // so a refusal leaves its prompt running (R2.4, R3.8).
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
-            const checked = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
-            alloc.free(checked.model);
+            var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            checked.deinit(alloc);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);
@@ -975,8 +977,8 @@ fn handleRestoreSession(
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
     // The refusal comes before the session loads.
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
     // The launch credential read, while it runs, is this session's sign-in:
@@ -1898,6 +1900,8 @@ fn sendActiveHistoryUpdates(
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !bool {
     const active = &state.active_session.?;
+    var scratch = std.heap.ArenaAllocator.init(state.alloc);
+    defer scratch.deinit();
     // Every saved turn, not only those in memory. A journal folds its events
     // into memory when it opens, so memory holds its whole history.
     if (active.sink.keeps(.saved_history)) {
@@ -1906,19 +1910,20 @@ fn sendActiveHistoryUpdates(
             alloc: Allocator,
             session_id: []const u8,
             sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+            scratch: *std.heap.ArenaAllocator,
 
             pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
-                try sendHistoryTurnAsUpdates(.{ .state = self.state }, self.alloc, self.session_id, self.sources, turn);
+                try sendHistoryTurnAsUpdates(.{ .state = self.state, .scratch = self.scratch }, self.alloc, self.session_id, self.sources, turn);
             }
         };
-        var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
+        var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources, .scratch = &scratch };
         // The session is already active, so a damaged line must not fail
         // the load (D41). The replay stops at it, and the turns the session
         // holds after it follow, each once (D39).
         return active.sink.visitHistoryWithHeld(alloc, active.session_rt.agent.history.items, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
-        try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
+        try sendHistoryTurnAsUpdates(.{ .state = state, .scratch = &scratch }, alloc, session_id, sources, turn);
     }
     return false;
 }
@@ -1928,6 +1933,13 @@ fn sendActiveHistoryUpdates(
 pub const HistoryOut = struct {
     state: *server.ServerState,
     page: ?*history_pages.Updates = null,
+    /// Where a replay of many turns builds each turn's replay frames: one
+    /// arena over the server's allocator that `sendExecutionHistory` clears
+    /// after each turn. The frames of one turn can be many times the updates
+    /// they make, so a replay without it keeps every turn's frames until it
+    /// ends. One arena for the whole replay, not one per turn, so the
+    /// backing allocator is not asked for new blocks on each turn.
+    scratch: ?*std.heap.ArenaAllocator = null,
 
     /// One `session/update`'s params. `message_id` names the message the
     /// update is a chunk of when the next update may be a chunk of it too.
@@ -1936,6 +1948,11 @@ pub const HistoryOut = struct {
         try out.state.writer.writeNotification(alloc, "session/update", params);
     }
 };
+
+/// What a replay's scratch arena keeps between turns. Most turns' frames fit,
+/// so the replay asks its allocator for no new blocks after the first turns;
+/// a bigger turn's blocks go back when it ends.
+const replay_scratch_kept_bytes = 1024 * 1024;
 
 pub fn sendHistoryTurnAsUpdates(
     out: HistoryOut,
@@ -2057,8 +2074,12 @@ fn sendExecutionHistory(
     const state = out.state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(arena_state);
+    const frames_arena = out.scratch orelse &arena_state;
+    defer if (out.scratch) |scratch| {
+        _ = scratch.reset(.{ .retain_with_limit = replay_scratch_kept_bytes });
+    };
     const frames = try planExecutionReplay(
-        arena_state.allocator(),
+        frames_arena.allocator(),
         tool_call_presentation.activeToolRegistry(state),
         activeSessionHost(state),
         if (state.active_session) |*active| &active.tool_identities else null,
@@ -3557,6 +3578,62 @@ test "ACP load titles a read with the call from an earlier turn" {
     const captured = try readCaptured(&capture, alloc);
     defer alloc.free(captured);
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
+}
+
+test "a history page keeps each turn's replay frames only while it makes that turn's updates" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state_arena = std.heap.ArenaAllocator.init(alloc);
+    defer state_arena.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(state_arena.allocator(), workspace, capture);
+    defer state.deinit();
+
+    // Each call's arguments hold 64 fields, which its frame parses whole.
+    var arguments: std.Io.Writer.Allocating = .init(alloc);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"src/main.zig\"");
+    for (0..64) |field| try arguments.writer.print(",\"field_{d}\":\"value\"", .{field});
+    try arguments.writer.writeAll("}");
+    var calls = [_]types.ToolCall{.{ .id = "read", .name = "read_file", .arguments_json = arguments.written() }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = calls[0..] }};
+
+    // One turn, then 200, into a page arena as `history_pages.replayRegion`
+    // builds a page, with its scratch arena for the frames.
+    const Peaks = struct { page: usize, scratch: usize, sent: usize };
+    var peaks: [2]Peaks = undefined;
+    for ([_]usize{ 1, 200 }, &peaks) |turns, *peak| {
+        var page_live: testing_allocator.LiveBytes = .{ .child = alloc };
+        var page_arena = std.heap.ArenaAllocator.init(page_live.allocator());
+        defer page_arena.deinit();
+        var scratch_live: testing_allocator.LiveBytes = .{ .child = alloc };
+        var scratch = std.heap.ArenaAllocator.init(scratch_live.allocator());
+        defer scratch.deinit();
+        const pa = page_arena.allocator();
+        var updates: history_pages.Updates = .{ .alloc = pa };
+        var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+        defer sources.deinit(pa);
+        for (0..turns) |_| try sendHistoryTurnAsUpdates(.{ .state = &state, .page = &updates, .scratch = &scratch }, pa, "session-1", &sources, .{ .assistant = .{
+            .user = .{ .text = @constCast("read it") },
+            .assistant = @constCast("done"),
+            .execution = .{ .tool_steps = steps[0..] },
+        } });
+        try std.testing.expectEqual(3 * turns, updates.items.items.len);
+        var sent: usize = 0;
+        for (updates.items.items) |update| sent += update.params.len;
+        peak.* = .{ .page = page_live.peak, .scratch = scratch_live.peak, .sent = sent };
+    }
+    // Past the updates, the page arena holds each one's write buffer and its
+    // list's earlier copies: about three times what was sent. Each frame's
+    // parsed arguments held there too would be about eighty times.
+    try std.testing.expect(peaks[1].page < 5 * peaks[1].sent);
+    // The scratch arena holds one turn's frames at a time, however many
+    // turns the page replays.
+    try std.testing.expect(peaks[1].scratch < 2 * peaks[0].scratch);
 }
 
 test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {

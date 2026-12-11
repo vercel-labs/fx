@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
@@ -44,7 +45,7 @@ import {
   type FooterBlock,
   catalogMenuItemCount,
 } from "./tui-render-assertions";
-import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
@@ -929,7 +930,7 @@ async function waitForTapeOutputCount(
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     const output = Buffer.concat(
-      stdoutFrames(tapePath).map((frame) => frame.payload),
+      (await readWholeStdoutFrames(tapePath, Math.max(0, timeoutMs - (Date.now() - start)))).map((frame) => frame.payload),
     ).toString();
     const count = countOccurrences(output, text);
     if (count >= minimumCount) return count;
@@ -1035,19 +1036,12 @@ async function waitForResizeAndInputTapeFrames(
   const deadline = Date.now() + timeoutMs;
   let frames: ReturnType<typeof readTapeFrames> = [];
   while (Date.now() < deadline) {
-    try {
-      frames = readTapeFrames(tapePath).slice(startFrame);
-      const hasResize = frames.some((frame) => frame.kind === 3);
-      const hasInput = frames.some((frame) =>
-        frame.kind === 2 && frame.payload.includes(input)
-      );
-      if (hasResize && hasInput) return frames;
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !error.message.startsWith("truncated tape frame")
-      ) throw error;
-    }
+    frames = (await readWholeTape(tapePath, Math.max(0, deadline - Date.now()))).slice(startFrame);
+    const hasResize = frames.some((frame) => frame.kind === 3);
+    const hasInput = frames.some((frame) =>
+      frame.kind === 2 && frame.payload.includes(input)
+    );
+    if (hasResize && hasInput) return frames;
     await Bun.sleep(25);
   }
   throw new Error(
@@ -4132,7 +4126,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(pane).toContain(FILE_APPROVAL_QUESTION);
       expect(pane).not.toContain("❯ 3  Don't apply");
       const approvalFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(approvalFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(approvalFrames, "\x1b[?1049l")).toBe(0);
@@ -4141,7 +4135,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("resize denial complete", TIMEOUT);
 
       const resolvedFrames = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(resolvedFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(resolvedFrames, "\x1b[?1049l")).toBe(1);
@@ -4542,7 +4536,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForGatewayRequestCount(gateway, 2);
 
       const beforeResizeLine = readTraceLines(tracePath).length - 1;
-      const beforeResizeFrame = readTapeFrames(tapePath).length;
+      const beforeResizeFrame = (await readWholeTape(tapePath, TIMEOUT)).length;
       const paneTty = session.run(
         ["display-message", "-p", "-t", session.name, "#{pane_tty}"],
         { encoding: "utf8", stdio: "pipe" },
@@ -5116,14 +5110,14 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText(inlineTailMarker, TIMEOUT);
 
       const resetCountBefore = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       let trace = readFileSync(tracePath, "utf8");
       let fenceRequests = countOccurrences(trace, "theme_query_requested kind=response_fence");
       let backgroundRequests = countOccurrences(trace, "theme_query_requested kind=background");
       const stdoutBeforeIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const rawFenceRequests = countOccurrences(stdoutBeforeIdle, "\x1b[c");
       const rawBackgroundRequests = countOccurrences(
@@ -5140,7 +5134,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         backgroundRequests,
       );
       const stdoutAfterIdle = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       expect(countOccurrences(stdoutAfterIdle, "\x1b[c")).toBe(rawFenceRequests);
       expect(countOccurrences(stdoutAfterIdle, "\x1b]11;?\x1b\\")).toBe(
@@ -5175,7 +5169,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(replayed).not.toContain("rgb:ffff");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain("rgb:ffff");
       const stdoutAfterLightTheme = Buffer.concat(
-        stdoutFrames(tapePath).map((frame) => frame.payload),
+        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
       ).toString();
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
@@ -5183,7 +5177,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(lightReplayAndTail).toContain(`\x1b[38;5;235m${inlineMarker}`);
       expect(lightReplayAndTail).not.toContain(`\x1b[38;5;255m${inlineMarker}`);
       const resetCountAfter = countOccurrences(
-        Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(),
+        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
         "\x1b[3J",
       );
       expect(resetCountAfter).toBe(resetCountBefore + 1);
@@ -5380,8 +5374,8 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
 
       // The text before the last full redraw is the screen fx drew last.
-      const lastRedraw = (): string => {
-        const stdout = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
+      const lastRedraw = async (): Promise<string> => {
+        const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
         return stdout.slice(stdout.lastIndexOf("\x1b[3J"));
       };
       const expectColors = (drawn: string, want: typeof dark, other: typeof dark): void => {
@@ -5389,27 +5383,27 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(drawn).toContain(`${want.code}${marker}`);
         }
         for (const marker of ["PROSE_LINK", "TABLE_LINK"]) {
-          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(\\x1b\\[[0-9;]*m)*${marker}`));
+          expect(drawn).toMatch(new RegExp(`${want.link.replace(/[[\]]/g, "\\$&")}(?:\\x1b\\[[0-9;]*m|\\x1b\\]8;[^\\x1b\\x07]*(?:\\x1b\\\\|\\x07))*${marker}`));
         }
         expect(drawn).not.toContain(other.code);
         expect(drawn).not.toContain(other.link);
       };
-      const resets = (): number =>
-        countOccurrences(Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString(), "\x1b[3J");
+      const resets = async (): Promise<number> =>
+        countOccurrences(Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(), "\x1b[3J");
 
       // A second instance takes the screen, so the first one's transcript is
       // hidden when the terminal turns light.
       await session.sendText("/launch");
       await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
       await session.waitForComposer(TIMEOUT);
-      let resetsBefore = resets();
+      let resetsBefore = await resets();
       setPaneBackground(session, "#ffffff");
       sendRawTmuxBytes(session, "custom-theme-to-light", Buffer.from("\x1b[?997;2n"));
       await waitForTraceText(tracePath, "theme_update_settled light=true");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
 
       // Back on the first instance, its transcript shows the light colors.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       await session.sendKeys("C-x");
       await session.waitForText("enter switch", TIMEOUT);
       await session.sendKeys("Up");
@@ -5417,16 +5411,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes("enter switch"), TIMEOUT);
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), light, dark);
+      expectColors(await lastRedraw(), light, dark);
 
       // And with it on screen, the flip back to dark recolors it again.
-      resetsBefore = resets();
+      resetsBefore = await resets();
       setPaneBackground(session, "#000000");
       sendRawTmuxBytes(session, "custom-theme-to-dark", Buffer.from("\x1b[?997;1n"));
       await waitForTraceText(tracePath, "theme_update_settled light=false");
       await waitForTapeOutputCount(tapePath, "\x1b[3J", resetsBefore + 1);
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
-      expectColors(lastRedraw(), dark, light);
+      expectColors(await lastRedraw(), dark, light);
 
       expect(session.isPaneAlive()).toBe(true);
       expect(readFileSync(tracePath, "utf8")).toContain("theme_variant_swapped from=probe-dark to=probe-light");
@@ -5749,5 +5743,190 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(grid[footer!.input]).toBe("┃");
     },
     TIMEOUT,
+  );
+});
+
+// 52,429 x 5 is one cell past the 262,144 that fx's grids hold, and 4 x 65,535
+// one row past the 65,534 they hold. tmux cannot make a pane either size, so
+// these tests set the size of the pane's terminal itself.
+const PAST_THE_CAP = [{ cols: 52_429, rows: 5 }, { cols: 4, rows: 65_535 }] as const;
+const TOO_LARGE_SENTENCE =
+  "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n";
+const SET_TTY_SIZE =
+  "import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK); " +
+  "fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', int(sys.argv[3]), int(sys.argv[2]), 0, 0)); os.close(fd)";
+
+/** Sets the size of a terminal, and the kernel signals its foreground process group. */
+function setTtySize(tty: string, cols: number, rows: number) {
+  execFileSync("python3", ["-c", SET_TTY_SIZE, tty, String(cols), String(rows)]);
+}
+
+function paneTtyOf(active: TmuxSession): string {
+  return active.run(["display-message", "-p", "-t", active.name, "#{pane_tty}"], { encoding: "utf8" }).trim();
+}
+
+function traceLength(path: string): number {
+  return readFileSync(path, "utf8").length;
+}
+
+/** Waits, as the pane's own waits do, until the trace from `from` on matches `pattern`. */
+async function waitForTraceAfter(active: TmuxSession, path: string, from: number, pattern: RegExp, label: string): Promise<void> {
+  try {
+    await active.waitForPane(() => pattern.test(readFileSync(path, "utf8").slice(from)), TIMEOUT);
+  } catch (err) {
+    throw new Error(`No ${label} in the trace:\n${readFileSync(path, "utf8").slice(from).slice(-4000)}\n${err}`);
+  }
+}
+
+const COMMITTED_FRAME = /\[frame_schedule\] attempt_end outcome=committed/;
+const HELD_FOR_SIZE = /\[resize\] invalid_dimensions err=TerminalTooLarge/;
+
+function pastCapRoot(label: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-${label}-`)));
+  tempDirs.push(root);
+  const home = join(root, "home");
+  const tracePath = join(root, "trace.log");
+  const stderrPath = join(root, "stderr.log");
+  writeFileSync(tracePath, "");
+  writeFileSync(stderrPath, "");
+  return {
+    home,
+    tracePath,
+    stderrPath,
+    env: { HOME: home, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "app,resize,frame_schedule" },
+    crashReport: () => existsSync(join(home, ".fx", "diagnostics", "last-crash.jsonl")),
+  };
+}
+
+/** fx under an interactive shell, so Ctrl+Z stops it and `fg` continues it
+ * with no resize signal, as a person's shell does. */
+async function launchUnderJobControl(root: ReturnType<typeof pastCapRoot>): Promise<TmuxSession> {
+  const active = await createResizeSession({
+    cmd: "/bin/sh -i",
+    env: { ...root.env, PS1: "RESIZE_SHELL> " },
+    width: 120,
+    height: 30,
+    remainOnExit: true,
+  });
+  session = active;
+  await active.waitForText("RESIZE_SHELL>", TIMEOUT);
+  await active.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(root.stderrPath)}`);
+  await active.waitForComposer(TIMEOUT);
+  await active.sendLiteral("draft-across-stop");
+  await active.waitForText("draft-across-stop", TIMEOUT);
+  return active;
+}
+
+describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
+  test(
+    "a launch in a terminal larger than fx draws says what fits and ends as a launch that is too small does",
+    async () => {
+      for (const size of PAST_THE_CAP) {
+        const root = pastCapRoot(`launch-${size.cols}x${size.rows}`);
+        const launcher = `python3 -c ${shellQuote(SET_TTY_SIZE)} /dev/tty ${size.cols} ${size.rows} && exec ${shellQuote(FX_BIN)}`;
+        const launch = await createResizeSession({
+          cmd: `/bin/sh -c ${shellQuote(launcher)}`,
+          env: root.env,
+          stderrPath: root.stderrPath,
+          remainOnExit: true,
+        });
+        session = launch;
+        await launch.waitForPane(() => launch.paneStatus().dead, TIMEOUT);
+        expect(paneExitMatches(launch.paneStatus(), 0)).toBe(true);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe(TOO_LARGE_SENTENCE);
+        expect(root.crashReport()).toBe(false);
+        await launch.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a live resize past what fx draws holds frames, and fx paints again once the terminal fits",
+    async () => {
+      const root = pastCapRoot("live-past-cap");
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        env: root.env,
+        stderrPath: root.stderrPath,
+        width: 120,
+        height: 30,
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendLiteral("kept-across-resize");
+      await active.waitForText("kept-across-resize", TIMEOUT);
+      const tty = paneTtyOf(active);
+
+      const heldFrom = traceLength(root.tracePath);
+      for (const size of PAST_THE_CAP) {
+        const at = traceLength(root.tracePath);
+        setTtySize(tty, size.cols, size.rows);
+        await waitForTraceAfter(active, root.tracePath, at, HELD_FOR_SIZE, `the hold at ${size.cols}x${size.rows}`);
+      }
+      const fits = traceLength(root.tracePath);
+      expect(readFileSync(root.tracePath, "utf8").slice(heldFrom, fits)).not.toMatch(COMMITTED_FRAME);
+      expect(active.isAlive()).toBe(true);
+
+      setTtySize(tty, 120, 30);
+      await waitForTraceAfter(active, root.tracePath, fits, /\[resize\] settled_reset_committed/, "the reset of the size that fits");
+      await waitForTraceAfter(active, root.tracePath, fits, COMMITTED_FRAME, "a frame at the size that fits");
+      const grid = await active.capturePaneGrid();
+      expect(findFooterBlocks(grid)).toHaveLength(1);
+      expect(grid.join("\n")).toContain("kept-across-resize");
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fx continued after Ctrl+Z in a terminal that grew past what it draws holds frames until the terminal fits",
+    async () => {
+      const root = pastCapRoot("resume-past-cap");
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      // The shell holds the terminal now, so the resize signal goes to it.
+      setTtySize(tty, 4, 65_535);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, /event=job_control_resume_redraw/, "the resume");
+      await waitForTraceAfter(active, root.tracePath, resumed, HELD_FOR_SIZE, "the hold after the resume");
+      const fits = traceLength(root.tracePath);
+      expect(readFileSync(root.tracePath, "utf8").slice(resumed, fits)).not.toMatch(COMMITTED_FRAME);
+
+      setTtySize(tty, 120, 30);
+      await waitForTraceAfter(active, root.tracePath, fits, COMMITTED_FRAME, "a frame at the size that fits");
+      await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fx stopped while it held frames paints again when it continues in a terminal that fits",
+    async () => {
+      const root = pastCapRoot("resume-fits");
+      const active = await launchUnderJobControl(root);
+      const tty = paneTtyOf(active);
+      const grown = traceLength(root.tracePath);
+      setTtySize(tty, 4, 65_535);
+      await waitForTraceAfter(active, root.tracePath, grown, HELD_FOR_SIZE, "the hold at 4x65535");
+      await active.sendKeys("C-z");
+      await active.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+      // The terminal fits again while fx is stopped, and fx gets no signal of it.
+      setTtySize(tty, 120, 30);
+      const resumed = traceLength(root.tracePath);
+      await active.sendText("fg");
+      await waitForTraceAfter(active, root.tracePath, resumed, COMMITTED_FRAME, "a frame after the resume");
+      await active.waitForText("draft-across-stop", TIMEOUT);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+      expect(root.crashReport()).toBe(false);
+    },
+    TIMEOUT * 3,
   );
 });

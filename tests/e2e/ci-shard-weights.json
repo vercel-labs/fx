@@ -77,16 +77,16 @@
   { "file": "tui-mcp-http-many-servers.test.ts", "weight": 3 },
   { "file": "tui-monitor.test.ts", "weight": 150 },
   { "file": "tui-resume.test.ts", "weight": 801 },
-  { "file": "tui-resume-open.test.ts", "weight": 47 },
+  { "file": "tui-resume-open.test.ts", "weight": 54 },
   { "file": "tui-resume-history-fill.test.ts", "weight": 312 },
   { "file": "tui-program-resume.test.ts", "weight": 21 },
   { "file": "tui-rex-resume-rule.test.ts", "weight": 21 },
   { "file": "tui-rex-session-rename.test.ts", "weight": 12 },
   { "file": "tui-slash-commands.test.ts", "weight": 13 },
   { "file": "tui-slash-extra.test.ts", "weight": 16 },
-  { "file": "tui-slash-menu.test.ts", "weight": 169 },
+  { "file": "tui-slash-menu.test.ts", "weight": 171 },
   { "file": "tui-startup.test.ts", "weight": 73 },
-  { "file": "tui-slow-terminal.test.ts", "weight": 5 },
+  { "file": "tui-slow-terminal.test.ts", "weight": 6 },
   { "file": "tui-status-session.test.ts", "weight": 75 },
   { "file": "tui-terminal-tool.test.ts", "weight": 59 },
   { "file": "tui-tool-story.test.ts", "weight": 96 },
@@ -103,5 +103,5 @@
   { "file": "sandbox-provider.test.ts", "weight": 2 },
   { "file": "runner.test.ts", "weight": 134 },
   { "file": "agent-profile-escalation.test.ts", "weight": 1 },
-  { "file": "zig-build.test.ts", "weight": 1 }
+  { "file": "file-wait-helpers.test.ts", "weight": 2 }
 ]

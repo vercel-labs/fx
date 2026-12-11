@@ -128,7 +128,7 @@ const ObservedEvents = struct {
     fn isOutput(event: agent_stream_provider.Event) bool {
         return switch (event) {
             .content_delta, .reasoning_delta => |chunk| chunk.len > 0,
-            .tool_started, .provider_tool_result => true,
+            .tool_started, .provider_tool_result, .reasoning_started => true,
             .tool_input_delta, .tool_input_progress => false,
         };
     }
@@ -227,6 +227,8 @@ fn firstOutputMs(started_at_ms: i64, first_output_at_ms: ?i64) ?u32 {
 test "only reasoning, text, or a tool start counts as a call's first output" {
     const tool: agent_stream_provider.Event = .{ .tool_started = .{ .id = "call_1", .name = "read" } };
     try std.testing.expect(ObservedEvents.isOutput(tool));
+    // A reasoning start with no text is output too, as the stream's own first-output time says.
+    try std.testing.expect(ObservedEvents.isOutput(.reasoning_started));
     try std.testing.expect(ObservedEvents.isOutput(.{ .content_delta = "a" }));
     try std.testing.expect(ObservedEvents.isOutput(.{ .reasoning_delta = "a" }));
     try std.testing.expect(!ObservedEvents.isOutput(.{ .content_delta = "" }));

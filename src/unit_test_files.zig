@@ -15,6 +15,7 @@ test {
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
     _ = @import("acp/server.zig");
+    _ = @import("acp/session_pair.zig");
     _ = @import("acp/sessions.zig");
     _ = @import("acp/tool_call_presentation.zig");
     _ = @import("acp/types.zig");
@@ -41,7 +42,6 @@ test {
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
-    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/agent/question_answer.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/agent/runtime/agent.zig");
@@ -59,6 +59,7 @@ test {
     _ = @import("core/agent/runtime/finalization.zig");
     _ = @import("core/agent/runtime/gateway_step.zig");
     _ = @import("core/agent/runtime/image_provider.zig");
+    _ = @import("core/agent/runtime/instruction_read_check.zig");
     _ = @import("core/agent/runtime/interruption.zig");
     _ = @import("core/agent/runtime/journal.zig");
     _ = @import("core/agent/runtime/lifecycle.zig");
@@ -114,6 +115,7 @@ test {
     _ = @import("core/app/app_mcp_reload_job.zig");
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
@@ -291,6 +293,9 @@ test {
     _ = @import("core/images/image_attachments.zig");
     _ = @import("core/images/image_commands.zig");
     _ = @import("core/images/image_data.zig");
+    _ = @import("core/images/image_fit/image_fit.zig");
+    _ = @import("core/images/image_fit/jpeg_encode.zig");
+    _ = @import("core/images/image_fit/rgb_image.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/images/still_image.zig");
     _ = @import("core/indexer/bounded_read.zig");
@@ -577,6 +582,7 @@ test {
     _ = @import("core/shared/tls_roots.zig");
     _ = @import("core/shared/token_estimate.zig");
     _ = @import("core/shared/types.zig");
+    _ = @import("core/shared/unicode_classes.zig");
     _ = @import("core/shared/url_authority.zig");
     _ = @import("core/shared/url_reader.zig");
     _ = @import("core/shared/wildcard.zig");
@@ -857,6 +863,7 @@ test {
     _ = @import("ui/render_engine/frame_retention.zig");
     _ = @import("ui/render_engine/frame_scroll_plan.zig");
     _ = @import("ui/render_engine/frame_surface.zig");
+    _ = @import("ui/render_engine/link_rows.zig");
     _ = @import("ui/render_engine/markdown_document.zig");
     _ = @import("ui/render_engine/paint_plan.zig");
     _ = @import("ui/render_engine/question_resolution.zig");
@@ -874,6 +881,7 @@ test {
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
+    _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
     _ = @import("ui/terminal/terminal.zig");
@@ -883,6 +891,9 @@ test {
     _ = @import("ui/terminal/theme_protocol.zig");
     _ = @import("ui/tmux_command.zig");
     _ = @import("ui/transcript/command_output_runtime.zig");
+    _ = @import("ui/transcript/derived/derived.zig");
+    _ = @import("ui/transcript/derived/floors.zig");
+    _ = @import("ui/transcript/derived/memo.zig");
     _ = @import("ui/transcript/frozen_prefix.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/full_transcript_worker.zig");
@@ -891,6 +902,7 @@ test {
     _ = @import("ui/transcript/resume_projection.zig");
     _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/runtime_tests.zig");
+    _ = @import("ui/transcript/screen_proof.zig");
     _ = @import("ui/transcript/shimmer_runtime.zig");
     _ = @import("ui/transcript/source_preparation.zig");
     _ = @import("ui/transcript/store.zig");

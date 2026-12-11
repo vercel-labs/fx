@@ -470,6 +470,22 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
+  - A session's lines keep `v` 1 until the host raises it
+    (`Session.raiseVersion`), before the first line an older reader would
+    get wrong. Version 2 is the first `compacted` line that leaves a turn in
+    progress without its text, which the compactor's part records hold
+    (`OpenTurn.last_part`, `tests/tla/compaction/OpenTurnParts.tla`).
+  - A raise lasts: a resume writes with the highest `v` of the tail it
+    checked and of the newest `compacted` line, and a fork with the highest
+    `v` it copied, since an open checks only the last lines. So an older fx
+    refuses to resume a raised session (`UnsupportedVersion`).
+  - An older fx can still fork a raised session: it copies the lines and
+    adds its own as `v` 1. When its own lines fill the tail, as with an input
+    waiting at the fork point, it opens the fork writable, and a compaction
+    there saves the turn in progress from the line's text, which a new-form
+    line holds as a fixed marker: the saved record says it is partial and
+    that the session log holds the whole turn. A newer fx that opens the
+    fork writes `v` 2 again, from the newest `compacted` line.
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -1388,7 +1404,11 @@ Settled while removing v1 (2026-10-17):
   names the session whose folder sits directly in `v2` under its own
   name: a link in `v2` is no session folder of its own, as the store
   refuses to open one, so it is refused as not a session folder rather
-  than read as the session it points to. **Why:** every write would
+  than read as the session it points to. The path above that last part is
+  resolved on the file system, `..` and links included, as `cd -P` would,
+  so `<link>/..` is the link's target's parent, not the folder the text
+  names. A last part of `..` is resolved with the rest, so
+  `<session>/blobs/..` names that session. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
@@ -2785,12 +2805,33 @@ not drop the cached prompt):
   session the person opens gets it in its composer, unsent, as a picker
   that closes without an open does, and a restart into another session
   prints it to stderr instead of sending it, so nothing runs that the
-  person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
+  person did not choose and the prompt is not lost; it prints first, so a
+  restart that then fails to start prints it too. An exit that does not run
+  the restart, because it could not save the session or an update restarts
+  fx instead, says the same once: the prompt it would have printed, how to
+  resume the session from its folder, and that the prompt it would have
+  sent was not sent. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
-  shows and goes to the composer of the session the person opens, unsent.
-  A composer that already holds the person's own text, such as keys typed
-  before fx started, keeps it, and a notice says the prompt was not sent
-  (R3.8). An update's restart
+  shows and goes to the composer of the session the person opens, unsent,
+  and a restart prints it with the words that the launch named no session.
+  A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
+  with Super+R typed early, keeps the prompt for the new session the launch
+  opened: Esc sends it there, a session the person opens gets it in its
+  composer, unsent, and a restart prints it as for another session. A `/new`,
+  `/clear`, or `/reset` that runs before the prompt goes, such as one a host
+  passes on from keys typed while fx loads, replaces that session too, and
+  the prompt waits in the composer of the one it opened, unsent. A host
+  with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
+  and for a resume it cannot open (a missing id, an empty `last`, or a session
+  it cannot read, which the native TUI refuses at launch), and the prompt
+  waits in its composer the same way. A launch prompt waits while any menu
+  holds the composer as its search box, such as the agent list Ctrl+X opens
+  in place of the picker, so it is never typed into a search; when the menu
+  closes, it goes on as it would have. Closing the first instance while its
+  launch prompt waits frees the prompt, and the instance that takes over
+  says the prompt was not sent. A composer that already holds the person's
+  own text, such as keys typed before fx started, keeps it, and a notice
+  says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
@@ -2855,6 +2896,11 @@ not drop the cached prompt):
     (`snapshot_write_failed`); the open goes on with what it counted, and
     the next open writes it. Only a cut that fails too fails the open. A
     second fx waits on the flock (D38).
+  - **Every snapshot:** the snapshot after an append's or an import's batch
+    writes the same way. A write that fails is cut back and reported, the
+    batch already written stands and is synced, and the next snapshot waits
+    as long as after one that was written. Only a cut that fails too fails
+    the append or the import.
   - **Gave up:** a fold that gives up on the inputs (past the cap, or a
     settle of an id no line accepted) writes `open_inputs_unknown: true`, so
     an open does not count them again for nothing. An older fx ignores the
@@ -2862,7 +2908,8 @@ not drop the cached prompt):
   - **History:** the snapshot line sends nothing and starts no page, as a
     `closed` line, so pages, cursors and the newest-end marker are as before.
   - **Model:** `ResumeSnapshot.tla` `OpenEqualsFullReplay`,
-    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`.
+    `UpgradesOnce`, `FailedWriteKeepsOpen` and `NoTornLineBeforeAnother`,
+    over both `OpenWriteFails` and `SnapshotWriteFails`.
 
   **Why:** a long chat opened with three reads of its whole log, two of
   them for fields its snapshot lacked, on every open. **Alternative:** count

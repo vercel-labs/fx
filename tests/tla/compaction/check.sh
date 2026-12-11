@@ -77,6 +77,31 @@
 #                                               another compaction after the
 #                                               fault says try again          FaultSaysReopen
 #
+# OpenTurnParts.tla is one long turn that fx compacts many times before it
+# ends, and what each compaction saves on disk, through crashes, continued
+# turns in both formats, and an older fx's fork. open-turn-parts-design-a
+# (chained part records, as built) must pass every rule.
+#
+#   open-turn-parts-current-bounded   fx before it: each line holds the turn
+#                                     so far                         BoundedLine
+#   open-turn-parts-current-holds     fx before it keeps the turn exact     -
+#   open-turn-parts-design-b          the dropped design: the turn read back
+#                                     from the log turn the newest line
+#                                     names                          SavedTurnExact
+#   mutation-a-reuse-name             a part numbered from the line  NoNameReuse
+#   mutation-a-line-first             the line before its part       PartsCited
+#   mutation-a-no-raise               no format version raise        SavedTurnExact
+#   mutation-a-not-sticky             later lines in the old version SavedTurnExact
+#   mutation-a-chain-restart          parts chained per log turn     SavedTurnExact
+#   mutation-a-copy-trimmed-again     a copy's cut counted from the
+#                                     turn's start                   SavedTurnExact
+#   mutation-a-prewrite-names-none    a compaction before a
+#                                     continuation is on disk names
+#                                     no log turn                    SavedTurnExact
+#   open-turn-parts-older-fork-marker an older fork, as built               -
+#   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
+#   older-fork-tail-rule              the version from the tail only RaiseKept
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -112,4 +137,18 @@ CompactionCancel compaction-cancel-save-fault-today FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-writes NoWriteAfterFault -deadlock
 CompactionCancel compaction-cancel-mutation-fault-retry FaultSaysReopen -deadlock
 CompactionCancel compaction-cancel-mutation-fault-again-retry FaultSaysReopen -deadlock
+OpenTurnParts open-turn-parts-current-bounded BoundedLine -deadlock
+OpenTurnParts open-turn-parts-current-holds - -deadlock
+OpenTurnParts open-turn-parts-design-a - -deadlock
+OpenTurnParts open-turn-parts-design-b SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-reuse-name NoNameReuse -deadlock
+OpenTurnParts open-turn-parts-mutation-a-line-first PartsCited -deadlock
+OpenTurnParts open-turn-parts-mutation-a-no-raise SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-not-sticky SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-chain-restart SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-copy-trimmed-again SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none SavedTurnExact -deadlock
+OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
+OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
+OpenTurnParts open-turn-parts-older-fork-tail-rule RaiseKept -deadlock
 VERDICTS

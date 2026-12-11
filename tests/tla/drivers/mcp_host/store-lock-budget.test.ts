@@ -474,10 +474,15 @@ function cleanup(s: Scene) {
   if (s.seeded) try { keychainItem(s, "delete"); } catch (err) { console.log(String(err)); }
   for (const t of s.timers) clearTimeout(t);
   // Each call still in `paused` is still stopped, so its pid is still that
-  // call: SIGKILL ends it at once, also while it is stopped.
+  // call: SIGKILL ends it at once, also while it is stopped. The empty
+  // catch: a call that SIGKILL cannot reach (ESRCH) has ended already.
   for (const pid of s.paused) try { process.kill(pid, "SIGKILL"); } catch {}
   s.paused.clear();
+  // The empty catch: an fx that has exited already gives ESRCH, and there is
+  // nothing left to continue or end.
   for (const p of s.procs) try { process.kill(p.child.pid, "SIGCONT"); p.child.kill("SIGKILL"); } catch {}
+  // The empty catch: a scene whose Keychains link was not made, or is gone
+  // already, gives ENOENT, and there is nothing to remove.
   try { unlinkSync(join(s.f.home, "Library", "Keychains")); } catch {}
 }
 
@@ -635,6 +640,8 @@ test.skipIf(!darwin)("a holder killed mid-hold: the next waiter takes the lock a
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally {
     cleanup(s);
+    // The empty catch: the read call has ended already, by the cleanup's own
+    // SIGKILL or by itself (ESRCH), and there is nothing left to end.
     if (read > 1) try { process.kill(read, "SIGKILL"); } catch {}
   }
 }, 90_000);

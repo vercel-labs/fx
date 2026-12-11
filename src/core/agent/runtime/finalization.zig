@@ -301,6 +301,13 @@ pub const TurnFinalizationGuard = struct {
 
         self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
+        // The turn's last reply ends here, failed or not, so the answer of a
+        // turn after it, such as one for a subagent's report, starts a new
+        // answer. Only a host's display reads it, so a failed send ends no
+        // turn.
+        self.deps.push_text(self.deps.ctx, .answer_break) catch |err| {
+            debug_trace.logf("agent", "dropped the answer break at the end of turn_id={d}: {s}", .{ self.turn_id, @errorName(err) });
+        };
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after
         // it and run in the background: a command that ignores SIGTERM takes

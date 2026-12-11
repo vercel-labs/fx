@@ -1284,6 +1284,10 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Generating (12s) (↑50k ↓1.2k)\n\n┃",
     "  Generating (0s)\n\n┃",
     "Generating (1s)\n\n┃",
+    "• Working\n\n┃",
+    "  Working\n\n┃",
+    "• Working (3s)\n\n┃",
+    "  Working (1m5s) (↑10 ↓20)\n\n┃",
     "• Thinking\n\n┃",
     "  Thinking\n\n┃",
     "• Thinking (3s)\n\n┃",
@@ -1298,7 +1302,7 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
-    "• Starting (1m5s)\n\n┃",
+    "• Working (1m5s)\n\n┃",
     "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
@@ -1316,14 +1320,18 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "⚠ Provider unavailable · stopped after 3 attempts\n\n┃",
     "  Thinking about Running a test.\n\n┃",
     "  Starting the server takes a moment.\n\n┃",
+    "  Working on the parser takes a moment.\n\n┃",
   ];
   for (const pane of settledPanes) {
     expect(turnSettled(pane)).toBe(true);
   }
 });
 
-// Exact JS replica of `wrappedStaticActivityLabel` (`src/ui/transcript/shimmer_runtime.zig`)
-// + `fitStatusLabel` (`src/ui/footer/render_input.zig`) so narrow-pane wrap tests match real panes.
+// JS copy of `fitStatusLabel` (`src/ui/footer/render_input.zig`) and of
+// `wrappedStaticActivityLabel` and `StaticLabelRows` (`src/ui/transcript/shimmer_runtime.zig`)
+// in a band of `max_static_status_activity_rows` rows, so narrow-pane wrap tests match real
+// panes. It matches them only for plain labels: each UTF-16 unit takes one column, and the
+// label holds no escape sequence, tab, line break, zero-width mark, or wide character.
 function wrapCut(text: string, maxWidth: number): string {
   if (text.length <= maxWidth) return text;
   const prefix = text.slice(0, maxWidth);
@@ -1341,45 +1349,66 @@ function wrapCut(text: string, maxWidth: number): string {
   return prefix;
 }
 
+function omissionMarker(cols: number): string {
+  return cols >= 3 ? "..." : ".".repeat(cols);
+}
+
+function wrapPlainStaticLabel(label: string, cols: number, maxRows: number, keepsEnd: boolean): string {
+  if (label.length <= cols) return label;
+  if (cols === 0) return "";
+  // The status mark and the indent under it hang only while they leave a column for the text.
+  const prefix = label.length > 1 && label[1] === " " && cols >= 3 ? label.slice(0, 2) : "";
+  const indentWidth = Math.max(prefix.length, 1);
+  const indent = indentWidth < cols ? " ".repeat(indentWidth) : "";
+  let remaining = label.slice(prefix.length);
+  const lines: string[] = [];
+  while (remaining.length > 0 && lines.length < maxRows) {
+    const lead = lines.length === 0 ? prefix : indent;
+    const available = cols - lead.length;
+    const chunk = wrapCut(remaining, available);
+    const after = remaining.slice(chunk.length).replace(/^[ \t]+/, "");
+    // The last row cuts only when more text follows it, not only the spaces it breaks at.
+    if (after.length > 0 && lines.length + 1 === maxRows) {
+      const marker = omissionMarker(available);
+      const contentWidth = available - marker.length;
+      const kept = keepsEnd ? marker + remaining.slice(remaining.length - contentWidth) : wrapCut(remaining, contentWidth) + marker;
+      lines.push(lead + kept);
+      break;
+    }
+    lines.push(lead + chunk);
+    remaining = after;
+  }
+  return lines.join("\n");
+}
+
 function wrapStaticActivityRow(
   label: string,
   cols: number,
   options: { shortLabel?: string; preserveTrailingContext?: boolean; blinkOff?: boolean } = {},
 ): string {
   const chosen = options.shortLabel && cols > 0 && label.length > cols ? options.shortLabel : label;
-  const maxRows = 3;
-  let rendered = chosen;
-  if (chosen.length > cols) {
-    const prefix = chosen.slice(0, 2); // "• " or "⚠ " (2 columns)
-    const indent = "  ";
-    let remaining = chosen.slice(2);
-    const lines: string[] = [];
-    for (let row = 0; remaining.length > 0 && row < maxRows; row += 1) {
-      const available = Math.max(cols - 2, 1);
-      const lastRow = row + 1 === maxRows;
-      if (lastRow && remaining.length > available) {
-        const marker = cols >= 3 ? "..." : ".".repeat(cols);
-        const contentWidth = Math.max(available - marker.length, 0);
-        if (options.preserveTrailingContext) {
-          lines.push((row === 0 ? prefix : indent) + marker + remaining.slice(remaining.length - contentWidth));
-        } else {
-          const chunk = wrapCut(remaining, contentWidth) || remaining.slice(0, 1);
-          lines.push((row === 0 ? prefix : indent) + chunk + marker);
-        }
-        remaining = "";
-      } else {
-        const chunk = wrapCut(remaining, available) || remaining.slice(0, 1);
-        lines.push((row === 0 ? prefix : indent) + chunk);
-        remaining = remaining.slice(chunk.length).replace(/^[ \t]+/, "");
-      }
-    }
-    rendered = lines.join("\n");
-  }
+  const rendered = wrapPlainStaticLabel(chosen, cols, 3, options.preserveTrailingContext ?? false);
   if (options.blinkOff && rendered.startsWith("•")) {
     return ` ${rendered.slice(1)}`;
   }
   return rendered;
 }
+
+test("FXC-3826: wrapStaticActivityRow wraps a plain label as wrappedStaticActivityLabel does", () => {
+  for (const preserveTrailingContext of [false, true]) {
+    // Wider than 3 rows only by its spaces, so its last row draws whole. The Zig test
+    // "a static status label wider than its rows only by the spaces at its end draws whole"
+    // checks the same label.
+    expect(wrapStaticActivityRow("⚠ aaaa bbbbb ccccc  ", 7, { preserveTrailingContext })).toBe(
+      "⚠ aaaa\n  bbbbb\n  ccccc",
+    );
+    // Narrow rows hang no status mark, and at 1 column no indent.
+    expect(wrapStaticActivityRow("• abcd", 2, { preserveTrailingContext })).toBe("•\n a\n .");
+    expect(wrapStaticActivityRow("• abcd", 1, { preserveTrailingContext })).toBe("•\na\n.");
+    // The marker fits the columns after the indent, not the whole row.
+    expect(wrapStaticActivityRow("⚠ Error ", 3, { preserveTrailingContext })).toBe("⚠ E\n  r\n  .");
+  }
+});
 
 test("FXC-2117: turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
   const reasons = [

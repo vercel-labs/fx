@@ -2,20 +2,29 @@
 // along StreamTail.tla / StreamTailTrace.tla.
 //
 // Runs the built fx in tmux (FX_PERMISSION_MODE=ask, FX_SOUND=0) against a fake
-// gateway across three streaming fixtures, polls the tmux pane every 5 ms on
-// fixture (a) to measure peak newly revealed words per frame, parses
-// FX_TRACE_LOG (FX_TRACE_SCOPES=pacer), and checks each trace with TLC.
+// gateway across three streaming fixtures, counts on fixture (a) the words each
+// frame shows for the first time, from fx's own terminal tape (FX_RECORD),
+// parses FX_TRACE_LOG (FX_TRACE_SCOPES=pacer), and checks each trace with TLC.
+// The tape holds each write fx made, so a pane poll that runs late under load,
+// and sees two frames as one, cannot make a frame look larger than it was
+// (FXC-3800).
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifacts, binary, targetHelpers } from "../lib/context";
+import { artifacts, binary, targetHelpers, targetModule } from "../lib/context";
 import { TLA_ROOT, runTlc, writeJson } from "../lib/tlc";
 
+const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
+
 const TIMEOUT_MS = 30_000;
-const PANE_POLL_MS = 5;
+// The pane is read only to see the reply end; the tape counts the frames.
+const PANE_POLL_MS = 20;
 const MAX_NEW_WORDS_PER_FRAME_A = 12;
-// pacer.zig: reveal_drain_window_ns = 100 ms, reveal_frame_ns = 16 ms -> ceil(100 / 16) = 7.
+// pacer.zig's reveal_window_frames: ceil(reveal_drain_window_ns / reveal_frame_ns) = ceil(100 / 16) = 7.
+// A step that waited W - 1 reveals shows on the next one; the pacer shows it
+// once it waited (W - 1) frames, 96 ms (reveal_age_cap_ns), which a tick that
+// reveals at most once a frame reaches by then.
 const PACER_WINDOW_FRAMES = Math.ceil(100 / 16);
 
 type PacerEvent =
@@ -26,6 +35,33 @@ type PacerEvent =
 
 function words(prefix: string, start: number, count: number): string {
   return Array.from({ length: count }, (_, i) => `${prefix}${String(start + i).padStart(2, "0")}`).join(" ");
+}
+
+// An SGR, a cursor move, or any other control sequence, or an OSC.
+const CONTROL_SEQUENCE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+
+type TapeFrame = { payload: Uint8Array };
+
+/// The words matching `pattern` that each stdout frame of fx's tape shows for
+/// the first time, one count for each frame that shows any, and every word it
+/// saw. Control sequences read as spaces, so a cursor move between two words
+/// keeps them apart; a word drawn again, as a repaint does, counts once.
+function newWordsPerFrame(frames: TapeFrame[], pattern: RegExp): { deltas: number[]; seen: Set<string> } {
+  const seen = new Set<string>();
+  const deltas: number[] = [];
+  const decoder = new TextDecoder();
+  for (const frame of frames) {
+    const text = decoder.decode(frame.payload).replace(CONTROL_SEQUENCE, " ");
+    let added = 0;
+    for (const match of text.matchAll(pattern)) {
+      if (!seen.has(match[0])) {
+        seen.add(match[0]);
+        added += 1;
+      }
+    }
+    if (added > 0) deltas.push(added);
+  }
+  return { deltas, seen };
 }
 
 function parsePacerTrace(raw: string): PacerEvent[] {
@@ -170,13 +206,14 @@ async function runFixtureInTui(
   name: string,
   prompt: string,
   responseFactory: () => Response,
-  options: { pollWords?: RegExp; expectedEndText: string },
+  options: { frameWords?: RegExp; expectedEndText: string },
 ) {
   const { startFakeGateway, FAKE_GATEWAY_MODEL, TmuxSession, turnSettled, hasEmptyComposer } = await targetHelpers();
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-paced-${name}-`)));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const tracePath = join(root, "trace.log");
+  const tapePath = join(root, "session.fxtape");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
@@ -186,8 +223,6 @@ async function runFixtureInTui(
 
   const gateway = startFakeGateway([() => responseFactory()]);
   let session: InstanceType<typeof TmuxSession> | null = null;
-  const wordDeltas: number[] = [];
-  let maxNewWordsPerFrame = 0;
 
   try {
     session = await TmuxSession.create({
@@ -209,6 +244,7 @@ async function runFixtureInTui(
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
         FX_TRACE_LOG: tracePath,
         FX_TRACE_SCOPES: "pacer",
+        FX_RECORD: tapePath,
         NO_COLOR: "1",
       },
       width: 140,
@@ -220,24 +256,10 @@ async function runFixtureInTui(
     await session.sendLiteral(prompt);
     session.sendKeysImmediate(["Enter"]);
 
-    const seenWords = new Set<string>();
     const deadline = Date.now() + TIMEOUT_MS;
     let settledSince: number | null = null;
     while (Date.now() < deadline) {
       const pane = await session.capturePane();
-      if (options.pollWords) {
-        let added = 0;
-        for (const match of pane.matchAll(options.pollWords)) {
-          if (!seenWords.has(match[0])) {
-            seenWords.add(match[0]);
-            added += 1;
-          }
-        }
-        if (added > 0) {
-          wordDeltas.push(added);
-          if (added > maxNewWordsPerFrame) maxNewWordsPerFrame = added;
-        }
-      }
       const done = pane.includes(options.expectedEndText) && turnSettled(pane) && hasEmptyComposer(pane);
       if (done) {
         settledSince ??= Date.now();
@@ -252,6 +274,10 @@ async function runFixtureInTui(
       throw new Error(`fixture ${name} timed out waiting for ${options.expectedEndText}.\nPane:\n${lastPane}`);
     }
 
+    // fx is still running, so the last frame on the tape can be half written.
+    const frames: TapeFrame[] = await readWholeStdoutFrames(tapePath, TIMEOUT_MS);
+    const { deltas: wordDeltas, seen: wordsSeen } = options.frameWords ? newWordsPerFrame(frames, options.frameWords) : { deltas: [], seen: new Set<string>() };
+    const maxNewWordsPerFrame = Math.max(0, ...wordDeltas);
     const traceRaw = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
     const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
     const events = parsePacerTrace(traceRaw);
@@ -261,11 +287,12 @@ async function runFixtureInTui(
       binary,
       maxNewWordsPerFrame,
       wordDeltas,
+      wordsSeen: [...wordsSeen],
       eventCount: events.length,
       events,
       stderr,
     });
-    return { events, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, fullScreen };
+    return { events, traceRaw, stderr, maxNewWordsPerFrame, wordDeltas, wordsSeen, fullScreen };
   } finally {
     await session?.kill();
     gateway.stop();
@@ -289,16 +316,21 @@ describe("paced TUI trace against StreamTailTrace", () => {
           }
           finish();
         }),
-      { pollWords: /\b(?:pa\d{2}|ps\d{2})\b/g, expectedEndText: "ps04" },
+      { frameWords: /\b(?:pa\d{2}|ps\d{2})\b/g, expectedEndText: "ps04" },
     );
 
-    console.log(`[fixture a] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} events=${run.events.length}`);
+    const reveals = run.events.filter((e) => e.type === "reveal");
+    const largestReveal = Math.max(0, ...reveals.map((e) => (e.type === "reveal" ? e.k : 0)));
+    console.log(
+      `[fixture a] binary=${binary} maxNewWordsPerFrame=${run.maxNewWordsPerFrame} deltas=${JSON.stringify(run.wordDeltas)} largestReveal=${largestReveal} events=${run.events.length}`,
+    );
     expect(run.stderr).toBe("");
     expect(run.fullScreen).toContain("pa01");
     expect(run.fullScreen).toContain("ps04");
+    // Every word reached the tape, so no frame was missed.
+    expect(run.wordsSeen.size).toBe(28);
     expect(run.maxNewWordsPerFrame).toBeLessThanOrEqual(MAX_NEW_WORDS_PER_FRAME_A);
 
-    const reveals = run.events.filter((e) => e.type === "reveal");
     expect(reveals.length).toBeGreaterThan(0);
 
     const tlc = await checkTraceWithTlc("burst24", run.events);

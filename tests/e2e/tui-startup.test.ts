@@ -34,7 +34,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
-import { stdoutFrames } from "./render-lab/tape";
+import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
@@ -1451,7 +1451,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         const { stderrPath } = await startThemedSession(root, {}, { settingsTheme: theme, ...terminal, gateway, tape });
         await session!.sendText("Show the styled reply.");
         await session!.waitForReplyAndTurnEnd("UNPIN_REPLY_DONE", TIMEOUT);
-        const startup = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
+        const startup = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
         await session!.sendText("/theme geist");
         await session!.waitForText("theme: geist", TIMEOUT);
         const capture = () => normal(session!.run(["capture-pane", "-t", session!.name, "-e", "-p", "-J"], { stdio: "pipe", encoding: "utf-8" }));
@@ -1466,7 +1466,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         } else {
           await waitForCondition(() => (escapes = capture()) === want, 5_000);
         }
-        const all = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString();
+        const all = Buffer.concat((await readWholeStdoutFrames(tape, TIMEOUT)).map((frame) => frame.payload)).toString();
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await session!.kill();
         session = null;
