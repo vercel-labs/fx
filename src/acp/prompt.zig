@@ -2128,8 +2128,7 @@ fn handleManualCompact(
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
-    }, &deps, ctx.user_turn_id, &session.cancel_flag);
-    user_hooks.mode = captured_permission_mode;
+    }, &deps, ctx.user_turn_id, &session.cancel_flag, captured_permission_mode);
     const pre_compact = user_hooks.preCompact(arena, "manual");
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
