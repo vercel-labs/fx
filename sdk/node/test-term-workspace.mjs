@@ -22,6 +22,7 @@ const catalog = {
 const execCalls = [];
 let abortStarted = false;
 let abortObserved = false;
+let abortedCallSent = false;
 let checkedToolProjection = false;
 let checkedBrowserCapabilityContext = false;
 const truncatedOutput = `start\n${"🙂".repeat(17_000)}\nend\n`;
@@ -208,8 +209,10 @@ const fetch = async (_url, init = {}) => {
   }
   if (toolResult(body, "workspace-abort")) {
     // Ctrl+C cancels the turn, as in the native terminal, so the model never
-    // gets the aborted call's result in that turn.
-    throw new Error(`cancelled turn sent its aborted call to the model: ${JSON.stringify(body)}`);
+    // gets the aborted call's result in that turn. A throw here would only
+    // fail fx's request, so the test checks this record itself.
+    abortedCallSent = true;
+    return textResponse("aborted call sent");
   }
   if (toolResult(body, "workspace-oversized")) {
     requireResult(body, "workspace-oversized", ["exceeds 65536 bytes"]);
@@ -305,6 +308,7 @@ await waitFor(() => abortStarted, "workspace exec start");
 runtime.write("\x03");
 await waitFor(() => abortObserved, "workspace exec abort signal");
 await waitFor(() => grid().includes("Cancelled"), "workspace abort cancels the turn");
+if (abortedCallSent) throw new Error("cancelled turn sent its aborted call to the model");
 await prompt("workspace invalid boundaries", "invalid boundaries checked");
 await prompt("workspace intake repair", "intake repair checked");
 await prompt("unsupported web request", "cannot access the public web");
@@ -316,6 +320,7 @@ const exitCode = await Promise.race([
   new Promise((_, reject) => setTimeout(() => reject(new Error("workspace runtime exit timeout")), 5000)),
 ]);
 if (exitCode !== 0) throw new Error(`fx-term exited with ${exitCode}`);
+if (abortedCallSent) throw new Error("cancelled turn sent its aborted call to the model");
 if (!checkedToolProjection) throw new Error("workspace tool projection was not checked");
 if (!checkedBrowserCapabilityContext) throw new Error("browser capability context was not checked");
 if (execCalls.join(",") !== "printf adapter-success,generate-truncated-output,timeout-command,hold-command,printf repaired-null-cwd") {

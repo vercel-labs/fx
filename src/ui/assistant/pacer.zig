@@ -949,10 +949,14 @@ pub const AssistantPacer = struct {
         const new_text_words = text_words - instant_words;
         // The last text word ends the chunk, so the last step shows it.
         const last_step_adds = new_text_words > 0 or words > shown;
-        var groups = StepGroups.init((new_text_words -| 1) + (words -| (shown + 1)) + @intFromBool(last_step_adds));
-
         var text_end = prefixBytesForWords(text, instant_words);
-        if (instant_words > 0 and !self.endsChunk(text_start + text_end)) {
+        const instant_step = instant_words > 0 and !self.endsChunk(text_start + text_end);
+        // With nothing queued to join, the step for the words shown already
+        // is a step of the chunk's own, so it counts toward its groups.
+        const instant_alone = instant_step and self.tail_slots.items.len == 0;
+        var groups = StepGroups.init(@as(usize, @intFromBool(instant_alone)) + (new_text_words -| 1) + (words -| (shown + 1)) + @intFromBool(last_step_adds));
+
+        if (instant_step and (!instant_alone or groups.closes())) {
             try self.queueStep(alloc, stepThrough(step, text_start + text_end, 0), .adds_none);
         }
         for (instant_words..text_words) |_| {
@@ -1842,6 +1846,28 @@ test "a chunk of many words queues at most 32 steps, its words in even groups" {
         previous = shown;
     }
     try std.testing.expectEqual(@as(usize, chunk_words), previous);
+}
+
+test "a chunk of many words after a shown tail queues at most 32 steps" {
+    // From #5423's ship gate: the step for the words the tail already
+    // showed was queued apart from the 32 groups, so the chunk took 33.
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 3 });
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..101) |index| try text.print(alloc, "w{d} ", .{index});
+    try text.append(alloc, '\n');
+    try pacer.enqueue(alloc, text.items);
+    try pacer.setTailAt(alloc, 2, 0, .{ .words = 0 });
+    try std.testing.expect(pacer.tail_slots.items.len <= max_steps_per_chunk);
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_drain_window_ns, cap.callbacks());
+    try std.testing.expectEqualStrings(text.items, cap.emitted.items);
 }
 
 test "a tail of 8 KB or more shows whole in one step" {
