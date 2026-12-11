@@ -6145,6 +6145,12 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   // The child answers only once main has saved the turn that sent its
   // message, so its report starts main's next turn instead of joining that one.
   const hold = holdChildAnswer(fixture.home);
+  // Main's saved turns when it sent the message, and when the child answered it.
+  const committedAtMessage: number[] = [];
+  const committedAtAnswer: number[] = [];
+  // Main's turn that sent the message ends only once the child has asked
+  // about it, as in the test above.
+  const childAsked = Promise.withResolvers<void>();
   const gateway = startDynamicFakeGateway(async (body) => {
     // The model that can see answers the vision tool's request, which lists
     // the images it is given (`vision_executor.zig` writeUserPrompt).
@@ -6154,8 +6160,10 @@ test("fx ask: a turn a subagent's report started can look at the session's image
     // The first turn has main look at the image its model can't see.
     if (body.includes('"toolChoice":{"type":"required"}')) return fakeGatewayToolCall("first_look", "vision", { image_ids: [1], focus: "first" });
     if (isChildRequest(body)) {
+      childAsked.resolve();
       const refused = await hold.wait();
       if (refused) return refused;
+      committedAtAnswer.push(committedRootTurns(fixture.home));
       return fakeGatewayFinalText("QV_CHILD_REPORT");
     }
     // The child's report starts main's next turn, which looks at the image.
@@ -6170,8 +6178,11 @@ test("fx ask: a turn a subagent's report started can look at the session's image
       return fakeGatewayToolCall("later_look", "vision", { image_ids: [1], focus: "describe" });
     }
     if (!body.includes('"delegate"')) {
+      committedAtMessage.push(committedRootTurns(fixture.home));
+      hold.mark();
       return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QV_TASK" } });
     }
+    await childAsked.promise;
     return fakeGatewayFinalText("QV_PARENT_OK");
   }, {
     models: [
@@ -6183,11 +6194,15 @@ test("fx ask: a turn a subagent's report started can look at the session's image
   try {
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
-    hold.mark();
     const result = await ask(fixture, gateway, ["--image", image, "Delegate, then look at [Image #1] later."], { FX_MODEL: MAIN_MODEL });
     hold.check();
     expect(result.code).toBe(0);
     expect(looked).toBe(true);
+    // The answer went out only after main had saved the turn that sent the
+    // message.
+    expect(committedAtMessage.length).toBe(1);
+    expect(committedAtAnswer.length).toBe(1);
+    expect(committedAtAnswer[0]).toBeGreaterThan(committedAtMessage[0]!);
     // The report started a turn of its own: main had saved its first turn
     // when the report's request came (see the test above).
     expect(committedAtReport).toBeGreaterThanOrEqual(1);
