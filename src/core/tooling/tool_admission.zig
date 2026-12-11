@@ -13636,3 +13636,112 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     const outcome = try requestPermissionOutcome(input_with_state, arena, real_sched_5m, .ask, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
 }
+
+test "origin/main saved-session deny (plain command, foreground) survives session_codec round trip and denies plain run, stream monitor, and scheduled monitor" {
+    const session_codec = @import("../session/session_codec.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    // Build the exact key origin/main wrote for both plain shell runs and monitor starts:
+    // commandKeyV2(plain_command, resolved_cwd, "foreground", target_os).
+    const cmd = "git push origin main";
+    const main_key = try session_permission_state.commandKeyV2(
+        arena,
+        cmd,
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(std.testing.allocator);
+    var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+        .key = main_key,
+        .display_identity = "shell.run " ++ cmd,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var state_to_save = applied.takeApplied().?;
+    defer state_to_save.deinit(std.testing.allocator);
+
+    // Serialize and decode via session_codec, matching session save and resume.
+    const wire_bytes = try session_codec.encodePermissionState(std.testing.allocator, state_to_save);
+    defer std.testing.allocator.free(wire_bytes);
+    var resumed_state = try session_codec.decodePermissionState(std.testing.allocator, wire_bytes);
+    defer resumed_state.deinit(std.testing.allocator);
+
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .session_permission_state = &resumed_state,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const plain_call: ToolCall = .{ .id = "p1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ cmd ++ "\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"" ++ cmd ++ "\"}" };
+    const sched_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"" ++ cmd ++ "\"}" };
+
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
+}
+
+test "origin/main saved-session allow (plain command, foreground) approves plain run but must still ask for stream and scheduled monitors" {
+    const session_codec = @import("../session/session_codec.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    const cmd = "git push origin main";
+    const main_key = try session_permission_state.commandKeyV2(
+        arena,
+        cmd,
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(std.testing.allocator);
+    var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+        .key = main_key,
+        .display_identity = "shell.run " ++ cmd,
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var state_to_save = applied.takeApplied().?;
+    defer state_to_save.deinit(std.testing.allocator);
+
+    const wire_bytes = try session_codec.encodePermissionState(std.testing.allocator, state_to_save);
+    defer std.testing.allocator.free(wire_bytes);
+    var resumed_state = try session_codec.decodePermissionState(std.testing.allocator, wire_bytes);
+    defer resumed_state.deinit(std.testing.allocator);
+
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .session_permission_state = &resumed_state,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const plain_call: ToolCall = .{ .id = "p1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ cmd ++ "\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"" ++ cmd ++ "\"}" };
+    const sched_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"" ++ cmd ++ "\"}" };
+
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
+}

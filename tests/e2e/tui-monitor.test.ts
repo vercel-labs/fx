@@ -1320,3 +1320,65 @@ scenario("a saved deny on the plain shell command overrides an earlier scheduled
   expect(monitorTrace(profile, "event=start kind=scheduled_command")).toHaveLength(1);
   await shell.quit();
 });
+
+scenario("a resumed session with a saved deny in origin/main foreground format refuses plain runs, stream monitors, scheduled monitors, and stops a running schedule", async (profile) => {
+  const marker = join(profile.workspace, "resumed-deny-marker.txt");
+  const cmd = `touch '${marker}'; echo denied_ran; sleep 30`;
+  profile.script("Save session.", [() => fakeGatewayFinalText("SESSION_SAVED")]);
+  profile.script("Try all three after resume.", [
+    () => fakeGatewayToolCall("c1", "shell", { action: "run", command: cmd }),
+    () => fakeGatewayToolCall("c2", "monitor", { action: "start", command: cmd, label: "stream" }),
+    () => fakeGatewayToolCall("c3", "monitor", { action: "start", every: "5m", command: cmd, label: "sched" }),
+    () => fakeGatewayFinalText("ALL_THREE_TRIED"),
+  ]);
+  profile.script("Start schedule under full access.", [
+    () => fakeGatewayToolCall("c4", "monitor", { action: "start", every: "5m", command: "echo resumed_sched_ok", label: "live" }),
+    () => fakeGatewayFinalText("LIVE_STARTED"),
+  ]);
+  profile.answer("permission rule now denies this monitor", "SAW_RESUMED_SCHEDULE_STOPPED");
+
+  // 1. Create a saved session and persist deny rules in origin/main's exact
+  //    `foreground` commandKeyV2 format (same key origin/main wrote for monitor starts).
+  const first = await profile.launch({ env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await first.session.sendText("Save session.");
+  await first.session.waitForReplyAndTurnEnd("SESSION_SAVED", 30_000);
+  const id = first.current()!;
+
+  await first.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: cmd })}`);
+  await first.session.waitForText("Remember deny for this saved session", 30_000);
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("saved-session permission rule updated", 30_000);
+
+  await first.session.sendText(`/permissions remember deny shell ${JSON.stringify({ action: "run", command: "echo resumed_sched_ok" })}`);
+  await first.session.waitForText("Remember deny for this saved session", 30_000);
+  await first.session.sendKeys("Enter");
+  await first.session.waitForText("saved-session permission rule updated", 30_000);
+  await first.quit();
+
+  // 2. Resume in auto mode: plain shell run, stream monitor, and scheduled monitor are all refused.
+  const second = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  await second.session.sendText("Try all three after resume.");
+  await second.session.waitForReplyAndTurnEnd("ALL_THREE_TRIED", 30_000);
+  expect(toolResult(profile, "c1")).toContain("permission");
+  expect(toolResult(profile, "c2")).toContain("permission");
+  expect(toolResult(profile, "c3")).toContain("permission");
+  expect(existsSync(marker)).toBe(false);
+  expect(monitorTrace(profile, "event=start")).toHaveLength(0);
+  await second.quit();
+
+  // 3. Resume in full-access, start a schedule of the denied command, then leave full-access:
+  //    the resumed origin/main-format deny stops the running schedule at its next run.
+  const third = await profile.launch({
+    args: ["-r", id],
+    env: { ...TRACED, FX_PERMISSION_MODE: "full-access", FX_TEST_MONITOR_EVERY_MS: "1200" },
+  });
+  await third.session.sendText("Start schedule under full access.");
+  await third.session.waitForReplyAndTurnEnd("LIVE_STARTED", 30_000);
+  await third.session.waitForText("1 monitor", 30_000);
+
+  await third.session.sendText("/permissions auto");
+  await third.session.waitForReplyAndTurnEnd("SAW_RESUMED_SCHEDULE_STOPPED", 30_000);
+  const stoppedReqs = monitorRequests(profile).filter((b) => b.includes("monitor ended: permission rule now denies this monitor"));
+  expect(stoppedReqs).toHaveLength(1);
+  await third.quit();
+});
