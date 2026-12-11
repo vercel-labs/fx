@@ -89,7 +89,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
                 if (!vercel.isValidEnvName(name)) return error.InvalidEnvName;
                 try env_list.append(arena, name);
             },
-            .to => return error.UnknownFlag,
+            .to, .all, .gone, .json => return error.UnknownFlag,
         },
     };
 
@@ -361,8 +361,10 @@ pub fn execute(
         return 125;
     };
     const effective_root = real_root;
+    const own_prefix_arr = state.hostPrefix(&host_id);
+    const own_prefix: []const u8 = &own_prefix_arr;
     const key = state.computeStateKey(&host_id, owner, effective_root);
-    const box_name_arr = state.computeBoxName(key);
+    const box_name_arr = state.computeBoxName(&host_id, key);
     const box_name: []const u8 = &box_name_arr;
 
     const helper_script = cold_blob.sandbox_helper.slice(0);
@@ -516,7 +518,7 @@ pub fn execute(
             }
         }
         if (existing_box == null) {
-            if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, copy_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+            if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, copy_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                 return if (g_stop_requested.load(.acquire)) 143 else 125;
             }
             existing_box = try state.readBoxRecord(arena, &state_dir);
@@ -554,6 +556,8 @@ pub fn execute(
                 const copy_ok = try copyWithRecreateRetry(
                     alloc,
                     arena,
+                    fx_home,
+                    own_prefix,
                     &state_dir,
                     vercel_dir,
                     box_name,
@@ -594,6 +598,8 @@ pub fn execute(
                 const copy_ok = try copyPlainWithRecreateRetry(
                     alloc,
                     arena,
+                    fx_home,
+                    own_prefix,
                     &state_dir,
                     vercel_dir,
                     box_name,
@@ -720,7 +726,7 @@ pub fn execute(
                     if (g_stop_requested.load(.acquire)) return 143;
                     if (info.cli_kind == .not_found_or_stopped) {
                         sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
-                        if (!try sync.prepareFreshBox(alloc, arena, &state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                        if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                             return if (g_stop_requested.load(.acquire)) 143 else 125;
                         }
                     } else if (info.cli_kind == .helper_missing) {
@@ -733,6 +739,8 @@ pub fn execute(
                         const copy_ok = try copyWithRecreateRetry(
                             alloc,
                             arena,
+                            fx_home,
+                            own_prefix,
                             &state_dir,
                             vercel_dir,
                             box_name,
@@ -756,6 +764,8 @@ pub fn execute(
                         const copy_ok = try copyPlainWithRecreateRetry(
                             alloc,
                             arena,
+                            fx_home,
+                            own_prefix,
                             &state_dir,
                             vercel_dir,
                             box_name,
@@ -793,6 +803,8 @@ const CopyRetryResult = union(enum) {
 fn copyWithRecreateRetry(
     alloc: Allocator,
     arena: Allocator,
+    fx_home: []const u8,
+    own_prefix: []const u8,
     state_dir: *io_mod.VerifiedDir,
     vercel_dir: []const u8,
     box_name: []const u8,
@@ -821,7 +833,7 @@ fn copyWithRecreateRetry(
                 }
                 retried = true;
                 sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
-                if (!try sync.prepareFreshBox(alloc, arena, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                     return .failed;
                 }
                 continue;
@@ -844,6 +856,8 @@ fn copyWithRecreateRetry(
 fn copyPlainWithRecreateRetry(
     alloc: Allocator,
     arena: Allocator,
+    fx_home: []const u8,
+    own_prefix: []const u8,
     state_dir: *io_mod.VerifiedDir,
     vercel_dir: []const u8,
     box_name: []const u8,
@@ -871,7 +885,7 @@ fn copyPlainWithRecreateRetry(
                 }
                 retried = true;
                 sync.removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
-                if (!try sync.prepareFreshBox(alloc, arena, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                if (!try sync.prepareFreshBox(alloc, arena, fx_home, own_prefix, state_dir, vercel_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                     return .failed;
                 }
                 continue;
@@ -975,7 +989,7 @@ fn runSingleExec(
     cb: IoCallbacks,
 ) !ExecResult {
     const zio = io_mod.getIo();
-    const argv = if (plain_digest) |digest|
+    const raw_argv = if (plain_digest) |digest|
         try vercel.execRunPlainArgv(arena, .{
             .vercel_dir = params.vercel_dir,
             .box_name = params.box_name,
@@ -991,8 +1005,22 @@ fn runSingleExec(
     else
         try vercel.execRunArgv(arena, params);
 
+    const prepared = vercel.prepareCommand(arena, raw_argv, params.top) catch |err| {
+        if (err == error.FileNotFound) {
+            return .{ .not_run = .{
+                .reason = .cli_failed,
+                .cli_kind = .other,
+                .detail = "",
+                .vercel_missing = true,
+            } };
+        }
+        return err;
+    };
+
     const spawned = process_group.spawn(zio, .{
-        .argv = argv,
+        .argv = prepared.argv,
+        .cwd = prepared.cwd,
+        .environ_map = &prepared.environ_map,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

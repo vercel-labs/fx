@@ -35,28 +35,35 @@ fn resolveFxHome(buf: *[std.Io.Dir.max_path_bytes]u8, fx_home: []const u8) []con
 }
 
 /// Deletes `<fx_home>/sandbox/vercel/.env.local` if it exists without following
-/// symlinks inside `<fx_home>`.
-pub fn deleteEnvLocal(fx_home: []const u8) void {
-    if (fx_home.len == 0) return;
+/// symlinks inside `<fx_home>`. Returns `true` when `.env.local` was found and removed.
+pub fn deleteEnvLocalReported(fx_home: []const u8) bool {
+    if (fx_home.len == 0) return false;
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const real_home = resolveFxHome(&path_buf, fx_home);
     const zio = io_mod.getIo();
-    var home_dir = io_mod.openDirAbsoluteNoFollow(real_home, .{ .iterate = false }) catch return;
+    var home_dir = io_mod.openDirAbsoluteNoFollow(real_home, .{ .iterate = false }) catch return false;
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
-    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, sandbox_dir_name) catch return) orelse return;
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, sandbox_dir_name) catch return false) orelse return false;
     defer sandbox_dir.close();
-    var vercel_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, vercel_dir_name) catch return) orelse return;
+    var vercel_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, vercel_dir_name) catch return false) orelse return false;
     defer vercel_dir.close();
 
     vercel_dir.dir.deleteFile(zio, env_local_name) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return false,
         else => {
             debug_trace.logf("sandbox", "event=env_local_delete_failed err={s}", .{@errorName(err)});
-            return;
+            return false;
         },
     };
     debug_trace.logf("sandbox", "event=env_local_deleted", .{});
+    return true;
+}
+
+/// Deletes `<fx_home>/sandbox/vercel/.env.local` if it exists without following
+/// symlinks inside `<fx_home>`.
+pub fn deleteEnvLocal(fx_home: []const u8) void {
+    _ = deleteEnvLocalReported(fx_home);
 }
 
 /// Parses `.vercel/project.json` bytes into `LinkInfo`. Strings live in `arena`.

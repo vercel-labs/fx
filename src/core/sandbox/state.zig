@@ -5,16 +5,23 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const list_parse = @import("list_parse.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const default_owner = "shell";
 pub const host_id_len: usize = 16;
+pub const host_key_len: usize = 8;
+pub const host_prefix_len: usize = 4 + host_key_len + 1; // "fxs-" + 8 hex + "-"
 pub const state_key_len: usize = 16;
-pub const box_name_len: usize = 4 + 12; // "fxs-" + 12 hex chars
+pub const box_name_len: usize = host_prefix_len + 12; // "fxs-" + 8 hex + "-" + 12 hex = 25 chars
+pub const sweep_interval_ms: i64 = 10 * 60 * 1000;
 const max_box_json_bytes: usize = 64 * 1024;
+const max_base_json_bytes: usize = 16 * 1024;
 const max_host_id_bytes: usize = 64;
+const max_sweep_stamp_bytes: usize = 64;
 pub const CopiedRecord = struct {
     version: u32 = 1,
     generation: u64 = 0,
@@ -80,11 +87,23 @@ pub fn computeStateKey(host_id: []const u8, owner: []const u8, real_root: []cons
     return hexLower(8, digest[0..8]);
 }
 
-/// Computes the Vercel sandbox name: `"fxs-" ++ key[0..12]`.
-pub fn computeBoxName(key: [state_key_len]u8) [box_name_len]u8 {
+/// Pure host-keyed name prefix: `"fxs-" ++ host_id[0..8] ++ "-"`.
+/// Every list, remove, and sweep filters by this prefix on both the CLI and
+/// client side so fx never touches `fxa-*`, `fxc-base-*`, or another host's sandboxes.
+pub fn hostPrefix(host_id: *const [host_id_len]u8) [host_prefix_len]u8 {
+    var prefix: [host_prefix_len]u8 = undefined;
+    @memcpy(prefix[0..4], "fxs-");
+    @memcpy(prefix[4..12], host_id[0..host_key_len]);
+    prefix[12] = '-';
+    return prefix;
+}
+
+/// Pure Vercel sandbox name: `"fxs-" ++ host_id[0..8] ++ "-" ++ key[0..12]` (25 chars).
+pub fn computeBoxName(host_id: *const [host_id_len]u8, key: [state_key_len]u8) [box_name_len]u8 {
+    const prefix = hostPrefix(host_id);
     var name: [box_name_len]u8 = undefined;
-    @memcpy(name[0..4], "fxs-");
-    @memcpy(name[4..16], key[0..12]);
+    @memcpy(name[0..host_prefix_len], &prefix);
+    @memcpy(name[host_prefix_len..box_name_len], key[0..12]);
     return name;
 }
 
@@ -410,17 +429,296 @@ pub fn isGitWorktree(root: []const u8) bool {
     return false;
 }
 
-test "computeStateKey and computeBoxName are deterministic and isolate owners" {
-    const k1 = computeStateKey("0123456789abcdef", "shell", "/Users/example/repo");
-    const k2 = computeStateKey("0123456789abcdef", "fx:123@456", "/Users/example/repo");
-    const k3 = computeStateKey("0123456789abcdef", "shell", "/Users/example/repo");
+pub const LocalStateEntry = struct {
+    key: []const u8,
+    record: BoxRecord,
+    owner_alive: bool,
+    worktree_exists: bool,
+    busy: bool,
+};
+
+pub const BaseRecord = struct {
+    snapshot: []const u8,
+    created_ms: ?i64 = null,
+};
+
+/// Reads `<fx_home>/sandbox/host-id` without creating any directories or files.
+pub fn readHostIdIfPresent(alloc: Allocator, fx_home: []const u8) ?[host_id_len]u8 {
+    if (fx_home.len == 0) return null;
+    const zio = io_mod.getIo();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
+    const resolved = io_mod.realpathAlloc(fixed.allocator(), fx_home) catch fx_home;
+    var home_dir = io_mod.openDirAbsoluteNoFollow(resolved, .{ .iterate = false }) catch return null;
+    defer home_dir.close(zio);
+    var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return null) orelse return null;
+    defer sandbox_dir.close();
+    return readHostIdFromDir(alloc, zio, sandbox_dir.dir);
+}
+
+/// Pure parser for `"fx:<pid>@<start_ms>"` owner strings. Returns `null` for
+/// `"shell"` or any non-`fx:` owner string.
+pub fn parseFxOwnerPid(owner: []const u8) ?std.posix.pid_t {
+    if (!std.mem.startsWith(u8, owner, "fx:")) return null;
+    const after = owner[3..];
+    const at = std.mem.findScalar(u8, after, '@') orelse return null;
+    if (at == 0) return null;
+    const pid = std.fmt.parseInt(std.posix.pid_t, after[0..at], 10) catch return null;
+    if (pid <= 1) return null;
+    return pid;
+}
+
+/// Checks whether the owner process of a sandbox is still alive. Non-`fx:` owners
+/// (`"shell"`, custom names) return `true`. On uncertain OS errors, fails safe
+/// to `true` so a live owner's sandbox is never swept.
+pub fn isOwnerAlive(owner: []const u8) bool {
+    if (comptime builtin.target.os.tag == .wasi) return true;
+    const pid = parseFxOwnerPid(owner) orelse return true;
+    const rc = std.c.kill(pid, @fromBackingInt(@intCast(0)));
+    if (rc == 0) return true;
+    return switch (std.c.errno(rc)) {
+        .SRCH => false,
+        else => true,
+    };
+}
+
+/// Checks whether a sandbox's local worktree directory still exists. Fails safe
+/// to `true` on transient errors other than `FileNotFound` / `NotDir`.
+pub fn worktreeExists(root: []const u8) bool {
+    if (root.len == 0 or root[0] != '/') return false;
+    const zio = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(zio, root, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    };
+    dir.close(zio);
+    return true;
+}
+
+/// Non-blocking check for whether another process currently holds `state/<key>/lock`
+/// (shared or exclusive), indicating an active command, sync, or shell session.
+pub fn isStateLockHeld(state_dir: *io_mod.VerifiedDir) bool {
+    const zio = io_mod.getIo();
+    var file = state_dir.dir.openFile(zio, "lock", .{ .mode = .read_write }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return true,
+    };
+    defer file.close(zio);
+    const acquired = file.tryLock(zio, .exclusive) catch return true;
+    if (acquired) {
+        file.unlock(zio);
+        return false;
+    }
+    return true;
+}
+
+pub const StateListError = error{
+    StateDirUnsafe,
+    OutOfMemory,
+};
+
+/// Lists every valid local `state/<key>/box.json` record under `<fx_home>/sandbox/state`,
+/// sorted deterministically by `created_ms` then `name`. Returns `error.StateDirUnsafe`
+/// if `<fx_home>/sandbox` or `<fx_home>/sandbox/state` is a symlink or unsafe path.
+/// Allocated slices live in `arena`.
+pub fn listLocalStates(arena: Allocator, fx_home: []const u8) StateListError![]LocalStateEntry {
+    if (fx_home.len == 0) return &.{};
+    const zio = io_mod.getIo();
+    const resolved = io_mod.realpathAlloc(arena, fx_home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => fx_home,
+    };
+    var home_dir = io_mod.openDirAbsoluteNoFollow(resolved, .{ .iterate = false }) catch return &.{};
+    defer home_dir.close(zio);
+    var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return error.StateDirUnsafe) orelse return &.{};
+    defer sandbox_dir.close();
+    var states_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch return error.StateDirUnsafe) orelse return &.{};
+    defer states_dir.close();
+
+    var entries: std.ArrayList(LocalStateEntry) = .empty;
+    var it = states_dir.dir.iterate();
+    while (it.next(zio) catch null) |dent| {
+        if (dent.kind != .directory) continue;
+        if (!isSafeStateKey(dent.name)) continue;
+        var entry_dir = (io_mod.openRealDirIfPresent(&states_dir, dent.name) catch continue) orelse continue;
+        defer entry_dir.close();
+        const rec = (try readBoxRecord(arena, &entry_dir)) orelse continue;
+        try entries.append(arena, .{
+            .key = try arena.dupe(u8, dent.name),
+            .record = rec,
+            .owner_alive = isOwnerAlive(rec.owner),
+            .worktree_exists = worktreeExists(rec.root),
+            .busy = isStateLockHeld(&entry_dir),
+        });
+    }
+
+    sort_utils.sort(LocalStateEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: LocalStateEntry, b: LocalStateEntry) bool {
+            if (a.record.created_ms != b.record.created_ms) {
+                return a.record.created_ms < b.record.created_ms;
+            }
+            return std.mem.order(u8, a.record.name, b.record.name) == .lt;
+        }
+    }.lessThan);
+
+    return entries.toOwnedSlice(arena);
+}
+
+fn isSafeStateKey(key: []const u8) bool {
+    return key.len == state_key_len and isLowerHex(key);
+}
+
+/// Deletes `<fx_home>/sandbox/state/<key>` safely without following symlinks.
+pub fn deleteStateDir(fx_home: []const u8, key: []const u8) void {
+    if (fx_home.len == 0 or !isSafeStateKey(key)) return;
+    const zio = io_mod.getIo();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
+    const resolved = io_mod.realpathAlloc(fixed.allocator(), fx_home) catch fx_home;
+    var home_dir = io_mod.openDirAbsoluteNoFollow(resolved, .{ .iterate = false }) catch return;
+    defer home_dir.close(zio);
+    var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return) orelse return;
+    defer sandbox_dir.close();
+    var states_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch return) orelse return;
+    defer states_dir.close();
+    // Best-effort cleanup after sandbox removal; missing dir is already clean.
+    states_dir.dir.deleteTree(zio, key) catch {};
+}
+
+/// Non-blocking single-runner lock on `<fx_home>/sandbox/sweep.lock`.
+pub const SweepLock = struct {
+    sandbox_dir: io_mod.VerifiedDir,
+    file: std.Io.File,
+
+    pub fn tryAcquire(fx_home: []const u8) ?SweepLock {
+        if (fx_home.len == 0) return null;
+        const zio = io_mod.getIo();
+        var home_dir = openFxHomeDir(fx_home) catch return null;
+        defer home_dir.close(zio);
+        var sandbox_dir = io_mod.openOrCreateVerifiedPrivateDirFromDir(home_dir, "sandbox") catch return null;
+        errdefer sandbox_dir.close();
+        const file = sandbox_dir.dir.createFile(zio, "sweep.lock", .{
+            .read = true,
+            .truncate = false,
+            .permissions = .fromMode(0o600),
+        }) catch return null;
+        errdefer file.close(zio);
+        const locked = file.tryLock(zio, .exclusive) catch return null;
+        if (!locked) {
+            file.close(zio);
+            sandbox_dir.close();
+            return null;
+        }
+        return .{ .sandbox_dir = sandbox_dir, .file = file };
+    }
+
+    pub fn isSweepDue(self: *SweepLock, alloc: Allocator, now_ms: i64) bool {
+        const zio = io_mod.getIo();
+        var file = io_mod.openExistingReadOnlyRegularFile(self.sandbox_dir.dir, "sweep.stamp", .no_follow) catch return true;
+        defer file.close(zio);
+        const raw = io_mod.readFileToEnd(alloc, &file, max_sweep_stamp_bytes) catch return true;
+        defer alloc.free(raw);
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const last_ms = std.fmt.parseInt(i64, trimmed, 10) catch return true;
+        return (now_ms - last_ms) >= sweep_interval_ms;
+    }
+
+    pub fn touchStamp(self: *SweepLock, alloc: Allocator, now_ms: i64) void {
+        var buf: [32]u8 = undefined;
+        const line = std.mem.print(&buf, "{d}\n", .{now_ms}) catch return;
+        // Updating the sweep throttle timestamp is best-effort; worst case next create sweeps again.
+        io_mod.durableReplaceVerified(alloc, &self.sandbox_dir, "sweep.stamp", line) catch {};
+    }
+
+    pub fn release(self: *SweepLock) void {
+        const zio = io_mod.getIo();
+        self.file.unlock(zio);
+        self.file.close(zio);
+        self.sandbox_dir.close();
+        self.* = undefined;
+    }
+};
+
+/// Reads `<fx_home>/sandbox/base.json` if present (written by `fx sandbox base` in PR 7).
+/// Returned slices live in `arena`.
+pub fn readBaseRecord(arena: Allocator, fx_home: []const u8) Allocator.Error!?BaseRecord {
+    if (fx_home.len == 0) return null;
+    const zio = io_mod.getIo();
+    const resolved = io_mod.realpathAlloc(arena, fx_home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => fx_home,
+    };
+    var home_dir = io_mod.openDirAbsoluteNoFollow(resolved, .{ .iterate = false }) catch return null;
+    defer home_dir.close(zio);
+    var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
+    var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch return null) orelse return null;
+    defer sandbox_dir.close();
+    var file = io_mod.openExistingReadOnlyRegularFile(sandbox_dir.dir, "base.json", .no_follow) catch return null;
+    defer file.close(zio);
+    const text = io_mod.readFileToEnd(arena, &file, max_base_json_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const obj = switch (root) {
+        .object => |fields| fields,
+        else => return null,
+    };
+    const snap = switch (obj.get("snapshot") orelse return null) {
+        .string => |s| if (s.len > 0) s else return null,
+        else => return null,
+    };
+    const created_ms: ?i64 = if (obj.get("created_ms")) |v| switch (v) {
+        .integer => |n| n,
+        else => null,
+    } else null;
+    return .{
+        .snapshot = try arena.dupe(u8, snap),
+        .created_ms = created_ms,
+    };
+}
+
+test "computeStateKey, hostPrefix, and computeBoxName are pure, valid, and isolate hosts and owners" {
+    const host_a: [host_id_len]u8 = "0123456789abcdef".*;
+    const host_b: [host_id_len]u8 = "fedcba9876543210".*;
+
+    const prefix_a = hostPrefix(&host_a);
+    const prefix_b = hostPrefix(&host_b);
+    try std.testing.expectEqualStrings("fxs-01234567-", &prefix_a);
+    try std.testing.expectEqualStrings("fxs-fedcba98-", &prefix_b);
+    try std.testing.expect(!std.mem.eql(u8, &prefix_a, &prefix_b));
+
+    const k1 = computeStateKey(&host_a, "shell", "/Users/example/repo");
+    const k2 = computeStateKey(&host_a, "fx:123@456", "/Users/example/repo");
+    const k3 = computeStateKey(&host_a, "shell", "/Users/example/repo");
     try std.testing.expectEqualStrings(&k1, &k3);
     try std.testing.expect(!std.mem.eql(u8, &k1, &k2));
 
-    const name = computeBoxName(k1);
-    try std.testing.expect(std.mem.startsWith(u8, &name, "fxs-"));
-    try std.testing.expectEqual(@as(usize, 16), name.len);
-    try std.testing.expectEqualStrings(k1[0..12], name[4..16]);
+    const name_a = computeBoxName(&host_a, k1);
+    const name_b = computeBoxName(&host_b, computeStateKey(&host_b, "shell", "/Users/example/repo"));
+    try std.testing.expectEqual(@as(usize, 25), name_a.len);
+    try std.testing.expect(list_parse.isValidSandboxName(&name_a));
+    try std.testing.expect(list_parse.isOwnSandboxName(&prefix_a, &name_a));
+    try std.testing.expect(!list_parse.isOwnSandboxName(&prefix_a, &name_b));
+    try std.testing.expect(!list_parse.isOwnSandboxName(&prefix_a, "fxa-0123456789ab"));
+    try std.testing.expect(!list_parse.isOwnSandboxName(&prefix_a, "fxc-base-20261210"));
+    try std.testing.expect(!list_parse.isOwnSandboxName(&prefix_a, "fxs-0123456789ab"));
+    try std.testing.expectEqualStrings(&prefix_a, name_a[0..host_prefix_len]);
+    try std.testing.expectEqualStrings(k1[0..12], name_a[host_prefix_len..box_name_len]);
+}
+
+test "parseFxOwnerPid distinguishes fx process owners from shell and custom owners" {
+    try std.testing.expectEqual(@as(?std.posix.pid_t, 4242), parseFxOwnerPid("fx:4242@1700000000000"));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), parseFxOwnerPid("shell"));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), parseFxOwnerPid("custom-owner"));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), parseFxOwnerPid("fx:1@100"));
+    try std.testing.expectEqual(@as(?std.posix.pid_t, null), parseFxOwnerPid("fx:bad@100"));
 }
 
 test "box.json round-trips through writeBoxRecord and readBoxRecord" {
@@ -436,7 +734,7 @@ test "box.json round-trips through writeBoxRecord and readBoxRecord" {
     try std.testing.expectEqualStrings(&host_id, &host_id2);
 
     const key = computeStateKey(&host_id, "shell", "/Users/example/repo");
-    const box_name = computeBoxName(key);
+    const box_name = computeBoxName(&host_id, key);
     var state_dir = try openStateDir(fx_home, &key);
     defer state_dir.close();
 

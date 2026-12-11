@@ -15,6 +15,7 @@ const link = @import("link.zig");
 const markers = @import("markers.zig");
 const plain = @import("plain.zig");
 const state = @import("state.zig");
+const sweep = @import("sweep.zig");
 const vercel = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
@@ -25,7 +26,7 @@ pub const IoCallbacks = struct {
     write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
 };
 
-pub const SandboxFlag = enum { force, no_copy, root, cwd, env, to };
+pub const SandboxFlag = enum { force, no_copy, root, cwd, env, to, all, gone, json };
 pub const sandbox_flag_ids = cli_flags.idTable(SandboxFlag, builtin_commands.sandbox_options);
 
 pub fn writeErr(cb: IoCallbacks, text: []const u8) void {
@@ -268,6 +269,8 @@ pub fn reportGitInspectFailure(
 pub fn prepareFreshBox(
     alloc: Allocator,
     arena: Allocator,
+    fx_home: []const u8,
+    own_prefix: []const u8,
     state_dir: *io_mod.VerifiedDir,
     vercel_dir: []const u8,
     box_name: []const u8,
@@ -279,6 +282,9 @@ pub fn prepareFreshBox(
     remote_helper_path: []const u8,
     cb: IoCallbacks,
 ) !bool {
+    // Run throttled pre-create cleanup sweep (at most every 10 minutes; never blocks create).
+    sweep.maybeSweepBeforeCreate(alloc, arena, fx_home, vercel_dir, own_prefix, box_name);
+
     const create_argv = try vercel.createArgv(arena, vercel_dir, box_name, vcpus);
     const create_res = vercel.runCaptured(alloc, create_argv, vercel.create_timeout_ms) catch |err| {
         if (err == error.FileNotFound) {
@@ -338,6 +344,26 @@ pub fn prepareFreshBox(
     return true;
 }
 
+pub fn recreateFreshBox(
+    alloc: Allocator,
+    arena: Allocator,
+    fx_home: []const u8,
+    own_prefix: []const u8,
+    state_dir: *io_mod.VerifiedDir,
+    vercel_dir: []const u8,
+    box_name: []const u8,
+    owner: []const u8,
+    real_root: []const u8,
+    vcpus: ?u8,
+    helper_script: []const u8,
+    helper_sha: []const u8,
+    remote_helper_path: []const u8,
+    cb: IoCallbacks,
+) !bool {
+    removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
+    return prepareFreshBox(alloc, arena, fx_home, own_prefix, state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb);
+}
+
 pub fn uploadHelper(
     alloc: Allocator,
     arena: Allocator,
@@ -394,11 +420,28 @@ pub fn uploadHelper(
     return true;
 }
 
+pub const ExtendStatus = enum {
+    ok,
+    not_found_or_stopped,
+    failed,
+};
+
+pub fn extendSandboxStatus(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) ExtendStatus {
+    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return .failed;
+    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return .failed;
+    defer alloc.free(res.stdout);
+    defer alloc.free(res.stderr);
+    const ok = switch (res.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (ok) return .ok;
+    if (markers.classifyCliError(res.stderr) == .not_found_or_stopped) return .not_found_or_stopped;
+    return .failed;
+}
+
 pub fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return;
-    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return;
-    alloc.free(res.stdout);
-    alloc.free(res.stderr);
+    _ = extendSandboxStatus(alloc, arena, vercel_dir, box_name);
 }
 
 pub fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
@@ -740,6 +783,7 @@ const CommandContext = struct {
     real_cwd: []const u8,
     real_root: []const u8,
     policy: *sandbox_policy.Policy,
+    own_prefix: [state.host_prefix_len]u8,
     key: [state.state_key_len]u8,
     box_name: [state.box_name_len]u8,
     helper_script: []const u8,
@@ -859,8 +903,9 @@ fn initCommandContext(
         policy.destroy();
         return .{ .exit = 125 };
     };
+    const own_prefix = state.hostPrefix(&host_id);
     const key = state.computeStateKey(&host_id, owner, real_root);
-    const box_name = state.computeBoxName(key);
+    const box_name = state.computeBoxName(&host_id, key);
     const helper_script = cold_blob.sandbox_helper.slice(0);
     const helper_sha = state.helperSha12(helper_script);
     const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{&helper_sha});
@@ -872,6 +917,7 @@ fn initCommandContext(
         .real_cwd = real_cwd,
         .real_root = real_root,
         .policy = policy,
+        .own_prefix = own_prefix,
         .key = key,
         .box_name = box_name,
         .helper_script = helper_script,
@@ -986,11 +1032,12 @@ pub fn executePush(
         },
     }
 
+    const own_prefix: []const u8 = &ctx.own_prefix;
     const box_name: []const u8 = &ctx.box_name;
     const helper_sha: []const u8 = &ctx.helper_sha;
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     if (existing_box == null) {
-        if (!try prepareFreshBox(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+        if (!try prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
             return 125;
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
@@ -1028,7 +1075,7 @@ pub fn executePush(
                 }
                 retried = true;
                 removeSandboxBestEffort(alloc, arena, ctx.vercel_dir, box_name);
-                if (!try prepareFreshBox(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+                if (!try prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
                     return 125;
                 }
                 continue;
