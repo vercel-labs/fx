@@ -188,13 +188,13 @@ done < "$tmp"
 # decide, the check fails instead of skipping macOS.
 if [ "${#zig_paths[@]}" -gt 0 ]; then
   zig_out="$(mktemp)"
-  if ! printf '%s\0' "${zig_paths[@]}" | python3 "$(dirname -- "$0")/zig_platform_code.py" "$base" "$head" > "$zig_out"; then
+  repo_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+  if ! printf '%s\0' "${zig_paths[@]}" | PYTHONPATH="$repo_root${PYTHONPATH:+:$PYTHONPATH}" python3 -m scripts.zig_platform_code "$base" "$head" > "$zig_out"; then
     rm -f "$zig_out"
     printf 'error: scripts/zig_platform_code.py failed; the macOS check cannot decide\n' >&2
     exit 1
   fi
-  while IFS=$'\t' read -r zig_path zig_reason; do
-    [ -n "$zig_path" ] || continue
+  while IFS= read -r -d '' zig_path && IFS= read -r -d '' zig_reason; do
     require "$zig_path: changes macOS or Linux code ($zig_reason)"
   done < "$zig_out"
   rm -f "$zig_out"

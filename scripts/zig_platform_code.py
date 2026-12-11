@@ -2,7 +2,8 @@
 
 `scripts/detect-macos-need.sh` runs this with the change's two revisions and
 the changed `.zig` paths, NUL-separated, on stdin. For each path whose change
-can behave differently on macOS it prints `<path>\\t<reason>`, one per line.
+can behave differently on macOS it prints the path and the reason, each ended
+by a NUL.
 It exits non-zero when it cannot read a revision or a diff, so the detector
 fails instead of skipping macOS.
 
@@ -31,6 +32,12 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
+
+from scripts import child_process
+from scripts.zig_imports import show_error
+
+# A git read of one file or one diff takes milliseconds; a minute means it hung.
+GIT_SECONDS = 60
 
 # Tags whose branch runs on neither macOS nor Linux; a unit that compares the
 # OS only with these leaves both on the same path.
@@ -279,10 +286,7 @@ def line_reason(analysis: Analysis, number: int) -> str | None:
 def changed_lines(base: str, head: str, path: str) -> tuple[list[int], list[int]]:
     """The base lines a change removed and the head lines it added. The lines
     next to each are checked in `line_reason`."""
-    result = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "diff", "--no-renames", "-U0", "--no-color", base, head, "--", path],
-        capture_output=True,
-    )
+    result = git(["-c", "core.quotePath=false", "diff", "--no-renames", "-U0", "--no-color", base, head, "--", path])
     if result.returncode != 0:
         raise CannotDecide(f"git diff failed for {path}")
     removed: list[int] = []
@@ -298,11 +302,20 @@ def changed_lines(base: str, head: str, path: str) -> tuple[list[int], list[int]
     return removed, added
 
 
+def git(args: list[str]) -> subprocess.CompletedProcess:
+    try:
+        return child_process.run(["git", *args], timeout_s=GIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise CannotDecide(f"git {args[0]} did not finish in {GIT_SECONDS} s") from None
+    except OSError as error:
+        raise CannotDecide(f"cannot run git: {error.strerror or error}") from None
+
+
 def show(revision: str, path: str) -> str | None:
-    result = subprocess.run(["git", "show", f"{revision}:{path}"], capture_output=True)
+    result = git(["show", f"{revision}:{path}"])
     if result.returncode != 0:
         # Not on this side: the file was added or deleted.
-        exists = subprocess.run(["git", "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True)
+        exists = git(["cat-file", "-e", f"{revision}^{{commit}}"])
         if exists.returncode != 0:
             raise CannotDecide(f"cannot read revision {revision}")
         return None
@@ -336,7 +349,7 @@ def decide(base: str, head: str, path: str) -> str | None:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
-        print("usage: zig_platform_code.py <base> <head> < paths", file=sys.stderr)
+        print("usage: python3 -m scripts.zig_platform_code <base> <head> < paths", file=sys.stderr)
         return 2
     base, head = argv[1], argv[2]
     paths = [path for path in sys.stdin.buffer.read().decode("utf-8").split("\0") if path]
@@ -344,9 +357,9 @@ def main(argv: list[str]) -> int:
         for path in paths:
             reason = decide(base, head, path)
             if reason:
-                sys.stdout.write(f"{path}\t{reason}\n")
+                sys.stdout.write(f"{path}\0{reason}\0")
     except CannotDecide as error:
-        print(f"error: {error}; the macOS check cannot decide", file=sys.stderr)
+        show_error("zig_platform_code", f"{error}; the macOS check cannot decide")
         return 1
     return 0
 
