@@ -1742,6 +1742,7 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
 }
 
 test "minimal connected tool label clips with an ellipsis" {
+    const shared_theme = @import("../../core/shared/theme.zig");
     const alloc = std.testing.allocator;
     const projection: ActivityProjection = .{ .tool_slot = .{
         .entry_id = 123,
@@ -1755,7 +1756,7 @@ test "minimal connected tool label clips with an ellipsis" {
     defer label.deinit(alloc);
     try appendActivityToolLabel(alloc, &label, projection, 24);
 
-    try std.testing.expect(std.mem.startsWith(u8, label.items, "\x1b[38;5;245m└ Running"));
+    try std.testing.expect(std.mem.startsWith(u8, label.items, shared_theme.fx_dark.statusline_style ++ "└ Running"));
     try std.testing.expect(std.mem.find(u8, label.items, "\x1b[1m") == null);
     try std.testing.expect(std.mem.find(u8, label.items, "…") != null);
     try std.testing.expect(std.mem.findScalar(u8, label.items, '\n') == null);

@@ -424,11 +424,13 @@ fn escapeTaken(theme: Theme, inherited: [style_slot_count]bool, index: usize, es
 /// `giveSlotsDistinctEscapes` gives a loaded theme: a slot that repeats an
 /// earlier slot's escape takes that escape's next zero-padded form. So a
 /// live flip from a builtin maps each slot to its own new style
-/// (`theme_retint.tokens`), as a flip from a loaded theme does.
+/// (`theme_retint.tokens`), as a flip from a loaded theme does. The syntax
+/// slots come first (`paddingOrder`), so the tokens of a code block, the
+/// most of any reply, take the fewest zeros.
 fn withDistinctSlotEscapes(comptime shared: Theme) Theme {
     @setEvalBranchQuota(200_000);
     var theme = shared;
-    const names = offSlotNames();
+    const names = paddingOrder();
     inline for (names, 0..) |name, index| {
         const escape = slotByName(shared, name);
         var repeats: usize = 0;
@@ -440,6 +442,21 @@ fn withDistinctSlotEscapes(comptime shared: Theme) Theme {
         }
     }
     return theme;
+}
+
+/// Every escape slot's field name, the syntax palette's first.
+fn paddingOrder() [style_slot_count][]const u8 {
+    var order: [style_slot_count][]const u8 = undefined;
+    var count: usize = 0;
+    inline for (.{ false, true }) |theme_field| {
+        inline for (offSlotNames()) |name| {
+            if (@hasField(Theme, name) == theme_field) {
+                order[count] = name;
+                count += 1;
+            }
+        }
+    }
+    return order;
 }
 
 fn slotByName(theme: Theme, comptime slot: []const u8) []const u8 {
@@ -2584,6 +2601,33 @@ test "every builtin slot has bytes of its own, drawn as its unpadded form" {
     }
 }
 
+test "a builtin draws its syntax slots in the shortest forms of the colors they share" {
+    // From FXC-3824: in slot order, fx-dark's keyword_style was the 11th slot
+    // in palette 252 and took 10 zeros, so a highlighted code block grew 11.6%.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const syntax = comptime blk: {
+        var flags: [style_slot_count]bool = undefined;
+        for (offSlotNames(), &flags) |name, *flag| flag.* = !@hasField(Theme, name);
+        break :blk flags;
+    };
+    for ([_]Theme{ fx_dark, fx_light }) |theme| {
+        try std.testing.expectEqualStrings(try withoutPadding(alloc, theme.syntax.keyword_style), theme.syntax.keyword_style);
+        for (0..style_slot_count) |index| {
+            const slot = styleSlot(theme, index);
+            if (slot.len == 0 or !syntax[index]) continue;
+            const color = try withoutPadding(alloc, slot);
+            for (0..style_slot_count) |other| {
+                const other_slot = styleSlot(theme, other);
+                if (syntax[other] or !std.mem.eql(u8, try withoutPadding(alloc, other_slot), color)) continue;
+                errdefer std.debug.print("{s}: syntax slot {d} {f}, slot {d} {f}\n", .{ theme.name, index, std.ascii.hexEscape(slot, .lower), other, std.ascii.hexEscape(other_slot, .lower) });
+                try std.testing.expect(slot.len <= other_slot.len);
+            }
+        }
+    }
+}
+
 test "builtins leave the new slots at their historical look" {
     for ([_]Theme{ fx_dark, fx_light }) |theme| {
         try expectSameColor(theme.permission_auto_style, theme.accent_style);
@@ -2828,9 +2872,9 @@ test "a set slot that quantizes onto inherited slots takes the next form no slot
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    // #BCBCBC rounds to palette 250, which fx_dark gives system_notice_text
-    // and three syntax slots, in the first four forms. From FXC-3824: by a
-    // count of repeats, hint took the second form, which string holds.
+    // #BCBCBC rounds to palette 250, which fx_dark gives three syntax slots
+    // and system_notice_text, in the first four forms. From FXC-3824: by a
+    // count of repeats, hint took the second form, which number holds.
     const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#BCBCBC\", \"dim\": \"#BCBCBC\" } }", .{ .truecolor = false });
     try std.testing.expectEqualStrings("\x1b[38;5;0000250m", theme.hint_style);
     try std.testing.expectEqualStrings("\x1b[38;5;00000250m", theme.dim_style);
@@ -2840,7 +2884,7 @@ test "a set slot that quantizes onto inherited slots takes the next form no slot
         for (0..index) |earlier| try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, earlier), slot));
     }
     try std.testing.expectEqualStrings(fx_dark.system_notice_text_style, theme.system_notice_text_style);
-    try std.testing.expectEqualStrings("\x1b[38;5;250m", theme.system_notice_text_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;250m", theme.syntax.string_style);
     try std.testing.expectEqualStrings(fx_dark.syntax.constant_style, theme.syntax.constant_style);
 
     // #D0D0D0 rounds to palette 252, which fx_dark gives fourteen slots, in
@@ -2848,7 +2892,7 @@ test "a set slot that quantizes onto inherited slots takes the next form no slot
     // escape.
     const full = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#D0D0D0\" } }", .{ .truecolor = false });
     try std.testing.expectEqualStrings("\x1b[38;5;252m", full.hint_style);
-    try std.testing.expectEqualStrings(fx_dark.warning_style, full.hint_style);
+    try std.testing.expectEqualStrings(fx_dark.syntax.keyword_style, full.hint_style);
 }
 
 test "every shipped theme's slots fit the slot and restore byte limits in either color depth" {
