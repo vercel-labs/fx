@@ -112,10 +112,14 @@ class LoadNightProfileTests(unittest.TestCase):
 
 class FindNightProfileTests(unittest.TestCase):
     def api(self, aggregate: dict[int, str], artifacts: dict[int, list[dict]]):
-        def answer(path: str) -> object:
+        def answer(path: str, key: str | None = None) -> object:
             if "/workflows/" in path:
+                # The run list is bounded by per_page, so one page is read.
+                self.assertIsNone(key)
                 return {"workflow_runs": [{"id": run, "head_sha": f"{run}" * 4} for run in aggregate]}
             run = int(path.split("/runs/")[1].split("/")[0])
+            # A release dry run's jobs and artifacts are read page by page.
+            self.assertEqual("jobs" if "/jobs" in path else "artifacts", key)
             if "/jobs" in path:
                 return {"jobs": [
                     {"name": "build-linux-aarch64 / Aggregate release eligibility", "conclusion": aggregate[run]},
@@ -145,6 +149,24 @@ class FindNightProfileTests(unittest.TestCase):
             stale.find_night_profile("o/r", "aarch64-linux", self.api({1: "failure"}, {}))
         with self.assertRaisesRegex(PgsoError, "no nightly qualification for target"):
             stale.find_night_profile("o/r", "riscv64-linux", self.api({}, {}))
+
+
+class GhApiTests(unittest.TestCase):
+    def test_every_page_of_a_listing_is_joined(self) -> None:
+        pages = json.dumps([{"total_count": 3, "jobs": [{"id": 1}, {"id": 2}]}, {"total_count": 3, "jobs": [{"id": 3}]}])
+        calls = []
+
+        def run_gh(args, stdin):
+            calls.append(list(args))
+            return pages
+
+        original = stale.release_dry_run.run_gh
+        stale.release_dry_run.run_gh = run_gh
+        try:
+            self.assertEqual({"jobs": [{"id": 1}, {"id": 2}, {"id": 3}]}, stale._gh_api("repos/o/r/actions/runs/1/jobs", key="jobs"))
+        finally:
+            stale.release_dry_run.run_gh = original
+        self.assertEqual([["api", "--paginate", "--slurp", "repos/o/r/actions/runs/1/jobs"]], calls)
 
 
 class ReportTests(unittest.TestCase):

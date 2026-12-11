@@ -231,31 +231,40 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest
 
 
-GhApi = Callable[[str], object]
+# Answers `gh api PATH`. With `every_page`, it reads every page and joins the
+# list under `key` from each.
+GhApi = Callable[..., object]
 
 
-def _gh_api(path: str) -> object:
+def _gh_api(path: str, *, key: str | None = None) -> object:
+    every_page = key is not None
     try:
-        return json.loads(release_dry_run.run_gh(["api", path], None))
+        answer = json.loads(release_dry_run.run_gh(["api", *(("--paginate", "--slurp") if every_page else ()), path], None))
     except release_dry_run.ReleaseDryRunError as error:
         raise PgsoError(str(error)) from None
     except json.JSONDecodeError:
         raise PgsoError(f"gh api {path} did not return JSON") from None
+    if not every_page:
+        return answer
+    if not isinstance(answer, list) or not all(isinstance(page, dict) and isinstance(page.get(key), list) for page in answer):
+        raise PgsoError(f"gh api {path} did not return pages of {key}")
+    return {key: [item for page in answer for item in page[key]]}
 
 
 def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str, object]:
     """The newest release dry run on main whose qualification of `target`
     passed, and the name of its newest candidate artifact that has not
-    expired."""
+    expired. A release dry run has more jobs than one page lists, so its jobs
+    and artifacts are read page by page."""
     if target not in NIGHTLY:
         raise PgsoError(f"no nightly qualification for target {target!r}")
     aggregate_job, artifact_prefix = NIGHTLY[target]
     runs = api(f"repos/{repo}/actions/workflows/{NIGHTLY_WORKFLOW}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}")
     for run in runs["workflow_runs"]:
-        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
         if not any(job["name"] == aggregate_job and job["conclusion"] == "success" for job in jobs):
             continue
-        artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+        artifacts = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100", key="artifacts")["artifacts"]
         candidates = sorted(
             (artifact for artifact in artifacts if artifact["name"].startswith(artifact_prefix) and not artifact["expired"]),
             key=lambda artifact: artifact["created_at"],
