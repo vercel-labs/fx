@@ -5,6 +5,7 @@ import re
 import tempfile
 import unittest
 
+from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_modules
 from scripts.tests.workflow_text import comment_out, has_line, workflow_files, workflow_jobs
 
 
@@ -47,6 +48,9 @@ class ScriptTestsInCiTests(unittest.TestCase):
         named = set()
         for workflow in workflow_files():
             named |= named_script_tests(workflow.read_text(encoding="utf-8"))
+        # ci.yml runs the modules in scripts/tests/ci_modules.txt, one per line.
+        if ci_runs_the_list(CI.read_text(encoding="utf-8")):
+            named |= {module.removeprefix("scripts.tests.") for module in listed_modules(LIST.read_text(encoding="utf-8"))}
         modules = {path.stem for path in (pathlib.Path(__file__).parent).glob("test_*.py")}
         self.assertEqual([], sorted(modules - named))
 

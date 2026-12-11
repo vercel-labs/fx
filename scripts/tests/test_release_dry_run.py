@@ -12,6 +12,7 @@ from unittest import mock
 
 from scripts import release_dry_run
 from scripts.release_dry_run import ISSUE_TITLE, ReleaseDryRunError, outcome, report
+from scripts.tests.test_ci_modules import ci_runs_module
 from scripts.tests.test_pgso_concurrency import concurrency, render, top_level_triggers
 from scripts.tests.workflow_text import (
     WORKFLOWS,
@@ -437,8 +438,7 @@ class GreenCommitTests(unittest.TestCase):
 
 class CiTests(unittest.TestCase):
     def test_ci_runs_this_test(self) -> None:
-        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn("scripts.tests.test_release_dry_run", ci)
+        self.assertTrue(ci_runs_module("scripts.tests.test_release_dry_run"), "ci.yml must run this test")
 
 
 if __name__ == "__main__":
