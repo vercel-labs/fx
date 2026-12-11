@@ -21,6 +21,7 @@ import {
   waitForStableProbe,
   writeRuntimeEvidence,
 } from "./evidence";
+import { freshFxExitPath, fxExitWritten } from "./fx-exit";
 import { writeReport } from "./report";
 import type {
   RenderLabFailure,
@@ -372,7 +373,7 @@ async function launchFx(
   controller: NativeController,
   label: string,
 ): Promise<void> {
-  const exitPath = join(context.manifest.artifactDir, `fx-exit-${label}.txt`);
+  const exitPath = freshFxExitPath(context.manifest.artifactDir, label);
   context.fxExitPath = exitPath;
   await controller.sendText(
     `FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}; echo "$?" > ${shellQuote(exitPath)}`,
@@ -409,7 +410,7 @@ async function waitForFxExit(context: NativeContext): Promise<void> {
   const exitPath = context.fxExitPath;
   if (exitPath === null) return;
   const deadline = Date.now() + FX_EXIT_TIMEOUT_MS;
-  while (!existsSync(exitPath) || readFileSync(exitPath, "utf8").trim() === "") {
+  while (!fxExitWritten(exitPath)) {
     if (Date.now() >= deadline) {
       throw new Error(
         `fx did not exit within ${FX_EXIT_TIMEOUT_MS} ms: the shell never wrote its exit status to ${exitPath}, so its tape and trace may be cut short`,

@@ -8,6 +8,7 @@ import {
   analyzeRun,
   readQuiescence,
 } from "./render-lab/analyzer";
+import { freshFxExitPath, fxExitWritten } from "./render-lab/fx-exit";
 import { renderLabPaneCommand, renderLabSessionArgs } from "./render-lab/index";
 import type { RenderLabFrame, RenderLabManifest } from "./render-lab/types";
 import { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, tmux, tmuxAvailable, tmuxShellCommand } from "./tmux-helpers";
@@ -188,6 +189,23 @@ test("a render-lab pane starts without the names TmuxSession clears and keeps it
   expect(paneEnv.filter((row) => row.includes("=stale-")).sort()).toEqual(["TMUX=stale-tmux", "TMUX_PANE=stale-tmux_pane"]);
   expect(paneEnv).toContain("FX_PERMISSION_MODE=render-lab-own");
   expect(paneEnv).toContain(`HOME=${outDir}`);
+});
+
+test("a render-lab launch under a label used before waits for its own fx's exit status", () => {
+  outDir = mkdtempSync(join(tmpdir(), "fx-render-lab-exit-test-"));
+  // The first fx under the label has exited, and the shell wrote its status.
+  const first = freshFxExitPath(outDir, "relaunch");
+  writeFileSync(first, "0\n");
+  expect(fxExitWritten(first)).toBe(true);
+
+  const second = freshFxExitPath(outDir, "relaunch");
+  expect(second).toBe(first);
+  expect(fxExitWritten(second)).toBe(false);
+  // The shell's `>` makes the file before `echo` writes the status.
+  writeFileSync(second, "");
+  expect(fxExitWritten(second)).toBe(false);
+  writeFileSync(second, "0\n");
+  expect(fxExitWritten(second)).toBe(true);
 });
 
 // A pane starts from the tmux server's environment, not from the client that
