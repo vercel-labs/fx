@@ -163,6 +163,26 @@ fn cardFillStyle(
     return writer.buffered();
 }
 
+/// The escape the fill behind a sent message's text uses now, or "" when
+/// cards draw no fill. Returns a slice of `buf`.
+pub fn activeFillStyle(buf: *[fill_style_capacity]u8) []const u8 {
+    const fill = currentStyles().fill();
+    @memcpy(buf[0..fill.len], fill);
+    return buf[0..fill.len];
+}
+
+/// The escape the fill would use under `theme` on a terminal whose
+/// background is `terminal_bg`, as `applyTheme` would set it, or "" when
+/// cards would draw no fill. Changes nothing. Returns a slice of `buf` or of
+/// a constant.
+pub fn fillStyleFor(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool, buf: *[fill_style_capacity]u8) []const u8 {
+    if (!fillEnabled() or !vt_emulator.colors_enabled or theme.palette_only) return "";
+    return cardFillStyle(theme.light, terminal_bg, truecolor, buf);
+}
+
+/// The most bytes a fill escape takes, for the buffers the two above write.
+pub const fill_style_bytes = fill_style_capacity;
+
 fn tintChannel(value: u8, target: u8, percent: u16) u8 {
     const kept: u16 = 100 - percent;
     return @intCast((@as(u16, value) * kept + @as(u16, target) * percent) / 100);

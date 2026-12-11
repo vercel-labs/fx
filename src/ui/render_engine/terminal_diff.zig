@@ -103,6 +103,30 @@ pub const FrameCommitInput = struct {
     prepared_movement: ?*const PreparedTerminalMovement = null,
     sink: FrameSink,
     metrics: *Metrics,
+    /// The default text color and background of the theme the frame shows,
+    /// when it is not the active theme, as while the `/theme` list previews
+    /// one. Null takes the active theme's (`themeForeground`).
+    screen_colors: ?ScreenColors = null,
+
+    fn foreground(self: FrameCommitInput) ?u24 {
+        return if (self.screen_colors) |colors| colors.foreground else themeForeground();
+    }
+
+    fn background(self: FrameCommitInput) ?u24 {
+        return if (self.screen_colors) |colors| colors.background else themeBackground();
+    }
+};
+
+/// A theme's default text color and background, as 0xRRGGBB, or null for
+/// the terminal's own.
+pub const ScreenColors = struct {
+    foreground: ?u24,
+    background: ?u24,
+
+    /// `theme`'s, which a terminal without colors keeps as its own.
+    pub fn of(theme: shared_theme.Theme) ScreenColors {
+        return .{ .foreground = rgbValue(theme.foreground), .background = rgbValue(theme.background) };
+    }
 };
 
 /// Where a busy terminal stopped taking a frame. The shadow holds what it
@@ -570,8 +594,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         !full_repaint and
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
-        themeForeground() == input.previous.default_foreground and
-        themeBackground() == input.previous.default_background)
+        input.foreground() == input.previous.default_foreground and
+        input.background() == input.previous.default_background)
     {
         debug_trace.logf(
             "frame_commit",
@@ -872,9 +896,9 @@ fn composeWireFrame(
         }
     }
 
-    const foreground = themeForeground();
+    const foreground = input.foreground();
     try writeThemeForeground(&wire_frame.writer, foreground, colorAfterReset(movement.reset, foreground, input.previous.default_foreground));
-    const background = themeBackground();
+    const background = input.background();
     try writeThemeBackground(&wire_frame.writer, background, colorAfterReset(movement.reset, background, input.previous.default_background));
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
@@ -896,16 +920,18 @@ fn colorAfterReset(reset: FrameReset, wanted: ?u24, recorded: ?u24) ?u24 {
 /// The default text color the active theme gives the terminal. A terminal
 /// without colors, as under NO_COLOR, keeps its own.
 pub fn themeForeground() ?u24 {
-    if (!vt_emulator.colors_enabled) return null;
-    const rgb = shared_theme.current().foreground orelse return null;
-    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+    return rgbValue(shared_theme.current().foreground);
 }
 
 /// The background the active theme gives the terminal, which a terminal
 /// without colors keeps as its own.
 pub fn themeBackground() ?u24 {
+    return rgbValue(shared_theme.current().background);
+}
+
+fn rgbValue(color: anytype) ?u24 {
     if (!vt_emulator.colors_enabled) return null;
-    const rgb = shared_theme.current().background orelse return null;
+    const rgb = color orelse return null;
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
 }
 
@@ -1008,6 +1034,38 @@ test "a theme's foreground is sent until a whole frame commits it, never without
     defer plain_sink.deinit(alloc);
     try std.testing.expect((try flush_test_frame(&plain, &plain_sink, .{ .surface_shadow = targets[4] })).is_committed());
     try std.testing.expect(std.mem.find(u8, plain_sink.bytes.items, "\x1b]10;") == null);
+}
+
+test "a frame that shows another theme gives the terminal that theme's background, and the next one gives its own back" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var plain = saved;
+    plain.background = null;
+    plain.foreground = null;
+    shared_theme.activate(plain);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("same");
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const previewed: ScreenColors = .{ .foreground = 0x102030, .background = 0x0b3d0b };
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target, .screen_colors = previewed })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]11;#0b3d0b\x1b\\") != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;#102030\x1b\\") != null);
+    try std.testing.expectEqual(@as(?u24, 0x0b3d0b), shadow.default_background);
+
+    // The same cells without the preview still go out, to give the
+    // terminal its own colors back.
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.background_reset_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_background);
 }
 
 test "a frame whose only change is the theme's text color still sends it" {
@@ -1956,7 +2014,7 @@ fn invalidationRequiresFullRepaint(set: paint_plan.FrameInvalidationSet) bool {
         switch (range.reason) {
             // A cut's retry is a diff: the shadow holds what the terminal
             // took (`recoverPartialFrame`).
-            .reserved_gap_clear, .owned_band_change, .partial_write => {},
+            .reserved_gap_clear, .owned_band_change, .partial_write, .screen_recolor => {},
             .resize,
             .viewport_reanchor,
             .terminal_scroll,
@@ -2543,6 +2601,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    screen_colors: ?ScreenColors = null,
 };
 
 fn flush_test_frame(
@@ -2577,6 +2636,7 @@ fn flush_test_frame(
         .prepared_movement = options.prepared_movement,
         .sink = sink.frameSink(),
         .metrics = &metrics,
+        .screen_colors = options.screen_colors,
     });
 }
 

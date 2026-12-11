@@ -3701,7 +3701,7 @@ pub fn Runtime(comptime App: type) type {
                 // `/rename` typed in full waits for its title, as when it is
                 // picked from a prefix below. `/rename ` with nothing after
                 // it is sent on purpose, so it runs and says how to use it.
-                if (count == 0 or !exact.command.requires_args) return false;
+                if (count == 0 or !enterOpensArgumentList(exact.command)) return false;
                 if (std.mem.trimEnd(u8, prefix, " \t").len != prefix.len) return false;
                 try typeCommandAwaitingArgument(app, prefix);
                 return true;
@@ -3721,7 +3721,7 @@ pub fn Runtime(comptime App: type) type {
                     idx,
                 ) orelse return false;
                 const spec = app.slashRegistry().matchExact(selected) orelse return false;
-                if (spec.command.requires_args) {
+                if (enterOpensArgumentList(spec.command)) {
                     // Only while the name is still being typed: text after it
                     // is the argument, and Enter sends it as it is.
                     if (std.mem.findAny(u8, prefix, " \t") != null) return false;
@@ -3733,6 +3733,15 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             return try bindSelectedSlashSkill(app, idx);
+        }
+
+        /// Enter on the command in the slash list writes it with a space,
+        /// so it waits for its argument: a command that needs one, and
+        /// `/theme`, whose list then opens on the theme in use, as bare
+        /// `/model` opens the model list. Sent as typed, after Esc hid the
+        /// list, bare `/theme` names the theme in use and the choices.
+        fn enterOpensArgumentList(command: *const command_specs.PackedSlashSpec) bool {
+            return command.requires_args or command.kind == .theme;
         }
 
         /// Replaces the composer text with `command` and a space, so the
