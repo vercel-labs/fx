@@ -38,7 +38,8 @@ records and functions with no record that are not renumbered Zig generics
 functions. Every other line profile use
 writes to stderr is judged by the nightly's own rule
 (`check_profile_use_stderr`). `fidelity` compares a stale
-candidate of a night's own source commit with the candidate that night built.
+candidate of a night's own source commit and profile with the candidate that
+night built.
 
 `report` opens or comments on the issue STALE_ISSUE_TITLE when a run on main
 fails, and closes it when one passes.
@@ -495,20 +496,28 @@ def _read_manifest(path: pathlib.Path, what: str) -> dict:
 def check_fidelity(stale_manifest: pathlib.Path, night_dir: pathlib.Path) -> str:
     """Whether a stale candidate built on a night's own source commit, with
     that night's profile, is the size of the candidate the night built, within
-    MAX_FIDELITY_SIZE_GAP_MIB."""
+    MAX_FIDELITY_SIZE_GAP_MIB. Two nights can build the same commit, so the
+    profile must be the given night's too."""
     built = _read_manifest(stale_manifest, "stale candidate manifest")
     night = _read_manifest(night_dir / "manifest.json", "night's candidate manifest")
     try:
         evidence = built["evidence"]
         source_sha, night_sha = evidence["source_sha"], evidence["night"]["source_sha"]
+        profile_sha256 = evidence["night"]["profile_sha256"]
         size = evidence["candidate"]["size"]["size_mib"]
         night_source = night["evidence"]["identity"]["source_sha"]
+        night_profile_sha256 = night["evidence"]["profile"]["sha256"]
         night_size = night["evidence"]["artifacts"]["candidate"]["size"]["size_mib"]
         share = evidence["profile_use"]["share"]
     except (KeyError, TypeError):
-        raise PgsoError("a manifest lacks the commit, the night, the candidate size, or the share") from None
+        raise PgsoError("a manifest lacks the commit, the night, the profile, the candidate size, or the share") from None
     if night_sha != night_source:
         raise PgsoError(f"wrong night: the stale candidate used the profile of {night_sha}, but the night given is of {night_source}; sizes not compared")
+    if profile_sha256 != night_profile_sha256:
+        raise PgsoError(
+            f"wrong night: the stale candidate used the profile {profile_sha256}, but the night given has the profile"
+            f" {night_profile_sha256}; sizes not compared"
+        )
     if source_sha != night_source:
         raise PgsoError(
             f"wrong commit: the stale candidate was built from {source_sha}, not the night's source commit {night_source};"

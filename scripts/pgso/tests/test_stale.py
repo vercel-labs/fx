@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import io
@@ -233,13 +234,36 @@ class TreatmentTests(unittest.TestCase):
 
 
 class FidelityTests(unittest.TestCase):
-    def manifests(self, *, stale_size: float, night_size: float, stale_sha: str = "a" * 40, night_sha: str = "a" * 40, night_source: str | None = None):
+    def manifests(
+        self,
+        *,
+        stale_size: float,
+        night_size: float,
+        stale_sha: str = "a" * 40,
+        night_sha: str = "a" * 40,
+        night_source: str | None = None,
+        stale_profile: str = "c" * 64,
+        night_profile: str = "c" * 64,
+    ):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = pathlib.Path(temp.name)
         (root / "night").mkdir()
-        built = {"evidence": {"source_sha": stale_sha, "night": {"source_sha": night_sha}, "candidate": {"size": {"size_mib": stale_size}}, "profile_use": {"share": 0.001}}}
-        night = {"evidence": {"identity": {"source_sha": night_source or night_sha}, "artifacts": {"candidate": {"size": {"size_mib": night_size}}}}}
+        built = {
+            "evidence": {
+                "source_sha": stale_sha,
+                "night": {"source_sha": night_sha, "profile_sha256": stale_profile},
+                "candidate": {"size": {"size_mib": stale_size}},
+                "profile_use": {"share": 0.001},
+            }
+        }
+        night = {
+            "evidence": {
+                "identity": {"source_sha": night_source or night_sha},
+                "profile": {"sha256": night_profile},
+                "artifacts": {"candidate": {"size": {"size_mib": night_size}}},
+            }
+        }
         (root / "stale.json").write_text(json.dumps(built))
         (root / "night" / "manifest.json").write_text(json.dumps(night))
         return root / "stale.json", root / "night"
@@ -248,12 +272,80 @@ class FidelityTests(unittest.TestCase):
         self.assertIn("+0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.83, night_size=7.79)))
         with self.assertRaisesRegex(PgsoError, "past the 0.050 MiB"):
             stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79))
+        # A smaller candidate past the gap fails too.
+        self.assertIn("-0.040 MiB", stale.check_fidelity(*self.manifests(stale_size=7.75, night_size=7.79)))
+        with self.assertRaisesRegex(PgsoError, r"\(-0\.090 MiB\).*past the 0.050 MiB"):
+            stale.check_fidelity(*self.manifests(stale_size=7.70, night_size=7.79))
 
     def test_only_the_nights_own_commit_compares_and_says_so_apart_from_size(self) -> None:
         with self.assertRaisesRegex(PgsoError, "^wrong commit: the stale candidate was built from b{40}, not the night's source commit a{40}; .*sizes were not compared$"):
             stale.check_fidelity(*self.manifests(stale_size=8.571, night_size=7.79, stale_sha="b" * 40))
         with self.assertRaisesRegex(PgsoError, "^wrong night: "):
             stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_sha="b" * 40, night_sha="b" * 40, night_source="a" * 40))
+
+    def test_a_night_of_the_same_commit_with_another_profile_is_the_wrong_night(self) -> None:
+        # Two nights can build one commit: the profile tells them apart.
+        with self.assertRaisesRegex(
+            PgsoError, f"^wrong night: the stale candidate used the profile {'d' * 64}, but the night given has the profile {'c' * 64}; sizes not compared$"
+        ):
+            stale.check_fidelity(*self.manifests(stale_size=7.79, night_size=7.79, stale_profile="d" * 64))
+
+
+@dataclasses.dataclass(frozen=True)
+class FakeSize:
+    size_mib: float
+    preferred_headroom_met: bool = True
+
+
+class RunCandidateTests(unittest.TestCase):
+    def run_candidate(self, found: stale.StaleRecords, profiled_functions: int):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        night = types.SimpleNamespace(
+            profile=root / "merged.profdata", lists={}, source_sha="a" * 40, update_channel="dev", profile_sha256="c" * 64
+        )
+        toolchain = types.SimpleNamespace(platform=types.SimpleNamespace(read_control_identity=lambda *_: "control"))
+        candidate = types.SimpleNamespace(sha256="e" * 64, artifact=FakeSize(7.79), version_output="fx 0.0.0")
+        apply_profile = mock.Mock()
+        with contextlib.ExitStack() as stack:
+            for name, value in {
+                "load_night_profile": mock.Mock(return_value=night),
+                "build_control": mock.Mock(),
+                "emit_bitcode": mock.Mock(return_value="b" * 64),
+                "copy_file": mock.Mock(),
+                "profiled_function_count": mock.Mock(return_value=profiled_functions),
+                "read_text": mock.Mock(return_value=""),
+                "probe_profile_use": mock.Mock(return_value=found),
+                "add_zero_records": mock.Mock(return_value=(len(found.unusable), [])),
+                "apply_profile": apply_profile,
+                "link_candidate": mock.Mock(),
+                "verify_candidate": mock.Mock(return_value=candidate),
+                "checkout_sha": mock.Mock(return_value="a" * 40),
+            }.items():
+                stack.enter_context(mock.patch.object(stale, name, value))
+            stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=toolchain))
+            arguments = types.SimpleNamespace(
+                output_dir=root / "out", profile_dir=root / "night", target="aarch64-linux", zig="zig", llvm_bin=root / "llvm"
+            )
+            try:
+                return stale.run_candidate(arguments), apply_profile
+            except PgsoError:
+                self.assertFalse(apply_profile.called, "a share past the limit must stop the run before profile use")
+                raise
+
+    def test_a_share_past_the_limit_fails_the_run(self) -> None:
+        drifted = records(missing_names=[f"f{index}" for index in range(11)])
+        with self.assertRaisesRegex(PgsoError, "11 of 100 profiled functions drifted"):
+            self.run_candidate(drifted, 100)
+
+    def test_the_manifest_is_never_eligible(self) -> None:
+        manifest, apply_profile = self.run_candidate(records(missing_names=["f0"]), 100)
+        self.assertTrue(apply_profile.called)
+        payload = json.loads(manifest.read_text())
+        self.assertIs(False, payload["eligible"])
+        self.assertEqual(0.01, payload["evidence"]["profile_use"]["share"])
+        self.assertEqual("c" * 64, payload["evidence"]["night"]["profile_sha256"])
 
 
 class NightlyPathTests(unittest.TestCase):
