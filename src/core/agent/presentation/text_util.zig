@@ -63,6 +63,7 @@ pub fn isEscapedPunctuationAt(text: []const u8, index: usize) bool {
 /// keeps the run of backslashes it counted last, so a later index in the same
 /// run, as each pair of a long run is, reads none of it again, and a run is
 /// read about once in all. The answers are those of `isEscapedPunctuationAt`.
+/// One reader serves one text, which must not change while it is read.
 pub const EscapeReader = struct {
     /// The run of backslashes `text[run_start..run_end]` counted last.
     run_start: usize = 0,
@@ -138,4 +139,32 @@ test "appendEscapedPunctuation reads a long run of backslashes once" {
     // Each `\\` pair is one escaped backslash.
     try std.testing.expectEqual(run.len / 2, out.items.len);
     try std.testing.expect(backslash_reads_for_test <= 2 * run.len);
+}
+
+test "EscapeReader answers as isEscapedPunctuationAt for every short text and forward jump" {
+    const alphabet = [_]u8{ '\\', '*', 'a', ' ', 0xc3 };
+    var text_buf: [7]u8 = undefined;
+    for (0..text_buf.len + 1) |len| {
+        var digits: [7]usize = @splat(0);
+        while (true) {
+            for (0..len) |i| text_buf[i] = alphabet[digits[i]];
+            const text = text_buf[0..len];
+            // Each step size reads every index, every other one, and so on;
+            // the last also jumps past the end, which answers false.
+            for (1..4) |step| {
+                var reader: EscapeReader = .{};
+                var index: usize = 0;
+                while (index <= len + 1) : (index += step) {
+                    try std.testing.expectEqual(isEscapedPunctuationAt(text, index), reader.escapedAt(text, index));
+                }
+            }
+            var carry: usize = 0;
+            while (carry < len) : (carry += 1) {
+                digits[carry] += 1;
+                if (digits[carry] < alphabet.len) break;
+                digits[carry] = 0;
+            }
+            if (carry == len) break;
+        }
+    }
 }
