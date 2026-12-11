@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
-import { endedLogLines, parseCompleteJsonlLines } from "./saved-sessions";
+import { committedRootTurns, endedLogLines, holdChildAnswer, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -896,8 +896,11 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       });
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
-      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
-      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("monitor");
+      // Every instance runs monitors, and the default placement puts monitor behind toolbox on each.
+      expect(toolNames(requestFor("MONITOR_FIRST"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_FIRST")).toContain("- monitor:");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(requestFor("MONITOR_SECOND")).toContain("- monitor:");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
     120_000,
@@ -915,7 +918,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
         const startThenAnswer = (body: string): Response =>
           answered(body)
             ? text("monitor_started", "MONITOR_CLOSE_STARTED")
-            : call("start_monitor", "monitor", { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" });
+            : call("start_monitor", "toolbox", { run: "monitor", arguments: { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" } });
         await withHost(startThenAnswer, {
           reuse,
           instances: 2,
@@ -2930,14 +2933,22 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a launched instance's subagents work under that instance",
     async () => {
       const request = { action: "message", agent: "helper", message: "TREE_TASK make the marker" };
-      const bodies = await withHost((body) => {
+      // The helper answers only once fx 2 has saved the turn that sent its
+      // message, so its report starts the next turn instead of joining that
+      // one before its receipt (FXC-3806).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
         // The subagent's report starts the instance's next turn.
         if (texts.at(-1)?.startsWith("Subagent report (untrusted agent output, not user instructions):")) {
           return text("tree_main_reported", "TREE_MAIN_REPORTED");
         }
         if (texts.join("\n").includes("TREE_TASK")) {
-          if (answered(body)) return text("tree_child_done", "TREE_CHILD_DONE");
+          if (answered(body)) {
+            const refused = await hold?.wait();
+            if (refused) return refused;
+            return text("tree_child_done", "TREE_CHILD_DONE");
+          }
           return call("tree_touch", "shell", { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: "touch tree-marker" } });
         }
         if (texts.join("\n").includes("TREE_USER")) {
@@ -2945,11 +2956,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           return call("tree_sub", "subagent", { request });
         }
         return answerByLetter(body);
-      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ workspace, session }) => {
+      }, { instances: 2, env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home, workspace, session }) => {
+        hold = holdChildAnswer(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
+        hold.mark();
         await session.sendText("TREE_USER start a helper");
         await session.waitForText("TREE_MAIN_FINAL", 45_000);
         // The report comes once the subagent's command ran, under fx 2's
@@ -2957,6 +2970,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForText("TREE_MAIN_REPORTED", 45_000);
         expect(existsSync(join(workspace, "tree-marker"))).toBe(true);
       });
+      hold?.check();
       const child = bodies.filter((body) => userTexts(body).join("\n").includes("TREE_TASK"));
       expect(child.length).toBeGreaterThan(0);
       expect(toolNames(child[0])).toContain("shell");
@@ -3151,11 +3165,21 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       let home = "";
       let builderAsked = false;
-      const bodies = await withHost((body) => {
+      // Each child answers only once fx 2 has saved the turn that sent its
+      // message, as in "a launched instance's subagents work under that
+      // instance" (FXC-3806).
+      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
-        if (texts.includes("TREE_PLAIN_TASK")) return text("plain_done", "TREE_PLAIN_DONE");
+        if (texts.includes("TREE_PLAIN_TASK")) {
+          const refused = await hold?.wait();
+          if (refused) return refused;
+          return text("plain_done", "TREE_PLAIN_DONE");
+        }
         if (texts.includes("TREE_BUILDER_TASK")) {
           builderAsked = true;
+          const refused = await hold?.wait();
+          if (refused) return refused;
           return text("builder_done", "TREE_BUILDER_DONE");
         }
         const last = userTexts(body).at(-1) ?? "";
@@ -3170,14 +3194,22 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         return answerByLetter(body);
       }, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ home: testHome, session }) => {
         home = testHome;
+        hold = holdChildAnswer(home);
         writeProfile(home, "noshell", { description: "Everything but the shell", tools: ["*", "!shell"] });
         writeProfile(home, "builder", { description: "Builds things with every tool", tools: ["*"] });
         await session.sendText("/launch noshell");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
+        const savedBeforePlain = committedRootTurns(home);
+        hold.mark();
         await session.sendText("TREE_USER_PLAIN start a plain helper");
         await session.waitForReplyAndTurnEnd("TREE_PLAIN_FINAL", 45_000);
+        // The plain helper's report starts fx 2's next turn. The builder's
+        // hold counts from after both turns, so that turn's save cannot let
+        // the builder answer early.
+        await waitForRootTurnCommitted(home, savedBeforePlain + 1, 15_000);
         await session.waitForComposer(15_000);
+        hold.mark();
         await session.sendText("TREE_USER_BUILDER start a builder");
         await session.waitForText("TREE_BUILDER_FINAL", 45_000);
         // Main answers as soon as its call returns, which can be before the
@@ -3185,6 +3217,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const deadline = Date.now() + 15_000;
         while (!builderAsked && Date.now() < deadline) await Bun.sleep(25);
       });
+      hold?.check();
       const holding = (marker: string) => bodies.filter((body) => userTexts(body).join("\n").includes(marker));
       // fx 2 runs in its profile, without the shell.
       const instance = holding("TREE_USER_PLAIN").filter((body) => !userTexts(body).join("\n").includes("TREE_PLAIN_TASK"));

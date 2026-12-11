@@ -1029,6 +1029,71 @@ describe("fx ask presentation", () => {
     expect(json.stderr).toBe("");
   }, TIMEOUT);
 
+  // The provider runs the code itself and shows no tool row, so only the
+  // text tells the two parts of the reply apart.
+  function providerCodeReply(after: string[] = ["The answer is 2."]) {
+    return fakeGatewaySse([
+      { type: "text-start", id: "before" },
+      { type: "text-delta", id: "before", delta: "Let me compute." },
+      { type: "text-end", id: "before" },
+      { type: "tool-input-start", id: "provider_code_1", toolName: "code_execution", providerExecuted: true },
+      { type: "tool-input-end", id: "provider_code_1" },
+      { type: "tool-call", toolCallId: "provider_code_1", toolName: "code_execution", input: { code: "1+1" }, providerExecuted: true },
+      { type: "tool-result", toolCallId: "provider_code_1", result: { stdout: "2" } },
+      { type: "text-start", id: "after" },
+      ...after.map((delta) => ({ type: "text-delta", id: "after", delta })),
+      { type: "text-end", id: "after" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }
+
+  test("JSON keeps the paragraph break after a provider tool with no row in the output and the final output", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([providerCodeReply()]);
+    gateways.push(gateway);
+    const result = await runFx(["ask", "--json", "--no-save", "Run 1+1."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: TIMEOUT,
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    const out = JSON.parse(result.stdout) as { output: string; final_output: string };
+    expect(out.output).toBe("Let me compute.\n\nThe answer is 2.");
+    expect(out.final_output).toBe("Let me compute.\n\nThe answer is 2.");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())(
+    "ask in a terminal shows the text after a provider tool with no row as its own paragraph",
+    async () => {
+      // The second case splits a CRLF over two chunks, which must stay one
+      // line break and show no carriage return.
+      for (const after of [["The answer is 2."], ["\r", "\nThe answer is 2."]]) {
+        const root = createRoot();
+        const gateway = startFakeGateway([providerCodeReply(after)]);
+        gateways.push(gateway);
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--auto", "--no-save", "Run 1+1."]),
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+          width: 120,
+          height: 40,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+        await session.waitForText("The answer is 2.", TIMEOUT);
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const scrollback = await session.captureFullScrollback();
+
+        expect(scrollback, JSON.stringify(after)).not.toContain("compute.The answer");
+        expect(scrollback, JSON.stringify(after)).not.toContain("\r");
+        expect(scrollback, JSON.stringify(after)).toMatch(/Let me compute\.[ ]*\n[ ]*\n[ ]*The answer is 2\./);
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   test("JSON separates accumulated assistant Markdown from the completed final response", async () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "fixture.txt"), "fixture contents\n");
@@ -1174,6 +1239,39 @@ describe("fx ask presentation", () => {
     },
     TIMEOUT,
   );
+
+  // `fx ask` has no footer and no row minimum. Its layout once took the
+  // footer's rows from `rows - 3`, so at 1 or 2 rows fx stopped with an
+  // integer overflow before it asked (#5378's review).
+  for (const rows of [1, 2]) {
+    test.skipIf(!tmuxAvailable())(
+      `fx ask in a terminal of ${rows} ${rows === 1 ? "row" : "rows"} answers and ends with 0`,
+      async () => {
+        const root = createShortRoot();
+        const gateway = startFakeGateway([fakeGatewayFinalText("SHORT_TERMINAL_REPLY")]);
+        gateways.push(gateway);
+        const stderrPath = join(root.root, "stderr.log");
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--no-save", "Say hi."]),
+          cwd: root.workspace,
+          env: gatewayEnv(root.home, gateway),
+          stderrPath,
+          width: 80,
+          height: rows,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+        // A pane this short scrolls the exit line away, so its state says when fx ends.
+        await session.waitForPane(() => session.paneStatus().dead, TIMEOUT);
+        expect(session.paneStatus().status).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        expect(gateway.requests).toHaveLength(1);
+        expect(await session.captureFullScrollback()).toContain("SHORT_TERMINAL_REPLY");
+      },
+      TIMEOUT,
+    );
+  }
 
   // A failed call's row says why only when the turn ended on it, as in the
   // TUI (R1.4); `fx ask` marks its turn's end when it finishes.

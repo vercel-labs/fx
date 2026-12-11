@@ -1366,15 +1366,17 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (try routeUpgradeShortcut(app, agent, byte)) return;
-            // A byte the wait card lets through moves no picker and closes no
-            // menu behind it; `routeComposerShortcutAction` drops the edit.
-            const card_holds_keys = waitCardHoldsKeys(app, agent);
-            if (!card_holds_keys and try routePickerControlByte(app, agent, byte)) return;
+            // A byte that a prompt lets through, such as Ctrl+U past `/fork`'s
+            // question or a wait card, moves no picker and closes no menu
+            // or sign-in behind it, as the sign-in picker took none of it
+            // above; `routeComposerShortcutAction` drops the edit.
+            const prompt_holds_keys = modalPromptShows(app, agent);
+            if (!prompt_holds_keys and try routePickerControlByte(app, agent, byte)) return;
 
             // The sign-in picker or the fork menu over a menu that holds the
             // composer, which an edit closes.
             const covers_menu = composer_menus.keyMenu(app, agent) == null and composer_menus.active(app, agent) != null;
-            if (!card_holds_keys and
+            if (!prompt_holds_keys and
                 isComposerEditingByte(byte, raw.composer_shortcut) and
                 !activeCatalogMenuOwnsByte(app, agent, byte) and
                 dismissActiveMenusForComposerEdit(app, agent))
@@ -13440,6 +13442,155 @@ test "the sign-in picker's key field under /fork's question takes no key: the qu
     try feedRoutingBytes(&app, "\x1b[B");
     try std.testing.expect(app.auth.apiKeyEntryActive());
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+}
+
+/// The composer shortcuts that a control byte carries, but Ctrl+L, which only
+/// redraws: Ctrl+A, B, E, F, H (Backspace), N, U, W, Y, and _.
+const routing_control_edit_bytes = [_]u8{ 0x01, 0x02, 0x05, 0x06, 0x08, 0x0e, 0x15, 0x17, 0x19, 0x1f };
+
+const RoutingSignInStage = enum { key_field, sign_in, team_search };
+
+/// Opens `stage` of the sign-in picker with something typed in its entry.
+fn openRoutingSignInStage(app: *RoutingFakeApp, stage: RoutingSignInStage) !void {
+    const alloc = app.alloc;
+    switch (stage) {
+        .key_field => {
+            app.auth.openApiKeyPicker(alloc);
+            try feedRoutingBytes(app, "ab");
+        },
+        .sign_in => try enterPendingTestSignIn(app, alloc, true),
+        .team_search => {
+            app.auth.openPicker(alloc);
+            var teams: @import("../auth/login_flow.zig").TeamSelection = .{};
+            defer teams.deinit(alloc);
+            app.auth.openTeamPicker(alloc, &teams);
+            try feedRoutingBytes(app, "ve");
+        },
+    }
+}
+
+/// Whether `stage` is still open with what `openRoutingSignInStage` typed.
+fn expectRoutingSignInStageKept(app: *RoutingFakeApp, stage: RoutingSignInStage) !void {
+    switch (stage) {
+        .key_field => {
+            try std.testing.expect(app.auth.apiKeyEntryActive());
+            try std.testing.expectEqualStrings("ab", app.auth.api_key_input.items);
+        },
+        .sign_in => try std.testing.expect(app.auth.signInEntryActive()),
+        .team_search => {
+            try std.testing.expect(app.auth.teamPickerActive());
+            try std.testing.expectEqualStrings("ve", app.auth.team_query.items);
+        },
+    }
+}
+
+test "a control key /fork's question drops changes none of the sign-in picker under it, and ends no prompt that waits for it" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(RoutingSignInStage)) |stage| {
+        for (routing_control_edit_bytes) |byte| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try openRoutingSignInStage(&app, stage);
+            try askRoutingForkQuestion(&app);
+            try app.input_runtime.textReplacementState().replace(alloc, "draft words");
+            app.prompt_retry_after_auth = true;
+
+            try feedRoutingBytes(&app, &.{byte});
+
+            try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+            try expectRoutingSignInStageKept(&app, stage);
+            try std.testing.expect(app.prompt_retry_after_auth);
+            try std.testing.expectEqualStrings("draft words", app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
+test "a control key the session picker's folder question drops closes no /fork list under it" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    for (routing_control_edit_bytes) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        persistence.fork_menu = .{ .points = points };
+        persistence.session_picker.active = true;
+        persistence.session_picker.load_state = .ready;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        // The open owns its request and folder, which it frees with the C allocator.
+        open.question = .{
+            .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+            .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+        };
+        try std.testing.expectEqual(@as(?composer_menu.Surface, .sessions), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
+        try app.input_runtime.textReplacementState().replace(alloc, "search");
+
+        try feedRoutingBytes(&app, &.{byte});
+
+        try std.testing.expect(open.question != null);
+        try std.testing.expect(persistence.fork_menu.active());
+        try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { bytes: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .bytes = "\x08", .want = "one two thre" },
+        .{ .bytes = "\x17", .want = "one two " },
+        .{ .bytes = "\x15", .want = "" },
+        .{ .bytes = "\x01X", .want = "Xone two three" },
+        .{ .bytes = "\x01\x05Y", .want = "one two threeY" },
+        .{ .bytes = "\x02Z", .want = "one two threZe" },
+    };
+    for (cases) |case| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, "one two three");
+        try feedRoutingBytes(&app, case.bytes);
+        try std.testing.expectEqualStrings(case.want, app.input_runtime.edit_state.input.items);
+    }
+}
+
+test "the control keys /fork's question drops still reach the sign-in picker alone" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(RoutingSignInStage)) |stage| {
+        for (routing_control_edit_bytes) |byte| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try openRoutingSignInStage(&app, stage);
+            app.prompt_retry_after_auth = true;
+
+            try feedRoutingBytes(&app, &.{byte});
+
+            switch (stage) {
+                // The key field takes every key: Backspace deletes, and it
+                // drops the others.
+                .key_field => {
+                    try std.testing.expect(app.auth.apiKeyEntryActive());
+                    try std.testing.expectEqualStrings(if (byte == 0x08) "a" else "ab", app.auth.api_key_input.items);
+                    try std.testing.expect(app.prompt_retry_after_auth);
+                },
+                .sign_in => {
+                    try std.testing.expect(app.auth.signInEntryActive());
+                    try std.testing.expect(app.prompt_retry_after_auth);
+                },
+                // Backspace deletes from the search; any other edit closes
+                // the picker and ends the prompt that waits for it.
+                .team_search => if (byte == 0x08) {
+                    try std.testing.expect(app.auth.teamPickerActive());
+                    try std.testing.expectEqualStrings("v", app.auth.team_query.items);
+                    try std.testing.expect(app.prompt_retry_after_auth);
+                } else {
+                    try std.testing.expect(!app.auth.pickerView().active);
+                    try std.testing.expect(!app.prompt_retry_after_auth);
+                },
+            }
+        }
+    }
 }
 
 test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {

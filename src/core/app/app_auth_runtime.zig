@@ -5818,6 +5818,7 @@ const StartupCredentialTestEnv = struct {
 const StartupCredentialApp = struct {
     alloc: std.mem.Allocator = std.testing.allocator,
     auth: auth_runtime.Runtime = .{},
+    provider_selection: provider_runtime.Runtime = .{ .alloc = std.testing.allocator, .active_provider = .gateway },
     main_agent: struct {
         submission: @import("input_submit_runtime.zig").State = .{},
     } = .{},
@@ -5844,9 +5845,18 @@ const StartupCredentialApp = struct {
     } = .{},
     warmups: usize = 0,
     notices: usize = 0,
+    notice_buf: [512]u8 = undefined,
+    notice_len: usize = 0,
 
-    fn writeDomainNotice(self: *@This(), _: types.SemanticNotice, _: bool) !void {
+    fn lastNotice(self: *const @This()) []const u8 {
+        return self.notice_buf[0..self.notice_len];
+    }
+
+    fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
         self.notices += 1;
+        const n = @min(notice.body.len, self.notice_buf.len);
+        @memcpy(self.notice_buf[0..n], notice.body[0..n]);
+        self.notice_len = n;
     }
 
     pub fn startModelCacheWarmup(self: *@This()) void {
@@ -5990,6 +6000,139 @@ test "quitting during the launch lookup waits for its worker" {
     try std.testing.expect(auth.beginStartupCredentialLoad(.{ .provider = .gateway, .preferred = .ai_gateway_api_key }));
     auth.deinit(alloc);
     try std.testing.expect(!auth.startupCredentialPending());
+}
+
+test "a deferred Google launch resolves plan login, Gemini API key, and surfaces Google failures" {
+    const google_session = @import("../auth/google_session.zig");
+    const alloc = std.testing.allocator;
+    const runtime = Runtime(StartupCredentialApp);
+
+    // 1. Google AI Ultra plan login from injected Keychain is adopted after the first frame.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .value = try google_session.testKeychainLoginJsonAlloc(alloc, "ya29.fxsentinel-p1-tui-plan"),
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = null }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expectEqual(@as(?credentials.Source, .google_subscription), app.auth.credentialSource());
+        try std.testing.expectEqualStrings("ya29.fxsentinel-p1-tui-plan", app.auth.selected_credential.?.token);
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqual(@as(usize, 0), app.notices);
+        try std.testing.expectEqual(@as(usize, 1), app.model_cache.resets);
+        try std.testing.expectEqual(@as(usize, 1), app.warmups);
+    }
+
+    // 2. Stored Gemini API key is adopted after the first frame when no Google plan login exists.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+        try gemini_api_key.save(alloc, "AIza-fxsentinel-p1-tui-stored-key");
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = .gemini_api_key }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.auth.credentialSource());
+        try std.testing.expectEqualStrings("AIza-fxsentinel-p1-tui-stored-key", app.auth.selected_credential.?.token);
+        try std.testing.expect(!app.auth.pickerView().active);
+        try std.testing.expectEqual(@as(usize, 0), app.notices);
+        try std.testing.expectEqual(@as(usize, 1), app.model_cache.resets);
+    }
+
+    // 3. Damaged Google session surfaces today's Google damaged-session message without leaking secrets.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .value = try alloc.dupe(u8, "{corrupt-fxsentinel-p1-damaged"),
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = null }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expect(app.auth.credentialSource() == null);
+        try std.testing.expectEqual(@as(usize, 1), app.notices);
+        try std.testing.expectEqualStrings(credentials.google_session_damaged_message, app.lastNotice());
+        try std.testing.expect(std.mem.find(u8, app.lastNotice(), "fxsentinel-p1-damaged") == null);
+    }
+
+    // 4. Keychain read failure for Google surfaces Google's failure notice.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{
+            .{ "HOME", home },
+            .{ "GEMINI_API_KEY", "" },
+            .{ "FX_DISABLE_KEYCHAIN", "1" },
+        });
+        defer env.deinit(alloc);
+
+        var fake_google: google_session.FakeGoogleKeychain = .{
+            .alloc = alloc,
+            .load_err = error.KeychainReadFailed,
+        };
+        defer fake_google.deinit();
+        fake_google.install();
+        defer google_session.FakeGoogleKeychain.uninstall();
+
+        var app: StartupCredentialApp = .{ .provider_selection = .{ .alloc = alloc, .active_provider = .google } };
+        defer app.auth.deinit(app.alloc);
+        try std.testing.expect(app.auth.beginStartupCredentialLoad(.{ .provider = .google, .preferred = .google_subscription }));
+        try app.waitForStartupCredential();
+        try runtime.collectStartupCredentialFacts(&app);
+
+        try std.testing.expect(app.auth.credentialSource() == null);
+        try std.testing.expectEqual(@as(usize, 1), app.notices);
+        try std.testing.expect(std.mem.startsWith(u8, app.lastNotice(), "Google: "));
+    }
 }
 
 test "parseLogoutCommandArgs parses google --disconnect and rejects invalid flags" {
