@@ -37,6 +37,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
+const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const app_control_runtime = @import("app_control_runtime.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -85,6 +86,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -479,9 +482,12 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             handoff.deinit(alloc);
         }
         reportShutdownFailure(deps, err);
+        if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.SessionNotSaved);
         return .{ .exit = 1 };
     }
     if (relaunch_request) |request| {
+        // Before the exec, which never returns when it starts the new fx.
+        if (folder_relaunch) |*relaunch| writeFolderRelaunchSkipped(alloc, deps, relaunch, error.UpdateRestartsInstead);
         if (handoff_value) |value| {
             var handoff = value;
             defer handoff.deinit(alloc);
@@ -651,11 +657,14 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    // As the upgrade relaunch reads it: once an update renamed the new fx over
+    // this one's file, Linux names it "<path> (deleted)", and the restart
+    // starts the fx installed at the path.
+    const exe_path = upgrade_helpers.currentExecutablePath(&exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     // `std.process.replace` keeps the process folder on Linux whatever its
     // `cwd` says, so the folder changes here.
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
-    const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
+    const argv = relaunch.argv(alloc, exe_path) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
@@ -684,6 +693,15 @@ fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app
     };
     defer alloc.free(message);
     writeStderr(deps, message);
+}
+
+/// The exit does not run the folder restart the question asked for (D112),
+/// for `reason`, so it says what a failed restart says: the launch prompt it
+/// would not have sent, how to resume the session from its folder, and that
+/// the prompt it would have sent was not sent (R3.8).
+fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch, reason: anyerror) void {
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
+    writeFolderRelaunchFailure(deps, reason, relaunch);
 }
 
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
@@ -780,6 +798,7 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .inspect_mcp_profile_config = cfg.inspect_mcp_profile_config,
         .inspect_mcp_local_config = cfg.inspect_mcp_local_config,
         .load_mcp_host = cfg.load_mcp_host,
+        .mcp_server_names = cfg.mcp_server_names,
         .acp_runner = cfg.acp_runner,
     };
 }
@@ -1147,6 +1166,9 @@ const TestCapture = struct {
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
     upgrade_previous_revision: ?[]const u8 = null,
+    /// The folder restart `TestApp` hands to the exit; its prompts are owned
+    /// by `std.testing.allocator`, and the exit frees them.
+    folder_relaunch: ?app_session_runtime.FolderRelaunch = null,
     /// Whether `TestApp` reports a program resume token to the relaunch.
     resume_token_kept: bool = true,
     program_resume_clears: usize = 0,
@@ -1178,6 +1200,8 @@ const TestCapture = struct {
 
     fn deinit(self: *TestCapture) void {
         active_capture = null;
+        // A folder restart the exit never took, such as when the run failed.
+        if (self.folder_relaunch) |*relaunch| relaunch.deinit(std.testing.allocator);
         self.stderr.deinit();
         self.stdout.deinit();
     }
@@ -1338,6 +1362,12 @@ const TestApp = struct {
             request.previous_revision_len = @intCast(revision.len);
         }
         return request;
+    }
+
+    pub fn takeSessionFolderRelaunch(_: *TestApp) ?app_session_runtime.FolderRelaunch {
+        const relaunch = active_capture.?.folder_relaunch;
+        active_capture.?.folder_relaunch = null;
+        return relaunch;
     }
 
     pub fn hasProgramResumeToken() bool {
@@ -1638,6 +1668,144 @@ test "an upgrade relaunch whose control dir cannot be handed over quits instead 
 
     try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
     try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "could not hand its control dir to the new version") != null);
+}
+
+/// Which launch prompt a test's folder restart holds: the one it sends in the
+/// session it opens, or the one it prints because it was for another session.
+const FolderRestartPrompt = enum { sends, prints };
+
+/// A folder restart into `folder-session` in a folder that does not exist,
+/// which holds `prompt` as its launch prompt.
+fn testFolderRelaunch(prompt: []const u8, kind: FolderRestartPrompt) !app_session_runtime.FolderRelaunch {
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/no/such/folder/fx-test", "folder-session");
+    const text = try std.testing.allocator.dupe(u8, prompt);
+    switch (kind) {
+        .sends => relaunch.launch_prompt = text,
+        .prints => relaunch.unsent_prompt = text,
+    }
+    return relaunch;
+}
+
+/// What the exit says, once, about a folder restart it does not run for `reason`.
+fn folderRestartSkippedText(comptime kind: FolderRestartPrompt, comptime reason: []const u8) []const u8 {
+    const unsent = "fx: the first prompt of the launch was for another session, so it was not sent:\nLAUNCH_PROMPT\n";
+    const resume_line = "fx: couldn't start again in /no/such/folder/fx-test: " ++ reason ++ "\nResume the session from that folder with:\nfx --resume folder-session\n";
+    return switch (kind) {
+        .prints => unsent ++ resume_line,
+        .sends => resume_line ++ "The launch's first prompt was not sent.\n",
+    };
+}
+
+test "a save failure that stops the folder restart says what became of the launch prompt, and how to resume (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.shutdown_failure = error.TestSaveFailed;
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+        try std.testing.expectEqualStrings(
+            "fx: couldn't save the session: test save failed\n" ++ comptime folderRestartSkippedText(kind, "session not saved"),
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "an update relaunch that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+        // Said before the exec, so an exec that starts the new fx keeps it in the scrollback too.
+        try std.testing.expectEqualStrings(
+            comptime folderRestartSkippedText(kind, "update restarts instead") ++
+                "fx: update installed, but relaunch failed: invalid exe\nResume this session with:\nfx --resume session-123\n",
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "an update relaunch with no handoff that goes ahead of a folder restart says first what became of the launch prompt (R3.8, D112)" {
+    const alloc = std.testing.allocator;
+    inline for (.{ FolderRestartPrompt.prints, FolderRestartPrompt.sends }) |kind| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        // No `resume_handoff_id`, so the shutdown hands over no session.
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+        try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+        try std.testing.expectEqualStrings(
+            comptime folderRestartSkippedText(kind, "update restarts instead") ++
+                "fx: update installed, but no validated resume handoff was available. Your conversation remains on disk; run `" ++ doctor_areas.Area.command(.sessions) ++ "`.\n",
+            capture.stderr.written(),
+        );
+    }
+}
+
+test "a save failure that stops a bare fx --resume's folder restart prints its launch prompt as for no session (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.shutdown_failure = error.TestSaveFailed;
+    var relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+    // `fx -r -- <prompt>` named no session.
+    relaunch.unsent_named_session = false;
+    capture.folder_relaunch = relaunch;
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqualStrings(
+        "fx: couldn't save the session: test save failed\n" ++
+            "fx: the launch named no session, so its first prompt was not sent:\nLAUNCH_PROMPT\n" ++
+            "fx: couldn't start again in /no/such/folder/fx-test: session not saved\nResume the session from that folder with:\nfx --resume folder-session\n",
+        capture.stderr.written(),
+    );
+}
+
+test "a folder restart the exit never takes, because the run failed, is freed with the capture" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.run_error = error.TestRunFailed;
+    capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+
+    try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+
+    // Still the capture's: `std.testing.allocator` reports it as a leak unless `TestCapture.deinit` frees it.
+    try std.testing.expect(capture.folder_relaunch != null);
+}
+
+test "a folder restart that fails to start prints the launch prompt it would not have sent once (R3.8)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", .prints);
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    // The folder does not exist, so the restart fails before it replaces the process.
+    try std.testing.expectEqual(@as(usize, 0), capture.replace_calls);
+    const written = capture.stderr.written();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "LAUNCH_PROMPT"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "fx --resume folder-session\n"));
 }
 
 test "app entry relaunches only after teardown with the validated handoff" {

@@ -247,6 +247,7 @@ test "catalog sends an fx login team as teamId and other teams in the team heade
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.url});
         var recorder: RecordingTransport = .{};
         var transport: host_stream.Transport = .{
             .context = &recorder,

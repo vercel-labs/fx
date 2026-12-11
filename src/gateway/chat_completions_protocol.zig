@@ -682,6 +682,8 @@ const ReasoningPart = struct {
 
 const Deltas = struct {
     content: ?[]const u8 = null,
+    /// This chunk holds the reply's first reasoning text or detail.
+    reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
 };
 
@@ -722,6 +724,9 @@ pub const Reducer = struct {
     reasoning: [2]ReasoningPart = @splat(.{}),
     reasoning_details: ReasoningPart = .{},
     reasoning_bytes: usize = 0,
+    /// A reasoning text or detail of this reply arrived. Chat Completions has
+    /// no start event, so the first one is the start.
+    reasoning_seen: bool = false,
     refusal_seen: bool = false,
     finish_reason: ?types.ProviderFinishReason = null,
     phase: enum { receiving, finished, done, closed } = .receiving,
@@ -821,7 +826,12 @@ pub const Reducer = struct {
         // chunk; it says nothing, so it counts as absent.
         if (non_null(delta, "function_call")) |value| if (!empty_function_call(value)) return error.InvalidChunk;
         if (non_null(delta, "audio") != null) return error.InvalidChunk;
+        const details_start = self.reasoning_details.bytes.items.len;
         const reasoning_delta = try self.accept_reasoning(delta);
+        const reasoned = reasoning_delta[0] != null or reasoning_delta[1] != null or
+            self.reasoning_details.bytes.items.len > details_start;
+        const reasoning_started = reasoned and !self.reasoning_seen;
+        self.reasoning_seen = self.reasoning_seen or reasoned;
         const content_start = self.content.items.len;
         if (non_null(delta, "content")) |value| try append_bounded(self.alloc, &self.content, try string(value), self.limits.content_bytes, error.ContentTooLarge);
         if (non_null(delta, "refusal")) |value| {
@@ -837,6 +847,7 @@ pub const Reducer = struct {
         }
         return .{
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
+            .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
         };
     }
@@ -1204,6 +1215,10 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
         if (events) |sink| {
+            if (deltas.reasoning_started) {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                sink.emit(.reasoning_started);
+            }
             for (deltas.reasoning) |delta| if (delta) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .reasoning_delta = text });
@@ -1269,7 +1284,6 @@ test "chat completions reasoning fields survive a completed response" {
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
-            errdefer std.debug.print("failed case: {s}\n", .{fragment});
             const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":\"{s}\"}}}}]}}", .{ field, fragment });
             defer alloc.free(chunk);
             try test_accept(&reducer, chunk);
@@ -1677,6 +1691,40 @@ test "chat completions reasoning presentation checks cancellation before content
         }
         try std.testing.expectEqual(@as(usize, 1), observer.reasoning_count);
         try std.testing.expectEqual(@as(usize, if (cancel) 0 else 1), observer.content_count);
+    }
+}
+
+test "chat completions reasoning start: the first reasoning item of a reply says so once, also an encrypted one, and an empty field does not" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const encrypted = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\",\"index\":0}]}}]}";
+    const cases = [_]struct { name: []const u8, chunks: []const []const u8, kinds: []const u8 }{
+        .{ .name = "encrypted details", .chunks = &.{ encrypted, encrypted, test_text }, .kinds = "reasoning_started;content_delta;" },
+        .{ .name = "reasoning text", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think \"}}]}", "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}", test_text }, .kinds = "reasoning_started;reasoning_delta;reasoning_delta;content_delta;" },
+        .{ .name = "empty and null fields", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\",\"reasoning_content\":null,\"reasoning_details\":null}}]}", test_text }, .kinds = "content_delta;" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        for (case.chunks) |chunk| try wire.print(std.testing.allocator, "data: {s}\n\n", .{chunk});
+        try wire.print(std.testing.allocator, "data: {s}\n\ndata: [DONE]\n\n", .{test_stop});
+        var kinds: Kinds = .{};
+        defer kinds.names.deinit(std.testing.allocator);
+        var flag = std.atomic.Value(bool).init(false);
+        var source = std.Io.Reader.fixed(wire.items);
+        var result = try consume_stream(std.testing.allocator, &source, test_request(), .{}, .{ .context = &kinds, .emit_fn = Kinds.emit }, &flag, null);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!kinds.failed);
+        try std.testing.expectEqualStrings(case.kinds, kinds.names.items);
     }
 }
 
@@ -2997,7 +3045,8 @@ test "chat completions reducer caps events content identities arguments tools an
         .{ .limits = .{ .arguments_bytes = 2 }, .chunk = test_call, .failure = error.ArgumentsTooLarge },
         .{ .limits = .{ .tool_calls = 0 }, .chunk = test_call, .failure = error.TooManyTools },
         .{ .limits = .{}, .chunk = text_utils.repeat("[", 65) ++ text_utils.repeat("]", 65), .failure = error.JsonTooDeep },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_tool_request(), case.limits);
         defer reducer.deinit();
         try std.testing.expectError(case.failure, reducer.accept(case.chunk, false));
@@ -3367,7 +3416,8 @@ test "chat completions exact wire and aggregate delta bounds include the termina
         .{ .limits = .{ .total_wire_bytes = test_text.len }, .failure = error.StreamTooLarge },
         .{ .limits = .{ .events = 1 }, .failure = error.TooManyEvents },
         .{ .limits = .{ .content_bytes = 9 }, .failure = error.ContentTooLarge },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_request(), case.limits);
         defer reducer.deinit();
         try test_accept(&reducer, test_text);

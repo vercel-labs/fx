@@ -926,8 +926,10 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         FieldSwitchScan(
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
-            "over the sink and no @field of its session log's case, `v2` (RULES.md R6.6). Call the sink:",
-            fields=("v2",),
+            "over the sink, no @field of its session log's case, `v2`, and no @field that picks the store by the "
+            "build target (RULES.md R6.6). Call the sink:",
+            # The store picks the Scan above finds as names, named by a string.
+            fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
         ),
     ),
@@ -1226,6 +1228,9 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
 
 
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
+    # A banned file or folder that moved would leave the rule nothing to guard.
+    for place in (*rule.banned, *rule.step_banned):
+        tree.need(place, folder=not place.endswith(".zig"))
     sources = tree.sources(rule.folder)
     own = set(sources)
     tree.load(sources)
@@ -1429,7 +1434,10 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     sources = tree.files(".", f":(exclude){rule.module}")
     tree.need(rule.module)
-    tree.load(sources)
+    tree.load([*sources, rule.module])
+    # A constant that the module renamed would leave the rule nothing to match.
+    if not any(not is_test and public and name == rule.constant for _first, _last, is_test, public, name in tree.facts_of(rule.module).decls):
+        raise CheckError(f"{rule.module} does not declare the pub constant {rule.constant} that a boundary rule names")
     found = []
     for source in sources:
         # An import path that names no file fails the check here too.
