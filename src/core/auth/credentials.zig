@@ -1907,7 +1907,9 @@ const ExpiredFxLoginFixture = struct {
 };
 
 const FxLoginRefreshProbe = struct {
-    token_disposition: oauth_transport.Disposition,
+    /// The token request's HTTP status, which sets its disposition as every
+    /// transport does: `accepted` only for a 200.
+    token_status: u16 = 200,
     token_body: []const u8,
     auth_path_to_make_read_only: ?[]const u8 = null,
     /// Replaced by a folder during the token request, so neither saving the
@@ -1951,13 +1953,11 @@ const FxLoginRefreshProbe = struct {
             },
             else => return error.UnexpectedOAuthRequest,
         };
-        const disposition: oauth_transport.Disposition = if (self.calls == 0)
-            .accepted
-        else
-            self.token_disposition;
+        const status: u16 = if (self.calls == 0) 200 else self.token_status;
         self.calls += 1;
         return .{
-            .disposition = disposition,
+            .disposition = if (status == 200) .accepted else .rejected,
+            .status = status,
             .body = try alloc.dupe(u8, response_body),
         };
     }
@@ -2056,7 +2056,7 @@ fn expectReplaceRejected(fixture: *const SavedLoginFixture, saved: []const u8, r
     const alloc = fixture.alloc;
     const before = try fixture.readSaved();
     defer alloc.free(before);
-    var refresh = FxLoginRefreshProbe{ .token_disposition = .accepted, .token_body = rotated_fx_login_body };
+    var refresh = FxLoginRefreshProbe{ .token_body = rotated_fx_login_body };
     var credential = (try refreshFxLoginCredential(alloc, refresh.provider(), rejected)) orelse return error.TestUnexpectedResult;
     defer credential.deinit(alloc);
     const after = try fixture.readSaved();
@@ -2341,12 +2341,72 @@ test "a forced Codex or Grok refresh rotates only a rejected or expired saved lo
     });
 }
 
+/// A Codex or Grok token endpoint that refuses every refresh with `status`
+/// and an `invalid_grant` body, and counts the refreshes it gets.
+const RefusingSubscriptionIssuer = struct {
+    status: u16,
+    token_calls: usize = 0,
+
+    fn provider(self: *RefusingSubscriptionIssuer) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: std.mem.Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RefusingSubscriptionIssuer = @ptrCast(@alignCast(raw.?));
+        if (request.method == .get) return error.UnexpectedOAuthRequest;
+        self.token_calls += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, "{\"error\":\"invalid_grant\"}") };
+    }
+};
+
+/// Refreshes the saved Codex or Grok login through `transport`, whatever it holds.
+fn forceSubscriptionRefresh(alloc: std.mem.Allocator, which: Subscription, transport: oauth_transport.Provider) !?Credential {
+    return switch (which) {
+        .codex => refreshChatGptCredential(alloc, transport, null),
+        .grok => refreshGrokCredential(alloc, transport, null),
+    };
+}
+
+test "a Codex or Grok refresh refused with a 429 or a 5xx keeps the saved login, whatever its body says" {
+    const alloc = std.testing.allocator;
+    for ([_]Subscription{ .codex, .grok }) |which| {
+        const request_failed: anyerror = switch (which) {
+            .codex => error.ChatGptOAuthRequestFailed,
+            .grok => error.GrokOAuthRequestFailed,
+        };
+        for ([_]u16{ 429, 502 }) |status| {
+            var fixture = try savedSubscriptionLogin(alloc, which, "saved-access", io_mod.milliTimestamp() + hour_ms);
+            defer fixture.deinit();
+            const saved = try fixture.readSaved();
+            defer alloc.free(saved);
+            var issuer: RefusingSubscriptionIssuer = .{ .status = status };
+            try std.testing.expectError(request_failed, forceSubscriptionRefresh(alloc, which, issuer.provider()));
+            try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+            const kept = try fixture.readSaved();
+            defer alloc.free(kept);
+            try std.testing.expectEqualStrings(saved, kept);
+        }
+    }
+}
+
+test "a Codex or Grok refresh refused with a 400 that says invalid_grant ends the saved login" {
+    const alloc = std.testing.allocator;
+    for ([_]Subscription{ .codex, .grok }) |which| {
+        var fixture = try savedSubscriptionLogin(alloc, which, "saved-access", io_mod.milliTimestamp() + hour_ms);
+        defer fixture.deinit();
+        var issuer: RefusingSubscriptionIssuer = .{ .status = 400 };
+        try std.testing.expectError(error.CredentialRefreshRejected, forceSubscriptionRefresh(alloc, which, issuer.provider()));
+        try std.testing.expectEqual(@as(usize, 1), issuer.token_calls);
+        try std.testing.expectError(error.FileNotFound, fixture.readSaved());
+    }
+}
+
 test "an invalid fx login refresh retires the rejected session" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .rejected,
+        .token_status = 400,
         .token_body = "{\"error\":\"invalid_grant\"}",
     };
 
@@ -2361,12 +2421,37 @@ test "an invalid fx login refresh retires the rejected session" {
     try std.testing.expect(persisted == null);
 }
 
+test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, whatever its body says" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 429, 502 }) |status| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        var refresh = FxLoginRefreshProbe{
+            .token_status = status,
+            .token_body = "{\"error\":\"invalid_grant\"}",
+        };
+
+        sign_in_trace.reset();
+        defer sign_in_trace.reset();
+        try std.testing.expectError(
+            error.OAuthRequestFailed,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        try std.testing.expectEqual(@as(usize, 2), refresh.calls);
+        const kept = try fixture.readSaved();
+        defer alloc.free(kept);
+        try std.testing.expectEqualStrings(saved, kept);
+        try expectIssuerFailure("step=token err=OAuthRequestFailed", "login_deleted=false");
+    }
+}
+
 test "an fx login refresh without a rotated refresh token retires the session" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
     };
 
@@ -2391,7 +2476,6 @@ test "a malformed successful fx login refresh retires the session" {
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{}",
     };
 
@@ -2411,7 +2495,6 @@ test "an fx login refresh retires the consumed token when durable replacement fa
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
         .auth_path_to_make_read_only = fixture.auth_path,
     };
@@ -2435,7 +2518,6 @@ test "an fx login refresh whose save and delete both fail says the login was not
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
     var refresh = FxLoginRefreshProbe{
-        .token_disposition = .accepted,
         .token_body = "{\"access_token\":\"new-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
         .auth_path_to_make_folder = fixture.auth_path,
     };
