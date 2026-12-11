@@ -5440,31 +5440,37 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     // The open's admission reads the server's list to learn the tool's names; the list stalls, and the cancel must
     // end that read at once instead of after the 30-second operation timeout.
     const root = createRoot("permission-lookup-cancel", MODERN_FIXTURE, { mode: "stall_list", operationTimeoutMs: 30_000 });
+    const tracePath = join(root.root, "trace.log");
     gateway = startFakeGateway([
       fakeGatewayToolCall("open_stalled", "toolbox", { open: "mcp_fixture_echo" }),
       fakeGatewayFinalText("Unexpected continuation."),
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Open the fixture tool"], {
-      cwd: root.workspace, env: fxChildEnv(fixtureEnv(root, gateway)), stdout: "ignore", stderr: "ignore",
+      cwd: root.workspace,
+      env: fxChildEnv({ ...fixtureEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool" }),
+      stdout: "ignore",
+      stderr: "ignore",
     });
     try {
+      // fx starts the server for the open itself, so the run's one tools/list, written after fx traced the open's
+      // call, is the read the open's permission check waits on.
+      const opened = () => existsSync(tracePath) && /event=tool_call [^\n]*call_id=open_stalled/.test(readFileSync(tracePath, "utf8"));
       const listed = () => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list");
-      const deadline = Date.now() + 10_000;
-      while ((gateway.requests.length < 1 || !listed()) && Date.now() < deadline) await Bun.sleep(10);
+      expect(await waitForCondition(() => opened() && listed(), 10_000)).toBe(true);
       expect(gateway.requests).toHaveLength(1);
-      expect(listed()).toBe(true);
-      // Let the open reach the stalled read.
-      await Bun.sleep(300);
       const sent = Date.now();
       proc.kill("SIGINT");
-      const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(2_000).then(() => false)]);
+      // A bound, not a wait for an event: the test proves fx exits this soon after the signal, where it waited for the
+      // 30-second operation timeout before.
+      const CANCEL_EXIT_BOUND_MS = 2_000;
+      const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(CANCEL_EXIT_BOUND_MS).then(() => false)]);
       expect(exited).toBe(true);
-      expect(Date.now() - sent).toBeLessThan(2_000);
+      expect(Date.now() - sent).toBeLessThan(CANCEL_EXIT_BOUND_MS);
       // An exit by the signal itself is what a shell reports as 130.
       expect({ code: proc.exitCode, signal: proc.signalCode }).toEqual(proc.exitCode === null ? { code: null, signal: "SIGINT" } : { code: 130, signal: null });
       expect(gateway.requests).toHaveLength(1);
     } finally {
-      if (proc.exitCode === null) proc.kill("SIGKILL");
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
       await proc.exited;
       if (existsSync(root.wireLogPath)) await expectFixtureProcessesExited(readWire(root.wireLogPath));
     }

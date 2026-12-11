@@ -243,14 +243,15 @@ describe("a subagent's fx mcp call", () => {
   const childRun = { id: "child_run", name: "toolbox", args: { run: hashedEcho, arguments: { text: "hi" } } };
 
   test("a subagent's own toolbox run is checked by the tool's both names: a deny of every MCP tool and an ask by its permission name asks, not refuses", async () => {
-    // fx ask has no one to answer the child's approval request, so the run waits on it and is stopped; the trace shows
-    // whether the live check refused the call or the child asked.
+    // fx ask has no one to answer the child's approval request, so fx is stopped once the trace says the child waits
+    // on it; the trace shows whether the live check refused the call or the child asked.
     const run = await runPaths({
       bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { "mcp_*": "deny", mcp_linear_dev_echo: "ask" },
       extraServers: ["linear", "linear_dev"], childServers: ["linear", "linear_dev"], only: [], label: "live-ask-by-permission-name",
-      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, timeoutMs: 20_000, extra: [childRun],
+      env: { FX_TRACE_SCOPES: "subagent,permission", FX_TRACE_STDERR: "1" }, stopWhen: "event=approval_wait_registered", extra: [childRun],
     });
     expect(run.stderr).not.toContain("event=live_authority_rejected");
+    expect(run.stopped).toBe(true);
     expect(run.stderr).toMatch(/event=permission_requested [^\n]*call_id=child_run/);
     expect(run.stderr).toContain("event=approval_wait_registered");
     expect(run.fixtureCalls).toEqual([]);
