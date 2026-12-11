@@ -5616,6 +5616,12 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             // A line end between the open and its close, on a collapsed
             // log, ends the span for the retint.
             sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
+            // The same on a log that did not collapse (FXC-3844).
+            sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
+            // A foreground and a background, then bold on and off past the
+            // log's bound: the collapsed log holds each color as an escape
+            // of its own, and the restore writes both (FXC-3844).
+            "\x1b[38;5;1m\x1b[48;5;2m" ++ @import("../../core/shared/text_utils.zig").repeat("\x1b[1m\x1b[22m", 40) ++ "x",
         }) ++ @import("fuzz_corpus").sgr_state.*),
     });
 }
@@ -5645,14 +5651,14 @@ fn fuzzSgrState(_: void, smith: *std.testing.Smith) !void {
         // The log before the flip, line ends kept, as the retint reads it:
         // a line end ends every span for the retint's close pairing.
         var before: [RestoreLog.max_bytes]u8 = undefined;
-        const restore_before = before[0..reader.restore_log.len];
-        @memcpy(restore_before, reader.restore_log.bytes[0..reader.restore_log.len]);
+        const log_before = before[0..reader.restore_log.len];
+        @memcpy(log_before, reader.restore_log.bytes[0..reader.restore_log.len]);
         const collapsed = reader.restore_log.collapsed;
         shared_theme.activate(flip.to);
         try reader.retintForTheme(std.testing.allocator, flip.from, flip.to);
         var opens: [SgrState.max_opens_bytes]u8 = undefined;
         _ = try expectWholeOpensWithin(reader.sgr, &opens);
-        try expectRestoreDrawsRetint(&reader, if (collapsed) restore_before else text, flip.from, flip.to);
+        try expectRestoreDrawsRetint(&reader, if (collapsed) log_before else text, flip.from, flip.to);
     }
 }
 
@@ -5672,9 +5678,10 @@ fn expectStateReadsLog(reader: *const AssistantPacer) !void {
 /// and the pacer writes no restore, leaves the state that
 /// `theme_retint.rewrite` of `text` leaves, both read under the active theme
 /// (`tests/tla/assistant_stream/RestoreReplay.tla` `RestoreMatchesRetint`).
-/// For a log that collapsed before the flip, `text` is its last restore,
-/// which the transcript holds and retints: the rest of the span draws what
-/// that retint draws.
+/// `text` is the shown text, which the transcript retints, so a log that
+/// lost part of it fails here. For a log that collapsed before the flip,
+/// whose restore stands for the text before it, `text` is the log before
+/// the flip, line ends kept, as `retintForTheme` reads it.
 fn expectRestoreDrawsRetint(reader: *const AssistantPacer, text: []const u8, from: shared_theme.Theme, to: shared_theme.Theme) !void {
     const alloc = std.testing.allocator;
     var buf: [RestoreLog.max_bytes]u8 = undefined;
