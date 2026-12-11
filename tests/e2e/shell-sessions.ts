@@ -328,13 +328,15 @@ export class Shell {
   }
 
   /// `/fork` with the prompt `up` rows above the newest selected, and the
-  /// fork it opened. The fork's prompt is left out of the composer.
+  /// fork it opened. The menu opens on the row below the newest prompt
+  /// (D116), so that takes one more Up. The fork's prompt is left out of the
+  /// composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/fork");
       await this.session.waitForText("enter fork", TIMEOUT);
-      for (let n = 0; n < up; n++) await this.session.sendKeys("Up");
+      for (let n = 0; n <= up; n++) await this.session.sendKeys("Up");
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session forked", TIMEOUT);
       await settled(this.session);
