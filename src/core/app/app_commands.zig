@@ -1643,11 +1643,16 @@ pub fn Handlers(comptime App: type) type {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
         }
 
-        /// Closes every menu that holds `agent`'s composer but the agent
-        /// list, before `agent` leaves the screen, so each gives the draft it
-        /// set aside back to `agent` (`composer_menu.agent_switch_keeps`).
-        pub fn closeComposerMenusForSwitch(app: *App, agent: anytype) void {
+        /// Closes what the footer shows for `agent` before it leaves the
+        /// screen, the one list of what an agent switch closes (R1.8): every
+        /// menu that holds its composer but the agent list, so each gives the
+        /// draft it set aside back to `agent`
+        /// (`composer_menu.agent_switch_keeps`), and the panels, which showed
+        /// that agent's screen, as the agent list's open closes them
+        /// (`closeFooterMenus`). A `$` skill list follows the draft instead.
+        pub fn closeFooterMenusForSwitch(app: *App, agent: anytype) void {
             _ = closeComposerMenus(app, agent, "agent_switched", composer_menu.agent_switch_keeps);
+            closePanelsIfPresent(app);
         }
 
         fn inputRuntimeHas(comptime field: []const u8) bool {

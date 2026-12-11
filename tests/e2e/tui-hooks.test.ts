@@ -1290,6 +1290,31 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// SessionEnd reports the mode the session works in when it ends, not the one it started in.
+test.skipIf(!tmuxAvailable())(
+  "SessionEnd after a Shift+Tab switch reports the mode the session ends in",
+  async () => {
+    const fixture = makeFixture();
+    const payload = join(fixture.workspace, "session-end.json");
+    // The hook keeps its input under a temporary name and renames it, so the file is whole once it exists.
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-mode", `cat > '${payload}.part' && mv '${payload}.part' '${payload}'`));
+    await trust(fixture, "end-mode");
+    const { session } = await launch(fixture, [fakeGatewayFinalText("first answer")]);
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForText("first answer", TIMEOUT);
+
+    await session.sendKeys("BTab");
+    await session.waitForText("ask ·", 10_000);
+    await session.sendText("/new");
+    await untilChange(fixture.workspace, () => existsSync(payload));
+    const sent = JSON.parse(readFileSync(payload, "utf8")) as { hook_event_name: string; permission_mode: string };
+    expect(`${sent.hook_event_name} ${sent.permission_mode}`).toBe("SessionEnd ask");
+  },
+  TEST_TIMEOUT,
+);
+
 // How long fx may take to end the processes of a SessionEnd hook that was still running when fx quit.
 const SESSION_END_GONE_MS = 10_000;
 
