@@ -1905,7 +1905,8 @@ fn appendCodePanelLine(
                 fallback_style.apply(remaining[0..rune.start]);
                 try appendCodeRow(alloc, out, continuation_indent, fallback_style, "?", fallback_style);
                 style = fallback_style;
-                remaining = remaining[rune.start + rune.len ..];
+                // The `?` takes the character's marks with it (`unitOnRow`).
+                remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
                 continuation = true;
                 continue;
             }
@@ -1974,7 +1975,8 @@ fn renderUnboxedCode(
                     try out.append(alloc, '?');
                     if (fallback_style.foreground != null) try out.appendSlice(alloc, "\x1b[0m");
                     style = fallback_style;
-                    remaining = remaining[rune.start + rune.len ..];
+                    // The `?` takes the character's marks with it (`unitOnRow`).
+                    remaining = remaining[display_width.marksRunEnd(remaining, rune.start + rune.len)..];
                     try out.append(alloc, '\n');
                     continuation = true;
                     continue;
@@ -7126,6 +7128,40 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
             "\x1b[2m──────\x1b[22m\n",
         wide_rune,
     );
+}
+
+// From #5422's deep review (FXC-3814): a code row too narrow for a wide
+// character drew `?` for it, but its marks went on to start the next row, on
+// the indent there.
+test "a code block row that draws a character as ? drops its marks" {
+    const alloc = std.testing.allocator;
+    const Case = struct { code: []const u8, cols: u16, marks_kept: usize };
+    for ([_]Case{
+        // Unboxed rows, at 5 columns and fewer.
+        .{ .code = "\u{65e5}\u{301}x", .cols = 1, .marks_kept = 0 },
+        .{ .code = "\u{65e5}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}x", .cols = 1, .marks_kept = 0 },
+        // A character that fits keeps its mark.
+        .{ .code = "e\u{301}\u{65e5}\u{301}x", .cols = 1, .marks_kept = 1 },
+        // A panel's rows, under the line's indent.
+        .{ .code = "     \u{65e5}\u{301}x", .cols = 6, .marks_kept = 0 },
+        .{ .code = "     \u{65e5}\u{301}\u{301}\u{301}x", .cols = 6, .marks_kept = 0 },
+    }) |case| {
+        const language = try alloc.dupe(u8, "");
+        defer alloc.free(language);
+        const code = try alloc.dupe(u8, case.code);
+        defer alloc.free(code);
+        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, case.cols);
+        defer alloc.free(rendered);
+        errdefer std.debug.print("code {f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.code), case.cols, std.zig.fmtString(rendered) });
+        try std.testing.expect(std.mem.find(u8, rendered, "?") != null);
+        try std.testing.expectEqual(case.marks_kept, std.mem.count(u8, rendered, "\u{301}"));
+        // The row after the `?` starts with the code after the marks.
+        var rows = std.mem.splitScalar(u8, rendered, '\n');
+        while (rows.next()) |row| {
+            const text = std.mem.trimStart(u8, row, " ");
+            try std.testing.expect(!std.mem.startsWith(u8, text, "\u{301}"));
+        }
+    }
 }
 
 test "renderCodeBlockForTranscript bounds highlighted rows across every supported width" {
