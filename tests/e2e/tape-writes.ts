@@ -1,17 +1,48 @@
 import { Buffer } from "node:buffer";
+import { closeSync, openSync, readSync } from "node:fs";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
+
+const TAPE_MAGIC = Buffer.from("FXTP\x01", "binary");
+/// The magic, the first size (two u16), the start time (i64), and the byte
+/// that holds the length of the fx version that follows.
+const TAPE_FIXED_HEADER_BYTES = TAPE_MAGIC.length + 2 + 2 + 8 + 1;
+const TAPE_LONGEST_HEADER_BYTES = TAPE_FIXED_HEADER_BYTES + 255;
 
 /// The bytes fx has written to the terminal so far, from the tape of a session
 /// that still runs: the payloads of its whole stdout frames, joined. A
 /// sequence that two writes split is whole here, input and resize frames add
 /// nothing, and a frame still half-written is waited for, within `timeoutMs`
 /// (`readWholeStdoutFrames`). fx records a write after the terminal takes it,
-/// so the newest write can still be missing.
+/// so the newest write can still be missing. A tape whose header fx has not
+/// finished writing has no frames yet.
 export async function writtenBytes(tapePath: string, timeoutMs: number): Promise<Buffer> {
+  if (tapeHeaderStillShort(tapeHeaderBytes(tapePath))) return Buffer.alloc(0);
   return Buffer.concat((await readWholeStdoutFrames(tapePath, timeoutMs)).map((frame) => frame.payload));
 }
 
 /// `writtenBytes` for the tape of a session that has ended.
 export function writtenBytesAfterExit(tapePath: string): Buffer {
   return Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload));
+}
+
+/// Whether `bytes`, the start of a tape, are a header that fx is still
+/// writing. fx creates the tape, then writes its fixed header and its version
+/// in two more writes (`src/core/workspace/record_tape.zig`), so a read in
+/// between finds fewer bytes than the header holds. Bytes that differ from
+/// the magic are a bad tape, not a header still being written.
+function tapeHeaderStillShort(bytes: Buffer): boolean {
+  const magicSoFar = bytes.subarray(0, TAPE_MAGIC.length);
+  if (!magicSoFar.equals(TAPE_MAGIC.subarray(0, magicSoFar.length))) return false;
+  if (bytes.length < TAPE_FIXED_HEADER_BYTES) return true;
+  return bytes.length < TAPE_FIXED_HEADER_BYTES + bytes.readUInt8(TAPE_FIXED_HEADER_BYTES - 1);
+}
+
+function tapeHeaderBytes(tapePath: string): Buffer {
+  const fd = openSync(tapePath, "r");
+  try {
+    const bytes = Buffer.alloc(TAPE_LONGEST_HEADER_BYTES);
+    return bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0));
+  } finally {
+    closeSync(fd);
+  }
 }

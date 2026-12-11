@@ -4747,6 +4747,13 @@ test.skipIf(!tmuxAvailable())(
     ]);
 
     const tapeText = async () => existsSync(tapePath) ? (await writtenBytes(tapePath, TIMEOUT)).toString("latin1") : "";
+    // fx records a write after the terminal takes it, so the pane can show a
+    // marker before the tape holds it.
+    const tapeTextWith = async (marker: string, description: string): Promise<string> => {
+      let tape = "";
+      await waitForCondition(async () => (tape = await tapeText()).includes(marker), description);
+      return tape;
+    };
     const alternateDepthAt = (tape: string, end = tape.length): number => {
       let depth = 0;
       for (const transition of tape.slice(0, end).matchAll(/\x1b\[\?1049([hl])/g)) {
@@ -4889,7 +4896,7 @@ test.skipIf(!tmuxAvailable())(
         "the gated command stream to finish",
       );
       await active.waitForText("Apply this change?", TIMEOUT);
-      const fileApprovalTape = await tapeText();
+      const fileApprovalTape = await tapeTextWith("Apply this change?", "the tape to record the file approval");
       const fileApprovalOffset = fileApprovalTape.lastIndexOf("Apply this change?");
       expect(fileApprovalOffset).toBeGreaterThanOrEqual(0);
       expect(alternateDepthAt(fileApprovalTape, fileApprovalOffset)).toBe(1);
@@ -4916,7 +4923,7 @@ test.skipIf(!tmuxAvailable())(
       );
       releaseQuestion();
       await active.waitForText(questionMarker, TIMEOUT);
-      const questionTape = await tapeText();
+      const questionTape = await tapeTextWith(questionMarker, "the tape to record the question");
       const questionOffset = questionTape.lastIndexOf(questionMarker);
       expect(questionOffset).toBeGreaterThanOrEqual(0);
       expect(alternateDepthAt(questionTape, questionOffset)).toBe(0);
