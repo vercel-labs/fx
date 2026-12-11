@@ -42,6 +42,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   rethrowUnlessNothingFound,
+  processRuns,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -3442,8 +3443,14 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
+      // The job copies the whole file to the clipboard after it names it (osascript on macOS), and fx refuses a
+      // /trace while the last one runs, so the next /trace waits for this job's notice.
+      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard/, TIMEOUT);
       expect(report.one("last_shutdown").status).toBe("unreadable");
       expect(report.all("transcript_entry").some((entry) => String(entry.text).includes("TRACE_FAULT_READY"))).toBe(true);
+      // The file is in place before the job ends: on macOS the job copies it to the
+      // clipboard after it, and fx refuses a /trace until the job's notice shows.
+      await activeSession.waitForText("Trace saved at", TIMEOUT);
 
       // A report time past year 9999 is left out instead of stopping fx.
       writeFileSync(
@@ -6402,20 +6409,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     try {
       execFileSync("/bin/sh", ["-c", ': <>"$1"', "sh", path], { stdio: "ignore", timeout: 2_000 });
     } catch {}
-  }
-
-  // Whether `pid` still runs. A process that ended but that no parent reaped
-  // yet, a zombie, counts as ended.
-  function processRuns(pid: number): boolean {
-    try {
-      const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
-      return stat.length > 0 && !stat.startsWith("Z");
-    } catch (error) {
-      // Only ps's exit 1, no such process, means it ended; a ps that did not
-      // answer or failed in another way throws.
-      rethrowUnlessNothingFound(error, `ps -o stat= -p ${pid}`);
-      return false;
-    }
   }
 
   // The safe git commands `parent` started that still run, by process ID.

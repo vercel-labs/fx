@@ -377,6 +377,7 @@ pub fn Bindings(comptime App: type) type {
                 .check_tool_availability = agentCheckToolAvailability,
                 .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
+                .instruction_read_allowed = if (comptime @hasDecl(App, "instructionReadAllowed")) agentInstructionReadAllowed else null,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
                     agentResolveToolActionDisplayTarget
@@ -508,6 +509,7 @@ pub fn Bindings(comptime App: type) type {
                 deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
                 deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
             }
+            if (comptime @hasDecl(@TypeOf(agent.worker), "cancelQuestion")) deps.cancel_question = agentCancelQuestion;
             return deps;
         }
 
@@ -523,6 +525,11 @@ pub fn Bindings(comptime App: type) type {
         fn agentTurnEndsByExplicitCancel(ctx: *anyopaque, turn_id: u64) bool {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             return agent.worker.turnEndsByExplicitCancel(turn_id);
+        }
+
+        fn agentCancelQuestion(ctx: *anyopaque, turn_id: u64) types.CancelQuestion {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.cancelQuestion(turn_id);
         }
 
         fn agentStopSteeringDetachedCommands(ctx: *anyopaque, turn_id: u64) !void {
@@ -575,9 +582,9 @@ pub fn Bindings(comptime App: type) type {
             errdefer if (worker_team) |team| alloc.free(team);
             const worker_team_label = if (refreshed.team_slug) |slug| try alloc.dupe(u8, slug) else null;
             errdefer if (worker_team_label) |label| alloc.free(label);
-            try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{
-                .credential_refreshed = refreshed,
-            });
+            const boxed = try worker_runtime.box(std.heap.c_allocator, refreshed);
+            errdefer std.heap.c_allocator.destroy(boxed);
+            try app_worker_runtime.Runtime(App).pushOwnedEvent(app, agent, .{ .credential_refreshed = boxed });
             owns_refreshed = false;
             return .{
                 .token = worker_token,
@@ -609,7 +616,6 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
-                .paced_steps = true,
             };
         }
 
@@ -1014,7 +1020,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentSettleLaunchEffort(ctx: *anyopaque, settled: model_capabilities.SettledLaunchEffort) void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             agent.worker.settleLaunchEffort(settled.effort);
-            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = settled }) catch |err|
+            app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = &settled }) catch |err|
                 debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
         }
 
@@ -1070,6 +1076,12 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             return app.requestToolPermissionSyncWithAdvertised(agent, arena, call, review_turn, permission_mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, mcp_review_schema_json);
+        }
+
+        fn agentInstructionReadAllowed(ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.instructionReadAllowed(agent, arena, path, permission_mode, local_grants);
         }
 
         fn agentSnapshotRootPermissionMode(ctx: *anyopaque) PermissionMode {
@@ -1400,9 +1412,10 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushEvent(ctx: *anyopaque, event: WorkerEvent) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            var owned_event = event;
+            const owned_event = event;
             if (event == .finish_prompt) {
-                var finished = event.finish_prompt;
+                // push_event hands the event over, so its box is ours to change.
+                const finished: *types.FinishedPrompt = @constCast(event.finish_prompt);
                 // The turn's end capture runs here, on the agent's worker,
                 // before the finished prompt reaches the UI that commits it,
                 // and the prompt carries the turn's token so that commit
@@ -1414,7 +1427,6 @@ pub fn Bindings(comptime App: type) type {
                     finished.snapshot_file_ownership =
                         try agent.worker.handoffActivePromptSnapshots(std.heap.c_allocator);
                 }
-                owned_event = .{ .finish_prompt = finished };
             }
             defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, owned_event);
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
@@ -1427,7 +1439,9 @@ pub fn Bindings(comptime App: type) type {
                 .assistant_started => try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{
                     .assistant_presentation = .attempt_start,
                 }),
-                // The notice before it shows as a block of its own.
+                // Every reply ends with an answer break. The TUI ends a reply's
+                // open line with the `.assistant_rendered` "\n" that comes with
+                // it, and shows each reply as a block of its own.
                 .assistant_source, .answer_break => {},
                 .assistant_rendered => |text| try app_worker_runtime.Runtime(App).pushText(app, agent, text),
                 // pushEvent copies the payload into the queue's ownership.
@@ -1552,7 +1566,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushRouteRecoveryStatus(ctx: *anyopaque, status: types.RouteRecoveryStatus) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = status });
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = &status });
         }
 
         fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {
@@ -1782,29 +1796,31 @@ pub fn Bindings(comptime App: type) type {
         }
 
         /// The tail goes to the screen's transcript; its id is the pacer's tail.
-        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event) !void {
+        fn workerBridgeAppendAssistantTail(ctx: *anyopaque, events: []assistant_presentation.Event, queued_ns: i128) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (events.len == 0 and !app.pacer.hasPendingText() and !app.pacer.hasTail()) {
                 assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
                 app.shell.clearAssistantTail(app.alloc);
+                app.pacer.tailCleared();
                 return;
             }
+            const shape: assistant_pacer.TailShape = .{
+                .words = assistant_presentation.wordCount(events),
+                .bytes = assistant_presentation.textBytes(events),
+            };
             const id = app.shell.stageAssistantTail(std.heap.c_allocator, events);
-            try app.pacer.setTailAt(app.alloc, id, io_mod.nanoTimestamp());
+            try app.pacer.setTailAt(app.alloc, id, queued_ns, shape);
         }
 
         fn workerBridgeDrainAssistantText(ctx: *anyopaque) !app_worker_runtime.AssistantTextDrainResult {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            if (!pacerPausedByPrompt(app, agent) and app.pacer.hasPending()) {
+            const now_ns = io_mod.nanoTimestamp();
+            if (!pacerPausedByPrompt(app, agent) and app.pacer.boundaryWaits(now_ns)) {
                 return .blocked;
             }
-            try app.pacer.flushPresentationAtBoundary(
-                app.alloc,
-                io_mod.nanoTimestamp(),
-                app.pacerCallbacks(),
-            );
+            try app.pacer.flushPresentationAtBoundary(app.alloc, now_ns, app.pacerCallbacks());
             return .drained;
         }
 
@@ -1827,28 +1843,18 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker.
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // picker already picks main's model for main's own worker. A
+                // worker's key prompt gives way, as its close below gives back
+                // its draft.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
                 // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model".
-                if (comptime @hasField(App, "model_choice_target")) {
-                    if (agent.role == .subagent) {
-                        return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
-                    }
-                }
-                // The picker borrows the composer as its query box; the
-                // person's draft goes back when the pick or the close is done.
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-                try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
+                // first, as it does for a card's "Change model". Main's own
+                // worker picks the model on screen.
+                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
             }
         }
 
@@ -1860,19 +1866,28 @@ pub fn Bindings(comptime App: type) type {
                 provider_picker_runtime.supported(App))
             {
                 const reason = "worker_google_api_key_prompt";
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // A picker opened for an agent's model holds the composer,
-                    // and main's own Ctrl+P picker already serves main's worker.
-                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
-                        if (picker == .agent_choice or agent.role != .subagent) return;
-                    }
-                }
+                // A picker opened for an agent's model holds the composer,
+                // and main's own Ctrl+P picker already serves main's worker.
+                if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back as its menus close.
+                // flow or an earlier key prompt gives its draft back as its
+                // menus close, and the prompt sets that draft aside.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
+        }
+
+        /// Whether a picker that set the person's draft aside keeps the
+        /// composer from a picker or key prompt `agent`'s worker asks for.
+        fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
+            const InputRuntime = @TypeOf(app.input_runtime);
+            if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
+            return switch (picker) {
+                .agent_choice => true,
+                .ctrl_p => agent.role != .subagent,
+                .google_api_key => false,
+            };
         }
 
         fn workerBridgeSemanticNotice(ctx: *anyopaque, notice: types.SemanticNotice) !void {
@@ -2057,9 +2072,9 @@ const FakeWorker = struct {
     }
 
     pub fn pushTurnFinished(self: *FakeWorker, alloc: std.mem.Allocator, event: types.TurnFinished) !void {
-        try self.events.append(alloc, .{ .tool_lifecycle = .{
-            .turn_finished = event,
-        } });
+        const lifecycle = try worker_runtime.box(alloc, types.ToolLifecycleEvent{ .turn_finished = event });
+        errdefer alloc.destroy(lifecycle);
+        try self.events.append(alloc, .{ .tool_lifecycle = lifecycle });
     }
 
     pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: HistoryTurn, max_history_turns: usize) !void {
@@ -2132,6 +2147,10 @@ const FakePacer = struct {
         return self.block_drain;
     }
 
+    pub fn boundaryWaits(self: *const FakePacer, _: i128) bool {
+        return self.block_drain;
+    }
+
     pub fn hasPendingText(self: *const FakePacer) bool {
         return self.text.items.len > 0;
     }
@@ -2153,7 +2172,9 @@ const FakePacer = struct {
         self.tail_id = null;
     }
 
-    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128) !void {
+    pub fn tailCleared(_: *FakePacer) void {}
+
+    pub fn setTailAt(self: *FakePacer, alloc: std.mem.Allocator, id: u64, _: i128, _: assistant_pacer.TailShape) !void {
         _ = alloc;
         self.tail_id = id;
     }
@@ -2733,6 +2754,28 @@ test "worker credential publication adopts secret rotation on the app owner" {
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
 }
 
+test "a long TUI reply queues about one text event per model chunk, not one per word" {
+    const assistant_stream = @import("../agent/runtime/assistant_stream.zig");
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const agent = (&app).agent();
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, agent);
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = Bindings(FakeApp).semanticPresentationSink(agent),
+        .turn_id = 1,
+    };
+    defer stream_ctx.deinit();
+    const chunk_count = 200;
+    for (0..chunk_count) |_| {
+        assistant_stream.onStreamContentChunk(&stream_ctx, "alpha beta gamma delta epsilon zeta eta theta iota kappa\n");
+    }
+    // A chunk queues its committed text and its tail; the screen splits words.
+    const max_events_per_chunk = 2;
+    const events = app.agent().worker.events.items.len;
+    try std.testing.expect(events <= max_events_per_chunk * chunk_count + 2);
+}
+
 test "agent deps forward app callbacks through core types" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -2753,7 +2796,7 @@ test "agent deps forward app callbacks through core types" {
             .compaction_count = 1,
         },
     } });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = finished });
+    try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, finished) });
 
     try std.testing.expectEqual(@as(usize, 3), app.agent().worker.events.items.len);
     try std.testing.expectEqualStrings("hello", app.agent().worker.events.items[0].assistant_presentation.text);
@@ -2999,13 +3042,12 @@ test "app semantic presentation sink retains payload ownership only after succes
     retained.deinit(std.heap.c_allocator);
 }
 
-test "app semantic presentation sink enables paced word steps on TUI tail sink" {
+test "app semantic presentation sink gives the TUI a tail sink" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
     const sink = Bindings(FakeApp).semanticPresentationSink((&app).agent());
     try std.testing.expect(sink.assistant_tail != null);
-    try std.testing.expect(sink.paced_steps);
 }
 
 test "interactive stream adapter queues byte-identical rendered spans" {
@@ -3201,7 +3243,7 @@ test "web progress callback keeps typed lifecycle facts during cancellation" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
     const lifecycle = app.agent().worker.events.items[0].tool_lifecycle;
-    try std.testing.expect(lifecycle == .progress);
+    try std.testing.expect(lifecycle.* == .progress);
     try std.testing.expectEqual(@as(u64, 41), lifecycle.progress.id.turn_id);
     try std.testing.expectEqualStrings("search_call", lifecycle.progress.id.call_id);
     try std.testing.expect(std.mem.find(
@@ -3229,7 +3271,7 @@ test "MCP progress callback publishes the owning tool lifecycle" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.items.len);
     const lifecycle = app.agent().worker.events.items[0].tool_lifecycle;
-    try std.testing.expect(lifecycle == .progress);
+    try std.testing.expect(lifecycle.* == .progress);
     try std.testing.expectEqual(@as(u64, 42), lifecycle.progress.id.turn_id);
     try std.testing.expectEqualStrings("mcp-progress", lifecycle.progress.id.call_id);
     try std.testing.expect(std.mem.find(
@@ -3839,7 +3881,7 @@ const CommitSplitTestApp = struct {
         self.commit_attempts += 1;
         if (self.commit_attempts == 1) {
             if (self.second_turn) |turn| {
-                try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = turn } });
+                try self.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn } });
             }
         }
         return app_session_runtime.Runtime(@This()).appendFinishedPromptDeferringNotice(self, self.agent(), finished);
@@ -3973,7 +4015,7 @@ test "finish drained while text is pending commits to session and clears gate im
         .token_progress = .{ .input_tokens = 12, .output_tokens = 34 },
     };
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("one two three") } });
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = summary,
         .terminal_outcome = .completed,
@@ -4034,7 +4076,7 @@ test "clearPacer after a committed deferred finish drops only presentation and t
         .assistant = @constCast("pending answer"),
     } };
     try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("pending answer") } });
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = .{ .token_progress = .{ .output_tokens = 9 } },
         .terminal_outcome = .completed,
@@ -4082,7 +4124,7 @@ test "drain commit failure is attempted once, acknowledges gate once, and preser
         .user = .{ .text = @constCast("first") },
         .assistant = @constCast("failing first"),
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = first_turn } });
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = first_turn } });
     try std.testing.expectEqual(@as(u32, 1), agent.worker.unacknowledged_finishes);
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -4121,7 +4163,7 @@ test "immediate presentation failure after drain commit traces, keeps turn commi
         .user = .{ .text = @constCast("immediate") },
         .assistant = @constCast("saved reply"),
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = turn,
         .summary = .{ .token_progress = .{ .output_tokens = 7 } },
         .terminal_outcome = .completed,
@@ -4172,11 +4214,11 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     const agent = app.agent();
     const empty_events = try std.heap.c_allocator.alloc(assistant_presentation.Event, 0);
     try agent.worker.pushEvent(std.heap.c_allocator, .{
-        .assistant_presentation = .{ .assistant_tail = empty_events },
+        .assistant_presentation = .{ .assistant_tail = .{ .events = empty_events, .queued_ns = io_mod.nanoTimestamp() } },
     });
     const call_id = try std.heap.c_allocator.dupe(u8, "approval-cancel-resize");
     const tool_name = try std.heap.c_allocator.dupe(u8, "shell");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = .{ .provisional = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .tool_lifecycle = &.{ .provisional = .{
         .id = .{ .turn_id = 2, .call_id = call_id },
         .tool_name = tool_name,
         .activity_kind = .command,
@@ -4191,6 +4233,82 @@ test "empty assistant tail clear with idle pacer does not block provisional tool
     try std.testing.expect(!app.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
     try std.testing.expectEqual(@as(usize, 1), app.shell.notebook.entries.items.len);
+}
+
+test "word steps the worker queued a reveal window ago show at once, so the tool row after them does not wait" {
+    const alloc = std.testing.allocator;
+    var app = CommitSplitTestApp{
+        .alloc = alloc,
+        .workspace_root = "/tmp/workspace",
+    };
+    defer {
+        app.agent().session.deinit(alloc);
+        app.agent().worker.deinit(std.heap.c_allocator);
+        app.agent().change_tracker.deinit(alloc);
+        app.input_runtime.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+    }
+    const agent = app.agent();
+    const worker_alloc = std.heap.c_allocator;
+    const word_steps = 20;
+    const queued_ns = io_mod.nanoTimestamp() - 3 * std.time.ns_per_s;
+    var tail_text = "open line".*;
+    var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
+    for (0..word_steps) |_| {
+        try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
+        try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
+            .events = &tail,
+            .queued_ns = queued_ns,
+        } } });
+    }
+    try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
+        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+
+    try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
+
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 0), agent.worker.worker_events.pending().len);
+}
+
+test "word steps the worker queued within the reveal window keep the tool row after them waiting" {
+    const alloc = std.testing.allocator;
+    var app = CommitSplitTestApp{
+        .alloc = alloc,
+        .workspace_root = "/tmp/workspace",
+    };
+    defer {
+        app.agent().session.deinit(alloc);
+        app.agent().worker.deinit(std.heap.c_allocator);
+        app.agent().change_tracker.deinit(alloc);
+        app.input_runtime.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+    }
+    const agent = app.agent();
+    const worker_alloc = std.heap.c_allocator;
+    var tail_text = "open line".*;
+    var tail = [_]assistant_presentation.Event{.{ .text = &tail_text }};
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .text = @constCast("word ") } });
+    // Queued a minute ahead, so the step stays inside the window however
+    // slowly the test reaches the drain.
+    try agent.worker.pushEvent(worker_alloc, .{ .assistant_presentation = .{ .assistant_tail = .{
+        .events = &tail,
+        .queued_ns = io_mod.nanoTimestamp() + 60 * std.time.ns_per_s,
+    } } });
+    try agent.worker.pushEvent(worker_alloc, .{ .tool_lifecycle = &.{ .provisional = .{
+        .id = .{ .turn_id = 2, .call_id = "call_after_words" },
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } } });
+
+    try app_worker_runtime.Runtime(CommitSplitTestApp).tick(&app, agent, Bindings(CommitSplitTestApp).workerEventHandlers(agent));
+
+    try std.testing.expect(app.pacer.hasPending());
+    try std.testing.expectEqual(@as(usize, 1), agent.worker.worker_events.pending().len);
 }
 
 test "save failure during pending paced reply defers save-failure notice until reply finishes" {
@@ -4218,7 +4336,7 @@ test "save failure during pending paced reply defers save-failure notice until r
         .assistant = @constCast("LONG_UNSAVED_START unsaved LONG_UNSAVED_END\n"),
         .execution = .{ .files = evidence[0..] },
     } };
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 500 },
     } });
@@ -4282,7 +4400,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
 
     // 1. clearPacer emits the dropped save-failure notice once.
     try app.pacer.enqueue(alloc, "pending text\n");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 200 },
     } });
@@ -4302,7 +4420,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
 
     // 2. Superseding an older deferred finish emits its save-failure notice once.
     try app.pacer.enqueue(alloc, "more pending text\n");
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = poisoned,
         .summary = .{ .turn_duration_ms = 200 },
     } });
@@ -4314,7 +4432,7 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expect(app.pacer.deferred_presentation != null);
 
-    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{
+    try agent.worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{
         .turn = clean,
         .summary = .{ .turn_duration_ms = 100 },
     } });

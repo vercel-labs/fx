@@ -30,6 +30,7 @@ const transcript_io = @import("io.zig");
 const transcript_painter = @import("painter.zig");
 const source_preparation = @import("source_preparation.zig");
 const frozen_prefix = @import("frozen_prefix.zig");
+const derived = @import("derived/derived.zig");
 const full_transcript_worker = @import("full_transcript_worker.zig");
 const tool_group_projection = @import("tool_group_projection.zig");
 const transcript_store = @import("store.zig");
@@ -168,9 +169,10 @@ const JoinedPageStore = struct {
         return self.trimmed + self.archived.len;
     }
 
-    /// The entry at `index`, or null for one let go with the trimmed ones.
+    /// The entry at `index`, or null for one let go with the trimmed ones
+    /// or past the end.
     fn entryId(self: JoinedPageStore, index: usize) ?u32 {
-        if (index < self.trimmed) return null;
+        if (index < self.trimmed or index >= self.len()) return null;
         if (index < self.heldStart()) return self.archived[index - self.trimmed].id();
         return self.held[index - self.heldStart()].id();
     }
@@ -1380,11 +1382,8 @@ fn lifecycleTerminalLineAsking(
     return lifecycleLine(alloc, normalized);
 }
 
-/// Whether a turn's "Cancelled" line asks what fx can do differently. It
-/// asks when the cancel stopped fx's own work. A cancel that stopped a
-/// request fx was sending again, or that waited for the user, asks nothing:
-/// the request failed, and fx did nothing that the person can correct.
-pub const CancelQuestion = enum { ask, none };
+/// Whether a turn's "Cancelled" line asks what fx can do differently.
+pub const CancelQuestion = types.CancelQuestion;
 
 /// The turn's "Cancelled" line, as a resume shows it. The caller owns the
 /// returned line.
@@ -5890,7 +5889,17 @@ pub const TranscriptNotebook = struct {
     command_output_display: CommandOutputDisplayState = .{},
     replaceable_last_line: bool = false,
     replaceable_start: usize = 0,
+    /// The tool-group projection its preparations keep, and the first entry
+    /// a write changed since (`derived/derived.zig`).
+    derived: derived.Derived = .{},
 };
+
+/// A hash of everything a tool detail holds, its text included.
+fn toolDetailContent(detail: *const ToolDetailRecord) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    std.hash.autoHashStrat(&hasher, detail.*, .Deep);
+    return hasher.final();
+}
 
 /// The fields of `TranscriptRuntime` that belong to one transcript rather than
 /// to the physical screen: its notebook, and how far that notebook has been
@@ -5926,6 +5935,7 @@ const transcript_slot_fields = [_][:0]const u8{
     // describes its session's log.
     "frozen_prefix",
     "frozen_prefix_source",
+    "derived_source",
     "transcript_window",
     "transcript_archive_available",
     "transcript_archive_damaged",
@@ -5978,6 +5988,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "full_transcript_prepared_page_visible",
     "transcript_archive_request",
     "transcript_archive_failed",
+    "transcript_archive_unread_back",
     "transcript_archive_boundary",
     "transcript_archive_land_index",
     "collapse_tool_calls",
@@ -6163,6 +6174,12 @@ pub const TranscriptRuntime = struct {
     /// The last older cycle Ctrl+O asked the log for could not be read. The
     /// footer says so until a cycle loads or the view resets.
     transcript_archive_failed: bool = false,
+    /// The cycle whose read last ended with nothing to install, because it
+    /// failed or a damaged line hid it. The newest pages show the held
+    /// entries without it, so an opening Ctrl+O does not ask for it again
+    /// and again; closing Ctrl+O, a change of the cycles, or the cycle
+    /// loading clears it.
+    transcript_archive_unread_back: ?u32 = null,
     /// A Ctrl+O read stopped at a damaged session log line, so some older
     /// turns are missing; the viewer footer says so. The line stays damaged,
     /// so this lasts until the transcript is cleared, not only while Ctrl+O
@@ -6187,6 +6204,9 @@ pub const TranscriptRuntime = struct {
     /// Set on the mutation shadows cloned from a runtime: they read and fill
     /// the runtime's frozen prefix instead of their own.
     frozen_prefix_source: ?*frozen_prefix.FrozenPrefix = null,
+    /// Set on the mutation shadows cloned from a runtime: they read the
+    /// runtime's projection memo and never change it.
+    derived_source: ?*derived.Derived = null,
     /// The transcript window, when it decides what the transcript holds
     /// (`transcript_window_shell.zig`). Mutation shadows never carry it.
     transcript_window: ?transcript_window_shell.Shell = null,
@@ -6346,6 +6366,7 @@ pub const TranscriptRuntime = struct {
         self.discardInstalledFullTranscriptPage();
         self.notebook.compact_transcript_source_cache.deinit(alloc);
         self.frozen_prefix.deinit();
+        self.notebook.derived.deinit();
         if (self.transcript_window) |*window| window.deinit(alloc);
         self.discardTranscriptArchive();
         self.notebook.lifecycle_state.deinit(alloc);
@@ -6468,6 +6489,34 @@ pub const TranscriptRuntime = struct {
                 .{ drop_count, id },
             );
         }
+    }
+
+    /// The pacer shows the first `words` word pieces of a staged tail while it
+    /// reveals; the staged tail stays until it is due. Staged tails before it
+    /// are freed, as `applyStagedAssistantTail` frees them.
+    pub fn applyStagedAssistantTailCut(self: *TranscriptRuntime, alloc: Allocator, id: u64, words: usize) void {
+        var older: usize = 0;
+        while (older < self.staged_assistant_tails.items.len and self.staged_assistant_tails.items[older].id < id) : (older += 1) {
+            const stale = self.staged_assistant_tails.items[older];
+            assistant_presentation.freeEventSlice(stale.alloc, stale.events);
+        }
+        if (older > 0) {
+            const remaining = self.staged_assistant_tails.items.len - older;
+            @memmove(self.staged_assistant_tails.items[0..remaining], self.staged_assistant_tails.items[older..]);
+            self.staged_assistant_tails.items.len = remaining;
+        }
+        if (self.staged_assistant_tails.items.len == 0 or self.staged_assistant_tails.items[0].id != id) return;
+        const staged = self.staged_assistant_tails.items[0];
+        const cut = assistant_presentation.cutToWords(alloc, staged.events, words) catch |err| {
+            debug_trace.logf(
+                "transcript",
+                "staged assistant tail cut dropped kind=staged_assistant_tail size={d} reason=cut_failed err={s} tail_id={d}",
+                .{ staged.events.len, @errorName(err), id },
+            );
+            return;
+        };
+        defer assistant_presentation.freeEventSlice(alloc, cut);
+        self.applyStagedEvents(alloc, cut);
     }
 
     fn applyStagedEvents(self: *TranscriptRuntime, alloc: Allocator, events: []const assistant_presentation.Event) void {
@@ -6874,6 +6923,7 @@ pub const TranscriptRuntime = struct {
         const id = lifecycle_id orelse return;
         for (self.notebook.tool_details.items) |*detail| {
             if (!command_output_runtime.sameLifecycleId(detail.lifecycle_id, id)) continue;
+            if (detail.command_output_entry_id != command_output_entry_id) derived.noteEntryId(&self.notebook, detail.entry_id);
             detail.command_output_entry_id = command_output_entry_id;
             return;
         }
@@ -7597,6 +7647,8 @@ pub const TranscriptRuntime = struct {
         fallback_disposition: @FieldType(ToolDetailRecord, "fallback_disposition"),
     ) void {
         const detail = self.toolDetailPtr(entry_id).?;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         detail.outcome = outcome;
         detail.fallback_disposition = fallback_disposition;
     }
@@ -7617,6 +7669,8 @@ pub const TranscriptRuntime = struct {
         owned_resolved_path: *?[]u8,
     ) void {
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         if (check_found_command_ended) |found| detail.check_found_command_ended = found;
         if (owned_resolved_path.*) |path| {
             if (detail.resolved_path) |old| alloc.free(old);
@@ -7925,6 +7979,8 @@ pub const TranscriptRuntime = struct {
         action_label: []const u8,
     ) !void {
         const detail = self.toolDetailPtr(entry_id) orelse return error.MissingToolDetail;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         const owned_display = try alloc.dupe(u8, display);
         errdefer alloc.free(owned_display);
         const owned_label = try alloc.dupe(u8, action_label);
@@ -7933,6 +7989,12 @@ pub const TranscriptRuntime = struct {
         detail.command_display = owned_display;
         detail.command_action_label = owned_label;
         self.markTranscriptContentDirtyFrom(entry_id);
+    }
+
+    /// Notes the row of a detail a setter took when the setter changed it,
+    /// so a write that changes nothing moves no floor (`derived/derived.zig`).
+    fn noteToolDetailChange(self: *TranscriptRuntime, detail: *const ToolDetailRecord, before: u64) void {
+        if (toolDetailContent(detail) != before) derived.noteEntryId(&self.notebook, detail.entry_id);
     }
 
     fn toolDetailPtr(self: *TranscriptRuntime, entry_id: u32) ?*ToolDetailRecord {
@@ -7972,6 +8034,8 @@ pub const TranscriptRuntime = struct {
     ) !void {
         try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         detail.subagent_report = true;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
@@ -8112,6 +8176,8 @@ pub const TranscriptRuntime = struct {
             if (deferred or permission_denied) null else command_output_entry_id,
         );
         if (self.toolDetailPtr(entry_id)) |detail| {
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
             detail.created_at_ms = result.created_at_ms;
             detail.origin = .recorded;
             detail.check_found_command_ended = check_found_command_ended;
@@ -8131,6 +8197,8 @@ pub const TranscriptRuntime = struct {
         // A row that shows its end keeps the name it shows.
         if (record.showsEnd()) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         try setMcpToolName(alloc, detail, value);
     }
 
@@ -8141,6 +8209,8 @@ pub const TranscriptRuntime = struct {
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse return;
         if (record.showsEnd()) return;
         const detail = self.toolDetailPtr(record.entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         const owned = try alloc.dupe(u8, value);
         if (detail.cancelled_summary) |old| alloc.free(old);
         detail.cancelled_summary = owned;
@@ -8159,6 +8229,8 @@ pub const TranscriptRuntime = struct {
     /// shown end never changes.
     fn keepShownToolDetail(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32, pending: *PendingToolDetailStart) !void {
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         const name = try alloc.dupe(u8, detail.tool_name);
         if (pending.tool_name) |old| alloc.free(old);
         pending.tool_name = name;
@@ -8182,6 +8254,8 @@ pub const TranscriptRuntime = struct {
     /// recorded for it, or the live catalog knows.
     pub fn attachHistoricalMcpToolName(self: *TranscriptRuntime, alloc: Allocator, entry_id: u32, name: types.McpToolName) !void {
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         try setMcpToolName(alloc, detail, name);
     }
 
@@ -8208,7 +8282,11 @@ pub const TranscriptRuntime = struct {
     ) !void {
         try self.upsertToolDetailStart(alloc, entry_id, null, tool, .mcp, null);
         try self.updateToolDetailTerminal(alloc, entry_id, null, tool, .mcp, outcome, null, null, null, null);
-        if (self.toolDetailPtr(entry_id)) |detail| detail.origin = .recorded;
+        if (self.toolDetailPtr(entry_id)) |detail| {
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
+            detail.origin = .recorded;
+        }
     }
 
     pub fn attachHistoricalToolCallWithoutResult(
@@ -8219,6 +8297,8 @@ pub const TranscriptRuntime = struct {
     ) !void {
         try self.upsertToolDetailStart(alloc, entry_id, null, call.name, null, call.arguments_json);
         if (self.toolDetailPtr(entry_id)) |detail| {
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
             detail.outcome = .failed;
             detail.origin = .recorded;
         }
@@ -8230,6 +8310,8 @@ pub const TranscriptRuntime = struct {
         entry_id: u32,
     ) void {
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         const command_output_entry_id = self.latestCommandOutputEntryId() orelse return;
         detail.command_output_entry_id = command_output_entry_id;
     }
@@ -8255,7 +8337,11 @@ pub const TranscriptRuntime = struct {
             command_artifact_handle,
             if (replayed_output) self.latestCommandOutputEntryId() else null,
         );
-        if (self.toolDetailPtr(entry_id)) |detail| detail.origin = .recorded;
+        if (self.toolDetailPtr(entry_id)) |detail| {
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
+            detail.origin = .recorded;
+        }
     }
 
     /// The detail of a saved call, no command, that its turn cancelled
@@ -8269,7 +8355,11 @@ pub const TranscriptRuntime = struct {
     ) !void {
         try self.upsertToolDetailStart(alloc, entry_id, null, call.name, activity_kind, call.arguments_json);
         try self.updateToolDetailTerminal(alloc, entry_id, null, call.name, activity_kind, .cancelled, null, null, null, null);
-        if (self.toolDetailPtr(entry_id)) |detail| detail.origin = .recorded;
+        if (self.toolDetailPtr(entry_id)) |detail| {
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
+            detail.origin = .recorded;
+        }
     }
 
     fn upsertToolDetailStart(
@@ -8337,6 +8427,8 @@ pub const TranscriptRuntime = struct {
         const search = self.toolDetailSearch(entry_id);
         if (search.found) {
             const detail = &self.notebook.tool_details.items[search.index];
+            const detail_before = toolDetailContent(detail);
+            defer self.noteToolDetailChange(detail, detail_before);
             alloc.free(detail.tool_name);
             detail.tool_name = pending.tool_name.?;
             pending.tool_name = null;
@@ -8368,6 +8460,7 @@ pub const TranscriptRuntime = struct {
             .streaming = pending.streaming,
             .command_placement = pending.command_placement,
         };
+        derived.noteEntryId(&self.notebook, entry_id);
         if (search.index == self.notebook.tool_details.items.len) {
             self.notebook.tool_details.appendAssumeCapacity(detail);
         } else {
@@ -8414,6 +8507,8 @@ pub const TranscriptRuntime = struct {
             return;
         }
         const detail = self.toolDetailPtr(entry_id) orelse return;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         if (detail.presentation_group_id) |existing| {
             if (existing.turn_id != incoming.turn_id or
                 existing.anchor_step_id != incoming.anchor_step_id)
@@ -8529,6 +8624,8 @@ pub const TranscriptRuntime = struct {
             pending.command_process_entry = null;
         }
         const detail = self.toolDetailPtr(entry_id).?;
+        const detail_before = toolDetailContent(detail);
+        defer self.noteToolDetailChange(detail, detail_before);
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
         // A call that ran had its whole arguments: one that completed, or
@@ -8651,12 +8748,14 @@ pub const TranscriptRuntime = struct {
         std.debug.assert(self.notebook.next_entry_id == pending.entry_id);
         self.notebook.next_entry_id +%= 1;
         self.clearAssistantTail(alloc);
-        self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{
+        const entry: TranscriptEntry = .{ .raw_bytes = .{
             .id = pending.entry_id,
             .created_at_ms = io_mod.milliTimestamp(),
             .bytes = pending.bytes.?,
             .class = .command_output,
-        } });
+        } };
+        derived.noteAppend(&self.notebook, .command_output);
+        self.notebook.entries.appendAssumeCapacity(entry);
         pending.bytes = null;
         self.notebook.command_output_blocks.appendAssumeCapacity(pending.block.?);
         pending.block = null;
@@ -8708,6 +8807,7 @@ pub const TranscriptRuntime = struct {
     }
 
     fn clearToolDetails(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.notebook.tool_details.items.len > 0) derived.noteAt(&self.notebook, 0);
         for (self.notebook.tool_details.items) |*detail| detail.deinit(alloc);
         self.notebook.tool_details.clearRetainingCapacity();
     }
@@ -8729,6 +8829,7 @@ pub const TranscriptRuntime = struct {
             }
             write_index += 1;
         }
+        if (write_index != self.notebook.tool_details.items.len) derived.noteAt(&self.notebook, 0);
         self.notebook.tool_details.items.len = write_index;
     }
 
@@ -8884,6 +8985,7 @@ pub const TranscriptRuntime = struct {
             return err;
         };
         self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+        derived.noteAt(&self.notebook, self.notebook.entries.items.len - 1);
         self.shrinkSpareEntriesCapacity(alloc);
         self.markTranscriptContentDirtyFrom(entry_id);
         try self.syncTranscriptWindow(alloc);
@@ -9238,6 +9340,7 @@ pub const TranscriptRuntime = struct {
         if (try self.entryReachedHistory(alloc, tail_id)) return false;
 
         try self.assertCanMutateTranscript();
+        derived.noteMoved(&self.notebook, self.notebook.entries.items.len - 1);
         var removed = self.notebook.entries.orderedRemove(self.notebook.entries.items.len - 1);
         removed.deinit(alloc);
         try self.rebuildTranscriptCacheAfterStructuredRewrite(alloc, "restarted answer");
@@ -9487,8 +9590,14 @@ pub const TranscriptRuntime = struct {
     /// The newest pages' entries, or null while the cycle they join is not
     /// loaded.
     fn joinedPageStore(self: *const TranscriptRuntime) ?JoinedPageStore {
-        if (!self.ctrlOJoinsPreviousCycle()) return .{ .archived = &.{}, .held = self.notebook.entries.items };
-        const previous = self.archiveFor(1) orelse return null;
+        const held_only: JoinedPageStore = .{ .archived = &.{}, .held = self.notebook.entries.items };
+        if (!self.ctrlOJoinsPreviousCycle()) return held_only;
+        const previous = self.archiveFor(1) orelse {
+            // Its read ended with nothing to install: the newest pages go
+            // on without it, and the footer says why.
+            if (self.transcript_archive_unread_back == 1) return held_only;
+            return null;
+        };
         return .{ .trimmed = previous.trimmed, .archived = previous.runtime.notebook.entries.items, .held = self.notebook.entries.items };
     }
 
@@ -9547,7 +9656,11 @@ pub const TranscriptRuntime = struct {
     fn pageStoreEntryId(self: *const TranscriptRuntime, anchor: full_transcript_page.Anchor, index: usize) ?u32 {
         return switch (anchor) {
             .tail, .entry_index => if (self.joinedPageStore()) |store| store.entryId(index) else null,
-            .archive => |archive| if (self.archiveFor(archive.back)) |held| held.runtime.notebook.entries.items[index].id() else null,
+            .archive => |archive| {
+                const held = self.archiveFor(archive.back) orelse return null;
+                const entries = held.runtime.notebook.entries.items;
+                return if (index < entries.len) entries[index].id() else null;
+            },
         };
     }
 
@@ -9627,6 +9740,7 @@ pub const TranscriptRuntime = struct {
         self.transcript_archive = .{ .back = back, .has_older = has_older, .runtime = owned, .alloc = alloc };
         debug_trace.logf("full_transcript_cache", "archive_installed back={d} entries={d} has_older={} damaged={}", .{ back, owned.notebook.entries.items.len, has_older, damaged });
         self.transcript_archive_failed = false;
+        if (self.transcript_archive_unread_back == back) self.transcript_archive_unread_back = null;
         if (damaged) self.transcript_archive_damaged = true;
         if (self.transcript_archive_request == back) self.transcript_archive_request = null;
         // Read while Ctrl+O was closed: keep only what the newest page shows.
@@ -9639,7 +9753,17 @@ pub const TranscriptRuntime = struct {
             self.transcript_archive_boundary = null;
             const anchor = self.full_transcript_page_anchor;
             if (self.pageStoreArchiveBack(anchor) != back) return;
-            const entry_id = self.pageStoreEntryId(anchor, land_index) orelse return;
+            // A damaged line can end the read before the entry the page
+            // asked for: it lands on the last entry there is.
+            const total = self.pageStoreLen(anchor) orelse return;
+            if (total == 0) return;
+            const index = @min(land_index, total - 1);
+            self.full_transcript_page_anchor = switch (anchor) {
+                .tail => .tail,
+                .entry_index => .{ .entry_index = index },
+                .archive => |archive| .{ .archive = .{ .back = archive.back, .entry_index = index } },
+            };
+            const entry_id = self.pageStoreEntryId(anchor, index) orelse return;
             self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
             return;
         }
@@ -9667,6 +9791,7 @@ pub const TranscriptRuntime = struct {
     pub fn failTranscriptArchive(self: *TranscriptRuntime) void {
         if (self.fullTranscriptOpenOrOpening()) {
             self.transcript_archive_failed = true;
+            self.holdUnreadCycle();
         } else {
             self.transcript_archive_prewarm_spent = self.transcript_archive_generation;
         }
@@ -9677,8 +9802,23 @@ pub const TranscriptRuntime = struct {
     /// entries it has, and its footer says older history couldn't be read.
     /// Asking again reads the same damage, so it does not offer a retry.
     pub fn damageTranscriptArchive(self: *TranscriptRuntime) void {
+        self.holdUnreadCycle();
         self.transcript_archive_damaged = true;
         self.endTranscriptArchiveRequest();
+    }
+
+    /// Notes that the requested cycle could not be read. A page above the
+    /// newest one asked for the entries a trimmed joined cycle let go, and
+    /// asking again reads the same log: the trimmed cycle goes, and the
+    /// newest pages show the held entries alone from their top.
+    fn holdUnreadCycle(self: *TranscriptRuntime) void {
+        self.transcript_archive_unread_back = self.transcript_archive_request;
+        if (self.transcript_archive_unread_back != 1) return;
+        const held = self.archiveFor(1) orelse return;
+        if (held.trimmed == 0) return;
+        debug_trace.logf("full_transcript_cache", "archive_dropped back=1 reason=trimmed_unread", .{});
+        self.discardTranscriptArchive();
+        if (self.full_transcript_page_anchor == .entry_index) self.full_transcript_page_anchor = .{ .entry_index = 0 };
     }
 
     fn endTranscriptArchiveRequest(self: *TranscriptRuntime) void {
@@ -9704,6 +9844,7 @@ pub const TranscriptRuntime = struct {
     fn invalidateTranscriptArchive(self: *TranscriptRuntime, reason: []const u8) void {
         if (self.transcript_archive) |held| debug_trace.logf("full_transcript_cache", "archive_dropped back={d} reason={s}", .{ held.back, reason });
         self.discardTranscriptArchive();
+        self.transcript_archive_unread_back = null;
         self.transcript_archive_generation +%= 1;
     }
 
@@ -9781,6 +9922,16 @@ pub const TranscriptRuntime = struct {
         self.transcript_archive_boundary = null;
         self.transcript_archive_land_index = null;
         self.transcript_archive_failed = false;
+        if (self.transcript_archive_unread_back != null) {
+            // The page shown without the cycle that could not be read: the
+            // next open builds its page again and reads the cycle once more.
+            self.transcript_archive_unread_back = null;
+            if (self.full_transcript_window_load.busy()) {
+                self.full_transcript_installed_page_retired = self.full_transcript_installed_page != null;
+            } else {
+                self.discardInstalledFullTranscriptPage();
+            }
+        }
         self.full_transcript_prepared_page_visible = false;
         self.full_transcript_open_request = null;
         self.full_transcript_restore_open_pending = false;
@@ -11695,22 +11846,33 @@ pub const TranscriptRuntime = struct {
             accepted_semantic_progress_rows < scroll_facts.semantic_progress_rows;
     }
 
+    /// Whether a painted frame's view may be held at a floor: on the same
+    /// terminal geometry, outside the full transcript and a resize, whose
+    /// replay owns its own rows.
+    fn historyFloorApplies(self: *const TranscriptRuntime, target: TransitionTarget) bool {
+        return !self.fullTranscriptActive() and
+            target.body_disposition == .paint and
+            self.committed_frame_layout.terminal_cols == self.layout.cols and
+            self.committed_frame_layout.terminal_rows == self.layout.rows and
+            self.resize_history_row_delta == null;
+    }
+
+    /// The visual row a view that starts above the rows scrollback holds
+    /// must start at instead: from such a view a later scroll would write
+    /// its top rows to scrollback again (`tests/tla/flow_ledger/FlowLedger.tla`
+    /// ScrollbackOrdered).
+    fn viewHistoryFloor(self: *const TranscriptRuntime, target: TransitionTarget) ?u32 {
+        if (!self.historyFloorApplies(target)) return null;
+        return if (target.visual_offset < target.history_visual_offset) target.history_visual_offset else null;
+    }
+
     fn stableHistoryFloor(
         self: *const TranscriptRuntime,
         target: TransitionTarget,
         anchor: CommittedTranscriptAnchor,
         scroll_facts: TranscriptScrollFacts,
     ) ?u32 {
-        const stable_terminal_geometry =
-            self.committed_frame_layout.terminal_cols == self.layout.cols and
-            self.committed_frame_layout.terminal_rows == self.layout.rows;
-        if (self.fullTranscriptActive() or
-            target.body_disposition != .paint or
-            !stable_terminal_geometry or
-            self.resize_history_row_delta != null)
-        {
-            return null;
-        }
+        if (!self.historyFloorApplies(target)) return null;
         if (target.visual_offset < target.history_visual_offset) {
             return target.history_visual_offset;
         }
@@ -11952,6 +12114,25 @@ pub const TranscriptRuntime = struct {
                         );
                         target.usePreparedProjection(prepared);
                     }
+                }
+                // A receipt that does not move its view, such as one from a
+                // replay of rows owed behind the view, keeps the view where
+                // the source puts it, which can be above the rows the replay
+                // already wrote to scrollback.
+                if (self.viewHistoryFloor(target)) |history_floor| {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        history_floor,
+                    );
+                    target.source_endpoint_visual_offset = history_floor;
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_recovery_hold_history_floor history_visual_offset={d} target_visual_offset={d}",
+                        .{ history_floor, scroll_facts.target_visual_offset },
+                    );
                 }
                 // A receipt can commit stable with rows it owed still unwritten:
                 // a source rewrite zeroed its debt before this frame
@@ -14120,6 +14301,12 @@ pub const TranscriptRuntime = struct {
     /// of the runtime a mutation shadow was cloned from. It is a cache, so
     /// filling it through a const runtime does not change what that runtime
     /// shows.
+    /// The derived state a preparation reads: its own, or for a mutation
+    /// shadow, the runtime's it was cloned from.
+    pub fn borrowedDerived(self: *const TranscriptRuntime) *derived.Derived {
+        return self.derived_source orelse @constCast(&self.notebook.derived);
+    }
+
     pub fn borrowedFrozenPrefix(self: *const TranscriptRuntime) *frozen_prefix.FrozenPrefix {
         return self.frozen_prefix_source orelse @constCast(&self.frozen_prefix);
     }

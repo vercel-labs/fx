@@ -20,8 +20,10 @@ permissions:
 
 jobs:
   compare:
-    name: ReleaseSafe delta (${{ matrix.os }}-${{ matrix.arch }})
-    runs-on: ${{ matrix.os == 'linux' && (matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm') || (matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15') }}
+    # The macOS targets build here, on Linux, and the macos job below
+    # measures and runs them.
+    name: ${{ matrix.os == 'macos' && 'ReleaseSafe build' || 'ReleaseSafe delta' }} (${{ matrix.os }}-${{ matrix.arch }})
+    runs-on: ${{ matrix.os == 'linux' && matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -37,8 +39,9 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       HEAD_SHA: ${{ github.sha }}
       TARGET: ${{ matrix.arch }}-${{ matrix.os }}
-      SECTION_FORMAT: ${{ matrix.os == 'macos' && 'macho' || 'elf' }}
-      EXPECTED_FILE: ${{ matrix.os == 'macos' && format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') || format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
+      # Only the Linux targets are measured in this job.
+      SECTION_FORMAT: elf
+      EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
       EVIDENCE_NAME: ${{ matrix.os }}-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
 
     steps:
@@ -85,23 +88,6 @@ jobs:
             -Doptimize=ReleaseSafe \
             --cache-dir "$RUNNER_TEMP/fx-head-cache"
           cp zig-out/bin/fx "$evidence_dir/head-fx"
-          file "$evidence_dir/head-fx" > "$evidence_dir/head-file.txt"
-          cat "$evidence_dir/head-file.txt"
-          grep -Eq "$EXPECTED_FILE" "$evidence_dir/head-file.txt"
-          if [ "$SECTION_FORMAT" = "macho" ]; then
-            size -m "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
-          else
-            size -A -d "$evidence_dir/head-fx" > "$evidence_dir/head-sections.txt"
-          fi
-          cat "$evidence_dir/head-sections.txt"
-
-      # These are release-style builds, and the Linux arm64 and macOS binaries
-      # run nowhere else on a pull request or a push to main.
-      - name: Smoke test native binary
-        env:
-          AI_GATEWAY_API_KEY: ""
-          VERCEL_OIDC_TOKEN: ""
-        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
 
       # The cache version covers the saved path, so the head binary is saved
       # from the same folder that pull requests restore their base into. The
@@ -166,75 +152,71 @@ jobs:
           cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
           echo "built=true" >> "$GITHUB_OUTPUT"
 
-      - name: Measure base binary
-        id: base
+      - name: Stage base binary
+        id: base-binary
         if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
-          cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$evidence_dir/base-fx"
-          file "$evidence_dir/base-fx" > "$evidence_dir/base-file.txt"
-          cat "$evidence_dir/base-file.txt"
-          grep -Eq "$EXPECTED_FILE" "$evidence_dir/base-file.txt"
-          if [ "$SECTION_FORMAT" = "macho" ]; then
-            size -m "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
-          else
-            size -A -d "$evidence_dir/base-fx" > "$evidence_dir/base-sections.txt"
-          fi
-          cat "$evidence_dir/base-sections.txt"
+        run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
 
-      - name: Compare binary sizes
-        if: steps.base.outcome == 'success'
-        id: size
-        shell: bash
-        run: |
-          set -euo pipefail
-          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
-          python3 -m scripts.binary_size \
-            --base-binary "$evidence_dir/base-fx" \
-            --head-binary "$evidence_dir/head-fx" \
-            --base-sections "$evidence_dir/base-sections.txt" \
-            --head-sections "$evidence_dir/head-sections.txt" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --target "$TARGET" \
-            --warning-bytes 52429 \
-            --output-json "$evidence_dir/report.json" \
-            --output-markdown "$evidence_dir/report.md" \
-            --github-output "$GITHUB_OUTPUT"
-          cat "$evidence_dir/report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Report Linux binary size
+        if: matrix.os == 'linux'
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outcome == 'success' }}
 
-      - name: Annotate notable growth
-        if: steps.size.outputs.warning == 'true'
-        env:
-          DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
-        run: |
-          printf '%s\n' \
-            "::warning title=Binary size increase::${TARGET} ReleaseSafe grew by ${DELTA_BYTES} bytes; inspect the retained section report."
-
-      - name: Upload size evidence
-        if: always()
+      - name: Upload macOS binaries for the macOS runner
+        if: matrix.os == 'macos'
         uses: actions/upload-artifact@v4
         with:
-          name: binary-size-evidence-${{ env.EVIDENCE_NAME }}
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
           path: |
-            ${{ runner.temp }}/fx-binary-size-evidence/report.json
-            ${{ runner.temp }}/fx-binary-size-evidence/report.md
-            ${{ runner.temp }}/fx-binary-size-evidence/base-file.txt
-            ${{ runner.temp }}/fx-binary-size-evidence/head-file.txt
-            ${{ runner.temp }}/fx-binary-size-evidence/base-sections.txt
-            ${{ runner.temp }}/fx-binary-size-evidence/head-sections.txt
-          if-no-files-found: warn
-          retention-days: 30
-
-      - name: Upload binaries for investigation
-        if: steps.size.outputs.warning == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: binary-size-binaries-${{ env.EVIDENCE_NAME }}
-          path: |
-            ${{ runner.temp }}/fx-binary-size-evidence/base-fx
             ${{ runner.temp }}/fx-binary-size-evidence/head-fx
-          compression-level: 0
-          retention-days: 7
+            ${{ runner.temp }}/fx-binary-size-evidence/base-fx
+          if-no-files-found: error
+          retention-days: 1
+
+  # The macOS binaries come from the Linux build above: a Linux cross build
+  # with these flags gives the same bytes as a build on macOS. A macOS runner
+  # of the target's architecture measures them with the macOS tools and runs
+  # them, which takes a minute instead of a 10 to 20 minute build.
+  macos:
+    name: ReleaseSafe delta (macos-${{ matrix.arch }})
+    needs: compare
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      BASE_SHA: ${{ github.event.before }}
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-macos
+      SECTION_FORMAT: macho
+      EXPECTED_FILE: ${{ format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') }}
+      EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
+          path: ${{ runner.temp }}/fx-binary-size-evidence
+
+      - name: Find base binary
+        id: base-binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          chmod +x "$evidence_dir/head-fx"
+          if [ -f "$evidence_dir/base-fx" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report macOS binary size
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outputs.found == 'true' }}

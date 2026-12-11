@@ -343,10 +343,10 @@ test "bounded selection replacement preserves state on rejection" {
 
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(6);
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
-    fixture.picker.file_completion_index = 3;
-    fixture.picker.file_completion_window_start = 1;
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
+    fixture.picker.draft.file_completion_index = 3;
+    fixture.picker.draft.file_completion_window_start = 1;
     fixture.vertical.preferred_column = 7;
     fixture.rejection = .{ .owner = .composer };
     try std.testing.expectEqual(
@@ -358,9 +358,9 @@ test "bounded selection replacement preserves state on rejection" {
         editor_state.SelectionRange{ .start = 2, .end = 6 },
         fixture.edit.selectionRange().?,
     );
-    try std.testing.expect(fixture.picker.effort_highlight != null);
-    try std.testing.expectEqual(@as(usize, 3), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), fixture.picker.file_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 3), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), fixture.picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(?usize, 7), fixture.vertical.preferredColumn());
     try std.testing.expectEqual(.composer, fixture.rejection.owner.?);
 }

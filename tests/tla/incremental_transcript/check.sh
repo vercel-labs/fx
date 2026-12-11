@@ -1,0 +1,50 @@
+#!/bin/sh
+# Model-check IncrementalTranscript, what one transcript preparation and one
+# store mutation cost and whether the rows shown stay a full render's, and
+# require each config's expected verdict.
+#
+# design-ashadow.cfg is the code now: design a's floor and memo with today's
+# shadow copies and frozen prefix key. It must pass, while limit-ashadow-scan
+# and limit-ashadow-copy show the hashing and the copies it still pays.
+#
+# design-a.cfg and current-holds.cfg must pass. design-b.cfg must pass its
+# correctness and rebuild bounds; limit-b-scan.cfg shows the scan design b
+# still pays per preparation. Each current-*.cfg shows a cost bound today's
+# code breaks, and each mutant-*.cfg plants one bug in a design that its
+# property must catch. The simulate-*.cfg configs run random behaviors of
+# design a in ideal and non-ideal conditions; SIM_RUNS sets how many
+# (default 20000).
+#
+# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
+set -eu
+
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source=../lib/tlc.sh
+. ../lib/tlc.sh
+
+sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
+tlc_verdicts "$@" <<EOT
+IncrementalTranscript design-ashadow -
+IncrementalTranscript limit-ashadow-scan BoundedScan
+IncrementalTranscript limit-ashadow-copy BoundedCopy
+IncrementalTranscript mutant-ashadow-missed-bump ShownMatchesFull
+IncrementalTranscript mutant-noop-moves-floor BoundedRebuild
+IncrementalTranscript mutant-shadow-writes-memo ShownMatchesFull
+IncrementalTranscript design-a -
+IncrementalTranscript design-b -
+IncrementalTranscript current-holds -
+IncrementalTranscript current-rebuild BoundedRebuild
+IncrementalTranscript current-scan BoundedScan
+IncrementalTranscript current-copy BoundedCopy
+IncrementalTranscript limit-b-scan BoundedScan
+IncrementalTranscript limit-bshadow-copy BoundedCopy
+IncrementalTranscript mutant-missed-bump ShownMatchesFull
+IncrementalTranscript mutant-floor-skips-reach ShownMatchesFull
+IncrementalTranscript mutant-memo-on-screen ShownMatchesFull
+IncrementalTranscript mutant-memo-ignores-width ShownMatchesFull
+IncrementalTranscript mutant-resize-live-only ResizeReprints
+IncrementalTranscript mutant-apply-before-reserve Atomic
+IncrementalTranscript mutant-key-skips-ended ShownMatchesFull
+IncrementalTranscript simulate-ideal simulate $sim
+IncrementalTranscript simulate-nonideal simulate $sim
+EOT

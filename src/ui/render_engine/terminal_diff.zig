@@ -1205,9 +1205,13 @@ fn recoverPartialFrame(
     }
     // A frame that resets the terminal replays the whole flow, and while the
     // reset is pending every next frame replays it all again from the start:
-    // on a terminal that cannot take it in one write that never ends. So a
-    // cut redraw ends fx, after its cleanup went out or is owed; only fill
-    // and live frames recover from a cut (FXC-3067).
+    // on a terminal that cannot take it in one write that never ends. A
+    // terminal that would block keeps a cut redraw's unsent tail owed
+    // instead, so the redraw lands whole (`owe_frame_bytes` above;
+    // `tests/tla/flow_ledger/FlowLedger.tla` ResizeCut, RedrawDrain). fx gets
+    // here only when it cannot keep that tail, and then a cut redraw ends
+    // fx, after its cleanup went out or is owed; only fill and live frames
+    // recover from a cut.
     if (input.surface.plan.reset_terminal) {
         debug_trace.logf(
             "frame_commit",
@@ -2600,6 +2604,30 @@ test "append pending wrap real sink preserves occupied last cell in history" {
     try std.testing.expectEqualStrings("A\nB\nC\n12345678\nX\n", physical.history.items);
 }
 
+test "an append after a full row writes no link close while no link is open" {
+    // FXC-3787: restoring the occupied last cell before the append closed a
+    // link with none open, once for each append after a full row.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
+    const seed = "A\r\nB\r\nC\r\n12345678";
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    defer prepared.deinit(alloc);
+    try std.testing.expect(prepared.start_pending_wrap);
+    const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
+    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    defer movement.deinit(alloc);
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+    try std.testing.expect(result.is_committed());
+    // Neither the screen nor the append holds a link.
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]8;") == null);
+}
+
 test "append pending wrap sink boundary controls and accepted prefixes" {
     const alloc = std.testing.allocator;
     const painter = @import("../transcript/painter.zig");
@@ -3094,9 +3122,9 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
                 .prepared_movement = &movement,
                 .history_reset_uses_ris = reset == .ris,
             });
-            // The next frame would replay the whole flow again, so a cut
-            // redraw ends fx; the cleanup still leaves the terminal out of
-            // synchronized output.
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the whole flow again, so a cut redraw ends fx; the
+            // cleanup still leaves the terminal out of synchronized output.
             try std.testing.expectError(error.TerminalRedrawCut, failure);
             try physical.feed(failing_sink.bytes.items);
             try std.testing.expect(!physical.sync_active);
@@ -4070,8 +4098,9 @@ test "flushFrame retries a cut resize or external clear to uninterrupted state, 
         var failing_sink = TestSink{ .fail_after_prefix = 3 };
         defer failing_sink.deinit(std.testing.allocator);
         if (scenario == .reset) {
-            // The next frame would replay the reset again from the start, so
-            // a cut reset ends fx (`recoverPartialFrame`).
+            // This sink cannot keep the cut frame's tail, and the next frame
+            // would replay the reset again from the start, so a cut reset
+            // ends fx (`recoverPartialFrame`).
             try std.testing.expectError(error.TerminalRedrawCut, flush_test_frame(
                 &authoritative,
                 &failing_sink,
@@ -5465,7 +5494,7 @@ test "CAN prefixed cleanup recovers cuts inside CSI and OSC state" {
     try osc.feed(recoveryBytes(false, true));
     try osc.feed("plain");
     try std.testing.expect(authoritativeShadowHasSteadyState(osc, true, true));
-    try std.testing.expectEqual(@as(u32, 0), osc.cellAt(1, 1).?.style.hyperlink_id);
+    try std.testing.expect(osc.cellAt(1, 1).?.style.eql(.{}));
 }
 
 test "checked cleanup closes active hyperlink and resets presentation before later text" {
@@ -5477,8 +5506,7 @@ test "checked cleanup closes active hyperlink and resets presentation before lat
     try shadow.feed("\x1b[2;1Hplain");
 
     const plain = shadow.cellAt(2, 1).?;
-    try std.testing.expectEqual(@as(u32, 0), plain.style.hyperlink_id);
-    try std.testing.expect(plain.style.fg.eql(.default));
+    try std.testing.expect(plain.style.eql(.{}));
 }
 
 test "repairAcceptedScroll resizes atomically and preserves authoritative modes" {

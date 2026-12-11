@@ -245,7 +245,8 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         return error.ContextCompactionUnavailable;
     }
     try Progress.report(request.progress, .summarizing);
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
+    const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
+    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens(chosen.kept_used) });
 
     var chosen_window = chosen;
     var earlier = try earlierFrom(out, request.records, chosen.earlier);
@@ -360,7 +361,11 @@ pub fn keptReasoningToRefold(arena: Allocator, history: []const types.HistoryTur
             .assistant, .interrupted => continue,
         };
         if (!checkpoint.replacesPriorContext(entry.summary)) continue;
-        if ((try checkpoint.providerBlock(arena, entry.summary)) != null) return null;
+        // A block whose provider fx cannot name goes as fx's text and keeps
+        // nothing, so the turns after it are fx's kept ones.
+        if (try checkpoint.providerBlock(arena, entry.summary)) |block| {
+            if (model_provider.parse(block.provider) != null) return null;
+        }
         const kept = history[index + 1 ..][0..@min(entry.kept_turns, history.len - index - 1)];
         return boundReasoningModel(binds, kept);
     }
@@ -649,6 +654,10 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(fx_summary, 2), unbound, unbound }, binds) == null);
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ summary(block, 2), signed, signed }, binds) == null);
     try std.testing.expect(try keptReasoningToRefold(arena, &.{ signed, signed }, binds) == null);
+    // A block whose provider fx cannot name goes as fx's text, so its kept
+    // turns are fx's kept ones.
+    const unnamed_block = "fx-compactor-v1\n{\"entries\":[],\"used\":[],\"earlier\":\"\",\"turns\":[],\"provider\":{\"provider\":\"no such\\u001bprovider\",\"model\":\"anthropic/claude-sonnet-4.6\",\"text\":\"sum\",\"parts_json\":\"[]\",\"kept_turns\":2}}";
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(unnamed_block, 2), signed, signed }, binds)).?);
     // A count past the history's end reads what is there.
     try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.6", (try keptReasoningToRefold(arena, &.{ summary(fx_summary, 9), signed }, binds)).?);
 }

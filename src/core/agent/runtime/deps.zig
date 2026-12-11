@@ -290,6 +290,17 @@ pub const AgentRuntimeDeps = struct {
     /// same way through the prompt's `attached_files`.
     image_folder_rules: bool = false,
     live_tool_authority: ?LiveToolAuthorityProvider = null,
+    /// Whether the permission policy allows a `read_file` of `path` with no
+    /// prompt and no review (`tool_admission.instructionReadAllowed`). A
+    /// context selection asks it before it loads an `AGENTS.md` outside the
+    /// workspace; a host that leaves it null loads none of them.
+    instruction_read_allowed: ?*const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        permission_mode: PermissionMode,
+        local_grants: []const PermissionGrant,
+    ) anyerror!bool = null,
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
@@ -315,6 +326,10 @@ pub const AgentRuntimeDeps = struct {
     /// turn is reported, since a prompt typed once it is reported can join
     /// its ending as steering. Hosts without steering leave it unset.
     turn_ends_by_explicit_cancel: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// What the "Cancelled" line of turn `turn_id` asked, which its saved
+    /// end keeps (`types.CancelQuestion`). Hosts that draw no such line
+    /// leave it unset, and the turn asks.
+    cancel_question: ?*const fn (ctx: *anyopaque, turn_id: u64) types.CancelQuestion = null,
     /// Stops the commands that steering moved to the background during turn
     /// `turn_id`, after the user cancelled it (`turn_ends_by_explicit_cancel`).
     /// Called once the turn is reported. It starts the stops and returns
@@ -515,8 +530,11 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_context_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
+        // A host ends a notice's line itself, so a notice written as a line,
+        // such as the skill description one, does not end it twice.
+        const line = std.mem.trimEnd(u8, text, "\n");
+        if (self.push_context_notice) |push| return push(self.ctx, line);
+        return self.push_system_notice(self.ctx, line);
     }
 
     /// A warning in the transcript where the host shows one, else the plain system notice.

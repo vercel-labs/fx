@@ -36,7 +36,7 @@ import {
 import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
-import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
+import { jpegPixelSize, paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
@@ -1655,6 +1655,332 @@ describe("configured provider ACP --provider with no model flag", () => {
       } finally { await client.close(); }
     } finally { fixture.close(); }
   }, 60000);
+});
+
+// A session's pair comes from its own sources: the flags, the environment,
+// its saved pair, and the settings of its workspace. A refusal names only
+// what failed, and a refused request changes nothing, least of all a
+// running prompt (R2.4, R3.8).
+describe("configured provider ACP session pairs from their own sources", () => {
+  const chats = (fixture: ReturnType<typeof createConfiguredProviderFixture>, since: number) =>
+    fixture.requests.slice(since).filter((request) => request.path === "/v1/chat/completions").map((request) => `${request.body?.model} ${request.authorization}`);
+  const sessionIds = (fixture: ReturnType<typeof createConfiguredProviderFixture>) => {
+    try { return savedSessionIds(fixture.home); } catch { return []; }
+  };
+  const lastPrefs = (fixture: ReturnType<typeof createConfiguredProviderFixture>, sessionId: string) => {
+    const prefs = endedLogLines(fixture.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any;
+    return { provider: prefs.value.provider?.name ?? prefs.value.provider, model: prefs.value.model };
+  };
+  async function newSessionTurn(fixture: ReturnType<typeof createConfiguredProviderFixture>, client: AcpClient, cwd: string) {
+    const before = new Set(sessionIds(fixture));
+    const created = await client.request("session/new", { cwd, mcpServers: [] }) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+    const sent = fixture.requests.length;
+    const prompted = await client.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "first" }] }) as any;
+    if (prompted.error) throw new Error(JSON.stringify(prompted));
+    const fresh = sessionIds(fixture).find((id) => !before.has(id))!;
+    return { shown, requests: chats(fixture, sent), saved: lastPrefs(fixture, fresh) };
+  }
+  // A fixture whose reply to a last message of "hold this" streams one part
+  // and waits for `release` to finish.
+  function holdingFixture() {
+    let release = () => {};
+    const fixture = createConfiguredProviderFixture((body) => {
+      const lastUser = body.messages.filter((message: any) => message.role === "user").at(-1);
+      if (!JSON.stringify(lastUser?.content ?? "").includes("hold this")) return configuredCompletion(body.model);
+      return new Response(new ReadableStream({ start(controller) {
+        const send = (value: unknown) => controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`));
+        send({ id: "held", model: body.model, choices: [{ index: 0, delta: { content: "held part" }, finish_reason: null }] });
+        release = () => {
+          send({ id: "held", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+          controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+          controller.close();
+        };
+      } }), { headers: { "content-type": "text/event-stream" } });
+    });
+    return { fixture, release: () => release() };
+  }
+
+  test("a valid --provider starts with a stale settings provider or an unknown FX_PROVIDER, also for a session in another workspace", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    // The default names a connection that is gone.
+    fixture.settings.provider = "gone";
+    fixture.save();
+    try {
+      for (const env of [fixture.env, { ...fixture.env, FX_PROVIDER: "missing" }]) {
+        const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env });
+        try {
+          const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+          expect(initialized.error ?? null).toBeNull();
+          for (const cwd of [fixture.workspace, otherWorkspace]) {
+            const turn = await newSessionTurn(fixture, client, cwd);
+            expect(turn).toEqual({ shown: "remote-model", requests: ["remote-model Bearer own-provider-token"], saved: { provider: "remote", model: "remote-model" } });
+          }
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
+        } finally { await client.close(); }
+      }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  test("a new session with no --provider runs and saves its own workspace's model", async () => {
+    const fixture = createConfiguredProviderFixture();
+    const otherWorkspace = join(fixture.home, "other-workspace");
+    mkdirSync(otherWorkspace);
+    Object.assign(fixture.settings, { workspaces: { [otherWorkspace]: { models: { local: "other-local-model" } } } });
+    fixture.save();
+    try {
+      const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        expect(await newSessionTurn(fixture, client, otherWorkspace)).toEqual({ shown: "other-local-model", requests: ["other-local-model null"], saved: { provider: "local", model: "other-local-model" } });
+        expect(await newSessionTurn(fixture, client, fixture.workspace)).toEqual({ shown: "local-model", requests: ["local-model null"], saved: { provider: "local", model: "local-model" } });
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); }
+    } finally { fixture.close(); }
+  }, 60000);
+
+  for (const method of ["session/new", "session/load"] as const) {
+    test(`a ${method} refused for a workspace with no model leaves the running prompt to finish`, async () => {
+      const { fixture, release } = holdingFixture();
+      const otherWorkspace = join(fixture.home, "other-workspace");
+      mkdirSync(otherWorkspace);
+      // Only the launch workspace names a model for remote.
+      delete (fixture.settings.models as Record<string, string>).remote;
+      Object.assign(fixture.settings, { workspaces: { [fixture.workspace]: { models: { remote: "remote-model" } } } });
+      fixture.save();
+      const client = await AcpClient.create({ cwd: fixture.workspace, args: ["acp", "--provider", "remote"], env: fixture.env });
+      try {
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        const active = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }) as any;
+        if (active.error) throw new Error(JSON.stringify(active));
+        const activeId = active.result.sessionId;
+        client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { sessionId: activeId, prompt: [{ type: "text", text: "hold this" }] } });
+        await waitForCondition("held stream", () => client.rawLines.some((line) => line.includes("held part")), 5000);
+        // A new session there, or the active one loaded there.
+        const params = method === "session/new" ? { cwd: otherWorkspace, mcpServers: [] } : { sessionId: activeId, cwd: otherWorkspace, mcpServers: [] };
+        const refused = await client.request(method, params, 901) as any;
+        expect(refused.error?.code).toBe(-32600);
+        expect(refused.error?.message).toContain("no model is selected for this connection");
+        expect(client.rawLines.some((line) => JSON.parse(line).id === 900)).toBe(false);
+        release();
+        await waitForCondition("held prompt result", () => client.rawLines.some((line) => JSON.parse(line).id === 900), 5000);
+        const result = client.rawLines.map((line) => JSON.parse(line)).find((message) => message.id === 900);
+        expect(result.result?.stopReason).toBe("end_turn");
+        // The session is still the active one.
+        const after = await client.request("session/prompt", { sessionId: activeId, prompt: [{ type: "text", text: "after refusal" }] }) as any;
+        expect(after.error ?? null).toBeNull();
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
+      } finally { await client.close(); fixture.close(); }
+    }, 60000);
+  }
+});
+
+// The session pair rule, row by row (`src/acp/session_pair.zig` owns it for
+// ACP). Each row runs `fx ask` in the session's workspace, the reference,
+// and `fx acp` started in the launch workspace, and names what each runs and
+// saves, or the refusal. Settings: provider local, models local-model and
+// remote-model; the other workspace names w-local-model and w-remote-model.
+describe("ACP session pair rule, row by row against fx ask", () => {
+  type Fixture = ReturnType<typeof createConfiguredProviderFixture>;
+  // `shown`: the model ACP's client shows. `changed`: whether a refusal left a session or a settings change behind.
+  type Outcome = { sent: string; shown?: string; saved: string } | { refused: string; code?: number; changed: boolean };
+  type Row = {
+    row: string;
+    where: "launch" | "other";
+    saved?: "no-model" | "model";
+    flags?: string[];
+    env?: Record<string, string>;
+    otherProvider?: boolean;
+    // The settings after the base ones: `no-remote` names no remote model anywhere; `launch-remote-only` names one only for the launch workspace.
+    settings?: "no-remote" | "launch-remote-only";
+    cli: Outcome;
+    acp: Outcome;
+  };
+  const rows: Row[] = [
+    { row: "N1", where: "launch", cli: { sent: "local-model@local", saved: "local/local-model" }, acp: { sent: "local-model@local", saved: "local/local-model" } },
+    { row: "N2", where: "other", cli: { sent: "w-local-model@local", saved: "local/w-local-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "N3", where: "launch", flags: ["--provider", "remote"], cli: { sent: "remote-model@remote", saved: "remote/remote-model" }, acp: { sent: "remote-model@remote", saved: "remote/remote-model" } },
+    { row: "N4", where: "other", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" } },
+    { row: "N5", where: "other", flags: ["--model", "flag-model"], cli: { sent: "flag-model@local", saved: "local/flag-model" }, acp: { sent: "flag-model@local", saved: "local/flag-model" } },
+    { row: "N6", where: "other", env: { FX_PROVIDER: "remote" }, cli: { sent: "w-remote-model@remote", saved: "local/w-local-model" }, acp: { sent: "w-remote-model@remote", saved: "local/w-local-model" } },
+    { row: "N7", where: "other", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@local", saved: "local/w-local-model" }, acp: { sent: "env-model@local", saved: "local/w-local-model" } },
+    { row: "N8", where: "other", flags: ["--provider", "remote"], env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "env-model@remote", saved: "remote/w-remote-model" } },
+    // Row B, open: ACP keeps the provider initialize picked.
+    { row: "N9", where: "other", otherProvider: true, cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-local-model@local", saved: "local/w-local-model" } },
+    { row: "L1", where: "other", saved: "model", cli: { sent: "saved-model@remote", saved: "remote/saved-model" }, acp: { sent: "saved-model@remote", saved: "remote/saved-model" } },
+    { row: "L2", where: "other", saved: "no-model", cli: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" }, acp: { sent: "w-remote-model@remote", saved: "remote/(no model selected)" } },
+    // Row A, documented: ACP runs the flag pair on a load and saves nothing.
+    { row: "L3", where: "other", saved: "model", flags: ["--provider", "remote"], cli: { sent: "w-remote-model@remote", saved: "remote/w-remote-model" }, acp: { sent: "w-remote-model@remote", saved: "remote/saved-model" } },
+    { row: "L4", where: "other", saved: "model", flags: ["--model", "flag-model"], cli: { sent: "flag-model@remote", saved: "remote/flag-model" }, acp: { sent: "flag-model@remote", saved: "remote/saved-model" } },
+    { row: "L5", where: "other", saved: "model", env: { FX_MODEL: "env-model" }, cli: { sent: "env-model@remote", saved: "remote/saved-model" }, acp: { sent: "env-model@remote", saved: "remote/saved-model" } },
+    { row: "L6", where: "other", saved: "no-model", env: { FX_PROVIDER: "local" }, cli: { sent: "w-local-model@local", saved: "remote/(no model selected)" }, acp: { sent: "w-local-model@local", saved: "remote/(no model selected)" } },
+    // Refusals name only what failed, before anything changes.
+    { row: "R1", where: "launch", flags: ["--provider", "remote"], settings: "no-remote", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R2", where: "other", flags: ["--provider", "remote"], settings: "launch-remote-only", cli: { refused: "no model is selected for this connection", changed: false }, acp: { refused: "no model is selected for this connection", code: -32600, changed: false } },
+    { row: "R3", where: "other", flags: ["--provider", "missing"], cli: { refused: "unknown provider missing", changed: false }, acp: { refused: "unknown provider missing", code: -32602, changed: false } },
+  ];
+  // A refusal's first clause, without the command's own prefix.
+  const refusal = (text: string) => text.trim().replace(/^fx ask: /, "").split(";")[0]!;
+  const ids = (f: Fixture) => { try { return savedSessionIds(f.home); } catch { return []; } };
+  const prefs = (f: Fixture, id: string) => {
+    const value = (endedLogLines(f.home, id).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+    return `${value.provider?.name ?? value.provider}/${value.model}`;
+  };
+  // The saved sessions and the settings file, to show a refusal changed neither.
+  const state = (f: Fixture) => JSON.stringify([ids(f), readFileSync(join(f.home, ".fx", "settings.json"), "utf8")]);
+  // ACP's expected outcome: a pair the client shows as the model it sends.
+  const acpExpected = (outcome: Outcome): Outcome => "sent" in outcome ? { ...outcome, shown: outcome.sent.split("@")[0]! } : outcome;
+  const sent = (f: Fixture, since: number) => f.requests.slice(since).filter((r) => r.path === "/v1/chat/completions")
+    .map((r) => `${r.body?.model}@${r.authorization ? "remote" : "local"}`).join(",");
+  function configure(f: Fixture, other: string, otherProvider: boolean, settings?: Row["settings"]) {
+    f.settings.provider = "local";
+    f.settings.models = { local: "local-model", remote: "remote-model" } as any;
+    (f.settings as any).workspaces = { [other]: { models: { local: "w-local-model", remote: "w-remote-model" }, ...(otherProvider ? { provider: "remote" } : {}) } };
+    if (settings) {
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = settings === "launch-remote-only" ? { [f.workspace]: { models: { remote: "remote-model" } } } : {};
+    }
+    f.save();
+  }
+  // A session saved in `cwd`: remote with no model, or remote/saved-model.
+  async function savedSession(f: Fixture, cwd: string, kind: "no-model" | "model", other: string, otherProvider: boolean) {
+    const before = new Set(ids(f));
+    if (kind === "no-model") {
+      f.settings.provider = "remote";
+      delete (f.settings.models as any).remote;
+      (f.settings as any).workspaces = {};
+      f.save();
+      expect((await runFx(["ask", "--auto", "saved"], { cwd, env: { ...f.env, FX_MODEL: "remote-model" }, timeoutMs: 20_000 })).code).toBe(0);
+    } else {
+      expect((await runFx(["ask", "--auto", "--provider", "remote", "--model", "saved-model", "saved"], { cwd, env: f.env, timeoutMs: 20_000 })).code).toBe(0);
+    }
+    configure(f, other, otherProvider);
+    return ids(f).find((id) => !before.has(id))!;
+  }
+  async function cliOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const before = new Set(ids(f));
+    const unchanged = state(f);
+    const since = f.requests.length;
+    const run = await runFx(["ask", "--auto", ...(row.flags ?? []), ...(savedId ? ["--resume", savedId] : []), "row"], { cwd, env: { ...f.env, ...row.env }, timeoutMs: 20_000 });
+    if (run.code !== 0) return { refused: refusal(run.stderr), changed: state(f) !== unchanged };
+    return { sent: sent(f, since), saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+  }
+  async function acpOutcome(f: Fixture, row: Row, cwd: string, savedId: string | null): Promise<Outcome> {
+    const unchanged = state(f);
+    const client = await AcpClient.create({ cwd: f.workspace, args: ["acp", ...(row.flags ?? [])], env: { ...f.env, ...row.env } });
+    try {
+      const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
+      if (initialized.error) return { refused: refusal(initialized.error.message), code: initialized.error.code, changed: state(f) !== unchanged };
+      const before = new Set(ids(f));
+      const opened = await client.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd, mcpServers: [] }) as any;
+      if (opened.error) return { refused: refusal(opened.error.message), code: opened.error.code, changed: state(f) !== unchanged };
+      const sessionId = savedId ?? opened.result.sessionId;
+      const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+      const since = f.requests.length;
+      const prompted = await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+      if (prompted.error) return { refused: prompted.error.message };
+      const outcome = { sent: sent(f, since), shown, saved: prefs(f, savedId ?? ids(f).find((id) => !before.has(id))!) };
+      client.endStdin();
+      await client.waitForExit();
+      return outcome;
+    } finally { await client.close(); }
+  }
+
+  test("each row runs and saves the pair the rule names, for fx ask and fx acp", async () => {
+    const results: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    const expected: Record<string, { cli: Outcome; acp: Outcome }> = {};
+    for (const row of rows) {
+      const f = createConfiguredProviderFixture();
+      try {
+        const other = join(f.home, "other");
+        mkdirSync(other);
+        configure(f, other, row.otherProvider ?? false, row.settings);
+        const cwd = row.where === "launch" ? f.workspace : other;
+        const cliSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const cli = await cliOutcome(f, row, cwd, cliSaved);
+        // A fresh saved session for ACP: the CLI resume above saved its flags.
+        const acpSaved = row.saved ? await savedSession(f, cwd, row.saved, other, row.otherProvider ?? false) : null;
+        const acp = await acpOutcome(f, row, cwd, acpSaved);
+        results[row.row] = { cli, acp };
+        expected[row.row] = { cli: row.cli, acp: acpExpected(row.acp) };
+      } finally { f.close(); }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
+
+  // Rows N10 to N14: the model a new AI Gateway session starts on when
+  // nothing chose one. A team with Token Pass starts on the Token Pass
+  // default, in the workspace fx acp started in and in any other that names
+  // no AI Gateway model of its own (row C); a workspace's own model wins.
+  // The profile turns fast mode on, and a session on the Token Pass default
+  // runs at standard speed. When the credits check fails, the catalog's marks
+  // answer for the team.
+  test("a new AI Gateway session in any workspace that names no model of its own starts on the Token Pass default and speed the CLI starts on", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    // fx's own AI Gateway default, for a team without Token Pass.
+    const builtinDefault = "google/gemini-4-neon";
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    type Case = { hasPass: boolean; launchModel: string | null; otherModel: string | null; credits: "answer" | "503" };
+    const cases: Case[] = [];
+    for (const hasPass of [true, false]) for (const launchModel of [null, "zai/glm-5.3"]) for (const otherModel of [null, "moonshotai/kimi-k3"]) {
+      cases.push({ hasPass, launchModel, otherModel, credits: "answer" });
+    }
+    for (const hasPass of [true, false]) cases.push({ hasPass, launchModel: null, otherModel: null, credits: "503" });
+    // Every model takes fast mode, so only the Token Pass rule turns it off.
+    const fastCatalog = (hasPass: boolean) => [...tokenPassCatalog(hasPass), { id: builtinDefault, type: "language", tags: ["tool-use"] }]
+      .map((model) => ({ ...model, fast_options: [{ type: "toggle" }], pricing: { fast: { input: "0.1", output: "0.2" } } }));
+    const speed = (request: { body: string }) => JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard";
+    for (const { hasPass, launchModel, otherModel, credits } of cases) {
+      const root = createIsolatedRoot("fx-acp-pair-token-pass-");
+      const gateway = startDynamicFakeGateway(() => finalText("PAIR_ROW_OK"), {
+        models: fastCatalog(hasPass),
+        usage: credits === "answer" ? tokenPassCreditsReply(hasPass) : (url: URL) => url.pathname === "/coding-agent/v1/credits" ? new Response("unavailable", { status: 503 }) : null,
+        titleResponses: Array.from({ length: 8 }, () => finalText("Pair Row Title")),
+      } as any);
+      try {
+        const workspaces: Record<string, unknown> = {};
+        if (launchModel) workspaces[root.workspace] = { models: { gateway: launchModel } };
+        if (otherModel) workspaces[root.external] = { models: { gateway: otherModel } };
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, fast_mode: true, workspaces }));
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+        const key = `pass=${hasPass} launch=${launchModel ?? "-"} other=${otherModel ?? "-"}${credits === "503" ? " credits=503" : ""}`;
+        for (const [where, cwd, own] of [["launch", root.workspace, launchModel], ["other", root.external, otherModel]] as const) {
+          const model = own ?? (hasPass ? tokenPassDefault : builtinDefault);
+          const expectedSpeed = !own && hasPass ? "standard" : "fast";
+          const cliSince = gateway.requests.length;
+          const ask = await runFx(["ask", "--no-save", "row"], { cwd, env, timeoutMs: 20_000 });
+          expect(ask.code).toBe(0);
+          const cliSent = gateway.requests.slice(cliSince).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
+          const acp = await AcpClient.create({ cwd: root.workspace, env });
+          try {
+            await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+            const created = await acp.request("session/new", { cwd, mcpServers: [] }) as any;
+            if (created.error) throw new Error(JSON.stringify(created));
+            const shown = created.result.configOptions.find((option: any) => option.id === "model").currentValue;
+            const since = gateway.requests.length;
+            const prompted = await acp.request("session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "row" }] }) as any;
+            if (prompted.error) throw new Error(JSON.stringify(prompted));
+            const acpSent = gateway.requests.slice(since).map((request) => `${request.headers.get("ai-language-model-id")} ${speed(request)}`);
+            results[`${key} ${where}`] = { cli: cliSent, acpShown: shown, acp: acpSent };
+            expected[`${key} ${where}`] = { cli: [`${model} ${expectedSpeed}`], acpShown: model, acp: [`${model} ${expectedSpeed}`] };
+            acp.endStdin();
+            await acp.waitForExit();
+          } finally { await acp.close(); }
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 180_000);
 });
 
 test("ACP lists the providers in catalog order, Google second, then configured connections", async () => {
@@ -5925,6 +6251,142 @@ describe("acp: model-independent", () => {
           "Short follow-up.",
           "Continue after compact.",
         ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load of a compacted session with a damaged line before the compaction replays what it can, says so, and keeps the session",
+    async () => {
+      const reply = (text: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      const root = createIsolatedRoot("fx-acp-damaged-compacted-load-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_DAMAGED_LOAD_FILE_LINE\n".repeat(3_500));
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("damaged_read_ok", "read_file", { path: "notes.txt" }),
+        reply("Read notes.txt."),
+        reply("Second reply."),
+        reply("Condensed notes from reading notes.txt."),
+        reply("ACP_AFTER_COMPACT_REPLY"),
+        reply("ACP_AFTER_DAMAGED_LOAD"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "DAMAGE_ME read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "/compact", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+
+        // The first prompt's line no longer matches its checksum. The resume
+        // reads only from the turn the compaction kept, after it.
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        const raw = readFileSync(logPath, "utf8");
+        expect(raw).toContain("DAMAGE_ME");
+        // The same length, so every offset the session saved still holds.
+        writeFileSync(logPath, raw.replace("DAMAGE_ME", "DAMAGE_MF"));
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 20);
+        const other = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 21) as any;
+        expect(other.error).toBeUndefined();
+        client.send({ jsonrpc: "2.0", id: 22, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const replayedUserTexts: string[] = [];
+        let loaded: any;
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 22) {
+            loaded = message;
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        // The session is already active when the replay meets the damage, so
+        // the load answers, replays the turns after the damage, and says a
+        // line is damaged.
+        expect(loaded.error).toBeUndefined();
+        expect(loaded.result._meta?.fx?.historyDamaged).toBe(true);
+        expect(replayedUserTexts).toEqual(["Short follow-up.", "Continue after compact."]);
+
+        // The loaded session stays active and takes the next prompt.
+        const next = await runPrompt(client, "After the damaged load.", TIMEOUT);
+        expect(next.promptResult.error).toBeUndefined();
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
+        expect(next.messages.some((m: any) => m.params?.sessionId === sessionId && JSON.stringify(m.params?.update ?? {}).includes("ACP_AFTER_DAMAGED_LOAD"))).toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load of the active session with a damaged line replays each turn once and says a line is damaged",
+    async () => {
+      const reply = (text: string) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+      const root = createIsolatedRoot("fx-acp-damaged-active-reload-");
+      const gateway = startFakeGateway([
+        reply("First reply."),
+        reply("Second reply."),
+        reply("ACP_AFTER_DAMAGED_RELOAD"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "TURN_ONE_UNIQUE", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "DAMAGE_ME turn two", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        // The second prompt's line no longer matches its checksum, while
+        // the session is still active and holds both turns in memory. The
+        // same length keeps every offset the session saved.
+        const logPath = join(sessionDir(root.home, sessionId), "log.jsonl");
+        const raw = readFileSync(logPath, "utf8");
+        expect(raw).toContain("DAMAGE_ME");
+        writeFileSync(logPath, raw.replace("DAMAGE_ME", "DAMAGE_MF"));
+
+        client.send({ jsonrpc: "2.0", id: 30, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const replayedUserTexts: string[] = [];
+        let loaded: any;
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 30) {
+            loaded = message;
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        // The replay stops at the damaged line, and the turns the session
+        // holds after it follow: each turn once.
+        expect(loaded.error).toBeUndefined();
+        expect(loaded.result._meta?.fx?.historyDamaged).toBe(true);
+        expect(replayedUserTexts).toEqual(["TURN_ONE_UNIQUE", "DAMAGE_ME turn two"]);
+
+        const next = await runPrompt(client, "After the damaged reload.", TIMEOUT);
+        expect(next.promptResult.error).toBeUndefined();
+        expect(next.promptResult.result.stopReason).toBe("end_turn");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -16412,7 +16874,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP retains an oversized image and gives the model recovery guidance",
+    "ACP stores and sends a JPEG copy of a PNG prompt image larger than a model takes",
     async () => {
       const root = createIsolatedRoot("fx-acp-image-oversized-");
       const image = paddedPng(solidPng(3420, 2224), 6_000_000);
@@ -16443,11 +16905,13 @@ describe("acp: model-independent", () => {
         const files = acpGatewayRequest(body).prompt
           .flatMap((message) => Array.isArray(message.content) ? message.content as Array<Record<string, any>> : [])
           .filter((part) => part.type === "file");
-        expect(files).toHaveLength(0);
-        expect(body).toContain("3420x2224 pixels");
-        expect(body).toContain("5 MiB encoded per image");
-        expect(body).toContain("The original is saved at ");
-        expectSavedOriginal(root.home, sessionId, body, image);
+        expect(files).toHaveLength(1);
+        expect(files[0]!.mediaType).toBe("image/jpeg");
+        const copy = Buffer.from(String(files[0]!.data?.data ?? files[0]!.data), "base64");
+        expect(jpegPixelSize(copy)).toEqual({ width: 2000, height: 1301 });
+        expect(body).not.toContain("5 MiB encoded per image");
+        const hash = createHash("sha256").update(copy).digest("hex");
+        expect(readFileSync(join(sessionDir(root.home, sessionId), "blobs", hash))).toEqual(copy);
       } finally {
         await client?.close();
         gateway.stop();
@@ -17294,6 +17758,76 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const notices of [true, false]) {
+    test(
+      `fx's failure text after open agent text starts on a line of its own ${notices ? "with" : "without"} client notices`,
+      async () => {
+        const firstHalf = { type: "text-delta", id: "own-line", delta: "The first half" };
+        const cases = [
+          {
+            name: "a provider error",
+            shown: "ACP_OWN_LINE_PROVIDER_ERROR",
+            replies: () => [
+              fakeGatewaySse([
+                firstHalf,
+                { type: "error", error: { code: "invalid_request_error", message: "ACP_OWN_LINE_PROVIDER_ERROR" } },
+                { type: "finish", finishReason: { unified: "error" } },
+              ]),
+            ],
+          },
+          {
+            // The text stays open across the tool step, and the next request fails.
+            name: "an HTTP error",
+            shown: "ACP_OWN_LINE_HTTP_ERROR",
+            replies: () => [
+              fakeGatewaySse([
+                firstHalf,
+                { type: "tool-call", toolCallId: "own_line_read", toolName: "read_file", input: { path: "notes.txt" } },
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]),
+              new Response(JSON.stringify({ error: { message: "ACP_OWN_LINE_HTTP_ERROR" } }), {
+                status: 400,
+                headers: { "content-type": "application/json" },
+              }),
+            ],
+          },
+          {
+            // fx resends a blocked reply three times, then refuses; only the
+            // last one streams text before the block.
+            name: "the content filter",
+            shown: "Blocked by the content filter",
+            replies: () => {
+              const blocked = { type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } };
+              return [...Array.from({ length: 3 }, () => fakeGatewaySse([blocked])), fakeGatewaySse([firstHalf, blocked])];
+            },
+          },
+        ];
+        for (const failure of cases) {
+          const root = createIsolatedRoot("fx-acp-own-line-failure-");
+          writeFileSync(join(root.workspace, "notes.txt"), "ACP_OWN_LINE_NOTES\n");
+          const gateway = startFakeGateway(failure.replies());
+          try {
+            client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+            await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+            const { messages } = await runPrompt(client, "Read notes.txt, then answer.", TIMEOUT);
+            // A client that joins the chunks reads fx's text on a line of its own.
+            const text = noticeUpdates(messages).messages.map((message) => message.text).join("");
+            expect(text, failure.name).toContain("The first half");
+            expect(text, failure.name).toContain(failure.shown);
+            expect(text, failure.name).not.toMatch(/The first half[^\n]/);
+            expect(client.stderr, failure.name).toBe("");
+          } finally {
+            await client?.close();
+            client = undefined;
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
 
   test(
     "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
@@ -18788,7 +19322,7 @@ describe("acp: model-independent", () => {
         expect(JSON.parse(gateway.requests[2]!.body).maxOutputTokens).toBeUndefined();
         const retryLimit = JSON.parse(gateway.requests[3]!.body).maxOutputTokens;
         expect(retryLimit).toBeGreaterThan(0);
-        expect(retryLimit).toBeLessThanOrEqual(32_768);
+        expect(retryLimit).toBeLessThanOrEqual(65_536);
         expect(gateway.requests[3]!.body).toContain("before any text or tool call, likely while thinking.");
         expect(gateway.requests[4]!.body).toContain("again before any text or tool call");
         expect(JSON.stringify(result.messages)).toContain("so fx stopped the turn");

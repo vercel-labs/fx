@@ -8,7 +8,7 @@
 //! jittered wait ends within a tick of its time, and polls the cancel flag
 //! every 25 ms; in single-threaded builds each poll also gives the host its
 //! cooperative pulse, which is where the host's Esc arrives. While a send is
-//! on the wire, a ticker keeps a sign-in wait's status counting: a thread in
+//! on the wire, a ticker keeps a sign-in wait's status counting: an Io task in
 //! threaded builds, or the transport's cooperative pulse in single-threaded
 //! ones. A resend's retry status stays until its first byte.
 //!
@@ -60,7 +60,7 @@ const wait_tick_ms: u64 = 100;
 const cancel_poll_ms: u64 = 25;
 /// How often a wait for a sign-in asks whether the store holds a new login.
 const sign_in_check_ms: u64 = 1_000;
-/// Tests run the ticker thread fast; the module still sees the virtual clock.
+/// Tests run the ticker fast; the module still sees the virtual clock.
 const ticker_interval_ns: i96 = if (builtin.is_test) 5 * std.time.ns_per_ms else tick_ms * std.time.ns_per_ms;
 /// The virtual boot clock tests start at.
 const test_epoch_ms: u64 = 1_000_000;
@@ -173,7 +173,7 @@ pub const RequestRecovery = struct {
     last_failure: ?Failure.Kind = null,
     /// The kind and attempt of the last status saved in the session log.
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
-    ticker: ?std.Thread = null,
+    ticker: ?std.Io.Future(void) = null,
     ticker_stop: bool = false,
     ticker_wake: std.Io.Condition = .init,
     /// Single-threaded builds tick from the transport's cooperative pulse.
@@ -298,14 +298,15 @@ pub const RequestRecovery = struct {
     /// the next launch resumes them without counting a death
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrash). Main, its
     /// subagents and other instances can each have a request in flight.
-    /// Waits at most `io_mod.close_wait_ms` for each lock. Returns how many records
+    /// Waits at most `io_mod.close_wait_ms` for each lock, or what is left of
+    /// the end's deadline (`close_latch.waitWithin`). Returns how many records
     /// were written. It sets the close latch first: from then on every
     /// agent's turn holds at its next request, hook, record, or tool start
     /// (`close_latch`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
         close_latch.close();
-        if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&registry_mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
         }
@@ -363,7 +364,7 @@ pub const RequestRecovery = struct {
     /// record was written.
     fn close(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             // Its record stays as it was, so the next launch counts a death.
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
@@ -401,7 +402,7 @@ pub const RequestRecovery = struct {
     /// turn ends with the process. Called on the request's own thread.
     pub fn closeForYield(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
-        if (!io_mod.lockWithin(&self.mutex, io_mod.close_wait_ms)) {
+        if (!io_mod.lockWithin(&self.mutex, close_latch.waitWithin(io_mod.close_wait_ms))) {
             debug_trace.eventf("recovery", "closing_skipped", self.trace_ctx, "reason=request_busy", .{});
             return false;
         }
@@ -802,7 +803,7 @@ pub const RequestRecovery = struct {
     /// - `fx ask` (`pushRouteRecoveryStatus`): writes only its three recovery
     ///   fields. During a send their only other writer is the clear from
     ///   `responding`, under `mutex`, and the result reads them after the
-    ///   ticker is joined. It prints only when the kind or the attempt
+    ///   ticker is awaited. It prints only when the kind or the attempt
     ///   changes, which a `retrying` refresh never does.
     /// - Subagent children and the default deps drop the status.
     ///
@@ -815,7 +816,9 @@ pub const RequestRecovery = struct {
         }
         if (!self.ticker_enabled or self.ticker != null) return;
         self.ticker_stop = false;
-        self.ticker = std.Thread.spawn(.{}, tickerMain, .{self}) catch |err| {
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each send (R3.9).
+        self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
             debug_trace.logf("recovery", "status ticker unavailable err={s}", .{@errorName(err)});
             return;
@@ -823,17 +826,17 @@ pub const RequestRecovery = struct {
     }
 
     pub fn endSend(self: *RequestRecovery) void {
-        const thread = self.ticker orelse return;
+        if (self.ticker == null) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         self.ticker_stop = true;
         self.ticker_wake.signal(io);
         self.mutex.unlock(io);
-        thread.join();
+        self.ticker.?.await(io);
         self.ticker = null;
     }
 
-    /// Single-threaded builds have no ticker thread, so the transport's
+    /// Single-threaded builds have no ticker task, so the transport's
     /// cooperative pulse delivers the in-flight `tick` instead. Threaded
     /// builds get `inner` back unchanged.
     pub fn cooperativePulse(
@@ -1553,6 +1556,81 @@ test "a silent resend keeps its retry status on the host through a minute of tic
     try std.testing.expectEqual(clears_before, fake.route_recovery_clear_count);
     const shown = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqualStrings("Connection lost · retrying (try 2)", shown.text.slice());
+}
+
+/// Puts a request in a sign-in wait's resend, on the wire, with its ticker on.
+fn startSignInResend(request: *RequestRecovery, closed_flag: *std.atomic.Value(bool)) !void {
+    request.sign_in_closed_flag = closed_flag;
+    request.ticker_enabled = true;
+    _ = try request.start(false, null);
+    try std.testing.expect(try request.failed(.{ .kind = .sign_in }) == null);
+    closed_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    request.beginSend();
+    try std.testing.expect(request.ticker != null);
+}
+
+/// Passes each status on to the fake host and tells the test it arrived.
+const StatusSignal = struct {
+    var forward: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = undefined;
+    var shown: std.Io.Event = .unset;
+
+    fn push(ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void {
+        try forward(ctx, status);
+        shown.set(io_mod.getIo());
+    }
+};
+
+test "the ticker counts a sign-in resend's wait on the wire, and the send's end stops it" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    StatusSignal.forward = deps.push_route_recovery_status;
+    deps.push_route_recovery_status = StatusSignal.push;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var closed_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    try startSignInResend(&request, &closed_flag);
+
+    // The wait's seconds move on, and the ticker shows them with no event
+    // from the turn loop.
+    const io = io_mod.getIo();
+    StatusSignal.shown.reset();
+    _ = request.virtual_now_ms.fetchAdd(5_000, .seq_cst);
+    // A timeout leaves the check below to fail.
+    StatusSignal.shown.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+    try std.testing.expect(StatusSignal.shown.isSet());
+
+    const ended_from_ms = io_mod.awakeMilliTimestamp();
+    request.endSend();
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - ended_from_ms < 1_000);
+    try std.testing.expect(request.ticker == null);
+}
+
+test "Esc and then the request's close while a resend is on the wire stop the ticker" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var closed_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    // An error before the timed close below still ends the ticker, which
+    // holds `request` (R3.9).
+    var closed = false;
+    defer if (!closed) request.deinit();
+    try startSignInResend(&request, &closed_flag);
+
+    cancel_flag.store(true, .seq_cst);
+    try request.cancel();
+    // The turn ends with the send still out: `deinit` alone ends the ticker.
+    const closed_from_ms = io_mod.awakeMilliTimestamp();
+    request.deinit();
+    closed = true;
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
+    try std.testing.expect(request.ticker == null);
 }
 
 test "a failure tells its hook whether fx sends the request again on its own" {

@@ -217,6 +217,7 @@ test "Responses request projects long call ids with matching outputs" {
     const calls = [_]types.ToolCall{.{ .id = source_id, .name = "read_file", .arguments_json = "{}" }};
     const images = [_]types.ToolImage{.{ .data = @constCast("cG5n"), .mime_type = @constCast("image/png") }};
     for ([_]bool{ false, true }) |with_images| {
+        errdefer std.debug.print("failed case: {}\n", .{with_images});
         const messages = [_]types.ChatMessage{
             .{ .role = .assistant, .tool_calls = &calls },
             .{ .role = .tool, .tool_call_id = source_id, .tool_name = "read_file", .content = "result", .tool_result_memory = if (with_images) .{ .tool_images = &images } else null },
@@ -372,6 +373,7 @@ test "non-object provider-owned arguments retain their Responses representation"
 
 test "non-object function arguments cannot enter a Responses request" {
     for ([_][]const u8{ "[]", "42", "null", "true", "\"text\"", "{]" }) |arguments| {
+        errdefer std.debug.print("failed case: {s}\n", .{arguments});
         const calls = [_]types.ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = arguments }};
         const messages = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &calls }};
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -1474,6 +1476,7 @@ const ToolRecordTest = struct {
 
 test "Responses absent final snapshot preserves completed stream evidence" {
     for ([_][]const u8{ "", ",\"output\":[]", ",\"output\":null" }) |snapshot| {
+        errdefer std.debug.print("failed case: {s}\n", .{snapshot});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(
@@ -1521,6 +1524,7 @@ test "Responses output slot cannot change kind before completion" {
         ,
     };
     for (conflicts) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(
@@ -1748,6 +1752,7 @@ test "Responses message replay binds item identity before text and across conten
         \\{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"changed","content":[]}}
         ,
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(
@@ -1783,6 +1788,7 @@ test "Responses message replay releases request scratch on allocation failure" {
 
 test "Responses reasoning replay retains terminal enrichment without duplicates" {
     for ([_][]const u8{ "", ",\"encrypted_content\":\"opaque\"" }) |encrypted| {
+        errdefer std.debug.print("failed case: {s}\n", .{encrypted});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const item = try stream.alloc.print("{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]{s}}}}}", .{encrypted});
@@ -1809,6 +1815,7 @@ test "Responses reasoning replay orders sparse items and ignores equivalent dupl
 
 test "Responses reasoning replay binds supplied identity before ciphertext" {
     for ([_][]const u8{ "response.output_item.added", "response.output_item.done" }) |kind| {
+        errdefer std.debug.print("failed case: {s}\n", .{kind});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"{s}\",\"output_index\":0,\"item\":{{\"type\":\"reasoning\",\"id\":\"rs_original\"}}}}", .{kind});
@@ -1846,6 +1853,7 @@ test "Responses reasoning replay rejects conflicting final evidence and invalid 
         "{\"id\":\"different\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}",
         "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"different\"}",
     }) |item| {
+        errdefer std.debug.print("failed case: {s}\n", .{item});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}");
@@ -1859,6 +1867,7 @@ test "Responses reasoning replay rejects conflicting final evidence and invalid 
         "{\"id\":\"\",\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}",
         "{\"type\":\"reasoning\",\"encrypted_content\":42}",
     }) |item| {
+        errdefer std.debug.print("failed case: {s}\n", .{item});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         const event = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{s}]}}}}", .{item});
@@ -1871,6 +1880,7 @@ test "Responses reasoning replay counts unique bytes and phase at the exact boun
     const event = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}";
     const state = "[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]";
     for ([_]usize{ state.len, state.len - 1 }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         var bounds = ToolRecordTest.limits;
@@ -1943,6 +1953,7 @@ test "Responses terminal failures retain provider diagnostics as outcomes" {
         "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"temporarily unavailable\"}}}",
         "{\"type\":\"error\",\"code\":\"server_error\",\"message\":\"temporarily unavailable\"}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(event);
@@ -1966,6 +1977,7 @@ test "Responses reducer wipes the parse and the unmasked detail of a failure tha
     // A cancel between the failing event and `finish` leaves the detail
     // for `deinit` to give back.
     for (test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var stream = ToolRecordTest.init(scan.allocator());
         try stream.apply(event);
@@ -1978,6 +1990,7 @@ test "Responses reducer wipes the parse and the unmasked detail of a failure tha
 
 test "Responses reducer test streams give back a finished failure's detail wiped" {
     for (test_quoting_failures) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var stream = ToolRecordTest.init(scan.allocator());
         try stream.apply(event);
@@ -2013,12 +2026,12 @@ test "Responses incomplete and cancelled endings without a reason are unexplaine
         "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"something_new\"}}}",
         "{\"type\":\"response.done\",\"response\":{\"status\":\"cancelled\"}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(event);
         const completion = try stream.finish();
         defer stream.freeCompletion(completion);
-        errdefer std.debug.print("event: {s}\n", .{event});
         try std.testing.expectEqual(types.ProviderFinishReason.provider_error, completion.finish_reason.?);
         try std.testing.expectEqual(types.ProviderFailureCause.unexplained_error_finish, completion.provider_failure_cause.?);
     }
@@ -2077,6 +2090,7 @@ test "Responses terminal metadata rejects contradictions before publishing final
         "{\"type\":\"response.failed\",\"response\":{\"status\":42}}",
         "{\"type\":\"response.done\",\"response\":{\"status\":\"in_progress\"}}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try std.testing.expectError(error.InvalidEvent, stream.apply(event));
@@ -2186,6 +2200,7 @@ const TextRecordTest = struct {
 
 test "Responses text finalization converges across every final record layer" {
     for ([_]?usize{ null, 0, 2 }) |capture_limit| {
+        errdefer std.debug.print("failed case: {?d}\n", .{capture_limit});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         stream.capture_limit = capture_limit;
@@ -2223,6 +2238,7 @@ test "Responses text finalization rejects contradictory content identity and fin
         "{\"type\":\"response.output_text.done\",\"text\":\"hello\",\"item_id\":\"b\"}",
         "{\"type\":\"response.refusal.done\",\"refusal\":\"hello\",\"item_id\":\"a\"}",
     }) |final_record| {
+        errdefer std.debug.print("failed case: {s}\n", .{final_record});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         stream.capture_limit = 1;
@@ -2249,6 +2265,7 @@ test "Responses text finalization rejects malformed supplied correlation" {
         "{\"type\":\"response.output_text.done\",\"text\":7}",
         "{\"type\":\"response.content_part.done\",\"part\":null}",
     }) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = TextRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try std.testing.expectError(error.InvalidEvent, stream.apply(event));
@@ -2404,6 +2421,7 @@ test "Responses rejects conflicting completed tool records" {
         "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"final.txt\\\"}\"}}",
     };
     for (records) |event| {
+        errdefer std.debug.print("failed case: {s}\n", .{event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);
@@ -2435,6 +2453,7 @@ test "Responses completed response validates supplied tool snapshots" {
 test "Responses completed response can finalize progressive arguments within the byte limit" {
     const alloc = std.testing.allocator;
     for ([_]usize{ ToolRecordTest.limits.tool_arguments_bytes, ToolRecordTest.limits.tool_arguments_bytes + 1 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         var stream = ToolRecordTest.init(alloc);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);
@@ -2496,6 +2515,7 @@ test "Responses final argument evidence does not manufacture an empty object" {
         .{ .event = "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{]\"}", .arguments = "{]" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.event});
         var stream = ToolRecordTest.init(std.testing.allocator);
         defer stream.deinit();
         try stream.apply(ToolRecordTest.start);

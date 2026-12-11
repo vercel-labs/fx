@@ -242,7 +242,7 @@ inside fx's `usage` value; the index and `fx sessions` do not list them
 | `children` | one record per child, in first-spawn order, counting only lines after `forked_from.seq`: the newest `work_id`, whether that work is unfinished, the newest finished work's `outcome`, the newest `child_spawned` and `child_finished` `data`, and the seq of the child's newest line, which fx uses as a generation (D22) |
 | `last_compaction_seq`, `compaction_offset` | newest `compacted` and its byte offset; fx's `data` may keep a tail of earlier lines, which the adapter reads back to |
 | `open_inputs` | each `input_accepted` that no `input_delivered` or `input_withdrawn` names, with its seq and byte offset, and the newest accepted id; at most 256. A snapshot an older fx wrote has none: an open for writing folds them from the lines before it and writes the state back once (D114). Past the cap, or after a settle of an id no line accepted, the fold gives up on them and its snapshots say so (`open_inputs_unknown`), so readers scan the log, as before |
-| `reports_from` | a line before which no work the host started is open and no report is owed, which the host keeps after it folds the report lines (D115); not folded from lines. A snapshot without it, or a fork's copied one, reads the report lines from line 1 |
+| `reports_from` | a line before which no work the host started is open and no report is owed, which the host keeps after it folds the report lines (D115); not folded from lines. A snapshot without it, a fork's copied one, or one whose place can't be read, reads the report lines from line 1 |
 | `clean_exit` | the last line is `closed` |
 | `last_seq` | last good line |
 | `created_ms`, `updated_ms` | `ts` of line 1 and of the newest message, an item of a type the host names as one, else `created_ms`; 0 before the publish (D20, D110) |
@@ -1384,7 +1384,15 @@ Settled while removing v1 (2026-10-17):
   a file or a symlink, with `SessionPathUnsafe` before any session is
   asked for: `fx ask` warns and runs without saving, as v1 did, and a
   resume fails with that error. A missing folder is made by the first
-  write; one others can read converts (D61). **Why:** every write would
+  write; one others can read converts (D61). A `--resume <folder>` value
+  names the session whose folder sits directly in `v2` under its own
+  name: a link in `v2` is no session folder of its own, as the store
+  refuses to open one, so it is refused as not a session folder rather
+  than read as the session it points to. The path above that last part is
+  resolved on the file system, `..` and links included, as `cd -P` would,
+  so `<link>/..` is the link's target's parent, not the folder the text
+  names. A last part of `..` is resolved with the rest, so
+  `<session>/blobs/..` names that session. **Why:** every write would
   fail on such a path, and the user hears why before the turn.
   **Alternative:** fail at the first write, mid-turn.
 - **D68 Decision:** the converter's tests read copies of sessions a v1
@@ -2783,10 +2791,21 @@ not drop the cached prompt):
   prints it to stderr instead of sending it, so nothing runs that the
   person did not choose and the prompt is not lost. A bare `fx -r -- <prompt>`
   names no session, so its prompt is for none: it waits while the picker
-  shows and goes to the composer of the session the person opens, unsent.
-  A composer that already holds the person's own text, such as keys typed
-  before fx started, keeps it, and a notice says the prompt was not sent
-  (R3.8). An update's restart
+  shows and goes to the composer of the session the person opens, unsent,
+  and a restart prints it with the words that the launch named no session.
+  A plain `fx "<prompt>"` whose picker opens before the prompt goes, such as
+  with Super+R typed early, keeps the prompt for the new session the launch
+  opened: Esc sends it there, a session the person opens gets it in its
+  composer, unsent, and a restart prints it as for another session. A host
+  with no picker (fx-term.wasm) opens a fresh session for a bare `fx -r`,
+  and for a resume it cannot open (a missing id, an empty `last`, or a session
+  it cannot read, which the native TUI refuses at launch), and the prompt
+  waits in its composer the same way. A launch prompt waits while any menu
+  holds the composer as its search box, such as the agent list Ctrl+X opens
+  in place of the picker, so it is never typed into a search; when the menu
+  closes, it goes on as it would have. A composer that already holds the person's
+  own text, such as keys typed before fx started, keeps it, and a notice
+  says the prompt was not sent (R3.8). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
@@ -2880,10 +2899,20 @@ not drop the cached prompt):
     among them, reads from line 1, and the next resume keeps it. Lines an
     older fx writes later come after the place, so they never make it
     stale. A fork encodes its copied snapshots from its own fold, which
-    keeps no place, and an open drops a place in a copied snapshot or one
-    that names a line at or past its snapshot. A place that no longer
-    starts a line reads from line 1.
-  - **Model:** `ResumeSnapshot.tla` `ReportsFromMark`.
+    keeps no place, and an open drops a place in a copied snapshot, one
+    that names a line at or before the fork point, or one at or past its
+    snapshot, and `keepReportsFrom` keeps none at or before the fork point,
+    so a fork never reads its source's lines through a place.
+  - **Unreadable place:** the place is only a cache, so a place in a shape
+    this fx can't read (`[1,0]`, `[2]`, a negative or too large number, a
+    string, `null`, an object) is dropped, never a reason to refuse the
+    snapshot (FXC-3593); every other field keeps its strict rule. A place
+    that no longer starts a line reads from line 1, and the host forgets it
+    (`forgetReportsFrom`), so the place its read keeps replaces it, at the
+    same seq too, and the next open reads from there. Each drop is
+    reported (`reports_from_dropped`).
+  - **Model:** `ResumeSnapshot.tla` `ReportsFromMark` and
+    `UnreadMarkReplaced`.
 
   **Why:** every load of a long chat with subagents read every report line
   from line 1 and kept them all in memory. **Alternative:** fold the owed

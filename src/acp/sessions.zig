@@ -505,13 +505,17 @@ fn startV2Session(
     var session_host_owned = true;
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
-    // A session whose first prompt could not send anything is refused before
-    // it opens, and the client hears which sign-in to run. A launch read
-    // still running is this session's sign-in, as with `session/load`.
-    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, state.provider))
+    // Every check that can refuse the new session runs before the active
+    // prompt stops, so a refused request leaves it running (R2.4, R3.8).
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
+    defer plan.deinit(alloc);
+    // A session whose first prompt could not send anything is refused here
+    // too, and the client hears which sign-in to run. A launch read still
+    // running is this session's sign-in, as with `session/load`.
+    var staged_credential: ?credentials.Credential = if (server.startupCredentialCovers(state, plan.provider))
         null
     else
-        server.prepareCredentialForProvider(state, state.provider) catch |err| switch (err) {
+        server.prepareCredentialForProvider(state, plan.provider) catch |err| switch (err) {
             error.GoogleSignInRequired => return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.authentication_required,
                 .message = credentials.google_sign_in_required_message,
@@ -520,41 +524,30 @@ fn startV2Session(
                 .code = ErrorCode.authentication_required,
                 .message = credentials.google_session_damaged_message,
             }),
-            error.ProviderCredentialUnavailable => return server.writeAuthenticationRequired(state, alloc, msg.id, state.provider),
+            error.ProviderCredentialUnavailable => return server.writeAuthenticationRequired(state, alloc, msg.id, plan.provider),
             else => return err,
         };
     defer if (staged_credential) |*credential| credential.deinit(alloc);
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
-    try server.awaitTokenPassForNewSession(state);
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    var pair = try server.finishSessionPair(state, alloc, &plan);
+    defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
     // its log keeps the settings' pair with `fx acp`'s flags over it
     // (`nativeRunSources`).
     const run_sources = nativeRunSources(state);
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, null)) orelse return;
-    defer alloc.free(run_pair.model);
-    // A `--provider` session keeps the settings' model it runs. Under
-    // FX_MODEL it keeps the settings' model for that provider, as no run
-    // keeps the environment's, or nothing when they name none
-    // (`session_codec.runChoices`).
-    const settings_model: ?[]u8 = if (state.cfg.provider_override != null and state.process_model_override)
-        server.settingsModelFor(state, alloc, workspace_root, run_pair.provider) catch |err|
-            if (config_runtime.modelNotSelectedMessage(err) != null) null else return err
-    else
-        null;
-    defer if (settings_model) |model| alloc.free(model);
-    const durable_provider_model: ?[]const u8 = if (state.cfg.provider_override == null) null else if (state.process_model_override) settings_model else run_pair.model;
     const seed_preferences = (session_codec.DurableSessionPreferences{
         .provider = state.seed_provider,
-        .model = state.seed_model,
+        .model = pair.seed_model.?,
         .effort = state.turn_settings.effort,
-        .fast_mode = state.turn_settings.fast_mode,
+        .fast_mode = pair.speeds.fast_mode,
         .ultrafast_mode = state.configured_ultrafast_mode,
     }).withRunChoices(session_codec.runChoices(.{
-        .provider = .{ .value = state.provider, .source = run_sources.provider },
-        .model = .{ .value = run_pair.model, .source = run_sources.model },
-        .durable_provider_model = durable_provider_model,
+        .provider = .{ .value = pair.provider, .source = run_sources.provider },
+        .model = .{ .value = pair.model, .source = run_sources.model },
+        .durable_provider_model = pair.flag_provider_model,
     }));
     const sink = session_sink.SessionSink.createLog(alloc, v2_store, workspace_root, .acp, .{
         .preferences = seed_preferences,
@@ -576,7 +569,7 @@ fn startV2Session(
     const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
-    const model_copy = try alloc.dupe(u8, run_pair.model);
+    const model_copy = try alloc.dupe(u8, pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
@@ -588,10 +581,10 @@ fn startV2Session(
         .sink = sink,
         .run_sources = run_sources,
         .model = model_copy,
-        .provider = run_pair.provider,
+        .provider = pair.provider,
         .credential = if (staged_credential) |*credential| credential else null,
-        .fast_mode = state.turn_settings.fast_mode,
-        .ultrafast_mode = state.turn_settings.ultrafast_mode,
+        .fast_mode = pair.speeds.fast_mode,
+        .ultrafast_mode = pair.speeds.ultrafast_mode,
         .effort = state.turn_settings.effort,
         .session_rt = session_rt,
         .mcp_host = session_host,
@@ -611,20 +604,35 @@ fn startV2Session(
     try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
 }
 
-/// `server.sessionRunPair`, or null once it answered `msg` with the
-/// not-selected refusal, which starts or loads nothing. Caller owns the model.
-fn runPairOrRefuse(
+/// `server.planSessionPair`, or null once it answered `msg` with the
+/// not-selected refusal, which starts or loads nothing. Caller deinits it.
+fn planOrRefuse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     workspace_root: []const u8,
     saved: ?session_codec.ProviderModel,
-) !?session_codec.ProviderModel {
-    return server.sessionRunPair(state, alloc, workspace_root, saved) catch |err| {
+) !?server.PairPlan {
+    return server.planSessionPair(state, alloc, workspace_root, saved) catch |err| {
         const message = config_runtime.modelNotSelectedMessage(err) orelse return err;
         try state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_request, .message = message });
         return null;
     };
+}
+
+/// Both steps of a loaded session's pair, which never waits for the team:
+/// a load keeps its saved model or reads its settings, and never takes the
+/// start model. Null once it answered `msg` with the refusal.
+fn loadedPairOrRefuse(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    workspace_root: []const u8,
+    saved: session_codec.ProviderModel,
+) !?server.SessionPair {
+    var plan = (try planOrRefuse(state, alloc, msg, workspace_root, saved)) orelse return null;
+    defer plan.deinit(alloc);
+    return try server.finishSessionPair(state, alloc, &plan);
 }
 
 fn writeNewSessionResponse(
@@ -716,8 +724,8 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             .message = "Subscription models are unavailable in this WASM runtime",
         });
     }
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, state.workspace_root, .{ .provider = saved.preferences.provider, .model = saved.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const model_copy = try alloc.dupe(u8, run_pair.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
@@ -930,6 +938,12 @@ fn handleRestoreSession(
         // Loading the active session into another workspace releases it and
         // reopens it through the ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
+            // Its pair in the new workspace is checked while it still runs,
+            // so a refusal leaves its prompt running (R2.4, R3.8).
+            var saved = try active.sink.currentPreferences(alloc);
+            defer saved.deinit(alloc);
+            var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            checked.deinit(alloc);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);
@@ -979,8 +993,8 @@ fn handleRestoreSession(
     var sid_owned = true;
     defer if (sid_owned) alloc.free(sid_copy);
     // The refusal comes before the session loads.
-    const run_pair = (try runPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
-    defer alloc.free(run_pair.model);
+    var run_pair = (try loadedPairOrRefuse(state, alloc, msg, workspace_root, .{ .provider = durable.preferences.provider, .model = durable.preferences.model })) orelse return;
+    defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
     // The launch credential read, while it runs, is this session's sign-in:
@@ -1313,7 +1327,8 @@ fn reloadActiveSession(
 /// Replays the active session's history for a load: whole, or, when the
 /// client asked for pages, its newest page and the marker after it. A
 /// resume replays nothing. Returns what a paged load's reply says is above
-/// the newest page, and null for a whole replay.
+/// the newest page; for a whole replay, that a damaged line hid saved
+/// turns, or null.
 fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []const u8, kind: RestoreKind, paged: bool) !?history_pages.LoadPages {
     if (!kind.replaysHistory()) return null;
     if (paged and state.active_session.?.sink.readsHistoryPages()) {
@@ -1322,7 +1337,7 @@ fn sendLoadHistory(state: *server.ServerState, alloc: Allocator, session_id: []c
     // One map, so a recovered read can name a call from an earlier turn.
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+    if (try sendActiveHistoryUpdates(state, alloc, session_id, &sources)) return .{ .damaged = true };
     return null;
 }
 
@@ -1380,7 +1395,8 @@ fn writeLoadSessionResponse(
     msg: *jsonrpc.Message,
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
-    /// What a paged load says is above its newest page; null for any other.
+    /// What a paged load says is above its newest page, or that a damaged
+    /// line hid turns of a whole replay; null for any other.
     pages: ?history_pages.LoadPages,
 ) !void {
     try takeCatalogForSetupReply(state);
@@ -1891,12 +1907,14 @@ fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation 
     return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
+/// Sends the active session's whole history as updates. Returns whether a
+/// damaged line hid saved turns.
 fn sendActiveHistoryUpdates(
     state: *server.ServerState,
     alloc: Allocator,
     session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
-) !void {
+) !bool {
     const active = &state.active_session.?;
     // Every saved turn, not only those in memory. A journal folds its events
     // into memory when it opens, so memory holds its whole history.
@@ -1912,11 +1930,15 @@ fn sendActiveHistoryUpdates(
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
-        return active.sink.visitHistory(alloc, &visitor);
+        // The session is already active, so a damaged line must not fail
+        // the load (D41). The replay stops at it, and the turns the session
+        // holds after it follow, each once (D39).
+        return active.sink.visitHistoryWithHeld(alloc, active.session_rt.agent.history.items, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(.{ .state = state }, alloc, session_id, sources, turn);
     }
+    return false;
 }
 
 /// Where replayed history goes: to the client as each update is made, or

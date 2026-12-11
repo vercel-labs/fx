@@ -1135,7 +1135,7 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context) catch |err| {
+    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, ctx.program_identity.session_id) catch |err| {
         debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
         return null;
     };
@@ -1806,10 +1806,11 @@ fn callInteract(
 /// its output or its end from the events that carry them.
 fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
     const registry = ctx.monitors orelse return null;
-    if (!registry.contains(session_id)) return null;
+    const monitor_id = (try registry.monitorIdForExecution(ctx.allocator, session_id)) orelse return null;
+    defer ctx.allocator.free(monitor_id);
     return .{ .failure = try ctx.allocator.print(
-        "{f} is a monitor. Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={f} to end it.",
-        .{ text_utils.terminalSafe(session_id), text_utils.terminalSafe(session_id) },
+        "{f} is a monitor ({s}). Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={s} to end it.",
+        .{ text_utils.terminalSafe(session_id), monitor_id, monitor_id },
     ) };
 }
 
@@ -5814,7 +5815,7 @@ const SteeringCancelTest = struct {
 
     /// Starts `command` in turn `turn_id` with a `run` that waits up to
     /// `yield_time_ms`.
-    fn run(self: *SteeringCancelTest, command: []const u8, yield_time_ms: u32, turn_id: u64) !Started {
+    fn startCommand(self: *SteeringCancelTest, command: []const u8, yield_time_ms: u32, turn_id: u64) !Started {
         const arguments = try self.alloc.print(
             "{{\"action\":\"run\",\"command\":\"{s}\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"yield_time_ms\":{d}}}",
             .{ command, yield_time_ms },
@@ -5858,13 +5859,13 @@ test "a turn cancel stops the command steering detached and keeps a background o
 
     // Two commands steering moved, which stop on threads of their own.
     const steered = [_]SteeringCancelTest.Started{
-        try t.run("sleep 30", 30_000, 5),
-        try t.run("sleep 32", 30_000, 5),
+        try t.startCommand("sleep 30", 30_000, 5),
+        try t.startCommand("sleep 32", 30_000, 5),
     };
     defer for (steered) |started| t.alloc.free(started.id);
     for (steered) |started| try std.testing.expect(started.notice);
     // A call that asked to return at once was not moved by steering.
-    const background = try t.run("sleep 31", 0, 5);
+    const background = try t.startCommand("sleep 31", 0, 5);
     defer t.alloc.free(background.id);
     try std.testing.expect(!background.notice);
 
@@ -5893,7 +5894,7 @@ test "a turn cancel stops more steered commands than run at once, also when no t
         var started: usize = 0;
         defer for (steered[0..started]) |command| t.alloc.free(command.id);
         for (&steered) |*command| {
-            command.* = try t.run("sleep 30", 30_000, 5);
+            command.* = try t.startCommand("sleep 30", 30_000, 5);
             started += 1;
             try std.testing.expect(command.notice);
         }
@@ -5935,7 +5936,7 @@ test "shutdown while a turn cancel's stops run ends every command and frees the 
         var started: usize = 0;
         defer for (steered[0..started]) |command| t.alloc.free(command.id);
         for (&steered) |*command| {
-            command.* = try t.run(stubborn, 30_000, 5);
+            command.* = try t.startCommand(stubborn, 30_000, 5);
             started += 1;
             try std.testing.expect(command.notice);
         }
@@ -5959,7 +5960,7 @@ test "a turn cancel keeps a command that steering cut short only in an interact 
     // The model starts a server in the background itself, then polls it
     // while steering waits. The poll returns for steering, but the cancel
     // of its turn keeps the server.
-    const background = try t.run("sleep 30", 0, 5);
+    const background = try t.startCommand("sleep 30", 0, 5);
     defer t.alloc.free(background.id);
     try std.testing.expect(!background.notice);
     const polled = try t.poll("sleep 30", background, 5);
@@ -5970,7 +5971,7 @@ test "a turn cancel keeps a command that steering cut short only in an interact 
 
     // A command steering cut short in turn 7 and polled in turn 8 stays
     // with turn 7: the cancel of turn 8 keeps it.
-    const steered = try t.run("sleep 31", 30_000, 7);
+    const steered = try t.startCommand("sleep 31", 30_000, 7);
     defer t.alloc.free(steered.id);
     try std.testing.expect(steered.notice);
     const later_poll = try t.poll("sleep 31", steered, 8);
@@ -6124,7 +6125,7 @@ const TtySteeringCancelTest = struct {
 
     /// Runs `command` in a tty in turn `turn_id` while steering waits, and
     /// returns its session id, which the caller frees.
-    fn run(self: *TtySteeringCancelTest, command: []const u8, turn_id: u64) ![]u8 {
+    fn startSteeredTty(self: *TtySteeringCancelTest, command: []const u8, turn_id: u64) ![]u8 {
         const body = try self.dispatchRun(command, turn_id, 30000, true);
         defer self.alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{});
@@ -6308,7 +6309,7 @@ const StartCall = struct {
     failure: ?anyerror = null,
     returned: std.Io.Event = .unset,
 
-    fn run(self: *StartCall) void {
+    fn callShell(self: *StartCall) void {
         defer self.returned.set(std.testing.io);
         self.body = self.t.dispatchRun(self.command, 5, self.yield_ms, self.steered) catch |err| {
             self.failure = err;
@@ -6351,7 +6352,7 @@ const SyncCall = struct {
     outcome: anyerror!terminal_managed_observer.SyncOutcome = error.TestSyncNotRun,
     finished: std.Io.Event = .unset,
 
-    fn run(self: *SyncCall) void {
+    fn syncNamedTerminal(self: *SyncCall) void {
         defer self.finished.set(std.testing.io);
         defer StartGate.progress.set(std.testing.io);
         self.outcome = ensureOwnedTtyIndexed(self.t.context(), &self.t.runtime, self.named_id);
@@ -6465,7 +6466,7 @@ fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Start
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try starter.spawn(StartCall.run, .{&start});
+    const start_thread = try starter.spawn(StartCall.callShell, .{&start});
     defer start_thread.join();
     // A failed wait or second spawn must release the start before its join, and
     // a steered case must put the yield flag back first, or the start waits out
@@ -6479,7 +6480,7 @@ fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Start
     // The record is on disk and the start waits before it registers its
     // resident. The second caller either finishes or holds a copy.
     var sync = SyncCall{ .t = &t, .named_id = unknown_terminal_id };
-    const sync_thread = try starter.spawn(SyncCall.run, .{&sync});
+    const sync_thread = try starter.spawn(SyncCall.syncNamedTerminal, .{&sync});
     defer sync_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.progress);
@@ -6513,7 +6514,7 @@ fn caseBeforeSlotReserved(mode: StartMode) !void {
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
@@ -6545,7 +6546,7 @@ fn caseNamesForgottenTerminal(mode: StartMode) !void {
     // as after a resume.
     var first = StartCall{ .t = &t, .command = idle_command, .yield_ms = 0 };
     defer first.deinit();
-    first.run();
+    first.callShell();
     try first.expectState("running");
     const x_id = try first.field("session_id") orelse return error.TestUnexpectedResult;
     defer t.alloc.free(x_id);
@@ -6556,7 +6557,7 @@ fn caseNamesForgottenTerminal(mode: StartMode) !void {
     defer StartGate.disarm();
     var second = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer second.deinit();
-    const second_thread = try std.Thread.spawn(.{}, StartCall.run, .{&second});
+    const second_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&second});
     defer second_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.held);
@@ -6598,7 +6599,7 @@ fn caseWideWindow(mode: StartMode) !void {
         .steered = mode.steered,
     };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
     // A test that failed lets the command go on, so the start returns.
@@ -6776,7 +6777,7 @@ fn caseFailsAfterStart(failure: EarlyFailure) !void {
         .steered = true,
     };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try std.Thread.spawn(.{}, StartCall.callShell, .{&start});
     defer start_thread.join();
     defer StartGate.releaseAll();
 
@@ -6882,7 +6883,7 @@ test "a turn cancel stops a steered tty command while the terminal client is ful
     try t.init();
     defer t.deinit();
 
-    const steered = try t.run("sleep 30", 5);
+    const steered = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(steered);
 
     // Other agents hold every request slot of the terminal client.
@@ -7076,7 +7077,7 @@ test "a turn cancel gives up a steered tty stop the full terminal client keeps r
     defer t.alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
-    const steered = try t.run("sleep 30", 5);
+    const steered = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
@@ -7112,7 +7113,7 @@ test "a turn-end lease release runs again while the terminal client is full" {
     try t.init();
     defer t.deinit();
 
-    const steered = try t.run("sleep 30", 5);
+    const steered = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
@@ -7141,7 +7142,7 @@ test "an unpublished tty close runs again while the terminal client is full" {
     try t.init();
     defer t.deinit();
 
-    const command = try t.run("sleep 30", 5);
+    const command = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
@@ -7187,7 +7188,7 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     defer t.alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
-    const steered = try t.run("sleep 30", 5);
+    const steered = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
@@ -7252,7 +7253,7 @@ test "process exit during a busy-client retry of the lease release ends it at on
     defer t.alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
-    const command = try t.run("sleep 30", 5);
+    const command = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);
@@ -7286,7 +7287,7 @@ test "process exit during a busy-client retry of the unpublished tty close ends 
     defer t.alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
-    const command = try t.run("sleep 30", 5);
+    const command = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(command);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(command, &fillers);

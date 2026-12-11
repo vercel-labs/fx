@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const unicode_data = @import("unicode_display_data.zig");
 
 const PackedRange = packed struct(u32) {
@@ -312,6 +313,17 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// Where the zero-width marks at `text[start..]` end: the ones that go with
+/// the character before them when a row draws it as `?` because it is wider
+/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
+/// line break, a tab or a sequence ends them.
+pub fn marksRunEnd(text: []const u8, start: usize) usize {
+    const marks_end = zeroWidthMarksEnd(text, start);
+    var end = start;
+    while (end < marks_end and text[end] >= 0x80) end += 1;
+    return end;
+}
+
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
 /// zero-width marks, such as a combining accent, of the last character it
 /// leaves out, which would join what the caller draws before the kept end.
@@ -354,12 +366,21 @@ pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []
     return text[zeroWidthMarksEnd(text, i)..];
 }
 
+/// How many display units tests have read, so a test can pin how much work
+/// a layout does without reading a clock (`RULES.md` R7.3).
+threadlocal var test_unit_reads: usize = 0;
+
+pub fn unitReadsForTest() usize {
+    comptime std.debug.assert(builtin.is_test);
+    return test_unit_reads;
+}
+
 pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
+    if (builtin.is_test) test_unit_reads += 1;
     if (index >= text.len) return .{ .byte_len = 0, .cell_width = 0 };
 
     const first_byte = text[index];
-    const may_start_keycap = (first_byte == '#' or first_byte == '*' or
-        (first_byte >= '0' and first_byte <= '9')) and
+    const may_start_keycap = isKeycapBase(first_byte) and
         hasRgiKeycapSuffix(text, index + 1);
     if (first_byte < 0x80 and !may_start_keycap) {
         const cell_width: usize = if (first_byte == 0 or first_byte < 32 or first_byte == 0x7f) 0 else 1;
@@ -383,6 +404,55 @@ pub noinline fn displayUnitAt(text: []const u8, index: usize) DisplayUnit {
     }
 
     return .{ .byte_len = first.len, .cell_width = runeWidth(first.codepoint) };
+}
+
+fn isKeycapBase(byte: u8) bool {
+    return byte == '#' or byte == '*' or (byte >= '0' and byte <= '9');
+}
+
+/// The most bytes `displayUnitAt` reads for one unit: the longest RGI emoji
+/// sequence, at four bytes a codepoint.
+pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
+
+/// The end of the units of `text` that no text after it can change. A text
+/// handed over in pieces is measured in pieces: when the next piece starts
+/// with a keycap's zero-width rest, the keycap's base in this one is a
+/// different unit alone. No unit takes in an ASCII byte other than a keycap's
+/// base, so the units up to the last such byte are final, and so is each
+/// unit after it that starts `max_unit_bytes` or more before the end. The
+/// bytes from the returned index on are fewer than `max_unit_bytes`.
+/// It reads bytes, not escape sequences, so it expects plain text and
+/// complete SGR escapes, which end in `m`. The index can fall inside an
+/// escape that ends in `#`, `*`, or a digit, such as `ESC 7` or a cut
+/// `ESC [31`, right before that byte.
+pub fn finalUnitsEnd(text: []const u8) usize {
+    var start = text.len;
+    while (start > 0 and (text[start - 1] >= 0x80 or isKeycapBase(text[start - 1]))) start -= 1;
+    while (text.len - start >= max_unit_bytes) start += displayUnitAt(text, start).byte_len;
+    return start;
+}
+
+test "a text's units are final up to its last unit that more text could still change" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "1\u{fe0f}\u{20e3}", "\u{2764}\u{fe0f}", "\u{1f1ef}\u{1f1f5}", "\u{1f469}\u{200d}\u{1f4bb}", "日" }) |unit| {
+        for (1..unit.len + 1) |cut| {
+            const text = try std.mem.concat(alloc, u8, &.{ "ab ", unit[0..cut] });
+            defer alloc.free(text);
+            try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd(text));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), finalUnitsEnd("ab 12"));
+    try std.testing.expectEqual(@as(usize, 4), finalUnitsEnd("ab x"));
+    try std.testing.expectEqual(@as(usize, 8), finalUnitsEnd("ab x\x1b[2m"));
+    try std.testing.expectEqual(@as(usize, 0), finalUnitsEnd(""));
+    // A run of wide characters with no ASCII byte holds fewer than
+    // `max_unit_bytes`, and hands on only whole characters.
+    var run: std.ArrayList(u8) = .empty;
+    defer run.deinit(alloc);
+    for (0..40) |_| try run.appendSlice(alloc, "日");
+    const end = finalUnitsEnd(run.items);
+    try std.testing.expect(run.items.len - end < max_unit_bytes);
+    try std.testing.expectEqual(@as(usize, 0), end % "日".len);
 }
 
 fn hasRgiKeycapSuffix(text: []const u8, suffix_start: usize) bool {
@@ -661,6 +731,58 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
         }
     }
     return false;
+}
+
+/// False when no RGI emoji sequence that starts before `index` can run past
+/// it. True when one that starts at any of the codepoints before `index`
+/// does, even if that codepoint is itself inside an earlier character, as in
+/// a run of overlapping flags such as 🇪🇪🇪🇪 or a chain of overlapping ZWJ
+/// sequences. So only `false` is an answer: then no emoji sequence keeps a
+/// character from starting at `index`. No sequence is longer than
+/// `max_rgi_sequence_codepoints`, so only that many codepoints back can start
+/// one.
+pub fn mayBeInsideEmojiSequence(text: []const u8, index: usize) bool {
+    var start = @min(index, text.len);
+    var looked: usize = 0;
+    while (start > 0 and looked < unicode_data.max_rgi_sequence_codepoints) : (looked += 1) {
+        start = boundedPreviousRuneStart(text, start);
+        if (start + matchRgiSequence(text, start) > index) return true;
+    }
+    return false;
+}
+
+const max_utf8_continuation_bytes = 3;
+
+fn boundedPreviousRuneStart(text: []const u8, end: usize) usize {
+    var start = end - 1;
+    var continuation_bytes: usize = 0;
+    while (start > 0 and continuation_bytes < max_utf8_continuation_bytes and
+        text[start] & 0xC0 == 0x80)
+    {
+        start -= 1;
+        continuation_bytes += 1;
+    }
+    return start;
+}
+
+test "a codepoint may be inside an emoji sequence only when one that starts before it can cover it" {
+    const family = "👨\u{200d}👩\u{200d}👧";
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence(family, "👨\u{200d}👩\u{200d}".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("🇺🇸🇺🇸", "🇺🇸".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("日\u{200d}日", "日\u{200d}".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("か\u{3099}", "か".len));
+    try std.testing.expect(!mayBeInsideEmojiSequence("abc", 0));
+    try std.testing.expect(!mayBeInsideEmojiSequence("\x80\x80\x80\x80\x80x", 5));
+
+    // A character starts at each of these, but a sequence from a codepoint
+    // inside the character before could cover it, so the answer is maybe.
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇪🇪🇪", "🇪🇪".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇪🇸🇸🇪", "🇪🇸".len));
+    try std.testing.expect(mayBeInsideEmojiSequence("🇬🇧🇧🇷", "🇬🇧".len));
+    const chain = "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨\u{200d}\u{2695}\u{fe0f}";
+    try std.testing.expect(mayBeInsideEmojiSequence(chain, "👨\u{200d}\u{2764}\u{fe0f}\u{200d}👨".len));
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {
@@ -1297,6 +1419,17 @@ test "fuzz display unit boundaries" {
             "ab\x1b\t cd",
             "ab\x1b \t cd",
             "ab\x1b[1m\u{0301}",
+            // FXC-3703: a long unit that starts 33 to 40 bytes before the end
+            // of a run of non-ASCII text, so the cuts inside it fall where
+            // `finalUnitsEnd` must hold it back. A forward bound k bytes short
+            // hands it on when it is longer than `max_unit_bytes - k` bytes:
+            // the ZWJ family (25 bytes) finds k from 16, the flag (8) from 33,
+            // the tag flag (28) from 13, and the kiss with skin tones (35),
+            // the longest kind, from 6.
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F1EF}\u{1F1F5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}\u{65e5}\u{65e5}\u{e9} tl\n",
+            "ab \u{65e5}\u{65e5}\u{65e5}\u{65e5}\u{1F469}\u{1F3FB}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F48B}\u{200D}\u{1F468}\u{1F3FC}\u{65e5}\u{e9} tl\n",
         }) ++ @import("fuzz_corpus").display_width.*),
     });
 }
@@ -1387,7 +1520,35 @@ fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(usize, 0), visibleWidthIgnoringAnsi(text[trimmed.len..]));
     try std.testing.expectEqual(ansi_width, visibleWidthIgnoringAnsi(trimmed));
     try std.testing.expectEqual(trimmed.len, withoutTrailingSequences(trimmed).len);
+
+    // A text handed over in pieces: up to `finalUnitsEnd` of each piece, the
+    // piece's units are the whole text's, and fewer than `max_unit_bytes`
+    // bytes wait for the next piece. The whole text is the input's first
+    // `pieces_text_bytes`, so that each input costs a bounded number of unit
+    // reads. A start that is not a unit of the whole text holds no unit.
+    const whole = text[0..@min(text.len, pieces_text_bytes)];
+    var whole_units: [pieces_text_bytes]DisplayUnit = @splat(.{ .byte_len = 0, .cell_width = 0 });
+    var start: usize = 0;
+    while (start < whole.len) : (start += whole_units[start].byte_len) whole_units[start] = displayUnitAt(whole, start);
+    for (0..whole.len + 1) |cut| {
+        const piece = whole[0..cut];
+        const end = finalUnitsEnd(piece);
+        try std.testing.expect(end <= cut);
+        try std.testing.expect(cut - end < max_unit_bytes);
+        var at: usize = 0;
+        while (at < end) {
+            const unit = displayUnitAt(piece, at);
+            try std.testing.expectEqual(whole_units[at], unit);
+            at += unit.byte_len;
+        }
+        try std.testing.expectEqual(end, at);
+    }
 }
+
+/// The bytes of a fuzzed input that `fuzzDisplayUnitBoundaries` cuts into
+/// pieces at every byte: room for a unit that starts `max_unit_bytes` before
+/// a piece's end and crosses it.
+const pieces_text_bytes = 2 * max_unit_bytes;
 
 /// Whether a sequence comes after the last unit of `text` that draws a
 /// column, as one at the end does, or one with only zero-width marks after

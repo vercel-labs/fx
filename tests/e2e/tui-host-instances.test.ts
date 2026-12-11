@@ -885,7 +885,7 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
 
 describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   test(
-    "only the first instance offers the monitor tool, since the loop runs only its monitors",
+    "every open TUI instance offers the monitor tool",
     async () => {
       const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
         await promptMarker(session, "MONITOR_FIRST");
@@ -897,41 +897,427 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
       // Title requests carry the marker too, but no tools.
       const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
       expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
-      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("monitor");
       expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
     },
     120_000,
   );
 
   test(
-    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    "/close on the first instance keeps its monitor record, stops its command, and a later resume sends the restart note",
     async () => {
-      // The model starts one long monitor, then answers once the start is back.
-      const startThenAnswer = (body: string): Response =>
-        answered(body)
-          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
-          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
-      await withHost(startThenAnswer, {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close-"))),
+      };
+      try {
+        let closedId = "";
+        const startThenAnswer = (body: string): Response =>
+          answered(body)
+            ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+            : call("start_monitor", "monitor", { action: "start", command: "echo $$ > close-pid.txt; sleep 600", label: "sleeper" });
+        await withHost(startThenAnswer, {
+          reuse,
+          instances: 2,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("MONITOR_CLOSE start it");
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+          const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+          expect(id).not.toBeNull();
+          closedId = id!;
+          const pidFile = join(workspace, "close-pid.txt");
+          const pidDeadline = Date.now() + 15_000;
+          while (!existsSync(pidFile)) {
+            if (Date.now() > pidDeadline) throw new Error(`no pid file at ${pidFile}`);
+            await Bun.sleep(50);
+          }
+          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+          await session.waitForComposer(15_000);
+          const record = join(home, ".fx", "monitors", `${closedId}.json`);
+          expect(existsSync(record)).toBe(true);
+          const savedRecord = JSON.parse(readFileSync(record, "utf8"));
+          expect(savedRecord.monitors[0].id).toBe("mon-1");
+          expect(savedRecord.monitors[0].label).toBe("sleeper");
+          const stopDeadline = Date.now() + 15_000;
+          while (true) {
+            try {
+              process.kill(pid, 0);
+            } catch {
+              break;
+            }
+            if (Date.now() > stopDeadline) throw new Error(`monitor process ${pid} still running after /close`);
+            await Bun.sleep(50);
+          }
+        });
+
+        // Resume the closed session and verify the restart note arrives with no command running.
+        const resumeAnswer = (_body: string): Response => text("monitor_resumed", "MONITOR_CLOSE_RESUMED");
+        const resumeBodies = await withHost(resumeAnswer, {
+          reuse,
+          args: `--resume ${shellQuote(closedId)}`,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, session }) => {
+          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
+          expect(existsSync(join(home, ".fx", "monitors", `${closedId}.json`))).toBe(false);
+        });
+        const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
+        expect(noteReq).toBeDefined();
+        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain("sleeper");
+        expect(noteReq).toContain("sleep 600");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "two instances start independent mon-1 monitors, isolate events, track footer counts per screen, and keep running across switches",
+    async () => {
+      const waitFile = async (path: string, timeoutMs = 15_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!existsSync(path)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+          await Bun.sleep(50);
+        }
+      };
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const cmd1 = "echo $$ > pid1.txt; while [ ! -e go1 ]; do sleep 0.05; done; printf 'INST1_FIRED_%s\\n' NOW; sleep 600";
+      const cmd2 = "echo $$ > pid2.txt; while [ ! -e go2 ]; do sleep 0.05; done; printf 'INST2_FIRED_%s\\n' NOW; sleep 600";
+      const respond = (body: string): Response => {
+        if (body.includes("INST1_FIRED_NOW")) return text("inst1_ev", "INST1_GOT_EVENT");
+        if (body.includes("INST2_FIRED_NOW")) return text("inst2_ev", "INST2_GOT_EVENT");
+        if (body.includes("START_INST_1")) {
+          return answered(body)
+            ? text("inst1_started", "INST1_MONITOR_READY")
+            : call("m_inst1", "monitor", { action: "start", command: cmd1, label: "inst1-job" });
+        }
+        if (body.includes("START_INST_2")) {
+          return answered(body)
+            ? text("inst2_started", "INST2_MONITOR_READY")
+            : call("m_inst2", "monitor", { action: "start", command: cmd2, label: "inst2-job" });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
         instances: 2,
         settings: { experimental: { monitor: true } },
         env: { FX_PERMISSION_MODE: "full-access" },
-      }, async ({ home, session }) => {
-        await session.sendText("MONITOR_CLOSE start it");
-        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
-        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
-        expect(id).not.toBeNull();
-        const record = join(home, ".fx", "monitors", `${id}.json`);
-        const deadline = Date.now() + 15_000;
-        while (!existsSync(record)) {
-          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
+      }, async ({ workspace, session }) => {
+        // Instance 1 starts mon-1 and shows 1 monitor in its footer.
+        await session.sendText("START_INST_1");
+        await session.waitForReplyAndTurnEnd("INST1_MONITOR_READY", 30_000);
+        await waitFile(join(workspace, "pid1.txt"));
+        const pid1 = Number(readFileSync(join(workspace, "pid1.txt"), "utf8").trim());
+        await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
+
+        // Switching to Instance 2 clears Instance 1's footer count without stopping Instance 1's monitor.
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && !pane.includes("1 monitor"), 15_000);
+        expect(alive(pid1)).toBe(true);
+
+        // Instance 2 starts its own mon-1 and shows 1 monitor in its footer.
+        await session.sendText("START_INST_2");
+        await session.waitForReplyAndTurnEnd("INST2_MONITOR_READY", 30_000);
+        await waitFile(join(workspace, "pid2.txt"));
+        const pid2 = Number(readFileSync(join(workspace, "pid2.txt"), "utf8").trim());
+        expect(pid2).not.toBe(pid1);
+        expect(alive(pid1)).toBe(true);
+        expect(alive(pid2)).toBe(true);
+        await session.waitForPane((pane) => pane.includes("fx 2/2") && pane.includes("1 monitor"), 10_000);
+
+        // Release Instance 2's monitor while on Instance 2, then release Instance 1's monitor while hidden.
+        writeFileSync(join(workspace, "go2"), "1");
+        await session.waitForText("INST2_GOT_EVENT", 30_000);
+        writeFileSync(join(workspace, "go1"), "1");
+        await switchAgent(session, 1);
+        await session.waitForPane((pane) => pane.includes("fx 1/2") && pane.includes("1 monitor"), 15_000);
+        await session.waitForText("INST1_GOT_EVENT", 30_000);
+      });
+
+      const inst1Reqs = bodies.filter((b) => b.includes("START_INST_1"));
+      const inst2Reqs = bodies.filter((b) => b.includes("START_INST_2"));
+      expect(inst1Reqs.some((b) => b.includes("mon-1") && b.includes("INST1_FIRED_NOW"))).toBe(true);
+      expect(inst1Reqs.some((b) => b.includes("INST2_FIRED_NOW"))).toBe(false);
+      expect(inst2Reqs.some((b) => b.includes("mon-1") && b.includes("INST2_FIRED_NOW"))).toBe(true);
+      expect(inst2Reqs.some((b) => b.includes("INST1_FIRED_NOW"))).toBe(false);
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the second instance stops only its monitor, keeps its record, and leaves the first instance's monitor running",
+    async () => {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-close2-"))),
+      };
+      const waitFile = async (path: string, timeoutMs = 15_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!existsSync(path)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
           await Bun.sleep(50);
         }
+      };
+      const alive = (pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        let secondId = "";
+        const respond = (body: string): Response => {
+          if (body.includes("CLOSE2_FIRST")) {
+            return answered(body)
+              ? text("c1_ok", "CLOSE2_FIRST_STARTED")
+              : call("m_c1", "monitor", { action: "start", command: "echo $$ > c1-pid.txt; sleep 600", label: "first-job" });
+          }
+          if (body.includes("CLOSE2_SECOND")) {
+            return answered(body)
+              ? text("c2_ok", "CLOSE2_SECOND_STARTED")
+              : call("m_c2", "monitor", { action: "start", command: "echo $$ > c2-pid.txt; sleep 600", label: "second-job" });
+          }
+          return text("fallback", "FALLBACK");
+        };
+        await withHost(respond, {
+          reuse,
+          instances: 2,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("CLOSE2_FIRST");
+          await session.waitForReplyAndTurnEnd("CLOSE2_FIRST_STARTED", 30_000);
+          await waitFile(join(workspace, "c1-pid.txt"));
+          const pid1 = Number(readFileSync(join(workspace, "c1-pid.txt"), "utf8").trim());
+
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.sendText("CLOSE2_SECOND");
+          await session.waitForReplyAndTurnEnd("CLOSE2_SECOND_STARTED", 30_000);
+          await waitFile(join(workspace, "c2-pid.txt"));
+          const pid2 = Number(readFileSync(join(workspace, "c2-pid.txt"), "utf8").trim());
+          const id2 = sessionHolding(home, "CLOSE2_SECOND_STARTED");
+          expect(id2).not.toBeNull();
+          secondId = id2!;
+
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 monitor"), 15_000);
+          const stopDeadline = Date.now() + 15_000;
+          while (alive(pid2)) {
+            if (Date.now() > stopDeadline) throw new Error(`second instance monitor ${pid2} still running after /close`);
+            await Bun.sleep(50);
+          }
+          expect(alive(pid1)).toBe(true);
+          const record2 = join(home, ".fx", "monitors", `${secondId}.json`);
+          expect(existsSync(record2)).toBe(true);
+          const saved2 = JSON.parse(readFileSync(record2, "utf8"));
+          expect(saved2.monitors[0].id).toBe("mon-1");
+          expect(saved2.monitors[0].label).toBe("second-job");
+        });
+
+        // Resume the closed second instance's session and verify its restart note arrives.
+        const resumeBodies = await withHost(
+          () => text("resumed2", "SECOND_SESSION_RESUMED"),
+          {
+            reuse,
+            args: `--resume ${shellQuote(secondId)}`,
+            settings: { experimental: { monitor: true } },
+            env: { FX_PERMISSION_MODE: "full-access" },
+          },
+          async ({ session }) => {
+            await session.waitForReplyAndTurnEnd("SECOND_SESSION_RESUMED", 30_000);
+          },
+        );
+        const noteReq = resumeBodies.find((b) => b.includes("were running in this session before it closed"));
+        expect(noteReq).toBeDefined();
+        expect(noteReq).toContain("mon-1");
+        expect(noteReq).toContain("second-job");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance leaves the second instance able to start monitors and receive events",
+    async () => {
+      const cmd = "echo $$ > after-close-pid.txt; while [ ! -e go-after ]; do sleep 0.05; done; printf 'AFTER_CLOSE_%s\\n' FIRED; sleep 600";
+      const respond = (body: string): Response => {
+        if (body.includes("AFTER_CLOSE_FIRED")) return text("after_ev", "SECOND_GOT_AFTER_CLOSE");
+        if (body.includes("START_AFTER_CLOSE")) {
+          return answered(body)
+            ? text("after_start", "SECOND_STARTED_AFTER_CLOSE")
+            : call("m_after", "monitor", { action: "start", command: cmd, label: "survivor" });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ workspace, session }) => {
         await session.sendText("/close");
-        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane), 15_000);
         await session.waitForComposer(15_000);
-        expect(existsSync(record)).toBe(false);
-        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
+        await session.sendText("START_AFTER_CLOSE");
+        await session.waitForReplyAndTurnEnd("SECOND_STARTED_AFTER_CLOSE", 30_000);
+        await session.waitForPane((pane) => pane.includes("1 monitor"), 10_000);
+        writeFileSync(join(workspace, "go-after"), "1");
+        await session.waitForText("SECOND_GOT_AFTER_CLOSE", 30_000);
       });
+      expect(bodies.some((b) => b.includes("mon-1") && b.includes("AFTER_CLOSE_FIRED"))).toBe(true);
+    },
+    120_000,
+  );
+
+  test(
+    "a crash with monitors in both instances delivers each session its own restart note on resume",
+    async () => {
+      const reuse = {
+        home: createIsolatedTestHome(),
+        workspace: realpathSync(mkdtempSync(join(tmpdir(), "fx-host-monitor-crash2-"))),
+      };
+      const waitFile = async (path: string, timeoutMs = 15_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!existsSync(path)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${path}`);
+          await Bun.sleep(50);
+        }
+      };
+      try {
+        let id1 = "";
+        let id2 = "";
+        let pid1 = 0;
+        let pid2 = 0;
+        const startRespond = (body: string): Response => {
+          if (body.includes("CRASH_BOTH_1")) {
+            return answered(body)
+              ? text("cb1_ok", "CRASH_BOTH_1_STARTED")
+              : call("m_cb1", "monitor", { action: "start", command: "echo $$ > cb1-pid.txt; sleep 600", label: "crash-1" });
+          }
+          if (body.includes("CRASH_BOTH_2")) {
+            return answered(body)
+              ? text("cb2_ok", "CRASH_BOTH_2_STARTED")
+              : call("m_cb2", "monitor", { action: "start", command: "echo $$ > cb2-pid.txt; sleep 600", label: "crash-2" });
+          }
+          return text("fallback", "FALLBACK");
+        };
+        await withHost(startRespond, {
+          reuse,
+          instances: 2,
+          remainOnExit: true,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ home, workspace, session }) => {
+          await session.sendText("CRASH_BOTH_1");
+          await session.waitForReplyAndTurnEnd("CRASH_BOTH_1_STARTED", 30_000);
+          await waitFile(join(workspace, "cb1-pid.txt"));
+          pid1 = Number(readFileSync(join(workspace, "cb1-pid.txt"), "utf8").trim());
+          id1 = sessionHolding(home, "CRASH_BOTH_1_STARTED")!;
+
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.sendText("CRASH_BOTH_2");
+          await session.waitForReplyAndTurnEnd("CRASH_BOTH_2_STARTED", 30_000);
+          await waitFile(join(workspace, "cb2-pid.txt"));
+          pid2 = Number(readFileSync(join(workspace, "cb2-pid.txt"), "utf8").trim());
+          id2 = sessionHolding(home, "CRASH_BOTH_2_STARTED")!;
+
+          // Wait for periodic saves of both records before crashing fx.
+          await waitFile(join(home, ".fx", "monitors", `${id1}.json`));
+          await waitFile(join(home, ".fx", "monitors", `${id2}.json`));
+          // Kill fx abruptly (simulating a crash).
+          process.kill(session.processPid(), "SIGKILL");
+          const deadDeadline = Date.now() + 15_000;
+          while (!session.paneStatus().dead) {
+            if (Date.now() > deadDeadline) throw new Error("fx did not die on SIGKILL");
+            await Bun.sleep(50);
+          }
+        });
+        for (const p of [pid1, pid2]) {
+          if (p > 0) {
+            try {
+              process.kill(p, "SIGKILL");
+            } catch {}
+          }
+        }
+
+        // Resuming session 1 restores the two-instance host group; each instance gets its own note.
+        const resumeRespond = (body: string): Response => {
+          if (body.includes("crash-1")) return text("r1", "CRASH_NOTE_1_SEEN");
+          if (body.includes("crash-2")) return text("r2", "CRASH_NOTE_2_SEEN");
+          return text("r_other", "CRASH_NOTE_OTHER");
+        };
+        const resumeBodies = await withHost(resumeRespond, {
+          reuse,
+          args: `--resume ${shellQuote(id1)}`,
+          settings: { experimental: { monitor: true } },
+          env: { FX_PERMISSION_MODE: "full-access" },
+        }, async ({ session }) => {
+          await session.waitForText("CRASH_NOTE_1_SEEN", 30_000);
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForText("CRASH_NOTE_2_SEEN", 30_000);
+        });
+        const note1 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-1"));
+        const note2 = resumeBodies.find((b) => b.includes("were running in this session before it closed") && b.includes("crash-2"));
+        expect(note1).toBeDefined();
+        expect(note1).not.toContain("crash-2");
+        expect(note2).toBeDefined();
+        expect(note2).not.toContain("crash-1");
+      } finally {
+        cleanupIsolatedTestHome(reuse.home);
+        rmSync(reuse.workspace, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "a subagent started by a launched instance still gets no monitor tool",
+    async () => {
+      const respond = (body: string): Response => {
+        if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) return text("sub_ok", "SUBAGENT_CHECK_DONE");
+        if (body.includes("LAUNCH_SUB_FROM_2")) {
+          return answered(body)
+            ? text("p2_ok", "PARENT_2_DONE")
+            : call("sub_from_2", "subagent", { request: { action: "message", agent: "helper", message: "SUBAGENT_CHECK_MON" } });
+        }
+        return text("fallback", "FALLBACK");
+      };
+      const bodies = await withHost(respond, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ session }) => {
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.sendText("LAUNCH_SUB_FROM_2");
+        await session.waitForReplyAndTurnEnd("PARENT_2_DONE", 30_000);
+      });
+      const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
+      expect(subReq).toBeDefined();
+      expect(toolNames(subReq!)).not.toContain("monitor");
+      expect(subReq!).not.toContain("- monitor:");
     },
     120_000,
   );
@@ -1189,6 +1575,51 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         expect(scrollback).not.toContain("comes back when you reopen");
         expect(scrollback).not.toContain("had not started");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/close on an instance of an unsaved session still says its queued prompt was not sent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, "profile");
+      mkdirSync(fxHome, { mode: 0o700 });
+      writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+      // A regular file where the sessions folder goes: fx starts, but keeps no session, so no queued prompt has a
+      // record in a session log.
+      writeFileSync(join(fxHome, "sessions"), "not a folder");
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-close-")));
+      const respond = (body: string) => {
+        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+          await session.waitForText("Sessions are not saved", 30_000);
+          await session.sendText("/launch");
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B held");
+          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          session.sendLiteralImmediate("HOST_C unsaved queued");
+          session.sendKeysImmediate(["Enter"]);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.includes("HOST_C unsaved queued") && line.trimStart().startsWith("┋")),
+            15_000,
+          );
+
+          await session.sendText("/close");
+          await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes("1 queued prompt was not sent."), 15_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("1 queued prompt was not sent.").length - 1).toBe(1);
+          expect(scrollback).not.toContain("comes back when you reopen");
+        });
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );

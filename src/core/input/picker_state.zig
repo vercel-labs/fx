@@ -6,6 +6,7 @@ const editor_state = @import("editor_state.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
 const picker_columns = @import("picker_columns.zig");
 
 const Allocator = std.mem.Allocator;
@@ -150,18 +151,19 @@ const FileListingWait = struct {
     }
 };
 
-/// Owns layout-independent composer picker state. Call `deinit` with the
-/// allocator used by `highlightModel`.
-pub const State = struct {
+/// What the lists of one draft hold: the row the person moved each list's
+/// highlight to, and the replies and files its `/copy` and `@` lists are
+/// bound to. It belongs to the draft, so it moves with the draft wherever
+/// the draft goes (`composer_stash`), as the Esc hide record does
+/// (`editor_state.State.hidden_list`): no other draft's list shows or takes
+/// it. Call `deinit` with the allocator used by `State.highlightModel` and
+/// the file picker.
+pub const DraftLists = struct {
     slash_completion_index: usize = 0,
     slash_completion_window_start: usize = 0,
     copy_completion_index: usize = 0,
     copy_completion_window_start: usize = 0,
     copy_completion_moved: bool = false,
-    copy_completion_storage: std.ArrayList(u8) = .empty,
-    copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
-    copy_completion_labels: std.ArrayList([]const u8) = .empty,
-    copy_completion_cached: bool = false,
     copy_snapshot_lengths: [max_copy_replies]usize = @splat(0),
     copy_snapshot_hashes: [max_copy_replies]u64 = @splat(0),
     copy_snapshot_count: ?usize = null,
@@ -184,10 +186,6 @@ pub const State = struct {
     /// the saved effort, which this model may not offer. An edit of the text
     /// it was written in forgets it.
     untouched_effort: ?UntouchedEffort = null,
-    /// The person opened the masked key field from the `/provider` picker,
-    /// so the field is its column. The auth runtime owns the field's bytes
-    /// and their save; this holds until both end (`closeKeyColumn`).
-    key_field_open: bool = false,
     provider_column_index: usize = 0,
     provider_column_window_start: usize = 0,
     method_column_index: usize = 0,
@@ -200,46 +198,107 @@ pub const State = struct {
     // The ordinal is meaningful only within file_completion's presented rows.
     file_completion_index: usize = 0,
     file_completion_window_start: usize = 0,
-    file_picker_episode_seen: bool = false,
     /// The files the open `@` picker lists first, taken when it opened. Held
-    /// behind a pointer so this state's default value stays small.
+    /// behind a pointer so this state's default value stays small. Owned.
     recent_files: ?*recent_files.RecentFiles = null,
-    file_listing_wait: FileListingWait = .{},
 
-    pub fn initInto(self: *State) void {
-        const state_info = @typeInfo(State).@"struct";
-        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+    pub fn initInto(self: *DraftLists) void {
+        const lists_info = @typeInfo(DraftLists).@"struct";
+        inline for (lists_info.field_names, lists_info.field_types, lists_info.field_attrs) |field_name, field_type, field_attrs| {
             if (comptime std.mem.eql(u8, field_name, "file_completion")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
         self.file_completion.initInto();
     }
 
-    pub fn deinit(self: *State, alloc: Allocator) void {
+    pub fn deinit(self: *DraftLists, alloc: Allocator) void {
         self.file_completion.deinit(alloc);
         if (self.recent_files) |storage| alloc.destroy(storage);
-        self.copy_completion_storage.deinit(alloc);
-        self.copy_completion_all_labels.deinit(alloc);
-        self.copy_completion_labels.deinit(alloc);
         self.model_highlight.deinit(alloc);
-        const state_info = @typeInfo(State).@"struct";
-        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+        const lists_info = @typeInfo(DraftLists).@"struct";
+        inline for (lists_info.field_names, lists_info.field_types, lists_info.field_attrs) |field_name, field_type, field_attrs| {
             // The child's owner already restored its defaults.
             if (comptime std.mem.eql(u8, field_name, "file_completion")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
     }
+};
+
+/// Owns layout-independent composer picker state. Call `deinit` with the
+/// allocator used by `highlightModel`.
+pub const State = struct {
+    /// The lists of the draft the composer shows.
+    draft: DraftLists = .{},
+    /// Labels built from the replies `draft` is bound to, for the `/copy`
+    /// list, until the binding changes.
+    copy_completion_storage: std.ArrayList(u8) = .empty,
+    copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
+    copy_completion_labels: std.ArrayList([]const u8) = .empty,
+    copy_completion_cached: bool = false,
+    /// The person opened the masked key field from the `/provider` picker,
+    /// so the field is its column. The auth runtime owns the field's bytes
+    /// and their save; this holds until both end (`closeKeyColumn`).
+    key_field_open: bool = false,
+    /// The provider whose method column asked for the team list that is
+    /// loading. The text can name another provider by the time the list
+    /// arrives, and the list applies only to this one.
+    team_list_provider: ?model_provider.ProviderId = null,
+    file_picker_episode_seen: bool = false,
+    file_listing_wait: FileListingWait = .{},
+
+    pub fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.draft.initInto();
+    }
+
+    pub fn deinit(self: *State, alloc: Allocator) void {
+        self.draft.deinit(alloc);
+        self.copy_completion_storage.deinit(alloc);
+        self.copy_completion_all_labels.deinit(alloc);
+        self.copy_completion_labels.deinit(alloc);
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            // The child's owner already restored its defaults.
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
+    /// Moves the lists of the draft that leaves the composer out, and leaves
+    /// the lists of an empty draft. The `@` list's folder request ends with
+    /// the draft, so it lists again when the draft comes back (`putDraft`).
+    /// Never fails, so a draft never parts from its lists.
+    pub fn takeDraft(self: *State) DraftLists {
+        var lists = self.draft;
+        lists.file_completion.park();
+        self.draft.initInto();
+        self.copy_completion_cached = false;
+        return lists;
+    }
+
+    /// Gives the composer the lists of the draft that comes back, and frees
+    /// the ones it held. Leaves `lists` empty.
+    pub fn putDraft(self: *State, alloc: Allocator, lists: *DraftLists) void {
+        self.draft.deinit(alloc);
+        self.draft = lists.*;
+        lists.initInto();
+        self.copy_completion_cached = false;
+    }
 
     pub fn resetInlinePickerEpisode(self: *State) void {
-        self.file_completion.invalidate();
-        self.slash_completion_index = 0;
-        self.slash_completion_window_start = 0;
-        self.copy_completion_index = 0;
-        self.copy_completion_window_start = 0;
-        self.copy_completion_moved = false;
+        self.draft.file_completion.invalidate();
+        self.draft.slash_completion_index = 0;
+        self.draft.slash_completion_window_start = 0;
+        self.draft.copy_completion_index = 0;
+        self.draft.copy_completion_window_start = 0;
+        self.draft.copy_completion_moved = false;
         self.copy_completion_cached = false;
-        self.copy_snapshot_count = null;
-        self.copy_snapshot_stale = false;
+        self.draft.copy_snapshot_count = null;
+        self.draft.copy_snapshot_stale = false;
     }
 
     /// Recalled text shows no picker list until the person edits it.
@@ -252,7 +311,7 @@ pub const State = struct {
     /// text, whatever the edit is. The editor keeps the record, so it holds
     /// only for this text, whichever agent's composer shows it.
     pub fn dismissInlinePicker(self: *State, editor: *editor_state.State, kind: InlinePickerKind) void {
-        if (kind == .file) self.file_completion.invalidate();
+        if (kind == .file) self.draft.file_completion.invalidate();
         editor.hideListUntilEdit(.escape);
     }
 
@@ -269,33 +328,33 @@ pub const State = struct {
     }
 
     pub fn reconcileInlinePickerAfterEdit(self: *State, editor: *const editor_state.State) void {
-        self.slash_completion_index = 0;
-        self.slash_completion_window_start = 0;
+        self.draft.slash_completion_index = 0;
+        self.draft.slash_completion_window_start = 0;
         // The highlights belong to the `/model` or `/effort ` command they
         // were made in, so a text that is no longer one forgets them.
         if (rawModelCommand(editor) == null) self.clearModelPickerFlow();
-        if (self.untouched_effort) |untouched| {
-            if (!untouched.holds(editor.input.items)) self.untouched_effort = null;
+        if (self.draft.untouched_effort) |untouched| {
+            if (!untouched.holds(editor.input.items)) self.draft.untouched_effort = null;
         }
     }
 
     /// Keeps `value` as the picker's recent files. Without memory for them the
     /// picker lists no recent files, which only changes its order.
     pub fn setRecentFiles(self: *State, alloc: Allocator, value: *const recent_files.RecentFiles) void {
-        const storage = self.recent_files orelse alloc.create(recent_files.RecentFiles) catch return;
+        const storage = self.draft.recent_files orelse alloc.create(recent_files.RecentFiles) catch return;
         storage.* = value.*;
-        self.recent_files = storage;
+        self.draft.recent_files = storage;
     }
 
     /// The picker's recent files as slices that borrow this state.
     pub fn recentFilePaths(self: *const State, out: *[recent_files.max_recent_files][]const u8) []const []const u8 {
-        const storage = self.recent_files orelse return &.{};
+        const storage = self.draft.recent_files orelse return &.{};
         return storage.paths(out);
     }
 
     pub fn resetFilePickerIndex(self: *State) void {
-        self.file_completion_index = 0;
-        self.file_completion_window_start = 0;
+        self.draft.file_completion_index = 0;
+        self.draft.file_completion_window_start = 0;
     }
 
     pub fn activeFilePickerQuery(self: *const State, editor: *const editor_state.State) ?FilePickerQuery {
@@ -325,22 +384,22 @@ pub const State = struct {
     /// reply apart and guards no secret: a collision copies another target of
     /// the same replies.
     pub fn reconcileCopySnapshot(self: *State, agent: usize, replies: []const []const u8) bool {
-        std.debug.assert(replies.len <= self.copy_snapshot_lengths.len);
-        if (self.copy_snapshot_count == null) {
+        std.debug.assert(replies.len <= self.draft.copy_snapshot_lengths.len);
+        if (self.draft.copy_snapshot_count == null) {
             for (replies, 0..) |reply, i| {
-                self.copy_snapshot_lengths[i] = reply.len;
-                self.copy_snapshot_hashes[i] = std.hash.Wyhash.hash(0, reply);
+                self.draft.copy_snapshot_lengths[i] = reply.len;
+                self.draft.copy_snapshot_hashes[i] = std.hash.Wyhash.hash(0, reply);
             }
-            self.copy_snapshot_count = replies.len;
-            self.copy_snapshot_agent = agent;
-            self.copy_snapshot_stale = false;
+            self.draft.copy_snapshot_count = replies.len;
+            self.draft.copy_snapshot_agent = agent;
+            self.draft.copy_snapshot_stale = false;
             return true;
         }
-        if (self.copy_snapshot_stale) return false;
-        const same = self.copy_snapshot_agent == agent and self.copy_snapshot_count.? == replies.len and for (replies, 0..) |reply, i| {
-            if (reply.len != self.copy_snapshot_lengths[i] or std.hash.Wyhash.hash(0, reply) != self.copy_snapshot_hashes[i]) break false;
+        if (self.draft.copy_snapshot_stale) return false;
+        const same = self.draft.copy_snapshot_agent == agent and self.draft.copy_snapshot_count.? == replies.len and for (replies, 0..) |reply, i| {
+            if (reply.len != self.draft.copy_snapshot_lengths[i] or std.hash.Wyhash.hash(0, reply) != self.draft.copy_snapshot_hashes[i]) break false;
         } else true;
-        if (!same) self.copy_snapshot_stale = true;
+        if (!same) self.draft.copy_snapshot_stale = true;
         return same;
     }
 
@@ -394,12 +453,12 @@ pub const State = struct {
     /// The composer text changed, so whichever column is open no longer has a
     /// trustworthy highlighted row.
     pub fn resetActiveCompletionIndex(self: *State) void {
-        self.copy_completion_index = 0;
-        self.copy_completion_window_start = 0;
-        self.copy_completion_moved = false;
+        self.draft.copy_completion_index = 0;
+        self.draft.copy_completion_window_start = 0;
+        self.draft.copy_completion_moved = false;
         self.copy_completion_cached = false;
-        self.copy_snapshot_count = null;
-        self.copy_snapshot_stale = false;
+        self.draft.copy_snapshot_count = null;
+        self.draft.copy_snapshot_stale = false;
         self.resetActiveModelPickerIndex();
         self.resetProviderHighlights();
     }
@@ -407,14 +466,14 @@ pub const State = struct {
     /// Every `/provider` column highlights its first row again. The text
     /// says which column shows, so an edit may show any of them next.
     pub fn resetProviderHighlights(self: *State) void {
-        self.provider_column_index = 0;
-        self.provider_column_window_start = 0;
-        self.method_column_index = 0;
-        self.method_column_window_start = 0;
-        self.team_column_index = 0;
-        self.team_column_window_start = 0;
-        self.key_source_column_index = 0;
-        self.key_source_column_window_start = 0;
+        self.draft.provider_column_index = 0;
+        self.draft.provider_column_window_start = 0;
+        self.draft.method_column_index = 0;
+        self.draft.method_column_window_start = 0;
+        self.draft.team_column_index = 0;
+        self.draft.team_column_window_start = 0;
+        self.draft.key_source_column_index = 0;
+        self.draft.key_source_column_window_start = 0;
     }
 
     pub fn isModelShapedInput(_: *const State, editor: *const editor_state.State) bool {
@@ -425,32 +484,32 @@ pub const State = struct {
     /// scrolls to its highlighted value again. The values stay: the
     /// highlight follows a value, not a row.
     fn resetActiveModelPickerIndex(self: *State) void {
-        self.model_completion_window_start = 0;
-        self.model_picker_effort_window_start = 0;
-        self.model_picker_fast_window_start = 0;
+        self.draft.model_completion_window_start = 0;
+        self.draft.model_picker_effort_window_start = 0;
+        self.draft.model_picker_fast_window_start = 0;
     }
 
     /// The model the person moved the `/model` column's highlight to, or null.
     pub fn modelHighlight(self: *const State) ?[]const u8 {
-        if (self.model_highlight.items.len == 0) return null;
-        return self.model_highlight.items;
+        if (self.draft.model_highlight.items.len == 0) return null;
+        return self.draft.model_highlight.items;
     }
 
     /// Highlights `model` in the `/model` column, whatever the filter.
     pub fn highlightModel(self: *State, alloc: Allocator, model: []const u8) Allocator.Error!void {
-        self.model_highlight.clearRetainingCapacity();
-        try self.model_highlight.appendSlice(alloc, model);
+        self.draft.model_highlight.clearRetainingCapacity();
+        try self.draft.model_highlight.appendSlice(alloc, model);
     }
 
     /// Every `/model` and `/effort ` column highlights the value in use again.
     pub fn clearModelPickerFlow(self: *State) void {
-        self.model_highlight.clearRetainingCapacity();
-        self.model_completion_window_start = 0;
-        self.effort_highlight = null;
-        self.model_picker_effort_window_start = 0;
-        self.speed_highlight = null;
-        self.model_picker_fast_window_start = 0;
-        self.untouched_effort = null;
+        self.draft.model_highlight.clearRetainingCapacity();
+        self.draft.model_completion_window_start = 0;
+        self.draft.effort_highlight = null;
+        self.draft.model_picker_effort_window_start = 0;
+        self.draft.speed_highlight = null;
+        self.draft.model_picker_fast_window_start = 0;
+        self.draft.untouched_effort = null;
     }
 };
 
@@ -619,26 +678,68 @@ test "picker deinit releases owned text and restores declared defaults" {
     var state: State = .{};
     defer state.deinit(alloc);
     try state.highlightModel(alloc, "a/model");
-    state.effort_highlight = .auto;
-    state.speed_highlight = "fast";
+    state.draft.effort_highlight = .auto;
+    state.draft.speed_highlight = "fast";
     state.key_field_open = true;
-    state.slash_completion_index = 7;
-    state.file_completion.active = true;
-    state.file_completion.episode = 51;
+    state.draft.slash_completion_index = 7;
+    state.draft.file_completion.active = true;
+    state.draft.file_completion.episode = 51;
     state.deinit(alloc);
-    const state_info = @typeInfo(State).@"struct";
-    inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
-        if (comptime std.mem.eql(u8, field_name, "file_completion")) {
-            const child_info = @typeInfo(file_completion_state.State).@"struct";
-            inline for (child_info.field_names, child_info.field_types, child_info.field_attrs) |child_name, child_type, child_attrs| {
-                if (comptime std.mem.eql(u8, child_name, "raw_query") or std.mem.eql(u8, child_name, "lookup_query")) continue;
-                try std.testing.expectEqualDeep(child_attrs.defaultValue(child_type).?, @field(state.file_completion, child_name));
-            }
+    try expectDeclaredDefaults(State, &state);
+    state.deinit(alloc);
+}
+
+/// Every field of `value` holds its declared default, the nested states'
+/// fields included, but the file binding's query buffers, which have none.
+fn expectDeclaredDefaults(comptime T: type, value: *const T) !void {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+        if (comptime T == file_completion_state.State and
+            (std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query"))) continue;
+        if (comptime field_type == DraftLists or field_type == file_completion_state.State) {
+            try expectDeclaredDefaults(field_type, &@field(value.*, field_name));
         } else {
-            try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(state, field_name));
+            try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(value.*, field_name));
         }
     }
-    state.deinit(alloc);
+}
+
+test "a draft's lists leave the composer with it and come back with it" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    try state.highlightModel(alloc, "a/model");
+    state.draft.slash_completion_index = 3;
+    state.draft.provider_column_index = 2;
+    state.draft.file_completion.active = true;
+    state.draft.file_completion.trusted = true;
+    state.draft.file_completion.directory_request = 9;
+    state.draft.file_completion.lookup_dirty = false;
+    state.copy_completion_cached = true;
+
+    var lists = state.takeDraft();
+    defer lists.deinit(alloc);
+    // The composer's next draft starts on every list's first row, and the
+    // `/copy` labels of the replies the draft was bound to are not reused.
+    try expectDeclaredDefaults(DraftLists, &state.draft);
+    try std.testing.expect(!state.copy_completion_cached);
+    try std.testing.expectEqual(@as(usize, 3), lists.slash_completion_index);
+    try std.testing.expectEqualStrings("a/model", lists.model_highlight.items);
+    // The `@` binding ends its folder request and lists again on return.
+    try std.testing.expect(lists.file_completion.active);
+    try std.testing.expectEqual(@as(?u64, null), lists.file_completion.directory_request);
+    try std.testing.expect(lists.file_completion.lookup_dirty);
+    try std.testing.expect(!lists.file_completion.trusted);
+
+    // The other draft's own highlight is freed when the first comes back.
+    try state.highlightModel(alloc, "b/other");
+    state.copy_completion_cached = true;
+    state.putDraft(alloc, &lists);
+    try std.testing.expectEqual(@as(usize, 3), state.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 2), state.draft.provider_column_index);
+    try std.testing.expectEqualStrings("a/model", state.modelHighlight().?);
+    try std.testing.expect(!state.copy_completion_cached);
+    try expectDeclaredDefaults(DraftLists, &lists);
 }
 
 test "picker state resolves model file skill and slash queries" {
@@ -981,17 +1082,17 @@ test "an edit returns every provider column to its first row" {
     var state: State = .{};
     defer state.deinit(alloc);
 
-    state.provider_column_index = 1;
-    state.method_column_index = 1;
-    state.team_column_index = 3;
-    state.team_column_window_start = 2;
-    state.key_source_column_index = 2;
+    state.draft.provider_column_index = 1;
+    state.draft.method_column_index = 1;
+    state.draft.team_column_index = 3;
+    state.draft.team_column_window_start = 2;
+    state.draft.key_source_column_index = 2;
     state.resetActiveCompletionIndex();
-    try std.testing.expectEqual(@as(usize, 0), state.provider_column_index);
-    try std.testing.expectEqual(@as(usize, 0), state.method_column_index);
-    try std.testing.expectEqual(@as(usize, 0), state.team_column_index);
-    try std.testing.expectEqual(@as(usize, 0), state.team_column_window_start);
-    try std.testing.expectEqual(@as(usize, 0), state.key_source_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.provider_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.method_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.team_column_index);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.team_column_window_start);
+    try std.testing.expectEqual(@as(usize, 0), state.draft.key_source_column_index);
 }
 
 test "annotation filtering keeps labels and annotations aligned" {

@@ -313,6 +313,17 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
+/// Whether Google logins are kept in the macOS Keychain rather than the profile file.
+pub fn storesInKeychain() bool {
+    if (comptime host_target.is_wasm) return false;
+    if (comptime builtin.is_test) return false;
+    return storageBackend() == .macos_keychain;
+}
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
@@ -611,7 +622,10 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1) catch |err| switch (err) {
+    // The read buffer grows around the tokens, and is freed when the file is
+    // too large. Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.GoogleSessionTooLarge,
         else => return session_presence.storageError(auth_file_name, err),
     };
@@ -1364,6 +1378,35 @@ test "a saved Google session that fails its parse after a token gives back no bl
     const end = comptime std.mem.find(u8, cut, "\"refresh_token_expires_at_s\"").?;
     try testing.expectError(error.InvalidGoogleSession, parse(scan.allocator(), cut[0..end]));
     try scan.expectWiped();
+}
+
+test "loading a saved Google session file gives back no block that still holds its tokens, also when the file is too large" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The tokens come first and the padding after them, so the read buffer
+    // grows after it holds them.
+    const record = comptime testSecretRecord(quoted_session_token);
+    const padded = record ++ text_utils.repeat(" ", 3 * 8192);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = padded, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        const alloc = scan.allocator();
+        var loaded = (try loadFromDir(alloc, &tmp.dir)) orelse return error.TestUnexpectedMissingGoogleSession;
+        try testing.expectEqualStrings(quoted_session_token, loaded.activeAccount().?.refresh_token);
+        loaded.deinit(alloc);
+        try scan.expectWiped();
+    }
+
+    const oversized = try testing.allocator.alloc(u8, max_record_bytes + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..record.len], record);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = auth_file_name, .data = oversized, .flags = .{ .permissions = .fromMode(0o600) } });
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_session_token };
+        try testing.expectError(error.GoogleSessionTooLarge, loadFromDir(scan.allocator(), &tmp.dir));
+        try scan.expectWiped();
+    }
 }
 
 /// The most bytes of an input that `fuzzRecord` reads. A saved input past it

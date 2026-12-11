@@ -4,8 +4,9 @@
 //! `session/new`, `session/load`, and `session/resume` may name a different
 //! absolute directory; that session then uses it for file access, shell
 //! commands, project instructions, project skills, project MCP servers, and
-//! its session record. Connection settings such as model, provider,
-//! credentials, and permission policy stay as resolved at `initialize`.
+//! its session record. The provider, credentials, and permission policy stay
+//! as resolved at `initialize`; the session's model follows that
+//! directory's settings (`session_pair.zig`).
 
 const std = @import("std");
 const server = @import("server.zig");
@@ -120,10 +121,9 @@ test "a cwd that names nothing or a file names no folder, and one fx cannot read
 /// Saved directories come from the profile entry for the new root; command
 /// line directories and suppression apply to every session.
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
-    var detailed = (if (state.cfg.home_override) |home|
-        config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
-    else
-        config_runtime.loadMergedSettingsDetailed(alloc, root)) catch |err| switch (err) {
+    // Only the saved directories are read here, so the default provider is
+    // not picked, and a stale one does not refuse the workspace.
+    var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});

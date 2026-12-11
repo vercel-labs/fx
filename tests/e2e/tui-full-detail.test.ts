@@ -83,6 +83,28 @@ function stalledReply(text: string): Response {
   );
 }
 
+/// A reply that streams only reasoning and then stays open until the client
+/// goes, so it shows no text.
+function stalledReasoning(text: string): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const event of [
+          { type: "reasoning-start", id: "reasoning_1" },
+          { type: "reasoning-delta", id: "reasoning_1", delta: text },
+        ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+      },
+      cancel() {
+        clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
+
 function serverError(): Response {
   return new Response(JSON.stringify({ error: { message: "upstream broke" } }), {
     status: 500,
@@ -451,6 +473,37 @@ describe("Ctrl+O full detail", () => {
     }
   }, 120_000);
 
+  test.skipIf(!tmuxAvailable())("Esc after a retry started answering asks what fx can do differently, live and after a resume", async () => {
+    const limited = new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "slow down" } }), {
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "1" },
+    });
+    // The resend answers with reasoning only, so it shows no text, and then
+    // waits: the model is working when the person stops it.
+    const env = setup([limited, () => stalledReasoning("THINKING_ABOUT_IT")]);
+    const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await session.sendText("Retry, then think");
+      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      // The resend's first event clears the retry status.
+      await session.waitForPane((pane) => env.gateway.requests.length === 2 && !pane.includes("Rate limited"), TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const live = cancelRows(await session.captureFullScrollback());
+      expect(live).toEqual(["▪ Cancelled · What can fx do differently?"]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      await session.waitForText("▪ Cancelled", TIMEOUT);
+      expect(cancelRows(await session.captureFullScrollback())).toEqual(live);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
   test.skipIf(!tmuxAvailable())("a blocked reply that kept its text shows under that text and above the turn's end, live and after a resume", async () => {
     const blocked = () =>
       fakeGatewaySse([
@@ -799,4 +852,52 @@ describe("Ctrl+O full detail", () => {
       env.cleanup();
     }
   }, 180_000);
+
+  test.skipIf(!tmuxAvailable())("calls whose arguments nest 300 levels deep open in Ctrl+O, live and after a resume, without a crash", async () => {
+    // Past the 256 levels std.json can write back. The arguments stream in as
+    // text, as a provider sends them, since an event that nests this deep is
+    // refused before it is read.
+    const nested = `${'{"a":'.repeat(300)}1${"}".repeat(300)}`;
+    const calls = [
+      { id: "deep_read", name: "read_file", input: `{"path":"a.txt","deep":${nested}}` },
+      { id: "deep_run", name: "toolbox", input: `{"run":"edit_file","arguments":${nested}}` },
+    ];
+    const deepStep = fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: "Calling with deep arguments." },
+      ...calls.flatMap((call) => [
+        { type: "tool-input-start", id: call.id, toolName: call.name },
+        { type: "tool-input-delta", id: call.id, delta: call.input },
+        { type: "tool-input-end", id: call.id },
+        { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
+      ]),
+      finish("tool-calls", 40, 8, genId(50)),
+    ]);
+    const env = setup([deepStep, textReply("DEEP_ARGUMENTS_DONE", 60, 4, genId(51))]);
+    const order = [["┃ Call with deep arguments"], ["Calling with deep arguments."], ["DEEP_ARGUMENTS_DONE"], ["Turn ·"]];
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await ask(session, "Call with deep arguments", "DEEP_ARGUMENTS_DONE");
+      const live = await fullDetail(session);
+      expectNoClutter(live);
+      expectInOrder(live, order);
+      // Each call's rows keep the text that streamed in, shown as text.
+      expectInOrder(live, [
+        ["Calling with deep arguments."],
+        ["arguments:"],
+        ['{"path":"a.txt","deep":{"a":{"a":'],
+        ["arguments:"],
+        ['{"run":"edit_file","arguments":{"a":{"a":'],
+        ["DEEP_ARGUMENTS_DONE"],
+      ]);
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      const resumed = await fullDetail(session);
+      expectNoClutter(resumed);
+      expectInOrder(resumed, order);
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
 });
