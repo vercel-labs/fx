@@ -6794,25 +6794,20 @@ test "a notice row opens again the styles its text carries in" {
     };
 }
 
-/// Checks that the two indent cells of each row of `rendered` after the
-/// first are plain spaces on `grid`: no style and no link (FXC-3836).
-/// Returns how many rows it checked.
+/// Checks that each row of `rendered` after the first starts, on `grid`,
+/// with its two indent cells as plain spaces: no style and no link
+/// (FXC-3836). The rows come from the line breaks, not from what a row
+/// writes before its text, so a style written on the indent fails too. For
+/// notices whose rows all take the indent. Returns how many rows it checked.
 fn expectPlainContinuationIndent(rendered: []const u8, grid: *const vt_emulator.Grid) !usize {
-    var checked: usize = 0;
-    var rows = std.mem.splitScalar(u8, rendered, '\n');
-    _ = rows.next();
-    var row: u16 = 2;
-    while (rows.next()) |text| : (row += 1) {
-        if (!std.mem.startsWith(u8, text, "  ")) continue;
-        for ([_]u16{ 1, 2 }) |col| {
-            const cell = grid.cellAt(row, col) orelse return error.TestUnexpectedResult;
-            errdefer std.debug.print("indent cell at row {d}, column {d}: {any}\n", .{ row, col, cell });
-            try std.testing.expectEqual(@as(u21, ' '), cell.codepoint);
-            try std.testing.expect(cell.style.eql(.{}));
-        }
-        checked += 1;
-    }
-    return checked;
+    const rows = std.mem.count(u8, rendered, "\n") + 1;
+    for (2..rows + 1) |row| for (1..3) |col| {
+        const cell = grid.cellAt(@intCast(row), @intCast(col)) orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("indent cell at row {d}, column {d}: {any}\n", .{ row, col, cell });
+        try std.testing.expectEqual(@as(u21, ' '), cell.codepoint);
+        try std.testing.expect(cell.style.eql(.{}));
+    };
+    return rows - 1;
 }
 
 /// Renders `notice` in `styles` at `cols` columns on a VT grid and returns
