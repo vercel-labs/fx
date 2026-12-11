@@ -1133,18 +1133,6 @@ const AskContext = struct {
         return session_store.imageSnapshotTempDir(self.alloc, &self.image_snapshot_temp_dir);
     }
 
-    fn captureImageAttachment(self: *AskContext, attachment: *ImageAttachment) !void {
-        const snapshot_dir = try self.imageSnapshotStorageDir();
-        defer self.alloc.free(snapshot_dir);
-        try image_attachments.captureImageSnapshotWithBudget(
-            self.alloc,
-            attachment,
-            snapshot_dir,
-            .{ .cancel_flag = self.cancelFlag() },
-        );
-        if (self.v2 != null) try image_attachments.inlineCapturedSnapshot(self.alloc, attachment);
-    }
-
     fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
         defer self.alloc.free(snapshot_dir);
@@ -4302,8 +4290,8 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
         .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
-                presenter.setThinking(update.phase == .thinking) catch |err| {
-                    debug_trace.logf("cli_ask", "ask thinking indicator update failed err={s}", .{@errorName(err)});
+                presenter.showTurnPhase(update.phase) catch |err| {
+                    debug_trace.logf("cli_ask", "ask activity row update failed err={s}", .{@errorName(err)});
                 };
             }
         },
@@ -12028,6 +12016,31 @@ test "CLI response restart preserves completed output and removes only the faile
     try std.testing.expectEqualStrings("partial\n\nRestart notice\n\nReplacement.", stdout_capture.bytes.items);
 }
 
+test "CLI response restart counts the CRLF line breaks that end the output it keeps" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Completed tool commentary.\r\n\r\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
+    try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart notice\n" });
+    try deps.push_text(deps.ctx, .assistant_started);
+    try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    try std.testing.expectEqualStrings("Completed tool commentary.\r\n\r\nReplacement.", ctx.assistant_output.items);
+}
+
 test "CLI keeps an unreplaced preview on failure and discards it on completion" {
     const alloc = std.testing.allocator;
     for ([_]types.TurnPresentationOutcome{ .paused, .failed, .interrupted, .completed }) |outcome| {
@@ -12600,6 +12613,45 @@ fn runSecondMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []con
     };
     result.* = askTerminalMcpQuestion(@ptrCast(ctx), std.testing.allocator, entries, 0, null);
     race.second_done.set(std.testing.io);
+}
+
+test "fx ask shows the turn's word for each phase update: Working, Thinking, and no row for text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-turn-phase.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        std.testing.allocator,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+    var ctx: AskContext = undefined;
+    ctx.presenter = &presenter;
+    const Expected = @TypeOf(presenter.activity_row);
+    const steps = [_]struct { types.TurnPhase, Expected }{
+        .{ .generating, .hidden },
+        .{ .working, .working },
+        .{ .thinking, .thinking },
+        .{ .running, .hidden },
+        .{ .working, .working },
+    };
+    for (steps) |step| {
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = step[0] } });
+        try std.testing.expectEqual(step[1], presenter.activity_row);
+    }
 }
 
 test "an MCP question that waits for the presentation lock after a hang-up writes nothing" {

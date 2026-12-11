@@ -1808,7 +1808,7 @@ test "a UserPromptSubmit hook blocks a prompt with its reason" {
     var runtime_deps = fake.deps();
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
-    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
     const applied = hooks.userPromptSubmit(arena, "my prompt");
     try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", applied.blocked_notice.?);
@@ -1833,7 +1833,7 @@ test "a UserPromptSubmit hook rewrites a prompt" {
     var runtime_deps = fake.deps();
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
-    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
     const applied = hooks.userPromptSubmit(arena, "my prompt");
     try std.testing.expectEqualStrings("say hi", applied.prompt.?);
@@ -1858,7 +1858,7 @@ test "a UserPromptSubmit hook adds framed context to the prompt" {
     var runtime_deps = fake.deps();
     var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
     lifecycle.user_hooks = &runtime;
-    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null);
+    var hooks = runtime_user_hooks.TurnHooks.init(lifecycle, &runtime_deps, 1, null, .auto);
 
     const applied = hooks.userPromptSubmit(arena, "my prompt");
     try std.testing.expectEqualStrings(

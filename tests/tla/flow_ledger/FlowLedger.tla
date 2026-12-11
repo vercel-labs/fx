@@ -74,6 +74,10 @@
 \*                                sent again from the start in place of its
 \*                                tail, and cut again, without end (busy
 \*                                loop).
+\*   "mutant_replay_keeps_receipt" a replay retried after a try the terminal
+\*                                took no byte of keeps the ledger of the
+\*                                receipt that try left, as if no row were in
+\*                                scrollback (FXC-3767).
 \*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
 \*                                cut replay is owed: one is planned, and its
 \*                                rows queue behind that tail.
@@ -814,11 +818,11 @@ Theme == phase = "run" /\ changes < MaxChanges /\ changes' = changes + 1 /\ fram
 \* A resize keeps main's one-frame replay: it clears the scrollback and
 \* writes every releasable row above the live view, then the live view. The
 \* replay is a frame, so it waits while a cut replay is still owed.
-Replay ==
+ReplayKeeping(keepsReceipt) ==
     /\ phase = "run" /\ ~alt /\ owed = 0 /\ resets < MaxResets
     /\ LET n == RelRun(1, Max(0, Len(ViewFlow) - S))
        IN /\ sb' = SubSeq(ViewFlow, 1, n)
-          /\ ledger' = n
+          /\ ledger' = IF keepsReceipt THEN 0 ELSE n
           /\ screen' = [i \in 1..S |-> IF n + i <= Len(ViewFlow) THEN ViewFlow[n + i] ELSE Blank]
     /\ pres' = 0 /\ preLost' = TRUE
     /\ resets' = resets + 1 /\ framed' = FALSE /\ written' = 0 /\ prepared' = 0 /\ idle' = 0
@@ -828,8 +832,24 @@ Replay ==
     /\ UNCHANGED base
     /\ UNCHANGED <<live, liveFinal, card, paced, gen, alt, changes, phase>> /\ UNCHANGED keyVars
 
+Replay == ReplayKeeping(FALSE)
+
 \* The rows the replay writes: the scrollback it writes again, then a screen.
 ReplayRows == RelRun(1, Max(0, Len(ViewFlow) - S)) + S
+
+\* A replay a busy terminal takes no byte of: nothing reaches the terminal,
+\* fx keeps the reset pending, and the next frame is the replay again
+\* (`src/ui/render_engine/terminal_diff.zig` retry at 0 accepted bytes). The
+\* try changes nothing on the terminal, so the model takes it with its
+\* retry, which lands whole or with its tail owed. The retry writes the
+\* whole flow as a replay does, so its ledger is the rows it writes, not
+\* those of the receipt the refused try left; mutant_replay_keeps_receipt
+\* keeps that receipt's (`resolveTransitionTarget` in
+\* `src/ui/transcript/runtime.zig`, FXC-3767).
+ReplayRefused ==
+    /\ Take > 0
+    /\ ReplayKeeping(Variant = "mutant_replay_keeps_receipt")
+    /\ (owed' = 0 \/ \E k \in 1..ReplayRows : owed' = k)
 
 Resize == Replay /\ owed' = 0
 
@@ -965,13 +985,13 @@ Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
 
 Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
-     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+     \/ ResizeCut \/ RedrawDrain \/ ResetResend \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 \* Quit, which ends fx, is left out of the fair spec, so liveness reads
 \* "while fx runs".
 FairNext == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled
-     \/ ResizeCut \/ RedrawDrain \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
+     \/ ResizeCut \/ RedrawDrain \/ ReplayRefused \/ AreaShrink \/ GrowBack \/ RetainWhileRecovering)
 
 Spec == Init /\ [][Next]_vars
 FairSpec == Init /\ [][FairNext]_vars /\ SF_vars(Settled(Frame)) /\ WF_vars(Settled(CtrlOClose))

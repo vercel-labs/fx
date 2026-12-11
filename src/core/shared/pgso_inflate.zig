@@ -47,6 +47,92 @@ pub export fn __pgso_inflate_once_ro(
     inflateOnceImpl(true, state_ptr, dst_ptr, dst_len, map_len, src_ptr, src_len, post_fn, post_ctx);
 }
 
+const RelocError = error{CorruptReloc};
+
+fn readUlebChecked(buf: []const u8, pos: *usize) RelocError!usize {
+    var result: usize = 0;
+    var shift: u7 = 0;
+    while (true) {
+        if (pos.* >= buf.len) return error.CorruptReloc;
+        const byte = buf[pos.*];
+        pos.* += 1;
+        const low: usize = byte & 0x7f;
+        if (shift >= @bitSizeOf(usize)) return error.CorruptReloc;
+        if (shift == @bitSizeOf(usize) - 1 and low > 1) return error.CorruptReloc;
+        result |= low << @intCast(shift);
+        if ((byte & 0x80) == 0) return result;
+        shift += 7;
+    }
+}
+
+fn readSlebChecked(buf: []const u8, pos: *usize) RelocError!isize {
+    var result: usize = 0;
+    var shift: u7 = 0;
+    while (true) {
+        if (pos.* >= buf.len) return error.CorruptReloc;
+        const byte = buf[pos.*];
+        pos.* += 1;
+        const low: usize = byte & 0x7f;
+        if (shift >= @bitSizeOf(usize)) return error.CorruptReloc;
+        result |= low << @intCast(shift);
+        shift += 7;
+        if ((byte & 0x80) == 0) {
+            if (shift < @bitSizeOf(usize) and (byte & 0x40) != 0) {
+                result |= (~@as(usize, 0)) << @intCast(shift);
+            }
+            return @bitCast(result);
+        }
+    }
+}
+
+/// Decodes the tail relocation stream in `dst_ptr[data_len..dst_len]` and writes
+/// resolved 64-bit data pointers into `dst_ptr[0..data_len]`, then zeroes the
+/// tail bytes. `ctx` points to `{ data_len: u32, base_count: u32, bases: [base_count]i32 }`
+/// where each `bases[i]` is a PC-relative `i32` offset from `&bases[i]` to a
+/// data symbol. Rejects any out-of-bounds or truncated encoding before writing.
+fn patchPtrsChecked(
+    dst_ptr: [*]u8,
+    dst_len: usize,
+    ctx: ?*const anyopaque,
+) RelocError!void {
+    const raw_ctx: [*]const u32 = @ptrCast(@alignCast(ctx orelse return error.CorruptReloc));
+    const data_len: usize = raw_ctx[0];
+    const base_count: usize = raw_ctx[1];
+    if (data_len > dst_len) return error.CorruptReloc;
+    const bases: [*]const i32 = @ptrCast(raw_ctx + 2);
+    const stream = dst_ptr[data_len..dst_len];
+    var pos: usize = 0;
+    const count = try readUlebChecked(stream, &pos);
+    var slot_qword: usize = 0;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const delta = try readUlebChecked(stream, &pos);
+        slot_qword = std.math.add(usize, slot_qword, delta) catch return error.CorruptReloc;
+        const base_idx = try readUlebChecked(stream, &pos);
+        const addend = try readSlebChecked(stream, &pos);
+        if (base_idx >= base_count) return error.CorruptReloc;
+        const slot_off = std.math.mul(usize, slot_qword, 8) catch return error.CorruptReloc;
+        if (data_len < 8 or slot_off > data_len - 8) return error.CorruptReloc;
+        const entry_addr = @intFromPtr(&bases[base_idx]);
+        const target_addr = entry_addr +% @as(usize, @bitCast(@as(isize, bases[base_idx]))) +% @as(usize, @bitCast(addend));
+        std.mem.writeInt(u64, dst_ptr[slot_off..][0..8], @intCast(target_addr), .little);
+    }
+    if (pos != stream.len) return error.CorruptReloc;
+    @memset(dst_ptr[data_len..dst_len], 0);
+}
+
+/// Post-inflate hook for PGSO chunks containing cold data-pointer tables.
+/// Runs inside `__pgso_inflate_once_ro` while the chunk is still writable,
+/// strictly before `mprotect(PROT_READ)` and before `state = 2` is published.
+pub export fn __pgso_patch_ptrs(
+    dst_ptr: [*]u8,
+    dst_len: usize,
+    ctx: ?*const anyopaque,
+) callconv(.c) void {
+    @branchHint(.cold);
+    patchPtrsChecked(dst_ptr, dst_len, ctx) catch @trap();
+}
+
 inline fn inflateOnceImpl(
     comptime protect_ro: bool,
     state_ptr: *u8,
@@ -342,4 +428,215 @@ test "__pgso_inflate_once_ro degrades safely when buffer is not page-aligned" {
     __pgso_inflate_once_ro(&state, unaligned_ptr, plain.len, plain.len, compressed.ptr, compressed.len, null, null);
     try std.testing.expectEqual(@as(u8, 2), state);
     try std.testing.expectEqualSlices(u8, plain, unaligned_ptr[0..plain.len]);
+}
+
+fn appendUlebForTest(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: usize) !void {
+    var v = value;
+    while (true) {
+        const byte: u8 = @intCast(v & 0x7f);
+        v >>= 7;
+        if (v != 0) {
+            try out.append(alloc, byte | 0x80);
+        } else {
+            try out.append(alloc, byte);
+            return;
+        }
+    }
+}
+
+fn appendSlebForTest(out: *std.ArrayList(u8), alloc: std.mem.Allocator, value: isize) !void {
+    var v = value;
+    while (true) {
+        const byte: u8 = @intCast(@as(usize, @bitCast(v)) & 0x7f);
+        v >>= 7;
+        const done = (v == 0 and (byte & 0x40) == 0) or (v == -1 and (byte & 0x40) != 0);
+        if (done) {
+            try out.append(alloc, byte);
+            return;
+        }
+        try out.append(alloc, byte | 0x80);
+    }
+}
+
+test "__pgso_patch_ptrs resolves PC-relative base pointers, zeroes tail, and runs before mprotect and ready store" {
+    const alloc = std.testing.allocator;
+    const page_size = std.heap.pageSize();
+    const data_len: usize = 48;
+
+    var target_a: [16]u8 = @splat(0x41);
+    var target_b: [16]u8 = @splat(0x42);
+
+    var ctx_buf: [4]u32 align(4) = undefined;
+    const bases: [*]i32 = @ptrCast(&ctx_buf[2]);
+    const diff_a: isize = @as(isize, @bitCast(@intFromPtr(&target_a) -% @intFromPtr(&bases[0])));
+    const diff_b: isize = @as(isize, @bitCast(@intFromPtr(&target_b) -% @intFromPtr(&bases[1])));
+    ctx_buf[0] = @intCast(data_len);
+    ctx_buf[1] = 2;
+    bases[0] = @intCast(diff_a);
+    bases[1] = @intCast(diff_b);
+
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(alloc);
+    // 3 slots: slot 0 -> target_a + 3, slot 16 -> target_b + 0, slot 32 -> target_b - 2
+    try appendUlebForTest(&stream, alloc, 3);
+    try appendUlebForTest(&stream, alloc, 0);
+    try appendUlebForTest(&stream, alloc, 0);
+    try appendSlebForTest(&stream, alloc, 3);
+    try appendUlebForTest(&stream, alloc, 2);
+    try appendUlebForTest(&stream, alloc, 1);
+    try appendSlebForTest(&stream, alloc, 0);
+    try appendUlebForTest(&stream, alloc, 2);
+    try appendUlebForTest(&stream, alloc, 1);
+    try appendSlebForTest(&stream, alloc, -2);
+
+    const plain = try alloc.alloc(u8, data_len + stream.items.len);
+    defer alloc.free(plain);
+    @memset(plain[0..data_len], 0);
+    std.mem.writeInt(u64, plain[8..16], 0x1122334455667788, .little);
+    @memcpy(plain[data_len..], stream.items);
+
+    const compressed = try testDeflateRaw(alloc, plain);
+    defer alloc.free(compressed);
+
+    const map_len = std.mem.alignForward(usize, plain.len, page_size);
+    const mapped = try std.heap.page_allocator.alloc(u8, map_len);
+    defer {
+        _ = setReadWriteForTest(mapped.ptr, map_len);
+        std.heap.page_allocator.free(mapped);
+    }
+    try std.testing.expect(setReadWriteForTest(mapped.ptr, map_len));
+    @memset(mapped, 0);
+
+    const OrderCtx = struct {
+        state_ptr: *const u8,
+        real_ctx: *const anyopaque,
+        saw_inflating_state: bool = false,
+        wrote_before_mprotect: bool = false,
+
+        fn wrapper(dst: [*]u8, len: usize, raw: ?*const anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw.?)));
+            self.saw_inflating_state = (@as(*const std.atomic.Value(u8), @ptrCast(self.state_ptr)).load(.acquire) == 1);
+            __pgso_patch_ptrs(dst, len, self.real_ctx);
+            self.wrote_before_mprotect = true;
+        }
+    };
+
+    var state: u8 = 0;
+    var order_ctx: OrderCtx = .{ .state_ptr = &state, .real_ctx = @ptrCast(&ctx_buf[0]) };
+    __pgso_inflate_once_ro(&state, mapped.ptr, plain.len, map_len, compressed.ptr, compressed.len, OrderCtx.wrapper, &order_ctx);
+
+    try std.testing.expect(order_ctx.saw_inflating_state);
+    try std.testing.expect(order_ctx.wrote_before_mprotect);
+    try std.testing.expectEqual(@as(u8, 2), state);
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&target_a) + 3), std.mem.readInt(u64, mapped[0..8], .little));
+    try std.testing.expectEqual(@as(u64, 0x1122334455667788), std.mem.readInt(u64, mapped[8..16], .little));
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&target_b)), std.mem.readInt(u64, mapped[16..24], .little));
+    try std.testing.expectEqual(@as(u64, @intFromPtr(&target_b) - 2), std.mem.readInt(u64, mapped[32..40], .little));
+    for (mapped[data_len..plain.len]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    // Prove mprotect(PROT_READ) is active after __pgso_inflate_once_ro returns.
+    if (comptime builtin.target.os.tag == .linux) {
+        const pid_rc = std.os.linux.fork();
+        try std.testing.expect(std.os.linux.errno(pid_rc) == .SUCCESS);
+        const pid: i32 = @intCast(pid_rc);
+        if (pid == 0) {
+            const dfl: std.os.linux.Sigaction = .{
+                .handler = .{ .handler = std.os.linux.SIG.DFL },
+                .mask = std.os.linux.sigemptyset(),
+                .flags = 0,
+            };
+            _ = std.os.linux.sigaction(std.os.linux.SIG.SEGV, &dfl, null);
+            _ = std.os.linux.sigaction(std.os.linux.SIG.BUS, &dfl, null);
+            const volatile_slot: *volatile u8 = @ptrCast(&mapped[0]);
+            volatile_slot.* = 0xff;
+            std.os.linux.exit(0);
+        }
+        var status: i32 = 0;
+        _ = std.os.linux.waitpid(pid, &status, 0);
+        const signaled = (status & 0x7f) != 0 and (status & 0x7f) != 0x7f;
+        try std.testing.expect(signaled);
+    } else if (comptime builtin.target.os.tag == .macos) {
+        const pid = std.c.fork();
+        try std.testing.expect(pid >= 0);
+        if (pid == 0) {
+            const volatile_slot: *volatile u8 = @ptrCast(&mapped[0]);
+            volatile_slot.* = 0xff;
+            std.c._exit(0);
+        }
+        var status: c_int = 0;
+        _ = std.c.waitpid(pid, &status, 0);
+        const signaled = (status & 0x7f) != 0 and (status & 0x7f) != 0x7f;
+        try std.testing.expect(signaled);
+    }
+}
+
+test "patchPtrsChecked rejects corrupt relocation streams without writing out of bounds" {
+    var target: [8]u8 = @splat(0x5a);
+    var ctx_buf: [3]u32 align(4) = undefined;
+    const bases: [*]i32 = @ptrCast(&ctx_buf[2]);
+    bases[0] = @intCast(@as(isize, @bitCast(@intFromPtr(&target) -% @intFromPtr(&bases[0]))));
+
+    // Case 1: data_len > dst_len
+    {
+        var buf: [32]u8 align(8) = @splat(0xee);
+        ctx_buf[0] = 64;
+        ctx_buf[1] = 1;
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 32, @ptrCast(&ctx_buf[0])));
+        for (buf) |b| try std.testing.expectEqual(@as(u8, 0xee), b);
+    }
+    // Case 2: base_idx >= base_count
+    {
+        var buf: [32]u8 align(8) = @splat(0xaa);
+        ctx_buf[0] = 16;
+        ctx_buf[1] = 1;
+        // count=1, slot_delta=0, base_idx=1 (out of bounds), addend=0
+        buf[16] = 1;
+        buf[17] = 0;
+        buf[18] = 1;
+        buf[19] = 0;
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 20, @ptrCast(&ctx_buf[0])));
+        for (buf[0..16]) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
+    }
+    // Case 3: slot_off + 8 > data_len (would write past data_len into sentinel)
+    {
+        var buf: [32]u8 align(8) = @splat(0xbb);
+        ctx_buf[0] = 16;
+        ctx_buf[1] = 1;
+        // count=1, slot_delta=2 -> slot_off=16 >= data_len=16
+        buf[16] = 1;
+        buf[17] = 2;
+        buf[18] = 0;
+        buf[19] = 0;
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 20, @ptrCast(&ctx_buf[0])));
+        for (buf[0..16]) |b| try std.testing.expectEqual(@as(u8, 0xbb), b);
+        for (buf[20..32]) |b| try std.testing.expectEqual(@as(u8, 0xbb), b);
+    }
+    // Case 4: truncated ULEB128
+    {
+        var buf: [24]u8 align(8) = @splat(0xcc);
+        ctx_buf[0] = 16;
+        ctx_buf[1] = 1;
+        buf[16] = 0x80;
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 17, @ptrCast(&ctx_buf[0])));
+        for (buf[0..16]) |b| try std.testing.expectEqual(@as(u8, 0xcc), b);
+    }
+    // Case 5: shift overflow (>= 64-bit ULEB128)
+    {
+        var buf: [32]u8 align(8) = @splat(0xdd);
+        ctx_buf[0] = 16;
+        ctx_buf[1] = 1;
+        @memset(buf[16..27], 0x81);
+        buf[27] = 0x01;
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 28, @ptrCast(&ctx_buf[0])));
+        for (buf[0..16]) |b| try std.testing.expectEqual(@as(u8, 0xdd), b);
+    }
+    // Case 6: trailing unread bytes
+    {
+        var buf: [24]u8 align(8) = @splat(0x77);
+        ctx_buf[0] = 16;
+        ctx_buf[1] = 1;
+        buf[16] = 0; // count=0
+        buf[17] = 0x42; // extra byte
+        try std.testing.expectError(error.CorruptReloc, patchPtrsChecked(&buf, 18, @ptrCast(&ctx_buf[0])));
+    }
 }
