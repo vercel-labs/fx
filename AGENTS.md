@@ -504,6 +504,16 @@ arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
 production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
 11.500 MiB for Linux x86_64) and performance gates.
 
+On a pull request, Binary Size also estimates each PGSO target's size, as an
+early and informational warning (`scripts/pgso_size_estimate.py`). The newest
+passed release dry run on `main` records, for each target, its PGSO candidate's
+size and the ReleaseSafe control it came from, which is the same build Binary
+Size measures. Their ratio, times the pull request's ReleaseSafe size, gives the
+estimate; macOS arm64 takes its ratio against the Linux arm64 control, since
+pull requests build no macOS binary. When an estimate leaves less than PGSO's
+preferred headroom under the ceiling, the step adds a warning annotation. It
+adds a summary line for every target and never fails the check.
+
 ## Documentation
 
 When adding or changing user-facing behavior, update the documentation this repository owns in the same change:
