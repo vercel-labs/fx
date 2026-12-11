@@ -39,7 +39,8 @@
 // Needs tmux, Java with tla2tools.jar, and a built fx (FX_TLA_BIN or zig-out/bin/fx).
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { waitForCondition } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -239,26 +240,12 @@ function within<T>(event: Promise<T>, label: string): Promise<T> {
   return Promise.race([event, expired]);
 }
 
-function waitForFile(path: string): Promise<void> {
-  if (existsSync(path)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const dir = join(path, "..");
-    const signal = AbortSignal.timeout(TIMEOUT);
-    const watcher = watch(dir, () => {
-      if (existsSync(path)) {
-        watcher.close();
-        resolve();
-      }
-    });
-    signal.addEventListener("abort", () => {
-      watcher.close();
-      reject(new Error(`timed out waiting for ${path} (exists=${existsSync(path)})`));
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve();
-    }
-  });
+// Polls for the file rather than watch its folder: Bun can report a file's
+// creation and no event for a write right after it.
+async function waitForFile(path: string): Promise<void> {
+  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
+    throw new Error(`timed out after ${TIMEOUT} ms waiting for ${path} (exists=${existsSync(path)})`);
+  }
 }
 
 // Whether a process still runs. A zombie has ended: its parent has not read

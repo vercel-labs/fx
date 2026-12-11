@@ -15,6 +15,7 @@ comptime {
     if (!build_options.libfx) {
         _ = &pgso_inflate.__pgso_inflate_once;
         _ = &pgso_inflate.__pgso_inflate_once_ro;
+        _ = &pgso_inflate.__pgso_patch_ptrs;
     }
 }
 
@@ -1892,6 +1893,8 @@ const App = struct {
         // A command's `fx mcp call` asks the loop to build its context, so it
         // wakes the loop instead of waiting for its idle poll.
         agents.setMcpCallWake(shell_runtime.wakeLoop);
+        // An MCP config reload that ends off the loop wakes it the same way.
+        self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
         while (true) {
             const exit_cause = try event_loop.run(
                 self.terminal,
@@ -2741,10 +2744,6 @@ const App = struct {
         self.mcp.requestHostReload();
     }
 
-    pub fn refreshMcpCompletion(self: *App) void {
-        self.mcp.refreshCompletion();
-    }
-
     pub fn openMcpHostMenu(self: *App) void {
         _ = self.refreshMcpHostFromFiles(self.screenAgent());
         self.mcp.openHostMenu();
@@ -2776,22 +2775,20 @@ const App = struct {
         return mcp_host.sign_in_events.snapshot(alloc);
     }
 
-    pub fn refreshMcpHostStatus(self: *App) void {
-        if (self.mcp.refreshHostStatus(io_mod.milliTimestamp())) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
-    }
-
     pub fn startMcpHostServers(self: *App) void {
         self.mcp.startHostServers();
     }
 
-    pub fn refreshMcpHostMenu(self: *App) void {
+    /// Rebuilds what `/mcp` completes, the `/mcp` menu, and the status line
+    /// when each is due, and paints the footer when any of them changed.
+    pub fn refreshMcpHostViews(self: *App) void {
         // The refresh keeps the selection in the lines drawn now.
         input_completion_runtime.CompletionRuntime(App).syncMcpHostMenuWindow(self, self.screenAgent());
         const was = self.mcp.host_menu.screen;
-        const changed = self.mcp.refreshHostMenu(self.input_runtime.edit_state.input.items);
+        const changed = self.mcp.refreshViews(self.input_runtime.edit_state.input.items, io_mod.milliTimestamp());
         self.mcp.swapHostMenuFilter(was, self.alloc, &self.input_runtime.edit_state) catch |err|
             debug_trace.logf("mcp", "MCP menu kept the tool filter in the composer err={s}", .{@errorName(err)});
-        if (changed) self.shell.render_requests.request(.footer);
+        if (changed) RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
     }
 
     /// Each pass of the loop, and a waiting prompt's check: takes a reload
@@ -2802,7 +2799,8 @@ const App = struct {
     pub fn applyMcpHostReload(self: *App, agent: *agents.Agent) void {
         self.mcp.gateReload(self.noTurnGoing());
         if (self.mcp.takeReload()) {
-            self.refreshMcpHostStatus();
+            // Every view built from the host is out of date, so each rebuilds in this pass.
+            self.refreshMcpHostViews();
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         _ = self.mcp.refreshHost(self.alloc, io_mod.homeDir(), self.workspace_root, self.toolRegistry(agent), .requested);
@@ -4688,6 +4686,12 @@ const App = struct {
     /// too (`app_commands.closeComposerMenusOf`).
     pub fn closeComposerMenusOf(self: *App, agent: *agents.Agent, reason: []const u8) void {
         app_commands.Handlers(App).closeComposerMenusOf(self, agent, reason);
+    }
+
+    /// Closes the menus that hold the composer of `agent`, which leaves the
+    /// screen, but the agent list (`app_commands.closeComposerMenusForSwitch`).
+    pub fn closeComposerMenusForSwitch(self: *App, agent: *agents.Agent) void {
+        app_commands.Handlers(App).closeComposerMenusForSwitch(self, agent);
     }
 
     /// An agent switch closes the sign-in picker and the `/provider` key
@@ -8418,6 +8422,23 @@ test "closing the first instance says on the instance that takes over that its p
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Your last prompt had not started, so it was not sent.") != null);
 }
 
+test "closing the first instance frees the launch prompt it held, and says on the instance that takes over that it was not sent" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    // A menu held the composer, or another instance was shown, so the launch prompt still waits.
+    app.main_agent.submission.launch_prompt = try alloc.dupe(u8, "HELD_LAUNCH_PROMPT");
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    try std.testing.expect(app.main_agent.submission.launch_prompt == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "the first prompt of the launch was not sent: its instance was closed") != null);
+}
+
 test "closing an instance whose prompt the worker already has says nothing was dropped" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -8646,6 +8667,36 @@ fn giveTestQueuedPrompts(agent: *agents.Agent, count: usize, recorded: bool) !vo
             .grants = try alloc.alloc(types.PermissionGrant, 0),
         });
     }
+}
+
+test "closing the first instance stops its worker before it joins its subagents, so its queued prompt cannot start during the join" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    const subagent = try addTestChildAgent(&app, "child-1");
+    try giveTestQueuedPrompts(&app.main_agent, 1, false);
+    // The close joins this thread as the subagent's worker. It runs until the close stops that worker, then does
+    // what main's worker does when its turn ends meanwhile: it takes main's next queued prompt, which a stopped
+    // worker never does (`tests/tla/submit_gate/SubmitGate.tla` NoSilentDrop, `mutant-join-before-stop`).
+    const Join = struct {
+        var started: ?worker_runtime.QueuedPrompt = null;
+        fn run(child: *WorkerRuntime, first: *WorkerRuntime) void {
+            _ = child.waitAndTakeNextPrompt(std.heap.c_allocator) catch null;
+            started = first.waitAndTakeNextPrompt(std.heap.c_allocator) catch null;
+        }
+    };
+    Join.started = null;
+    subagent.agent.worker_thread = try std.Thread.spawn(.{}, Join.run, .{ &subagent.agent.worker, &app.main_agent.worker });
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    try std.testing.expect(Join.started == null);
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts its session could not save" {
@@ -10465,7 +10516,7 @@ test "a Ctrl+V image for a hidden agent goes into its own draft at its cursor an
 
 test "a hidden agent's draft lists take a Ctrl+V image as the same edit on screen does" {
     const alloc = std.testing.allocator;
-    const Kind = enum { slash, copy, model };
+    const Kind = enum { slash, copy, model, provider };
     // What the draft's text and lists hold after the image lands.
     const Seen = struct {
         text: [64]u8 = undefined,
@@ -10478,6 +10529,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
         model_highlight_len: usize = 0,
         model_window_start: usize,
         effort_highlight: ?types.ReasoningEffort,
+        provider_index: usize,
+        team_index: usize,
 
         fn of(app: *App) @This() {
             const lists = &app.input_runtime.picker.draft;
@@ -10488,6 +10541,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
                 .copy_snapshot_count = lists.copy_snapshot_count,
                 .model_window_start = lists.model_completion_window_start,
                 .effort_highlight = lists.effort_highlight,
+                .provider_index = lists.provider_column_index,
+                .team_index = lists.team_column_index,
             };
             const text = app.input_runtime.edit_state.input.items;
             seen.text_len = text.len;
@@ -10506,6 +10561,8 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
             try std.testing.expectEqual(want.copy_snapshot_count, got.copy_snapshot_count);
             try std.testing.expectEqual(want.model_window_start, got.model_window_start);
             try std.testing.expectEqual(want.effort_highlight, got.effort_highlight);
+            try std.testing.expectEqual(want.provider_index, got.provider_index);
+            try std.testing.expectEqual(want.team_index, got.team_index);
         }
     };
     const Run = struct {
@@ -10541,6 +10598,11 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
                     picker.draft.effort_highlight = .auto;
                     picker.draft.model_completion_window_start = 3;
                 },
+                .provider => {
+                    try sendTerminalBytes(&app, "/provider ");
+                    picker.draft.provider_column_index = 2;
+                    picker.draft.team_column_index = 1;
+                },
             }
             if (hidden) {
                 try App.AgentsAppRuntime.show(&app, child);
@@ -10566,6 +10628,12 @@ test "a hidden agent's draft lists take a Ctrl+V image as the same edit on scree
         const on_screen = try Run.paste(kind, false);
         const hidden = try Run.paste(kind, true);
         try Seen.expectSame(&on_screen, &hidden);
+        if (kind == .provider) {
+            // The image changed the text, so every /provider column starts
+            // on its first row again.
+            try std.testing.expectEqual(@as(usize, 0), on_screen.provider_index);
+            try std.testing.expectEqual(@as(usize, 0), on_screen.team_index);
+        }
     }
 }
 
@@ -17087,6 +17155,93 @@ test "a typed /help query never becomes the draft when a card's model picker or 
             },
         }
         try std.testing.expect(!app.input_runtime.help_menu.active);
+    }
+}
+
+const NoKeySwitch = enum { show, subagent_closed, session_switch, instance_closed };
+const DraftMenu = enum { help, effort, usage };
+
+/// Opens `menu` over a draft on an agent on screen, as a shortcut bound to it
+/// does, with "lo" typed as its query and, when `under_sign_in`, the sign-in
+/// picker over it, then takes that agent off the screen by `path`, which no
+/// key starts: a plain `show`, as `/launch` and a wait card's open do; the
+/// parent's `close` of the subagent (`closeBranch`); a session switch
+/// (`stopSubagentsForSwitch`); or the instance's close (`closeTree`). Main
+/// must come back with its own draft and no menu, and the agent that left
+/// keeps its own.
+fn expectNoKeySwitchClosesDraftMenu(path: NoKeySwitch, menu: DraftMenu, under_sign_in: bool) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    // Main comes back before the children are freed, even after a failed check.
+    defer App.AgentsAppRuntime.show(&app, null) catch {};
+    const leaving = if (path == .instance_closed) try addTestInstanceAgent(&app, "second") else try addTestChildAgent(&app, "child-1");
+    var parent_host: subagent_tool_host.Runtime = undefined;
+    parent_host.alloc = alloc;
+    parent_host.admission_mutex = .init;
+    parent_host.closed_unseen = .empty;
+    parent_host.closed_waiting = .init(false);
+    defer {
+        for (parent_host.closed_unseen.items) |id| alloc.free(id);
+        parent_host.closed_unseen.deinit(alloc);
+    }
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const input = &app.input_runtime;
+
+    try input.textReplacementState().replace(alloc, "main draft");
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try input.textReplacementState().replace(alloc, "child draft");
+    switch (menu) {
+        .help => input.openHelpMenu(),
+        .effort => try input.openEffortMenu(alloc, "openai/gpt-5", .{}, .auto),
+        .usage => {
+            input.stashUsageDraft();
+            input.usage_menu.active = true;
+        },
+    }
+    try input.textReplacementState().replace(alloc, "lo");
+    if (under_sign_in) {
+        app.auth.picker_active = true;
+        app.auth.picker_stage = .sign_in;
+    }
+
+    switch (path) {
+        .show => try App.AgentsAppRuntime.show(&app, null),
+        .subagent_closed => {
+            try parent_host.closed_unseen.append(alloc, try alloc.dupe(u8, leaving.id));
+            parent_host.closed_waiting.store(true, .release);
+            app.main_agent.session_persistence.subagent_host = &parent_host;
+            try std.testing.expect(try App.AgentsAppRuntime.dropClosedSubagents(&app));
+        },
+        .session_switch => _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent),
+        .instance_closed => try App.AgentsAppRuntime.closeInstance(&app, leaving),
+    }
+
+    try std.testing.expect(app.agent_on_screen == null);
+    try std.testing.expect(!input.help_menu.active);
+    try std.testing.expect(!input.effort_menu.active);
+    try std.testing.expect(!input.usage_menu.active);
+    try std.testing.expect(!app.auth.pickerView().active);
+    try std.testing.expect(input.help_menu_draft == null);
+    try std.testing.expect(input.effort_menu_draft == null);
+    try std.testing.expect(input.usage_draft == null);
+    try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+    if (path != .show) return;
+    // The agent that left kept its own draft, not the menu's query.
+    try App.AgentsAppRuntime.show(&app, leaving);
+    try std.testing.expectEqualStrings("child draft", input.edit_state.input.items);
+    try std.testing.expect(!input.help_menu.active and !input.effort_menu.active and !input.usage_menu.active);
+}
+
+test "an agent switch no key starts closes help, /effort, and /usage, and each draft stays with its own agent" {
+    for (std.enums.values(NoKeySwitch)) |path| {
+        for (std.enums.values(DraftMenu)) |menu| {
+            for ([_]bool{ false, true }) |under_sign_in| try expectNoKeySwitchClosesDraftMenu(path, menu, under_sign_in);
+        }
     }
 }
 

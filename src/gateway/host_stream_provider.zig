@@ -664,7 +664,7 @@ test "host provider signals logical consumption only after valid uncancelled com
             .read_error = case.read_error,
             .cancel_on_content = case.cancel_on_content,
         };
-        errdefer std.debug.print("host consumption case={d} consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
+        errdefer std.debug.print("failed case: {d}, consumed={d} eof={d} closed={d}\n", .{ index, fake.consumed_calls, fake.eof_calls, fake.close_calls });
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
             .open_fn = FakeTransport.open,

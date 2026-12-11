@@ -494,9 +494,7 @@ pub fn Handlers(comptime App: type) type {
                 std.heap.c_allocator.free(notices);
             }
             for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            app.refreshMcpCompletion();
-            app.refreshMcpHostMenu();
-            app.refreshMcpHostStatus();
+            app.refreshMcpHostViews();
         }
 
         pub fn collectModFacts(app: *App) !void {
@@ -1640,9 +1638,16 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes the menus that hold `agent`'s composer but those that keep
         /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening and an agent switch do.
+        /// picker opening does.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+        }
+
+        /// Closes every menu that holds `agent`'s composer but the agent
+        /// list, before `agent` leaves the screen, so each gives the draft it
+        /// set aside back to `agent` (`composer_menu.agent_switch_keeps`).
+        pub fn closeComposerMenusForSwitch(app: *App, agent: anytype) void {
+            _ = closeComposerMenus(app, agent, "agent_switched", composer_menu.agent_switch_keeps);
         }
 
         fn inputRuntimeHas(comptime field: []const u8) bool {
@@ -3860,9 +3865,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
             return out;
         }
 
-        pub fn refreshMcpCompletion(_: *@This()) void {}
-        pub fn refreshMcpHostMenu(_: *@This()) void {}
-        pub fn refreshMcpHostStatus(_: *@This()) void {}
+        pub fn refreshMcpHostViews(_: *@This()) void {}
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notices_written += 1;

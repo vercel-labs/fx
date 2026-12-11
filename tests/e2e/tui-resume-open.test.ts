@@ -1638,6 +1638,49 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "closing the first instance while its launch prompt waits says on the instance that takes over that it was not sent (R3.8)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const tracePath = join(fixture.root, "trace.log");
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2 --resume -- FOLDER_PWD`,
+        cwd: fixture.other,
+        env: { ...fixture.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input" },
+        stderrPath: fixture.stderrPath,
+        width: 200,
+        height: 30,
+      });
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
+      // The agent list holds the composer, so the launch prompt waits; Delete twice closes the first instance.
+      await active.sendKeys("C-x");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter switch"), TIMEOUT);
+      await active.sendKeys("BSpace");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("press delete again to close this instance"), TIMEOUT);
+      await active.sendKeys("BSpace");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("the first prompt of the launch was not sent: its instance was closed"), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return !text.includes("esc back") && !text.includes("enter switch") && hasEmptyComposer(text);
+      }, TIMEOUT);
+      expect(pwdRequests(fixture)).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).toContain("event=launch_prompt_dropped reason=first_instance_closed prompt_bytes=10");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a restart from a bare fx --resume sends no launch prompt and prints it with the words that the launch named no session (D112)",
   async () => {
     const fixture = await setupTwoFolders();
