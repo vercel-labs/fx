@@ -1693,7 +1693,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn collectApiKeySaveFacts(app: *App, agent: *AppAgent) !void {
             // Runs every tick: the key column has to retire whenever its entry
             // ended, whether it was saved, cancelled, or replaced.
-            defer provider_picker_runtime.Runtime(App).closeKeyColumn(app);
+            defer provider_picker_runtime.Runtime(App).settleKeyColumn(app);
             const result = app.auth.takeApiKeySaveResult(app.alloc, choiceGeneration(app)) orelse return;
             try applyApiKeySaveResult(app, agent, result);
         }

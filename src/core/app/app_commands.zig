@@ -497,9 +497,7 @@ pub fn Handlers(comptime App: type) type {
                 std.heap.c_allocator.free(notices);
             }
             for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            app.refreshMcpCompletion();
-            app.refreshMcpHostMenu();
-            app.refreshMcpHostStatus();
+            app.refreshMcpHostViews();
         }
 
         pub fn collectModFacts(app: *App) !void {
@@ -1621,7 +1619,7 @@ pub fn Handlers(comptime App: type) type {
                 .agent_choice => if (comptime @hasField(App, "model_choice_target")) {
                     app.model_choice_target = null;
                 },
-                .google_api_key => return provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app),
+                .google_api_key => return provider_picker_runtime.Runtime(App).closeKeyColumn(app),
                 .ctrl_p => {},
             }
             return app.input_runtime.giveBackModelPickerDraft(app.alloc);
@@ -1696,9 +1694,21 @@ pub fn Handlers(comptime App: type) type {
 
         /// Closes the menus that hold `agent`'s composer but those that keep
         /// their own draft (`composer_menu.own_draft_menus`), as the sign-in
-        /// picker opening and an agent switch do.
+        /// picker opening does.
         pub fn closeComposerMenusOf(app: *App, agent: anytype, reason: []const u8) void {
             _ = closeComposerMenus(app, agent, reason, composer_menu.own_draft_menus);
+        }
+
+        /// Closes what the footer shows for `agent` before it leaves the
+        /// screen, the one list of what an agent switch closes (R1.8): every
+        /// menu that holds its composer but the agent list, so each gives the
+        /// draft it set aside back to `agent`
+        /// (`composer_menu.agent_switch_keeps`), and the panels, which showed
+        /// that agent's screen, as the agent list's open closes them
+        /// (`closeFooterMenus`). A `$` skill list follows the draft instead.
+        pub fn closeFooterMenusForSwitch(app: *App, agent: anytype) void {
+            _ = closeComposerMenus(app, agent, "agent_switched", composer_menu.agent_switch_keeps);
+            closePanelsIfPresent(app);
         }
 
         fn inputRuntimeHas(comptime field: []const u8) bool {
@@ -1717,9 +1727,13 @@ pub fn Handlers(comptime App: type) type {
         /// picker opened for an agent's model, gives it back too, so no menu
         /// closed here leaves state behind: left set aside, the next key or
         /// paste would be dropped to bring it back (`settleModelPickerDraft`),
-        /// and Ctrl+C would back out of a picker that is no longer open. Every
-        /// path that replaces such a menu closes it here. True when one closed
-        /// or a picker gave its draft back. `agent` is the agent whose
+        /// and Ctrl+C would back out of a picker that is no longer open. The
+        /// `/provider ... api-key` key column closes too, with its line, once
+        /// its field takes no more keys, as while its key saves
+        /// (`provider_picker_runtime.closeKeyColumnPastEntry`). Every path that
+        /// replaces such a menu, sets the composer aside, or switches agents
+        /// closes it here. True when one closed, the key column closed, or a
+        /// picker gave its draft back. `agent` is the agent whose
         /// session picker counts, of any runtime's agent type; an app without
         /// session pickers passes `{}`.
         pub fn closeComposerMenus(app: *App, agent: anytype, reason: []const u8, keep: composer_menu.ComposerMenuSet) bool {
@@ -1729,8 +1743,15 @@ pub fn Handlers(comptime App: type) type {
                 if (menu == .agents or keep.contains(menu)) continue;
                 if (Menus.isOpen(app, agent, menu) and closeComposerMenu(app, agent, menu, reason)) closed = true;
             }
+            // The key column's line is the column's, never the person's draft:
+            // it goes now, before the surface that takes the composer sets
+            // the composer aside, and a key that saves goes on.
+            if (provider_picker_runtime.Runtime(App).closeKeyColumnPastEntry(app)) closed = true;
             if (giveBackModelPickerDraft(app, reason)) closed = true;
             if (!keep.contains(.agents) and Menus.isOpen(app, agent, .agents) and closeComposerMenu(app, agent, .agents, reason)) closed = true;
+            // Before the surface that replaces them acts, such as
+            // `closeFooterMenus` closing the `$` list for a panel.
+            if (comptime @hasDecl(App, "syncSkillListToGivenBackDraft")) app.syncSkillListToGivenBackDraft();
             return closed;
         }
 
@@ -3916,9 +3937,7 @@ test "collectMcpHostFacts emits startup trust notice once with empty topic when 
             return out;
         }
 
-        pub fn refreshMcpCompletion(_: *@This()) void {}
-        pub fn refreshMcpHostMenu(_: *@This()) void {}
-        pub fn refreshMcpHostStatus(_: *@This()) void {}
+        pub fn refreshMcpHostViews(_: *@This()) void {}
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.notices_written += 1;
