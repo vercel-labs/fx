@@ -207,6 +207,7 @@ const Source = struct {
     gpa: Allocator,
     tree: Ast,
     line_starts: []const u32,
+    resolving: *ResolveLists,
     /// Each declared name, with every declaration of it.
     decls: std.StringHashMapUnmanaged(std.ArrayList(Decl)) = .empty,
     /// The top-level test blocks.
@@ -278,9 +279,11 @@ const Source = struct {
     /// read whole and one that names itself reads as `.other`.
     fn resolve(source: *const Source, written: Ast.Node.Index) Allocator.Error!Value {
         const tree = &source.tree;
-        var seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
+        const seen = &source.resolving.seen;
         // The fields read on the way, the last one read first: `a.b.c` is c, b.
-        var fields: std.ArrayList([]const u8) = .empty;
+        const fields = &source.resolving.fields;
+        seen.clearRetainingCapacity();
+        fields.clearRetainingCapacity();
         var next = written;
         const path = while (true) {
             const node = withoutComptime(tree, next);
@@ -326,6 +329,13 @@ const Source = struct {
         for (fields.items, 0..) |field, n| parts[parts.len - 1 - n] = field;
         return .{ .import = parts };
     }
+};
+
+/// The lists `Source.resolve` reads a name with, cleared for each name, so a
+/// file that names many values does not keep one of each.
+const ResolveLists = struct {
+    seen: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
+    fields: std.ArrayList([]const u8) = .empty,
 };
 
 /// `node` without the parentheses around it: `((x))` is `x`. Every place
@@ -403,8 +413,10 @@ fn nodeAt(i: usize) Ast.Node.Index {
 }
 
 fn writeFacts(gpa: Allocator, out: *Writer, path: []const u8, text: [:0]const u8, wanted: Wanted) !void {
+    var resolving: ResolveLists = .{};
     var source: Source = .{
         .gpa = gpa,
+        .resolving = &resolving,
         .tree = try Ast.parse(gpa, text, .{ .mode = .zig }),
         .line_starts = try lineStarts(gpa, text),
     };
