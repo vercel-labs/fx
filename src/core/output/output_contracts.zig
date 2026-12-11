@@ -5015,6 +5015,9 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
     var encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
     defer encoded.deinit(alloc);
     var rest = display_width.trimBreakWhitespace(encoded.bytes);
+    // Rows of only zero-width characters go with the break next to them
+    // (`display_width.zeroWidthRowsLen`).
+    rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, true)..];
     var first = true;
     while (rest.len > 0) {
         var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
@@ -5026,6 +5029,7 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
         }
         try w.writeAll(std.mem.trimEnd(u8, line, " \t"));
         rest = display_width.trimBreakWhitespace(rest[line.len..]);
+        rest = rest[display_width.zeroWidthRowsLen(rest, width - indent, false)..];
         first = false;
     }
 }
@@ -6921,6 +6925,31 @@ test "doctor text wraps every header value, and breaks a long word between whole
     try std.testing.expect(std.mem.find(u8, text, "  ! skills     " ++ text_utils.repeat(smile, 17) ++ "\n               " ++ smile ++ "\n") != null);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
+}
+
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a line of its own, which showed only the
+// indent.
+test "doctor text leaves no blank line for a mark that a break leaves alone" {
+    const alloc = std.testing.allocator;
+    const a20 = text_utils.repeat("a", 20);
+    const b20 = text_utils.repeat("b", 20);
+    const Case = struct { raw: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = a20 ++ " \u{301} " ++ b20, .text = a20 ++ "\n  " ++ b20 },
+        .{ .raw = a20 ++ " \u{301}", .text = a20 },
+        .{ .raw = "\u{301} " ++ b20 ++ " c", .text = b20 ++ "\n  c" },
+        // A text of only a mark keeps its line.
+        .{ .raw = "\u{301}", .text = "\u{301}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("raw {f}\n", .{std.zig.fmtString(case.raw)});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        // 20 columns of text after a 2-column indent.
+        try writeDoctorWrapped(&out.writer, alloc, case.raw, 2, 22);
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
 }
 
 test "doctor text escapes hostile check details while json preserves data" {
