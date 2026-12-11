@@ -1370,6 +1370,7 @@ test "a key quoted in a gateway error never reaches the failure detail" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: expected {s}\n", .{case.expected});
         var fake: FakeTransport = .{ .body = case.body };
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
             .context = &fake,
@@ -1630,6 +1631,7 @@ test "host provider sends AI Gateway's agent trace headers" {
         },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {?s}\n", .{case.session_id});
         var fake: FakeTransport = .{};
         defer if (fake.headers) |headers| std.testing.allocator.free(headers);
         var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{

@@ -4,7 +4,8 @@
 // effect: no request, no workspace command or read, no session, sign-in,
 // configuration, or prompt history write, no host tool call, no journal
 // flush, no opened URL, and no clipboard copy. Each refused effect gets the
-// status an abort gives it.
+// status an abort gives it. The abort also closes steering: the module reads
+// it as closed, and a later steer, handoff, or yield finds no running turn.
 import { strict as assert } from "node:assert";
 import { instantiate } from "../wasm-runtime.js";
 
@@ -91,6 +92,7 @@ const imports = [
   ["fx", "fx_journal_flush", []],
   ["fx", "fx_open_url", i32Params(2)],
   ["fx", "fx_clipboard_copy", i32Params(2)],
+  ["fx", "fx_steering_state", []],
 ];
 const call = (importName) => [0x10, imports.findIndex(([, entry]) => entry === importName)];
 
@@ -113,6 +115,7 @@ const effects = [
   ["journal_flush", call("fx_journal_flush")],
   ["open_url", [...span("url"), ...call("fx_open_url")]],
   ["clipboard_copy", [...span("bytes"), ...call("fx_clipboard_copy")]],
+  ["steering_state", call("fx_steering_state")],
 ];
 const resultAt = (index, code) => [...i32(results + index * 4), ...code, 0x36, 0x02, 0x00];
 
@@ -237,8 +240,12 @@ async function runEffects(release) {
   }
 }
 
-// The control: stdin gets a byte, so every effect reaches its host.
-const live = await runEffects((runtime) => runtime.write("x"));
+// The control: a prompt opens steering and stdin gets a byte, so every effect
+// reaches its host and steering reads open.
+const live = await runEffects((runtime) => {
+  runtime.openSteering();
+  runtime.write("x");
+});
 assert.deepEqual(live.calls, {
   fetch: 2, exec: 1, readFile: 1, commit: 1, remove: 1, hostTool: 1,
   oauthCommit: 1, oauthRemove: 1, configSet: 1, historyAppend: 1, historyClear: 1,
@@ -268,10 +275,21 @@ assert.deepEqual({
   open_url: 1,
   clipboard_copy: 1,
 }, "each live write, flush, open, and copy succeeds");
+assert.equal(live.statuses.steering_state, 0, "the live module reads steering open, with nothing queued");
 assert.equal(live.code, 0, "the live module exits 0");
 
-// abort() closes stdin, and the module, which still runs, calls each effect.
-const aborted = await runEffects((runtime) => runtime.abort());
+// abort() during a prompt closes stdin and steering, and the module, which
+// still runs, calls each effect and reads steering.
+let afterAbort;
+const aborted = await runEffects((runtime) => {
+  runtime.openSteering();
+  runtime.abort();
+  let steer = "queued";
+  try { runtime.steer("too late", "in_late"); } catch (error) { steer = error.message; }
+  afterAbort = { steer, handoff: runtime.handOffSteering(), yield: runtime.requestYield() };
+});
+assert.equal(aborted.statuses.steering_state, -1, "the module reads steering closed after abort(); -1 is closed, 0 or more is open");
+assert.deepEqual(afterAbort, { steer: "no prompt is running", handoff: false, yield: false }, "after abort() a steer is refused and a handoff or yield finds no running turn");
 assert.equal(aborted.code, 130, "abort() settles exited with 130");
 assert.deepEqual(aborted.calls, {
   fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
@@ -294,6 +312,7 @@ assert.deepEqual(aborted.statuses, {
   journal_flush: -1,
   open_url: 0,
   clipboard_copy: 0,
-}, "each refused effect gets the status an abort gives it");
+  steering_state: -1,
+}, "each refused effect gets the status an abort gives it, and steering reads closed");
 
-console.log("wasm abort effects passed: a running module reaches every host effect, and after abort() none runs and each gets an abort's status");
+console.log("wasm abort effects passed: a running module reaches every host effect, and after abort() none runs, each gets an abort's status, and steering reads closed");

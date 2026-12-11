@@ -36,6 +36,7 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/cli/cli_flags.zig");
+    _ = @import("core/cli/cli_replay.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
@@ -68,6 +69,7 @@ test {
     _ = @import("core/tooling/toolbox.zig");
     _ = @import("core/tooling/tool_presentation.zig");
     _ = @import("core/tooling/tool_mcp_registry.zig");
+    _ = @import("core/mcp/tool_names.zig");
     _ = @import("core/mcp/tool_result.zig");
     _ = @import("core/mcp/tool_search.zig");
     _ = @import("core/mcp/tool_words.zig");
