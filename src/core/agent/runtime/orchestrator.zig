@@ -12283,7 +12283,7 @@ fn processQueuedPromptLoop(
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
-                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRefreshable(source) else false),
+                .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                     !stream_ctx.saw_tool_start and
                     streamCompletion(stream_result).tool_calls.len == 0,

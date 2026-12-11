@@ -322,7 +322,7 @@ pub fn refreshCredentialForAccount(
     expected_account_id: ?[]const u8,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
-    if (!credentials.sourceRefreshable(source)) return null;
+    if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
     if (mode != .stored and source == .google_subscription) {
         if (expected_account_id) |expected| {
@@ -450,6 +450,12 @@ fn loadCredentialForRefresh(
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
 ) !?credentials.Credential {
+    // The key file is all there is: a reload or a stored read reads it
+    // again, and nothing can make a new key or needs one before a refusal.
+    if (source == credentials.gateway_endpoint_source and gateway_endpoint.isSet()) return switch (mode) {
+        .reload, .stored => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
+        .if_needed, .force => null,
+    };
     return switch (source) {
         .fx_login => switch (mode) {
             .if_needed, .reload => credentials.loadFxLoginCredential(alloc, transport),
@@ -8200,4 +8206,60 @@ test "a gateway endpoint failure keeps its cause and says its own fix" {
     try std.testing.expectEqualStrings(text, preparationFailureNotice(preparationError(failure).?).?);
     const snapshot: StatusSnapshot = .{ .failure = failure };
     try std.testing.expectEqualStrings(text, snapshot.missingHelp(.cli).?);
+}
+
+test "the gateway endpoint key is read again from its file after a refusal, and only a reload or a stored read reads it" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    const writeKey = struct {
+        fn run(dir: std.Io.Dir, key: []const u8) !void {
+            const file = try dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), key);
+        }
+    }.run;
+    try writeKey(tmp.dir, "vck_first\n");
+    const source = credentials.gateway_endpoint_source;
+    const transport = oauth_transport.unavailable_provider;
+
+    // Without the setting, an API key is never read again.
+    try std.testing.expect(!credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .reload, null, "vck_first") == null);
+
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(credentials.sourceRenewsAfterRejection(source));
+    try std.testing.expect(!credentials.sourceRefreshable(source));
+    // Nothing is read before a refusal, and nothing can make a new key.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .if_needed, null, null) == null);
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .force, null, "vck_first") == null);
+    // A stored read of the key the gateway refused is no replacement.
+    try std.testing.expect(try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first") == null);
+
+    try writeKey(tmp.dir, "vck_second\n");
+    var reloaded = (try refreshCredentialForAccount(transport, alloc, source, .reload, null, null)).?;
+    defer reloaded.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", reloaded.token);
+    try std.testing.expectEqual(source, reloaded.source);
+    var stored = (try refreshCredentialForAccount(transport, alloc, source, .stored, null, "vck_first")).?;
+    defer stored.deinit(alloc);
+    try std.testing.expectEqualStrings("vck_second", stored.token);
+
+    // A key file that can no longer be used fails the read; nothing stands in.
+    try tmp.dir.setFilePermissions(io_mod.getIo(), ".fx/a.key", .fromMode(0o644), .{});
+    try std.testing.expectError(error.GatewayEndpointKeyFileInsecure, refreshCredentialForAccount(transport, alloc, source, .reload, null, null));
 }

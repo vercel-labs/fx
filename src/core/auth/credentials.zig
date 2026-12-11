@@ -1409,6 +1409,13 @@ pub fn sourceRefreshable(source: Source) bool {
     };
 }
 
+/// Whether fx reads `source` again after the provider refused it with 401: a
+/// source it can refresh, and the gateway endpoint's key, which the gateway's
+/// owner can replace in the key file at any time.
+pub fn sourceRenewsAfterRejection(source: Source) bool {
+    return sourceRefreshable(source) or (source == gateway_endpoint_source and gateway_endpoint.isSet());
+}
+
 test "stored key label discloses the backend that answered" {
     const label = storedKeyBackendLabel();
     try std.testing.expect(std.mem.find(u8, sourceLabel(.stored_key), label) != null);

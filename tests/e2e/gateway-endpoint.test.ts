@@ -13,12 +13,13 @@ import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { writeFxLogin } from "./fx-login-fakes";
-import { fakeGatewayFinalText } from "./tmux-helpers";
+import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5.5";
 const KEY = "vck_gateway_endpoint_e2e";
+const ROTATED_KEY = "vck_gateway_endpoint_e2e_rotated";
 const KEY_FILE = "local-gateway.key";
 const ENV_KEY = "env-key-must-not-be-sent";
 const LOGIN_TOKEN = "fx-login-token-must-not-be-sent";
@@ -32,8 +33,14 @@ const CREDITS = "GET /coding-agent/v1/credits";
 class StrictGateway {
   readonly routes: string[] = [];
   readonly unplanned: string[] = [];
-  /** Every bearer that is not the key file's, by value. */
+  /** Every bearer that is not one the key file held, by value. */
   readonly otherBearers: string[] = [];
+  /** The bearer of each agent chat request, titles left out, in order. */
+  readonly agentChatBearers: string[] = [];
+  /** The key the gateway takes; any other gets a 401. */
+  accepted = KEY;
+  private fileKeys = new Set([KEY]);
+  private rotation: { keyPath: string; key: string } | null = null;
   private planned = new Set<string>();
   private server: ReturnType<typeof Bun.serve>;
 
@@ -44,13 +51,26 @@ class StrictGateway {
       idleTimeout: 0,
       fetch: async (req) => {
         const route = `${req.method} ${new URL(req.url).pathname}`;
-        await req.text();
+        const body = await req.text();
         this.routes.push(route);
         const authorization = req.headers.get("authorization");
-        if (authorization !== null && authorization !== `Bearer ${KEY}`) this.otherBearers.push(authorization);
+        if (authorization !== null && !this.fileKeys.has(authorization.replace(/^Bearer /, ""))) this.otherBearers.push(authorization);
         if (!this.planned.has(route)) {
           this.unplanned.push(route);
           return new Response("unplanned request", { status: 418 });
+        }
+        const agentChat = route === CHAT && !body.includes(TITLE_GENERATION_MARKER);
+        if (agentChat) this.agentChatBearers.push(authorization ?? "");
+        if (agentChat && this.rotation) {
+          // The gateway's owner writes a new key, and the gateway takes only
+          // that one from now on.
+          writeFileSync(this.rotation.keyPath, `${this.rotation.key}\n`, { mode: 0o600 });
+          this.accepted = this.rotation.key;
+          this.fileKeys.add(this.rotation.key);
+          this.rotation = null;
+        }
+        if (authorization !== `Bearer ${this.accepted}`) {
+          return Response.json({ error: { message: "Invalid API key", type: "authentication_error" } }, { status: 401 });
         }
         if (route === MODELS) return Response.json({ data: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
         if (route === CREDITS) return Response.json({ balance: "5.00", token_pass: null });
@@ -70,6 +90,12 @@ class StrictGateway {
     this.routes.length = 0;
     this.unplanned.length = 0;
     this.otherBearers.length = 0;
+    this.agentChatBearers.length = 0;
+  }
+
+  /** At the next agent chat request, writes `key` to the key file and refuses every other key. */
+  rotateKeyAtNextChat(keyPath: string, key: string): void {
+    this.rotation = { keyPath, key };
   }
 
   stop(): void {
@@ -255,6 +281,28 @@ describe("gateway endpoint setting", () => {
     expect(ask.stdout).toContain(ANSWER);
     expect(override.routes).toContain(CHAT);
     expect(saved.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("a key the endpoint refuses is read again from the key file, and the request goes once more with the new key", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan(MODELS, CHAT, CREDITS);
+    gateway.rotateKeyAtNextChat(join(fixture.home, ".fx", KEY_FILE), ROTATED_KEY);
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(ask.stdout).toContain(ANSWER);
+    expect(gateway.agentChatBearers).toEqual([`Bearer ${KEY}`, `Bearer ${ROTATED_KEY}`]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("a key the endpoint refuses while the key file still holds it is not sent again", async () => {
+    const { fixture, gateway } = await setUp();
+    gateway.plan(MODELS, CHAT, CREDITS);
+    gateway.accepted = "a-key-fx-was-never-given";
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code).not.toBe(0);
+    expect(ask.stdout).not.toContain(ANSWER);
+    expect(gateway.agentChatBearers).toEqual([`Bearer ${KEY}`]);
     expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
 
