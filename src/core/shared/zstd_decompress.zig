@@ -1150,26 +1150,41 @@ test "every saved input of the zstd_decompress fuzz target starts with the lengt
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").zstd_decompress, fuzz_input_max);
 }
 
+test "fuzz target runs on a thread with a 1 MiB stack" {
+    const Run = struct {
+        fn body() void {
+            var smith: testing.Smith = .{ .in = "" };
+            fuzzZstdDecompress({}, &smith) catch unreachable;
+        }
+    };
+    const thread = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Run.body, .{});
+    thread.join();
+}
+
 fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
     const fuzz_win: usize = 64 * 1024;
+    // Heap, not threadlocal: thread-local buffers of about 2 MB make the
+    // binary's TLS segment too large for a 1 MiB thread stack.
     const Scratch = struct {
-        threadlocal var input_buf: [fuzz_input_max]u8 = undefined;
-        threadlocal var compact_buf: [fuzz_win + 3 * block_size_max]u8 = undefined;
-        threadlocal var std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8 = undefined;
-        threadlocal var out_c_buf: [512 * 1024]u8 = undefined;
-        threadlocal var out_s_buf: [512 * 1024]u8 = undefined;
+        input_buf: [fuzz_input_max]u8,
+        compact_buf: [fuzz_win + 3 * block_size_max]u8,
+        std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8,
+        out_c_buf: [512 * 1024]u8,
+        out_s_buf: [512 * 1024]u8,
     };
+    const scratch = try std.heap.page_allocator.create(Scratch);
+    defer std.heap.page_allocator.destroy(scratch);
 
-    const input = Scratch.input_buf[0..@intCast(smith.slice(&Scratch.input_buf))];
+    const input = scratch.input_buf[0..@intCast(smith.slice(&scratch.input_buf))];
 
     var in_s: Reader = .fixed(input);
-    var dec_s = std.compress.zstd.Decompress.init(&in_s, &Scratch.std_buf, .{ .window_len = fuzz_win });
-    var out_s: Writer = .fixed(&Scratch.out_s_buf);
+    var dec_s = std.compress.zstd.Decompress.init(&in_s, &scratch.std_buf, .{ .window_len = fuzz_win });
+    var out_s: Writer = .fixed(&scratch.out_s_buf);
     const res_s = dec_s.reader.streamRemaining(&out_s);
 
     var in_c: Reader = .fixed(input);
-    var dec_c = Decompress.init(&in_c, &Scratch.compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
-    var out_c: Writer = .fixed(&Scratch.out_c_buf);
+    var dec_c = Decompress.init(&in_c, &scratch.compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
+    var out_c: Writer = .fixed(&scratch.out_c_buf);
     const res_c = dec_c.reader.streamRemaining(&out_c);
 
     if (res_s) |_| {
