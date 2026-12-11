@@ -1103,9 +1103,34 @@ fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }
 
+/// Adds `grant` unless one already there covers it. An MCP tool's grant, and
+/// an open's (`mcp_select_tool`), names an exact identity, and a server or
+/// tool name can hold any byte, so it is covered only by the same grant
+/// (`permissions.mcpGrantMatch`), never by one read as a pattern.
 fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    if (permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path)) return;
+    const covered = if (types.isMcpToolName(grant.tool_name))
+        permissions.mcpGrantMatch(grants.items, grant.tool_name, grant.target_path) != null
+    else
+        permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
+    if (covered) return;
     try grants.append(arena, grant);
+}
+
+test "an MCP grant is kept beside another whose identity would match it as a pattern" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    // Server `s`'s tools `*` and `_` share the permission name mcp_s__; `1:s*` would match `1:s_` as a pattern.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+    try std.testing.expect(permissions.mcpGrantMatch(grants.items, "mcp_s__", "1:s_") != null);
+    // Opens are kept the same way.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 4), grants.items.len);
 }
 
 /// The grants keep `shell_epoch`, the epoch the answer was given in, not the
