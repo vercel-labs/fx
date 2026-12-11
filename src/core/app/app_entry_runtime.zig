@@ -461,11 +461,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (comptime @hasDecl(App, "clearProgramResume")) {
             if (folder_relaunch == null) app.clearProgramResume();
         }
-        // The same quit leaves no monitors to restart, and so does a restart
-        // into another session's folder, which leaves this session as a quit
-        // does. An upgrade relaunch and a crash keep the record, so the
-        // resumed session can tell the agent.
-        if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
     }
     app_needs_deinit = false;
     const shutdown: app_session_runtime.ShutdownOutcome = if (comptime cooperative) blk: {
@@ -652,6 +647,8 @@ test "a relaunch keeps only the key pipe's read end across the exec" {
 /// permission mode in use (`FolderRelaunch.restartArgs`). Returns only when
 /// the start failed, after it says how to resume by hand.
 fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
+    // First, so every way the restart can fail prints it too (R3.8).
+    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     const zio = io_mod.getIo();
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const exe_len = std.process.executablePath(zio, &exe_buf) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
@@ -660,7 +657,6 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
     std.process.setCurrentPath(zio, relaunch.folder()) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     const argv = relaunch.argv(alloc, exe_buf[0..exe_len]) catch |err| return writeFolderRelaunchFailure(deps, err, relaunch);
     defer alloc.free(argv);
-    writeUnsentLaunchPrompt(alloc, deps, relaunch);
     var relaunch_environ: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken"))
         relaunchEnvironWithResumeToken(App, alloc)
     else
@@ -674,15 +670,18 @@ fn relaunchInSessionFolder(comptime App: type, alloc: Allocator, deps: RunDeps, 
 }
 
 /// The launch's first prompt was for another session than the one the
-/// restart opens (D112), so the restart does not send it. It goes to stderr,
-/// which stays in the terminal's scrollback, so it is not lost (R3.8).
+/// restart opens, or for none (D112), so the restart does not send it. It
+/// goes to stderr, which stays in the terminal's scrollback, so it is not
+/// lost (R3.8).
 fn writeUnsentLaunchPrompt(alloc: Allocator, deps: RunDeps, relaunch: *const app_session_runtime.FolderRelaunch) void {
     const prompt = relaunch.unsent_prompt orelse return;
-    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart prompt_bytes={d}", .{prompt.len});
-    const message = alloc.print(
-        "fx: the first prompt of the launch was for another session, so it was not sent:\n{f}\n",
-        .{text_utils.terminalSafe(prompt)},
-    ) catch return writeStderr(deps, "fx: the first prompt of the launch was for another session, so it was not sent.\n");
+    debug_trace.logf("input", "event=launch_prompt_unsent_on_restart named_session={} prompt_bytes={d}", .{ relaunch.unsent_named_session, prompt.len });
+    const reason = relaunch.unsentReason();
+    const message = alloc.print("fx: {s}:\n{f}\n", .{ reason, text_utils.terminalSafe(prompt) }) catch {
+        writeStderr(deps, "fx: ");
+        writeStderr(deps, reason);
+        return writeStderr(deps, ".\n");
+    };
     defer alloc.free(message);
     writeStderr(deps, message);
 }
@@ -1692,6 +1691,23 @@ test "app entry relaunches only after teardown with the validated handoff" {
         "deinit",
         "stderr-attempt",
     });
+}
+
+test "a folder restart that fails before it starts still prints the launch prompt it does not send (D112)" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    // The folder is gone, so the restart fails where it enters it.
+    var relaunch = try app_session_runtime.FolderRelaunch.init("/no/such/folder/fx-test", "session-123");
+    defer relaunch.deinit(alloc);
+    relaunch.unsent_prompt = try alloc.dupe(u8, "UNSENT_PROMPT");
+    relaunch.unsent_named_session = false;
+
+    relaunchInSessionFolder(TestApp, alloc, capture.deps(), &relaunch);
+
+    const written = capture.stderr.written();
+    try std.testing.expect(std.mem.find(u8, written, "fx: the launch named no session, so its first prompt was not sent:\nUNSENT_PROMPT\n") != null);
+    try std.testing.expect(std.mem.find(u8, written, "fx: couldn't start again in /no/such/folder/fx-test") != null);
 }
 
 test "app entry falls back to doctor hint when relaunch failure message overflows" {

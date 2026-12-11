@@ -10,7 +10,7 @@ import { FX_BIN } from "../evals/eval-helpers";
 import { owedAnywhere, owesTerminal, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
 import { bunSpawnFx } from "./fx-spawn";
 import { replayGrids } from "./info-panel";
-import { readTapeFrames } from "./render-lab/tape";
+import { readTapeFrames, type TapeFrame } from "./render-lab/tape";
 import {
   FAKE_GATEWAY_MODEL,
   TmuxSession,
@@ -48,44 +48,88 @@ const RECOVERY_START = "\x18\x1b]8;;\x1b\\\x1b[0m";
 const PROGRESS_REPORT = "\x1b]9;4;";
 export const TRANSCRIPT_VIEW_HINT = "esc close · pgup/pgdn scroll";
 
-/// One tape write of fx's output, with the end of the writes before it in
-/// front. fx's output is one byte stream, and a busy terminal can take a
-/// sequence's first bytes in one write and the rest in the next, so a
-/// sequence counts in the write that finishes it. `from` is where the
-/// write's own bytes start in `text`.
-type StreamWrite = { text: string; from: number };
+/// The marks of fx's output that the harness reads.
+const MARKS = { sync_start: SYNC_START, sync_end: SYNC_END, recovery_start: RECOVERY_START, progress: PROGRESS_REPORT } as const;
+export type MarkName = keyof typeof MARKS;
+const MARK_ENTRIES = Object.entries(MARKS) as [MarkName, string][];
 
-/// The most of a sequence the harness looks for that earlier writes can hold.
-const CARRY_BYTES = Math.max(SYNC_START.length, SYNC_END.length, RECOVERY_START.length, PROGRESS_REPORT.length) - 1;
+/// One fact of fx's output, at its offset in the one byte stream of all its
+/// writes. A busy terminal can take a mark's first bytes in one write and the
+/// rest in a later one, with a resize between them, so a mark happens where
+/// its first byte is in that stream, not in a write; `record` is the tape
+/// record of the write that finished it. A resize is at the offset where the
+/// terminal took it, after the bytes written before it, and a write spans its
+/// own bytes.
+export type OutputEvent =
+  | { type: "mark"; mark: MarkName; at: number; record: number }
+  | { type: "resize"; at: number; record: number }
+  | { type: "write"; at: number; end: number; record: number };
 
-/// Reads fx's output writes, in order, as one stream.
-function outputStream(): (payload: string) => StreamWrite {
+/// At one offset, a resize comes before the write that starts there, and a
+/// write before the marks in it.
+const EVENT_RANK = { resize: 0, write: 1, mark: 2 } as const;
+
+/// The longest part of a mark that the writes before the one finishing it
+/// can hold.
+const CARRY_BYTES = Math.max(...MARK_ENTRIES.map(([, bytes]) => bytes.length)) - 1;
+
+/// Every write, resize, and mark of a tape's records, ordered by stream offset.
+export function outputEvents(records: readonly TapeFrame[]): OutputEvent[] {
+  const events: OutputEvent[] = [];
+  let at = 0;
   let carry = "";
-  return (payload) => {
+  for (const record of records) {
+    if (record.kind === RESIZE_RECORD) {
+      events.push({ type: "resize", at, record: record.index });
+      continue;
+    }
+    if (record.kind !== 1) continue;
+    const payload = record.payload.toString("latin1");
+    events.push({ type: "write", at, end: at + payload.length, record: record.index });
     const text = carry + payload;
-    const from = carry.length;
+    const textAt = at - carry.length;
+    for (const [mark, bytes] of MARK_ENTRIES) {
+      // Only the marks this write finishes: each ends in its own bytes.
+      for (let i = text.indexOf(bytes, Math.max(0, carry.length - bytes.length + 1)); i !== -1; i = text.indexOf(bytes, i + bytes.length)) {
+        events.push({ type: "mark", mark, at: textAt + i, record: record.index });
+      }
+    }
+    at += payload.length;
     carry = text.slice(Math.max(0, text.length - CARRY_BYTES));
-    return { text, from };
-  };
+  }
+  return events.sort((x, y) => x.at - y.at || EVENT_RANK[x.type] - EVENT_RANK[y.type]);
 }
 
-/// Where the first `mark` that this write finishes starts in its text, at or
-/// after `after`; -1 when there is none.
-function firstMark(write: StreamWrite, mark: string, after = 0): number {
-  return write.text.indexOf(mark, Math.max(after, write.from - mark.length + 1));
-}
+/// A frame fx's output ended: `record` is the write that finished its
+/// SYNC_END. It straddled a resize when the resize came after its SYNC_START's
+/// first byte and before its SYNC_END's last, while its owed tail was still
+/// going out (FXC-3561). It is a cut frame's cleanup (`terminal_diff`
+/// recoveryBytes) when a RECOVERY_START begins after its start, or after the
+/// frame before it when it has no SYNC_START.
+export type EndedFrame = { record: number; straddled: boolean; cleanup: boolean };
 
-/// Where the last `mark` that this write finishes starts in its text; -1
-/// when there is none.
-function lastMark(write: StreamWrite, mark: string): number {
-  const at = write.text.lastIndexOf(mark);
-  return at !== -1 && at + mark.length > write.from ? at : -1;
-}
-
-function countMarks(write: StreamWrite, mark: string): number {
-  let count = 0;
-  for (let at = firstMark(write, mark); at !== -1; at = firstMark(write, mark, at + mark.length)) count++;
-  return count;
+export function endedFrames(events: readonly OutputEvent[]): EndedFrame[] {
+  const resizes = events.filter((event) => event.type === "resize").map((event) => event.at);
+  const frames: EndedFrame[] = [];
+  let start: number | undefined;
+  let recovery = false;
+  for (const event of events) {
+    if (event.type !== "mark") continue;
+    if (event.mark === "sync_start" && start === undefined) {
+      start = event.at;
+      recovery = false;
+    } else if (event.mark === "recovery_start") {
+      recovery = true;
+    } else if (event.mark === "sync_end") {
+      const end = event.at + SYNC_END.length;
+      const from = start;
+      const straddled = from !== undefined && resizes.some((resize) => from < resize && resize < end);
+      frames.push({ record: event.record, straddled, cleanup: recovery });
+      start = undefined;
+      recovery = false;
+    }
+  }
+  return frames;
 }
 
 export type Scenario = {
@@ -471,27 +515,14 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
   let blankBottom = 0;
   let firstBlankBottom = "";
   let largest = 0;
-  let open = false;
-  let resizedInside = false;
-  let straddled = 0;
   let screenBefore = "";
-  const stream = outputStream();
+  const frames = endedFrames(outputEvents(records));
+  const straddled = frames.filter((frame) => frame.straddled).length;
+  // The screen after a write shows the last frame that the write ended.
+  const lastFrameOf = new Map(frames.map((frame) => [frame.record, frame]));
   for (const write of records) {
-    // A resize the terminal took while a frame's owed tail was still going
-    // out: the rest of that frame was planned for the old size, so its end
-    // is not checked; the resize's replay, a later reset frame, must show the
-    // live view (FXC-3561).
-    if (write.kind === RESIZE_RECORD) {
-      if (open) resizedInside = true;
-      continue;
-    }
     if (write.kind !== 1) continue;
     largest = Math.max(largest, write.payload.length);
-    const output = stream(write.payload.toString("latin1"));
-    const lastStart = lastMark(output, SYNC_START);
-    const lastEnd = lastMark(output, SYNC_END);
-    const closes = lastEnd !== -1;
-    if (lastStart !== -1 || closes) open = lastStart > lastEnd;
     const grid = grids.get(write.index) ?? [];
     const screen = `${replayedCursor(framesRoot, write.index)}\n${grid.join("\n")}`;
     // A write that changes no cell and leaves the cursor where it found it,
@@ -499,19 +530,16 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     // so it ends no frame.
     const paintsNothing = screen === screenBefore;
     screenBefore = screen;
-    if (!closes) continue;
-    if (resizedInside) {
-      resizedInside = false;
-      straddled++;
-      // A whole later frame in the same write, after the straddled frame's
-      // end, is checked as any frame is.
-      const laterFrameEnds = lastStart > firstMark(output, SYNC_END) && lastEnd > lastStart;
-      if (!laterFrameEnds) continue;
-    }
+    const frame = lastFrameOf.get(write.index);
+    if (!frame) continue;
+    // The rest of a frame that straddled a resize was planned for the old
+    // size, so its end is not checked; the resize's replay, a later reset
+    // frame, must show the live view (FXC-3561).
+    if (frame.straddled) continue;
     if (paintsNothing) continue;
-    // A cut frame's cleanup (`terminal_diff` recoveryBytes) ends no frame:
-    // the frame after it is the one that must show the live view.
-    if (firstMark(output, RECOVERY_START) !== -1) continue;
+    // A cut frame's cleanup ends no frame: the frame after it is the one
+    // that must show the live view.
+    if (frame.cleanup) continue;
     if (grid.some((row) => row.includes(DONE))) ended = true;
     // Ctrl+O's transcript view covers the live view on purpose.
     if (grid.some((row) => row.includes(TRANSCRIPT_VIEW_HINT))) continue;
@@ -540,19 +568,22 @@ function replayedCursor(framesRoot: string, index: number): string {
 /// OSC 9;4 progress reports fx wrote between `from` and `to` (ms since the
 /// epoch), from its tape: the header holds the start time, and each frame the
 /// time since the one before it.
-function progressSent(tapePath: string, from: number, to: number): number {
+export function progressSent(tapePath: string, from: number, to: number): number {
   const start = Number(readFileSync(tapePath).readBigInt64LE(9));
+  const records = readTapeFrames(tapePath, { ignoreTruncatedTail: true });
+  const timeOf = new Map<number, number>();
   let at = start;
-  let reports = 0;
-  const stream = outputStream();
-  for (const frame of readTapeFrames(tapePath, { ignoreTruncatedTail: true })) {
-    at += frame.deltaMs;
-    if (frame.kind !== 1) continue;
-    const output = stream(frame.payload.toString("latin1"));
-    if (at < from || at > to) continue;
-    reports += countMarks(output, PROGRESS_REPORT);
+  for (const record of records) {
+    at += record.deltaMs;
+    timeOf.set(record.index, at);
   }
-  return reports;
+  // A report counts at the time of the write that finished it, when the
+  // terminal had all of it.
+  return outputEvents(records).filter((event) => {
+    if (event.type !== "mark" || event.mark !== "progress") return false;
+    const time = timeOf.get(event.record)!;
+    return time >= from && time <= to;
+  }).length;
 }
 
 export async function resumeWithLiveTurn(scenario: Scenario) {

@@ -471,6 +471,31 @@ describe("toolbox", () => {
     expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
   }, 40_000);
 
+  test("install_skill's git gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const root = createRoot();
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const bin = join(root.root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const seenPath = join(root.root, "git-seen.txt");
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh\nprintf 'git socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" > '${seenPath}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const active = start([
+      fakeGatewayToolCall("run_builtin", "toolbox", { run: "install_skill", arguments: { source: "example/skills" } }),
+      fakeGatewayFinalText("TOOLBOX_GIT_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Install the skill."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), ...outer, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(readFileSync(seenPath, "utf8")).toBe("git socket= token= end\n");
+  }, 40_000);
+
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
     writeFileSync(
@@ -731,8 +756,8 @@ describe("toolbox", () => {
       fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
       fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
     ]);
-    // fx ask has no monitors, so the placement must have no effect there.
-    const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
+    // fx ask has no monitors, so default toolbox placement has no effect there.
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Watch the build."], {
       cwd: root.workspace,
       env: env(root, active),
       timeoutMs: 30_000,
@@ -744,7 +769,7 @@ describe("toolbox", () => {
     expect(menu).toContain("- install_skill:");
     expect(menu).not.toContain("- monitor:");
     const last = body(raws.at(-1)!);
-    expect(resultValue(last, "open_monitor")).not.toContain("Watch something that takes time");
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
     const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
     expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);
