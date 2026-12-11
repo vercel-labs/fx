@@ -10,6 +10,9 @@ name: Stale-profile PGSO check (macOS arm64)
 # that commit. Pull requests do not run it: the Linux check,
 # pgso-stale-linux-arm64.yml, covers them.
 on:
+  pull_request:
+    paths:
+      - .github/workflows/pgso-stale-macos-arm64.yml
   schedule:
     - cron: "47 */6 * * *"
   workflow_dispatch:
