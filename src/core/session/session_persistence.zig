@@ -221,9 +221,11 @@ pub const SessionPicker = struct {
     }
 };
 
-/// `/fork`'s menu: the open session's prompts, oldest first (D58).
+/// `/fork`'s menu: the open session's prompts, oldest first (D58), and below
+/// the newest one a row that forks the session as it stands (D116).
 pub const ForkMenu = struct {
     points: []const session_adapter.Session.ForkPoint = &.{},
+    /// A prompt's index, or `points.len` for the row below the newest one.
     selected: usize = 0,
     /// The first menu line shown. It starts past the end, which shows the
     /// newest prompts, and moves only as far as keeps the selection whole.
@@ -241,12 +243,19 @@ pub const ForkMenu = struct {
         return self.question != null;
     }
 
-    /// Moves the selection, stopping at the oldest and the newest prompt.
-    /// The question keeps the chosen prompt.
+    /// Moves the selection, stopping at the oldest prompt and at the row
+    /// below the newest one. The question keeps the chosen row.
     pub fn move(self: *ForkMenu, delta: i32) void {
         if (self.points.len == 0 or self.asking()) return;
         const next = @as(i64, @intCast(self.selected)) + delta;
-        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len - 1))));
+        self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len))));
+    }
+
+    /// Where Enter forks: before the selected prompt, or the session as it
+    /// stands on the row below the newest prompt.
+    pub fn target(self: *const ForkMenu) session_adapter.Session.ForkAt {
+        if (self.selected >= self.points.len) return .now;
+        return .{ .before_turn = self.points[self.selected].turn };
     }
 
     pub fn close(self: *ForkMenu, alloc: Allocator) void {
@@ -255,6 +264,24 @@ pub const ForkMenu = struct {
         self.* = .{};
     }
 };
+
+test "the fork menu moves from the oldest prompt to the row below the newest, which forks the session as it stands (D116)" {
+    const alloc = std.testing.allocator;
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 2);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    points[1] = .{ .turn = 3, .prompt = try alloc.dupe(u8, "second") };
+    var menu: ForkMenu = .{ .points = points, .selected = points.len };
+    defer menu.close(alloc);
+    try std.testing.expect(menu.target() == .now);
+    menu.move(1);
+    try std.testing.expectEqual(points.len, menu.selected);
+    menu.move(-1);
+    try std.testing.expectEqual(@as(u64, 3), menu.target().before_turn);
+    menu.move(-5);
+    try std.testing.expectEqual(@as(u64, 1), menu.target().before_turn);
+    menu.move(5);
+    try std.testing.expect(menu.target() == .now);
+}
 
 test "the fork menu's question keeps the chosen prompt, and closing frees it (D97)" {
     const alloc = std.testing.allocator;

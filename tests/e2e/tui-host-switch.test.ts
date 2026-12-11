@@ -6306,6 +6306,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D116).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
         await session.sendKeys("Enter");
@@ -6336,6 +6338,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.waitForComposer(15_000);
         await session.sendText("/fork");
         await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D116).
+        await session.sendKeys("Up");
         await session.sendKeys("Enter");
         await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
 

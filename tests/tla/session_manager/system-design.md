@@ -2951,6 +2951,30 @@ not drop the cached prompt):
   reports into the snapshot, which needs the host's report rules in the
   manager and a new record an older fx reads as damage.
 
+Settled for forking a chat as it stands (2026-12-11, after a person could
+fork only before a prompt, which took the last reply away and put the
+prompt back in the input box):
+- **D116 Decision (amends D58):** `/fork`'s menu has one more row, `Fork
+  at this exact point`, below the newest prompt, without a number, and the
+  menu opens on it. It forks the session as it stands: the manager's fork
+  point `.now` ends at the source's last line, before any damage, where no
+  turn is open. So the fork holds every turn with its reply and tool
+  results, and every line after the last turn, such as a `/model` change,
+  a `/rename`, or a compaction, and it takes the preferences the source has
+  now. A close line is never that end, since it is the source's and the
+  fork writes its own. The input box keeps what it holds: nothing goes back
+  into it. The rows above work as D58 says. While a turn runs, its lines
+  are not whole, so the row does not fork: `/fork` does not open, and when
+  a turn starts while the menu is open, such as one a subagent's report
+  opens, Enter on the row says `/fork is available once the current turn
+  finishes` and the menu stays. `Fork.tla` already lets a fork end at any
+  line where no turn is open, and `trace/ForkLog.tla` AtBoundary checks a
+  kept fork's copied lines. **Why:** the last reply is part of what the
+  person forks, and a fork that ends at a turn's end loses what was set
+  after it. **Alternative:** a fork after the newest turn's end, which
+  loses the lines after it; or a fork of the finished part while a turn
+  runs, which loses what the person sees that turn write.
+
 ## Design Risks And Failure Behavior
 
 - **Stale index.** A crash between publish and the index append hides a

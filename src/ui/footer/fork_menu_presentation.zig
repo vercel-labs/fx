@@ -17,11 +17,15 @@ const roomy_top_gap_rows: u16 = 1;
 const max_prompt_lines = render_input.max_message_layout_rows;
 /// One blank row between prompts, so wrapped prompts do not run together.
 const prompt_gap_rows: u16 = 1;
-/// Header, top gap, and up to six prompts of three lines with their gaps.
-pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + 6 * max_prompt_lines + 5 * prompt_gap_rows;
+/// The row below the newest prompt, which forks the session as it stands.
+const as_it_stands_rows: u16 = 1;
+/// Header, top gap, up to six prompts of three lines with their gaps, and
+/// the row below them with its gap.
+pub const max_inline_rows: u16 = header_rows + roomy_top_gap_rows + 6 * max_prompt_lines + 6 * prompt_gap_rows + as_it_stands_rows;
 
 const header_subtitle = "Select a prompt to fork before";
 const empty_prompt_label = "(empty prompt)";
+const as_it_stands_label = "Fork at this exact point";
 /// Minimum text columns required before showing the prompt number gutter.
 const min_text_cols_with_number: u16 = 4;
 
@@ -111,8 +115,23 @@ fn promptLayout(prompt: []const u8, text_width: u16, row_limit: u16) MessageLayo
     return layout;
 }
 
-/// The menu's lines in order, prompts and the gap rows between them, and
-/// where the selected prompt sits.
+/// The menu's rows: one per prompt, then the row below the newest prompt.
+fn rowCount(projection: ForkMenuProjection) usize {
+    return projection.points.len + 1;
+}
+
+/// Whether row `index` is the one below the newest prompt.
+fn isAsItStands(projection: ForkMenuProjection, index: usize) bool {
+    return index >= projection.points.len;
+}
+
+/// What row `index` shows: a prompt, or the row below the newest one.
+fn rowLabel(projection: ForkMenuProjection, index: usize) []const u8 {
+    return if (isAsItStands(projection, index)) as_it_stands_label else projection.points[index].prompt;
+}
+
+/// The menu's lines in order, rows and the gap rows between them, and
+/// where the selected row sits.
 const Lines = struct {
     total: usize = 0,
     selected_start: usize = 0,
@@ -120,24 +139,24 @@ const Lines = struct {
 
     fn measure(projection: ForkMenuProjection, text_width: u16) Lines {
         var lines: Lines = .{};
-        for (projection.points, 0..) |point, index| {
+        for (0..rowCount(projection)) |index| {
             if (index > 0) lines.total += prompt_gap_rows;
             if (index == projection.selected) lines.selected_start = lines.total;
-            lines.total += promptLayout(point.prompt, text_width, max_prompt_lines).row_count;
+            lines.total += promptLayout(rowLabel(projection, index), text_width, max_prompt_lines).row_count;
             if (index == projection.selected) lines.selected_end = lines.total;
         }
         return lines;
     }
 
-    /// Whether menu line `line` is a gap row between two prompts.
+    /// Whether menu line `line` is a gap row between two rows.
     fn isGap(projection: ForkMenuProjection, text_width: u16, line: usize) bool {
         var first: usize = 0;
-        for (projection.points, 0..) |point, index| {
+        for (0..rowCount(projection)) |index| {
             if (index > 0) {
                 if (line < first + prompt_gap_rows) return true;
                 first += prompt_gap_rows;
             }
-            first += promptLayout(point.prompt, text_width, max_prompt_lines).row_count;
+            first += promptLayout(rowLabel(projection, index), text_width, max_prompt_lines).row_count;
             if (line < first) return false;
         }
         return false;
@@ -203,7 +222,7 @@ const QuestionLayout = struct {
             };
         }
 
-        const full_prompt = promptLayout(projection.points[projection.selected].prompt, columns.question_width, max_prompt_lines);
+        const full_prompt = promptLayout(rowLabel(projection, projection.selected), columns.question_width, max_prompt_lines);
         if (rem == 1) {
             return .{
                 .prompt_start = 0,
@@ -318,7 +337,7 @@ fn composeQuestionRow(
 
     if (layout.prompt_rows > 0 and row_index >= layout.prompt_start and row_index < layout.prompt_start + layout.prompt_rows) {
         const prompt_wrapped = promptLayout(
-            projection.points[projection.selected].prompt,
+            rowLabel(projection, projection.selected),
             layout.columns.question_width,
             layout.prompt_rows,
         );
@@ -404,7 +423,7 @@ pub fn composeForkMenuRow(
     const offset: usize = row_index - list.first_item_row;
     var line: ?usize = null;
     var first: usize = 0;
-    for (projection.points, 0..) |point, index| {
+    for (0..rowCount(projection)) |index| {
         if (index > 0) {
             if (line == null and start < first + prompt_gap_rows) line = start + 1 + offset;
             if (line) |row_line| {
@@ -412,12 +431,14 @@ pub fn composeForkMenuRow(
             }
             first += prompt_gap_rows;
         }
-        const layout = promptLayout(point.prompt, list.columns.text_width, max_prompt_lines);
+        const layout = promptLayout(rowLabel(projection, index), list.columns.text_width, max_prompt_lines);
         if (line == null and start < first + layout.row_count) line = start + offset;
         if (line) |row_line| {
             if (row_line < first + layout.row_count) {
                 const style = if (index == projection.selected) ui_render.selected_completion_style else ui_render.dim_style;
-                return composeStyledLayoutRow(alloc, list.columns.indent, style, list.columns, index, row_line == first, layout, row_line - first);
+                // The row below the newest prompt has no number: it is no prompt.
+                const numbered = row_line == first and !isAsItStands(projection, index);
+                return composeStyledLayoutRow(alloc, list.columns.indent, style, list.columns, index, numbered, layout, row_line - first);
             }
         }
         first += layout.row_count;
@@ -481,7 +502,7 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
     };
     const projection: ForkMenuProjection = .{ .points = &points, .selected = 1, .window_start = 0 };
     // Width 20: indent 2, gutter 3 ("1  "), right margin 1 -> 14 text cols.
-    try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 20, max_inline_rows));
+    try std.testing.expectEqual(@as(u16, 11), menuRowCount(projection, 20, max_inline_rows));
     const expected = [_][]const u8{
         "Fork 2",
         "",
@@ -491,23 +512,27 @@ test "fork menu shows each prompt in at most three lines, ending a cut one with 
         "",
         "  2  short",
         "     second line",
+        "",
+        "     Fork at this",
+        "     exact point",
     };
     for (expected, 0..) |text, row_index| {
         const row = try testRow(projection, @intCast(row_index), 20, max_inline_rows);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index >= 6, row.selected);
+        try std.testing.expectEqual(row_index == 0 or row_index == 6 or row_index == 7, row.selected);
     }
 }
 
-test "fork menu lists prompts oldest first and opens on the newest at the bottom" {
+test "fork menu lists prompts oldest first and opens on the row below the newest, which forks as the session stands (D116)" {
     const points = [_]ForkPoint{
         .{ .turn = 1, .prompt = @constCast("first") },
         .{ .turn = 2, .prompt = @constCast("second") },
         .{ .turn = 3, .prompt = @constCast("third") },
     };
-    // As the menu opens: the newest selected, the window past the end.
-    var projection: ForkMenuProjection = .{ .points = &points, .selected = 2, .window_start = std.math.maxInt(usize) };
+    // As the menu opens: the row below the newest prompt selected, the
+    // window past the end.
+    var projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = std.math.maxInt(usize) };
     const full = [_][]const u8{
         "Fork 3  Select a prompt to fork before",
         "",
@@ -516,19 +541,22 @@ test "fork menu lists prompts oldest first and opens on the newest at the bottom
         "  2  second",
         "",
         "  3  third",
+        "",
+        "     Fork at this exact point",
     };
     for (full, 0..) |text, row_index| {
-        const row = try testRow(projection, @intCast(row_index), 40, 7);
+        const row = try testRow(projection, @intCast(row_index), 40, 9);
         defer std.testing.allocator.free(row.text);
         try std.testing.expectEqualStrings(text, row.text);
-        try std.testing.expectEqual(row_index == 0 or row_index == 6, row.selected);
+        try std.testing.expectEqual(row_index == 0 or row_index == 8, row.selected);
     }
 
-    // Five rows give header, gap, and three body rows: two prompts and the gap
+    // Five rows give header, gap, and three body rows: two rows and the gap
     // between them. Moving up keeps them until the selection passes the top,
-    // then the list scrolls by one prompt.
+    // then the list scrolls by one row.
     const steps = [_]struct { selected: usize, top: []const u8, bottom: []const u8 }{
-        .{ .selected = 2, .top = "  2  second", .bottom = "  3  third" },
+        .{ .selected = 3, .top = "  3  third", .bottom = "     Fork at this exact point" },
+        .{ .selected = 2, .top = "  3  third", .bottom = "     Fork at this exact point" },
         .{ .selected = 1, .top = "  2  second", .bottom = "  3  third" },
         .{ .selected = 0, .top = "  1  first", .bottom = "  2  second" },
         .{ .selected = 1, .top = "  1  first", .bottom = "  2  second" },
@@ -575,6 +603,18 @@ test "fork menu asks once about the subagents under the chosen prompt" {
     try std.testing.expectEqualStrings("  Bring 1 subagent into the fork?", only.text);
 }
 
+test "fork menu asks about the subagents under the row below the newest prompt with that row's words (D116)" {
+    const points = [_]ForkPoint{.{ .turn = 1, .prompt = @constCast("first") }};
+    const projection: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = 0, .question = 1 };
+    const chosen = try testRow(projection, 2, 40, max_inline_rows);
+    defer std.testing.allocator.free(chosen.text);
+    try std.testing.expectEqualStrings("  Fork at this exact point", chosen.text);
+    try std.testing.expect(!chosen.selected);
+    const question = try testRow(projection, 4, 40, max_inline_rows);
+    defer std.testing.allocator.free(question.text);
+    try std.testing.expectEqualStrings("  Bring 1 subagent into the fork?", question.text);
+}
+
 test "the fork question's hint keeps its keys at every width (D97)" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { width: u16, text: []const u8 }{
@@ -613,7 +653,7 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
     // Wide (80 cols): bold header with subtitle, blank gap, then numbered prompts with aligned continuations.
     var wide = try renderForkMenuToGrid(alloc, projection, 80, max_inline_rows);
     defer wide.deinit();
-    try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 80, max_inline_rows));
+    try std.testing.expectEqual(@as(u16, 10), menuRowCount(projection, 80, max_inline_rows));
     const expected_wide = [_][]const u8{
         "Fork 3  Select a prompt to fork before",
         "",
@@ -623,6 +663,8 @@ test "fork menu draws header, count, gap, and aligned prompt numbers on the VT g
         "     Line two of prompt two",
         "",
         "  3  Update readme",
+        "",
+        "     Fork at this exact point",
     };
     for (expected_wide, 0..) |expected, row_index| {
         const line = try gridRow(wide, alloc, row_index);
@@ -663,7 +705,7 @@ test "fork menu skips blank lines and labels empty prompts" {
     const projection: ForkMenuProjection = .{ .points = &points, .selected = 1, .window_start = 0 };
     var grid = try renderForkMenuToGrid(alloc, projection, 40, max_inline_rows);
     defer grid.deinit();
-    try std.testing.expectEqual(@as(u16, 6), menuRowCount(projection, 40, max_inline_rows));
+    try std.testing.expectEqual(@as(u16, 8), menuRowCount(projection, 40, max_inline_rows));
     const expected = [_][]const u8{
         "Fork 2  Select a prompt to fork before",
         "",
@@ -671,6 +713,8 @@ test "fork menu skips blank lines and labels empty prompts" {
         "     Line four after blanks",
         "",
         "  2  (empty prompt)",
+        "",
+        "     Fork at this exact point",
     };
     for (expected, 0..) |exp, row_index| {
         const line = try gridRow(grid, alloc, row_index);
@@ -688,11 +732,12 @@ test "fork menu leaves one blank row between prompts and keeps the selection and
         .{ .turn = 3, .prompt = @constCast("third prompt") },
     };
     for ([_]u16{ 40, 120 }) |width| {
-        for (0..points.len) |selected| {
+        for (0..points.len + 1) |selected| {
             const projection: ForkMenuProjection = .{ .points = &points, .selected = selected, .window_start = 0 };
             const count = menuRowCount(projection, width, max_inline_rows);
-            // Group the rows below the header and its gap into prompts split by blank rows.
-            var groups: [points.len]struct { first: usize = 0, rows: usize = 0 } = @splat(.{});
+            // Group the rows below the header and its gap into prompts split
+            // by blank rows, and the row below the newest prompt.
+            var groups: [points.len + 1]struct { first: usize = 0, rows: usize = 0 } = @splat(.{});
             var group: usize = 0;
             var gaps: usize = 0;
             for (2..count) |row_index| {
@@ -705,7 +750,9 @@ test "fork menu leaves one blank row between prompts and keeps the selection and
                     group += 1;
                     continue;
                 }
-                if (groups[group].rows == 0) {
+                if (group == points.len) {
+                    try std.testing.expectEqualStrings("     Fork at this exact point", row.text);
+                } else if (groups[group].rows == 0) {
                     groups[group].first = row_index;
                     var number_buf: [8]u8 = undefined;
                     const number = try std.mem.print(&number_buf, "  {d}  ", .{group + 1});
@@ -716,8 +763,8 @@ test "fork menu leaves one blank row between prompts and keeps the selection and
                 groups[group].rows += 1;
                 try std.testing.expectEqual(group == selected, row.selected);
             }
-            try std.testing.expectEqual(points.len - 1, gaps);
-            try std.testing.expectEqual(points.len - 1, group);
+            try std.testing.expectEqual(points.len, gaps);
+            try std.testing.expectEqual(points.len, group);
             try std.testing.expect(groups[1].rows >= 2);
         }
     }
@@ -739,19 +786,23 @@ test "fork menu leaves one blank row between prompts and keeps the selection and
         try std.testing.expectEqual(@as(usize, layout.row_count), selected_rows);
     }
 
-    // Eight rows open at the end of the list, where the window would start on
+    // Ten rows open at the end of the list, where the window would start on
     // the gap above the second prompt: it starts on that prompt instead, and the
     // spare row goes to the bottom, so the menu keeps its height.
-    const opened: ForkMenuProjection = .{ .points = &points, .selected = 2, .window_start = std.math.maxInt(usize) };
-    try std.testing.expectEqual(@as(u16, 8), menuRowCount(opened, 40, 8));
-    const top = try testRow(opened, 2, 40, 8);
+    const opened: ForkMenuProjection = .{ .points = &points, .selected = points.len, .window_start = std.math.maxInt(usize) };
+    try std.testing.expectEqual(@as(u16, 10), menuRowCount(opened, 40, 10));
+    const top = try testRow(opened, 2, 40, 10);
     defer alloc.free(top.text);
     try std.testing.expect(std.mem.startsWith(u8, top.text, "  2  second prompt"));
-    const third = try testRow(opened, 6, 40, 8);
+    const third = try testRow(opened, 6, 40, 10);
     defer alloc.free(third.text);
     try std.testing.expectEqualStrings("  3  third prompt", third.text);
-    try std.testing.expect(third.selected);
-    const spare = try testRow(opened, 7, 40, 8);
+    try std.testing.expect(!third.selected);
+    const as_it_stands = try testRow(opened, 8, 40, 10);
+    defer alloc.free(as_it_stands.text);
+    try std.testing.expectEqualStrings("     Fork at this exact point", as_it_stands.text);
+    try std.testing.expect(as_it_stands.selected);
+    const spare = try testRow(opened, 9, 40, 10);
     defer alloc.free(spare.text);
     try std.testing.expectEqualStrings("", spare.text);
 }
@@ -765,7 +816,7 @@ test "fork menu marks a long prompt with a blank line as cut on a very wide wind
     for ([_][]const u8{ ascii, cjk }) |prompt| {
         const points = [_]ForkPoint{.{ .turn = 1, .prompt = @constCast(prompt) }};
         const projection: ForkMenuProjection = .{ .points = &points, .selected = 0, .window_start = 0 };
-        try std.testing.expectEqual(@as(u16, 5), menuRowCount(projection, 600, max_inline_rows));
+        try std.testing.expectEqual(@as(u16, 7), menuRowCount(projection, 600, max_inline_rows));
         const last = try testRow(projection, 4, 600, max_inline_rows);
         defer alloc.free(last.text);
         try std.testing.expect(std.mem.endsWith(u8, last.text, "…"));
