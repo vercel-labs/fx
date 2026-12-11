@@ -2604,6 +2604,30 @@ test "append pending wrap real sink preserves occupied last cell in history" {
     try std.testing.expectEqualStrings("A\nB\nC\n12345678\nX\n", physical.history.items);
 }
 
+test "an append after a full row writes no link close while no link is open" {
+    // FXC-3787: restoring the occupied last cell before the append closed a
+    // link with none open, once for each append after a full row.
+    const alloc = std.testing.allocator;
+    const painter = @import("../transcript/painter.zig");
+    const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
+    const seed = "A\r\nB\r\nC\r\n12345678";
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(seed);
+    var prepared = try painter.prepareTranscriptDocumentAppend(alloc, raw, 8, 14, raw.len, true);
+    defer prepared.deinit(alloc);
+    try std.testing.expect(prepared.start_pending_wrap);
+    const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = 8, .start_pending_wrap = prepared.start_pending_wrap };
+    var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
+    defer movement.deinit(alloc);
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+    try std.testing.expect(result.is_committed());
+    // Neither the screen nor the append holds a link.
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]8;") == null);
+}
+
 test "append pending wrap sink boundary controls and accepted prefixes" {
     const alloc = std.testing.allocator;
     const painter = @import("../transcript/painter.zig");
