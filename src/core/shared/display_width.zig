@@ -313,6 +313,17 @@ pub fn zeroWidthMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// Where the zero-width marks at `text[start..]` end: the ones that go with
+/// the character before them when a row draws it as `?` because it is wider
+/// than the row (`transcript_blocks.unitOnRow`). A mark is never ASCII, so a
+/// line break, a tab or a sequence ends them.
+pub fn marksRunEnd(text: []const u8, start: usize) usize {
+    const marks_end = zeroWidthMarksEnd(text, start);
+    var end = start;
+    while (end < marks_end and text[end] >= 0x80) end += 1;
+    return end;
+}
+
 /// The end of `text` that fits `max_width` columns. A cut leaves out the
 /// zero-width marks, such as a combining accent, of the last character it
 /// leaves out, which would join what the caller draws before the kept end.

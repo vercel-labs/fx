@@ -215,6 +215,7 @@ pub fn replaceSelectionFor(
             const preferences = subagentPreferencesMut(app, agent) orelse return;
             try replaceModelFor(app, agent, value);
             preferences.provider = selected_provider;
+            if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
             return;
         }
     }

@@ -7606,6 +7606,68 @@ describe("a subagent's wait shows in the view the person is on", () => {
   }
 
   test(
+    "S1k: the card's Open screen closes main's /provider key field, so text typed on the subagent never becomes the profile's key",
+    async () => {
+      const childWaits = held();
+      const profileKey = "fxsentinel-s1k-profile-key";
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            await childWaits.promise;
+            return refused();
+          }
+          if (!body.includes('"main_s1k"')) {
+            return toolCall("main_s1k", "subagent", { request: { action: "message", agent: "reviewer", message: "WAIT_S1K_CHILD" } });
+          }
+          return text("main_s1k_done", "WAIT_S1K_MAIN_DONE");
+        },
+        async (session, context) => {
+          const keyPath = join(context.home, ".fx", "api-key");
+          await session.sendText("SWITCH_USER W");
+          await session.waitForText("WAIT_S1K_MAIN_DONE", 30_000);
+          await waitForSent(session, "reviewer");
+          // Main opens the masked key field and starts a key there.
+          await session.sendText("/provider vercel api-key new");
+          await session.waitForText("Paste or type a key", 10_000);
+          await session.sendLiteral("sk-half");
+
+          // The card switches agents, which Ctrl+X does not while the field is open.
+          childWaits.release();
+          const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
+          await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
+          await session.waitForPane(
+            (pane) => pane.includes("WAIT_S1K_CHILD") && (pane.includes("reviewer \u2193") || pane.includes("reviewer \u00b7 ")),
+            15_000,
+          );
+
+          // The subagent's own `/help` and Enter open its own menu; no key saves.
+          await session.sendText("/help");
+          const typed = await session.waitForPane((pane) => pane.includes("Commands ") || pane.includes("Saved the API key"), 10_000);
+          expect(typed).not.toContain("Saved the API key");
+          expect(typed).not.toContain("Paste or type a key");
+          expect(readFileSync(keyPath, "utf8")).toBe(profileKey);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes("Commands "), 10_000);
+
+          // Main's key line went with its field, as Esc leaves it.
+          await showAgent(session, "main");
+          await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
+          await session.sendKeys("Escape");
+          const back = await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
+          expect(composerContains(back, "/provider")).toBe(false);
+          expect(back).not.toContain("Paste or type a key");
+          expect(back).not.toContain("Saved the API key");
+          expect(readFileSync(switchTrace, "utf8")).toContain("auth picker closed reason=agent_switched stage=api_key");
+        },
+        (home) => writeFileSync(join(home, ".fx", "api-key"), profileKey, { mode: 0o600 }),
+        false,
+        { FX_DISABLE_KEYCHAIN: "1" },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2: the out-of-credits picker changes the subagent's model, and main's stays",
     async () => {
       const secondModel = "openai/gpt-5-mini";

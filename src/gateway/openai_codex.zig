@@ -386,6 +386,7 @@ pub fn completeFromStream(
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
     var events = request.events;
+    var key_slot: [1][]const u8 = undefined;
     var completion = try consumeSse(
         alloc,
         reader,
@@ -400,6 +401,7 @@ pub fn completeFromStream(
         .{},
         progress,
         .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
     );
     errdefer {
         var owned = stream_provider.Result{ .completed = .{
@@ -430,9 +432,12 @@ fn consumeSse(
     limits: CodexLimits,
     progress: ?sse_stream.Progress,
     conversation: tool_call_ids.Conversation,
+    /// The token the request sent, which the failure detail masks.
+    secrets: []const []const u8,
 ) !types.ModelCompletion {
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
+    reducer.secrets = secrets;
     var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
     defer sse.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
@@ -925,6 +930,81 @@ test "OpenAI Codex masks the token that a reply's error event quotes" {
     }
 }
 
+/// The failure detail a Codex reply of `wire` hands out to a request that
+/// sent `token`. The caller frees it.
+fn testCodexDetail(alloc: Allocator, wire: []const u8, token: []const u8) ![]u8 {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/responses");
+    defer alloc.free(url);
+    const environment = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_endpoint_env, url }});
+    defer environment.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+    var delivery = stream_provider.DeliveryCertainty.init();
+    var evidence: stream_provider.AttemptEvidence = .{};
+    var callback_context: u8 = 0;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const streamed = agent_stream_provider.stream(alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = token, .source = .chatgpt_subscription, .account_id = "acct_codex_test" } },
+        .model = "gpt-5.6-sol",
+        .retry_count = 1,
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &callback_context, .emit_fn = struct {
+            fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+        }.ignore },
+        .admission = .{ .context = &callback_context, .admit_fn = struct {
+            fn admit(_: *anyopaque) anyerror!void {}
+        }.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    return alloc.dupe(u8, result.completed.completion.provider_failure_detail.?);
+}
+
+test "OpenAI Codex shows none of the bytes of a token that the detail's cut splits" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const stars: [token.len]u8 = @splat('*');
+    // The detail keeps its first 253 bytes and marks the cut with "...".
+    const cut = types.ModelFailureDiagnostic.max_bytes - "...".len;
+    for ([_]bool{ false, true }) |escaped| for ([_]usize{ 1, 9, token.len - 1 }) |before_cut| {
+        const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, cut - before_cut - "invalid_api_key: ".len, escaped, 400);
+        defer alloc.free(wire);
+        const detail = try testCodexDetail(alloc, wire, token);
+        defer alloc.free(detail);
+        try std.testing.expectEqual(types.ModelFailureDiagnostic.max_bytes, detail.len);
+        try std.testing.expect(std.mem.endsWith(u8, detail, "..."));
+        try std.testing.expectEqualStrings(stars[0..before_cut], detail[cut - before_cut .. cut]);
+        try std.testing.expectEqual(@as(u8, ' '), detail[cut - before_cut - 1]);
+    };
+}
+
+test "OpenAI Codex keeps every byte of a detail with no token near its cut" {
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    const alloc = std.testing.allocator;
+    const token = "SECRET_MARK_0123456789";
+    const wire = try raw_answer_testing.responsesErrorQuotingAt(alloc, token, 40, false, 400);
+    defer alloc.free(wire);
+    const detail = try testCodexDetail(alloc, wire, token);
+    defer alloc.free(detail);
+    const filler: [39]u8 = @splat('x');
+    const stars: [token.len]u8 = @splat('*');
+    const head = "invalid_api_key: " ++ &filler ++ " " ++ &stars ++ " ";
+    const tail: [types.ModelFailureDiagnostic.max_bytes - "...".len - head.len]u8 = @splat('y');
+    try std.testing.expectEqualStrings(head ++ &tail ++ "...", detail);
+}
+
 test "Codex request auth gives back wiped every block that held its Bearer header" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -996,6 +1076,7 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
         .{},
         null,
         .{},
+        &.{},
     );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
@@ -1077,6 +1158,7 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
         limits,
         null,
         .{},
+        &.{},
     );
 }
 
@@ -1268,7 +1350,7 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{});
+    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{});
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));

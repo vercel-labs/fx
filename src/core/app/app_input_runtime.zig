@@ -1191,10 +1191,27 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn finishClipboardIn(finished: *clipboard_read.Finished, app: *App, draft: ?*composer_stash.State) anyerror!void {
-            if (finished.outcome == .no_image and finished.on_no_image == .paste_text) {
-                return pasteClipboardTextInto(app, draft);
+            const hidden = draft orelse {
+                if (pastesClipboardText(finished)) return pasteClipboardTextOrNotice(app, agents.screenAgentOf(app), composerByteLimit());
+                return image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+            };
+            try editHiddenDraft(app, hidden, finished, finishClipboardInHiddenDraft);
+        }
+
+        /// The read's end in a hidden agent's draft, which is in the
+        /// composer's place. The menus on screen belong to the agent on
+        /// screen, so the text paste leaves them alone.
+        fn finishClipboardInHiddenDraft(finished: *clipboard_read.Finished, app: *App) anyerror!void {
+            if (pastesClipboardText(finished)) {
+                _ = try pasteClipboardText(app, agents.screenAgentOf(app), composerByteLimit(), .no_image_or_text);
+                return;
             }
-            try image_commands.Commands(App).finishClipboard(app, &finished.outcome, draft);
+            try image_commands.Commands(App).finishClipboard(app, &finished.outcome);
+        }
+
+        /// Ctrl+V's read found no image, so the clipboard text goes in.
+        fn pastesClipboardText(finished: *const clipboard_read.Finished) bool {
+            return finished.outcome == .no_image and finished.on_no_image == .paste_text;
         }
 
         fn composerByteLimit() usize {
@@ -1206,14 +1223,14 @@ pub fn Runtime(comptime App: type) type {
                 std.math.maxInt(usize);
         }
 
-        /// The input state besides the draft that a composer paste resets:
+        /// The input state besides the draft that a composer edit resets:
         /// `openPasteCapture` clears the gestures, the input limit notice,
         /// a character half typed, and the terminal's escape decoder, and
-        /// the insertion reconciles the picker. All of it belongs to the
-        /// agent on screen, so a paste into a hidden agent's draft runs on
-        /// this scratch state instead, as `DraftComposer` in
-        /// `image_commands.zig` keeps a scratch picker.
-        const HiddenPasteScratch = struct {
+        /// a pasted `$name` opens the skills menu. All of it belongs to the
+        /// agent on screen, so an edit of a hidden agent's draft runs on
+        /// this scratch state instead (`editHiddenDraft`). The draft's own
+        /// lists go into the scratch picker for the edit.
+        const HiddenDraftScratch = struct {
             const EscapeDecoder = @FieldType(@FieldType(App, "terminal_input_runtime"), "terminal_action_decoder");
             const has_skills = @hasField(App, "skills");
 
@@ -1230,7 +1247,7 @@ pub fn Runtime(comptime App: type) type {
             skill_menu_index_ready: bool = false,
 
             /// Puts this state in the place of the screen's, or back.
-            fn swap(self: *HiddenPasteScratch, app: *App) void {
+            fn swap(self: *HiddenDraftScratch, app: *App) void {
                 std.mem.swap(picker_state.State, &app.input_runtime.picker, &self.picker);
                 std.mem.swap(gesture_state.State, &app.input_runtime.gestures, &self.gestures);
                 std.mem.swap(input_limit_rejection.State, &app.input_runtime.input_limit_rejection, &self.input_limit_rejection);
@@ -1243,23 +1260,27 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            fn deinit(self: *HiddenPasteScratch, alloc: std.mem.Allocator) void {
+            fn deinit(self: *HiddenDraftScratch, alloc: std.mem.Allocator) void {
                 self.picker.deinit(alloc);
                 if (comptime has_skills) self.skill_menu_index.deinit(alloc);
             }
         };
 
-        /// Ctrl+V's read found no image: pastes the clipboard text where the
-        /// agent in context keeps its draft. A hidden agent's stashed draft
-        /// takes the composer's place for the paste, as an agent switch
-        /// moves it, so the text lands by the same paste rules, and the
-        /// rest of the state the paste touches is scratch.
-        fn pasteClipboardTextInto(app: *App, draft: ?*composer_stash.State) !void {
-            const agent = agents.screenAgentOf(app);
-            const max_input_len = composerByteLimit();
-            const hidden = draft orelse return pasteClipboardTextOrNotice(app, agent, max_input_len);
-
-            var scratch: HiddenPasteScratch = .{};
+        /// Runs `edit` on a hidden agent's stashed draft as the same edit
+        /// runs on the composer: the draft takes the composer's place, as an
+        /// agent switch moves it, with its own lists in the picker, so the
+        /// edit updates them as it would on screen, and the rest of the
+        /// input state the edit touches is scratch. Every paste into a
+        /// hidden draft goes through here. A failed prompt fills only an
+        /// empty one (`composer_stash.State.fillEmpty`), whose lists the
+        /// edit that emptied it already reset.
+        fn editHiddenDraft(
+            app: *App,
+            hidden: *composer_stash.State,
+            context: anytype,
+            comptime edit: fn (@TypeOf(context), *App) anyerror!void,
+        ) !void {
+            var scratch: HiddenDraftScratch = .{};
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
@@ -1271,7 +1292,7 @@ pub fn Runtime(comptime App: type) type {
                 scratch.swap(app);
                 scratch.deinit(app.alloc);
             }
-            _ = try pasteClipboardText(app, agent, max_input_len, .no_image_or_text);
+            try edit(context, app);
         }
 
         pub const prepareFilePicker = completion_rt.prepareFilePicker;
@@ -2503,6 +2524,17 @@ pub fn Runtime(comptime App: type) type {
             return app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
+        /// A paste on the agent list closes it on the agent it shows, so the
+        /// paste lands in that agent's prompt or draft. Under the sign-in
+        /// picker, which covers the list, the list stays and the picker takes
+        /// the paste (`composer_menu.Menus.top`). A bracketed paste and the
+        /// terminal's paste event both start here.
+        pub fn closeAgentsMenuForPaste(app: *App) void {
+            if (!agentsMenuActive(app)) return;
+            if (composer_menus.top(app, agents.screenAgentOf(app)) != .agents) return;
+            _ = cancelAgentsMenu(app);
+        }
+
         /// Closes the agent list and shows again the agent it opened on.
         fn backAgentsMenu(app: *App) !bool {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
@@ -2648,10 +2680,8 @@ pub fn Runtime(comptime App: type) type {
                         _ = try backAgentsMenu(app);
                         _ = disarmEscapeClear(app);
                     },
-                    // A paste closes the list on the agent shown and lands in
-                    // its draft.
                     .paste_start => {
-                        _ = cancelAgentsMenu(app);
+                        closeAgentsMenuForPaste(app);
                         return false;
                     },
                     // Replayed as the byte it stands for, which comes back here.
@@ -3159,13 +3189,18 @@ pub fn Runtime(comptime App: type) type {
         /// agent's model is settled with its target instead
         /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
         /// from submitting. A worker's Gemini API key prompt holds it while
-        /// its line does, and its close gives it back
-        /// (`provider_picker_runtime.closeKeyColumn`).
+        /// its line does; an edit that removes the line closes the prompt
+        /// (`provider_picker_runtime.closeGoogleApiKeyPrompt`).
         pub fn settleModelPickerDraft(app: *App) void {
             settleQueryMenuDraft(app);
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
             switch (picker) {
-                .google_api_key => if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return,
+                .google_api_key => {
+                    if (provider_picker_runtime.Runtime(App).keyLineHoldsComposer(app)) return;
+                    traceBorrowedComposerDrop(app, picker);
+                    _ = provider_picker_runtime.Runtime(App).closeGoogleApiKeyPrompt(app);
+                    return;
+                },
                 .agent_choice, .ctrl_p => {
                     if (comptime @hasField(App, "model_choice_target")) {
                         if (picker == .agent_choice and app.model_choice_target != null) return;
@@ -3173,15 +3208,18 @@ pub fn Runtime(comptime App: type) type {
                     if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
                 },
             }
-            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
-            if (leftover_bytes > 0) {
-                debug_trace.logf(
-                    "input",
-                    "model picker flow ended; discarding borrowed composer bytes={d} picker={t} to restore the draft",
-                    .{ leftover_bytes, picker },
-                );
-            }
+            traceBorrowedComposerDrop(app, picker);
             restoreModelPickerDraft(app);
+        }
+
+        fn traceBorrowedComposerDrop(app: *App, picker: core_input_runtime.ModelPicker) void {
+            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
+            if (leftover_bytes == 0) return;
+            debug_trace.logf(
+                "input",
+                "model picker flow ended; discarding borrowed composer bytes={d} picker={t} to restore the draft",
+                .{ leftover_bytes, picker },
+            );
         }
 
         /// Gives back the draft a menu that searches with the composer set
