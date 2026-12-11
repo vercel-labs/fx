@@ -234,7 +234,7 @@ function spawnAsk(fixture: Fixture, gateway: any, args: string[], cwd = fixture.
 /// macOS, counts 1024; dash on Linux counts 512. Measured once.
 const SH_LIMIT_BLOCK = (() => {
   const probe = join(tmpdir(), `fx-v2-ulimit-${process.pid}`);
-  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > '${probe}'`]);
+  Bun.spawnSync(["/bin/sh", "-c", `trap '' XFSZ; ulimit -f 1; head -c 4096 /dev/zero > ${shellQuote(probe)}`]);
   const bytes = statSync(probe).size;
   rmSync(probe, { force: true });
   return bytes;

@@ -809,7 +809,7 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
   });
   await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -819,6 +819,14 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
 }
 
 const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
+
+/// A pane wide enough for the whole folder question about `folder`. The
+/// picker cuts that row to the pane less its two-column indent, and a long
+/// temp folder, or one of wide characters, makes it wider than 200 columns,
+/// so the width counts terminal columns, not UTF-16 code units.
+function folderQuestionPaneWidth(folder: string): number {
+  return Math.max(200, Bun.stringWidth(folderQuestion(folder)) + 8);
+}
 
 /// Whether `line` shows in the pane's text, also where fx wrapped it onto
 /// more rows: the folder lines wrap where the paths are long, as macOS's temp
@@ -1002,7 +1010,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("full access"), TIMEOUT);
@@ -1254,7 +1262,7 @@ async function launchResumeInOther(fixture: TwoFolders, prompt?: string): Promis
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
   });
 }
@@ -1692,7 +1700,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -1780,7 +1788,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
     startupWaitMs: 0,
   });
@@ -1926,7 +1934,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -1996,9 +2004,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        // The picker cuts its folder question to one row, so the row holds
-        // the whole question however long the temp folder is.
-        width: Math.max(200, folderQuestion(fixture.first).length + 8),
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
         remainOnExit: true,
       });
