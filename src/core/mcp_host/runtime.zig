@@ -2596,11 +2596,10 @@ pub const Runtime = struct {
     fn saveCredential(r: *Runtime, i: usize) !void {
         const s = r.resolved.servers[i];
         if (s.url == null) return;
-        var out: std.Io.Writer.Allocating = .init(r.gpa);
-        defer {
-            std.crypto.secureZero(u8, out.writer.buffer);
-            out.deinit();
-        }
+        // The credential grows as it is written, so each block its growth gives back, and the last, are wiped.
+        var wiping: secret.Wiping = .init(r.gpa);
+        var out: std.Io.Writer.Allocating = .init(wiping.allocator());
+        defer out.deinit();
         if (try r.engine.saveCredential(s.name, &out.writer)) {
             // A refresh's save is its last step under the refresh lock.
             for (r.refreshes.items) |*f| if (f.server == i) if (f.lock) |*l| l.restamp();
@@ -4107,6 +4106,36 @@ test "one server's read of the store that works leaves another server's login un
         try testing.expectEqual(sign_in_events.Kind.signed_in, snap.events[snap.events.len - 1].kind);
         try testing.expectEqualStrings("b", snap.events[snap.events.len - 1].server());
     }
+}
+
+// A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
+// does not overwrite the block (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+test "saving a login gives back no block that still holds its credential" {
+    const needle = "SECRET_MARK_mcp_save";
+    // The access token comes first and the long refresh token after it, so the writer grows after it holds the needle.
+    const padding: [3000]u8 = @splat('x');
+    const login = "{\"access\":\"" ++ needle ++ "\",\"refresh\":\"" ++ padding ++ "\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://a.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://a.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "a", .transport = .http, .url = "https://a.example.invalid/mcp" }};
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const store: credentials.Store = .{ .home = f.home, .backend = .file };
+    try store.put(testing.allocator, .{ .name = "a", .url = "https://a.example.invalid/mcp" }, login);
+    try testing.expect(try r.pickUpLogin(0));
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const gpa = r.gpa;
+    r.gpa = scan.allocator();
+    defer r.gpa = gpa;
+    try r.saveCredential(0);
+    try scan.expectWiped();
+    try testing.expect(!r.flags[0].not_saved);
 }
 
 test "a server's own refused refresh is its own drop, said once, while another server's saved login went unread" {
