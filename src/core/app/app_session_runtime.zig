@@ -1938,7 +1938,14 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
-                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
+                // The handoff's frame keeps the terminal's background while a
+                // read of it waits to ask, as every frame does
+                // (`tests/tla/theme/ThemeReads.tla` FrameBg).
+                const keep_terminal_background = if (comptime @hasDecl(App, "keepsTerminalBackground"))
+                    app.keepsTerminalBackground()
+                else
+                    false;
+                try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics, keep_terminal_background);
                 beginLiveSessionCancellation(app, agent);
             }
             // The switch goes ahead now: a `/model <name>` still waiting for
@@ -10677,6 +10684,7 @@ test "a resume shows each saved fx mcp call row right after its shell call's row
 }
 
 test "a resumed MCP call names the server and tool its session recorded, and a failed one keeps its reason" {
+    const shared_theme = @import("../shared/theme.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10738,7 +10746,7 @@ test "a resumed MCP call names the server and tool its session recorded, and a f
         else => {},
     };
     errdefer std.debug.print("lines:\n{s}\n", .{lines.items});
-    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m \x1b[38;5;245mMy_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
+    try std.testing.expect(std.mem.find(u8, lines.items, "Couldn't use\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "My_srv to echo\x1b[0m: Invalid input: labels require at least one item") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "Team notes to echo · safety caution") != null);
     try std.testing.expect(std.mem.find(u8, lines.items, "mcp_") == null);
 
