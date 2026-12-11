@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
+import io
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 
@@ -69,8 +72,13 @@ class NightlyPathTests(unittest.TestCase):
         self.assertIn("(stderr_check or check_profile_use_stderr)(profile_use.stderr)", inspect.getsource(pipeline.apply_profile))
 
     def test_only_the_stale_mode_passes_another_stderr_rule(self) -> None:
-        passing = sorted(path.name for path in PGSO.glob("*.py") if "stderr_check=" in path.read_text(encoding="utf-8"))
-        self.assertEqual(["stale.py"], passing)
+        scripts = PGSO.parent
+        passing = sorted(
+            str(path.relative_to(scripts))
+            for path in scripts.glob("**/*.py")
+            if "stderr_check=" in path.read_text(encoding="utf-8") and path.name != "test_stale.py"
+        )
+        self.assertEqual(["pgso/stale.py"], passing)
 
 
 def night_artifact(root: pathlib.Path, *, target: str = "aarch64-linux", status: str = "passed", profile_sha256: str | None = None) -> pathlib.Path:
@@ -162,6 +170,70 @@ class FindNightProfileTests(unittest.TestCase):
             stale.find_night_profile("o/r", "aarch64-linux", self.api({1: "failure"}, {}))
         with self.assertRaisesRegex(PgsoError, "no nightly qualification for target"):
             stale.find_night_profile("o/r", "riscv64-linux", self.api({}, {}))
+
+
+class AlreadyCheckedTests(unittest.TestCase):
+    WORKFLOW = PGSO.parents[1] / ".github" / "workflows" / "pgso-stale-linux-arm64.yml"
+
+    def api(self, runs: dict[int, dict[str, str]]):
+        def answer(path: str, key: str | None = None) -> object:
+            if "/workflows/" in path:
+                self.assertIn("event=schedule&head_sha=abc&status=completed", path)
+                return {"workflow_runs": [{"id": run} for run in runs]}
+            self.assertEqual("jobs", key)
+            run = int(path.split("/runs/")[1].split("/")[0])
+            return {"jobs": [{"name": name, "conclusion": conclusion} for name, conclusion in runs[run].items()]}
+
+        return answer
+
+    def checked(self, runs: dict[int, dict[str, str]], run_id: int = 99) -> bool:
+        return stale.already_checked("o/r", "abc", run_id, self.api(runs))
+
+    def test_a_run_that_built_and_reported_counts(self) -> None:
+        for result in ("success", "failure"):
+            self.assertTrue(self.checked({1: {stale.STALE_CANDIDATE_JOB: result, stale.STALE_REPORT_JOB: "success"}}))
+
+    def test_a_run_that_ended_before_it_built_and_reported_does_not_count(self) -> None:
+        # The decision failed, so nothing ran; the candidate was cancelled or
+        # skipped; or the report failed, so no issue names the result.
+        for jobs in (
+            {"Decide whether this commit needs a check": "failure", stale.STALE_CANDIDATE_JOB: "skipped", stale.STALE_REPORT_JOB: "skipped"},
+            {stale.STALE_CANDIDATE_JOB: "cancelled", stale.STALE_REPORT_JOB: "success"},
+            {stale.STALE_CANDIDATE_JOB: "failure", stale.STALE_REPORT_JOB: "failure"},
+            {},
+        ):
+            self.assertFalse(self.checked({1: jobs}), jobs)
+
+    def test_the_current_run_does_not_count_itself(self) -> None:
+        self.assertFalse(self.checked({99: {stale.STALE_CANDIDATE_JOB: "success", stale.STALE_REPORT_JOB: "success"}}))
+
+    def test_an_answer_that_cannot_be_read_means_check_again(self) -> None:
+        def failing(path: str, key: str | None = None) -> object:
+            raise PgsoError("gh api failed with status 502")
+
+        self.assertFalse(stale.already_checked("o/r", "abc", 99, failing))
+        self.assertFalse(stale.already_checked("o/r", "abc", 99, lambda path, key=None: {"unexpected": []}))
+
+    def test_the_command_prints_only_the_answer(self) -> None:
+        original = stale._gh_api
+        stdout = io.StringIO()
+
+        def failing(path: str, key: str | None = None) -> object:
+            raise PgsoError("gh api failed")
+
+        stale.already_checked.__defaults__ = (failing,)
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(0, stale.main(["already-checked", "--repo", "o/r", "--sha", "abc", "--run-id", "99"]))
+        finally:
+            stale.already_checked.__defaults__ = (original,)
+        self.assertEqual("false\n", stdout.getvalue())
+
+    def test_the_workflow_decides_with_it_and_runs_when_it_fails(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID") || checked=false', text)
+        self.assertEqual(stale.STALE_CANDIDATE_JOB, re.search(r"stale-candidate:\n    name: (.+)\n", text).group(1))
+        self.assertEqual(stale.STALE_REPORT_JOB, re.search(r"report:\n    name: (.+)\n", text).group(1))
 
 
 class GhApiTests(unittest.TestCase):

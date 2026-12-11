@@ -276,6 +276,29 @@ def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str
     raise PgsoError(f"no qualified nightly profile for {target} in the last {NIGHTLY_RUNS_SEARCHED} release dry runs")
 
 
+STALE_WORKFLOW = "pgso-stale-linux-arm64.yml"
+STALE_CANDIDATE_JOB = "Stale-profile PGSO candidate (Linux arm64)"
+STALE_REPORT_JOB = "Report the result"
+
+
+def already_checked(repo: str, sha: str, run_id: int, api: GhApi = _gh_api) -> bool:
+    """Whether an earlier scheduled check of `sha` built the candidate and
+    reported its result. A run that ended before that, such as one whose
+    decision or report failed, does not count, and an answer that cannot be
+    read counts as no check, so the commit is checked again."""
+    try:
+        runs = api(f"repos/{repo}/actions/workflows/{STALE_WORKFLOW}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
+        for run in runs["workflow_runs"]:
+            if run["id"] == run_id:
+                continue
+            jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
+            if jobs.get(STALE_CANDIDATE_JOB) in ("success", "failure") and jobs.get(STALE_REPORT_JOB) == "success":
+                return True
+    except (PgsoError, KeyError, TypeError) as error:
+        emit_progress(f"cannot read the earlier checks of {sha}, so checking it: {error}", sink=sys.stderr)
+    return False
+
+
 def report(result: str, *, repo: str, run_url: str, commit: str, gh: release_dry_run.GhRunner = release_dry_run.run_gh) -> str:
     """Opens or comments on STALE_ISSUE_TITLE after a failure on main, and
     closes it after a pass."""
@@ -310,6 +333,10 @@ def _parser() -> argparse.ArgumentParser:
     candidate.add_argument("--llvm-bin", required=True)
     candidate.add_argument("--target", default="aarch64-linux")
     candidate.add_argument("--zig", default="zig")
+    checked = commands.add_parser("already-checked", help="print true when a scheduled check of the commit already reported")
+    checked.add_argument("--repo", required=True)
+    checked.add_argument("--sha", required=True)
+    checked.add_argument("--run-id", required=True, type=int)
     reporter = commands.add_parser("report", help="open, update, or close the stale-profile issue")
     reporter.add_argument("--repo", required=True)
     reporter.add_argument("--result", required=True, choices=("success", "failure"))
@@ -325,6 +352,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(find_night_profile(arguments.repo, arguments.target)))
         elif arguments.command == "candidate":
             print(run_candidate(arguments))
+        elif arguments.command == "already-checked":
+            print("true" if already_checked(arguments.repo, arguments.sha, arguments.run_id) else "false")
         else:
             print(report(arguments.result, repo=arguments.repo, run_url=arguments.run_url, commit=arguments.commit))
     except (PgsoError, release_dry_run.ReleaseDryRunError) as error:

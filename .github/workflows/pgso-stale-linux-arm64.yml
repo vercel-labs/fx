@@ -39,6 +39,10 @@ jobs:
     outputs:
       run: ${{ steps.decide.outputs.run }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Only an earlier scheduled check that built the candidate and reported
+      # its result counts. If the answer cannot be read, the commit is checked.
       - name: Skip a scheduled check of a commit already checked
         id: decide
         env:
@@ -46,9 +50,8 @@ jobs:
         run: |
           run=true
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
-            checked=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pgso-stale-linux-arm64.yml/runs?event=schedule&head_sha=$GITHUB_SHA&status=completed&per_page=20" \
-              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))] | length")
-            if [ "$checked" -gt 0 ]; then
+            checked=$(python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID") || checked=false
+            if [ "$checked" = true ]; then
               run=false
               printf 'main has not changed since the last check of %s\n' "$GITHUB_SHA"
             fi
