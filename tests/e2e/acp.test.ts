@@ -9087,9 +9087,10 @@ describe("acp: model-independent", () => {
             .filter((message: any) => message.method === "session/update")
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
-          expect(notices).toContain("action=omitted");
-          expect(notices).toContain("reason=unsafe target");
-          expect(notices).toContain(`source_bytes=${remoteUri.length}`);
+          expect(notices).toContain("fx left out the project instructions in \"");
+          // The notice shows the long source cut short, before its reason.
+          expect(notices).toContain("...\" (not a safe local path); ");
+          expect(notices).not.toContain("source_bytes=");
           expect(notices).not.toContain("REMOTE_URI_TAIL_SENTINEL");
           expect(client.stderr).toBe("");
         } finally {
@@ -9199,8 +9200,8 @@ describe("acp: model-independent", () => {
             .map((message: any) => acpContentText(message.params?.update?.content))
             .join("\n");
           expect(notices.length).toBeLessThan(64 * 1024);
-          expect(notices).toContain("96 additional records");
-          expect(notices).toMatch(/records_sha256=[0-9a-f]{24}/);
+          expect(notices).toContain("fx left out 96 more project instruction files (not a safe local path: 96)");
+          expect(notices).not.toContain("records_sha256=");
           expect(notices).not.toContain("https://example.test/resource/127");
           expect(client.stderr).toBe("");
         } finally {
@@ -20352,8 +20353,8 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("action=omitted");
-        expect(notices).toContain("reason=unsafe target");
+        expect(notices).toContain("fx left out the project instructions in \"");
+        expect(notices).toContain(" (not a safe local path); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -20512,7 +20513,7 @@ describe("acp: model-independent", () => {
           .filter((message: any) => message.method === "session/update")
           .map((message: any) => acpContentText(message.params?.update?.content))
           .join("\n");
-        expect(notices).toContain("reason=unreadable rule file");
+        expect(notices).toContain(" (fx can't read it); ");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

@@ -1089,8 +1089,9 @@ tmuxTest(
       top = await active.capturePane();
     }
     expect(top).toContain("session: provider:");
-    expect(top).toContain("system prompt: ready");
-    expect(top).toContain("tools:");
+    expect(top).toMatch(/system prompt: \d+ bytes/);
+    expect(top).toContain("tools the model can use: ");
+    expect(top).not.toContain("advertised");
     // The request's line sits under the response it wrote.
     let view = top;
     for (let page = 0; page < 10 && !callLine.test(view); page += 1) {
