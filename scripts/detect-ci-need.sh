@@ -53,7 +53,8 @@
 # and tests/evals/eval-helpers.ts.
 #
 # subagent: the TLA+ subagent and session-write models job model-checks the
-# design configs of tests/tla/subagent/ and the session-write, live sessions,
+# design configs of tests/tla/subagent/ and tests/tla/turn_cancel/ and the
+# session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
 # them, which takes a few minutes. A pull request runs it only when it touches
 # src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
@@ -249,7 +250,7 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice model changed" ;;
     src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig)
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
-    tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
+    tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
