@@ -14,7 +14,7 @@ from unittest import mock
 
 from scripts import unit_test_shards as shards
 from scripts import zig_facts, zig_text
-from scripts.tests.workflow_text import workflow_files
+from scripts.tests.workflow_text import workflow_files, workflow_job
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -161,21 +161,13 @@ def shard_run_problems(ci: str) -> list[str]:
 
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
+MACOS_SHARD_FILTERS = '"${filters[@]}"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
-
-
-def workflow_job(workflow: str, job_id: str) -> str:
-    """The text of job `job_id` in `workflow`, with `#` comments removed, up
-    to the next job."""
-    text = without_yaml_comments(workflow)
-    start = text.index(f"\n  {job_id}:\n")
-    following = re.search(r"\n  [A-Za-z0-9_-]+:\n", text[start + 1 :])
-    return text[start : start + 1 + following.start()] if following else text[start:]
 
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
     """Each (index, label) of the macOS unit job's matrix, in order."""
-    job = workflow_job(workflow, "unit")
+    job = workflow_job(without_yaml_comments(workflow), "unit")
     return [(int(index), label) for index, label in re.findall(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$', job)]
 
 
@@ -183,7 +175,7 @@ def macos_unit_problems(workflow: str) -> list[str]:
     """What the macOS workflow lacks to run fx's unit tests in shards by the
     rules Linux follows, with `#` comments removed. An empty list means it has
     all of them."""
-    job = workflow_job(workflow, "unit")
+    job = workflow_job(without_yaml_comments(workflow), "unit")
     found = []
     entries = macos_unit_shards(workflow)
     count = len(entries)
@@ -196,10 +188,12 @@ def macos_unit_problems(workflow: str) -> list[str]:
     if MACOS_FILTERS not in job:
         found.append(f"does not run {MACOS_FILTERS!r}")
     run = job[job.index("      - name: Run unit tests\n") :] if "      - name: Run unit tests\n" in job else ""
-    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), run)
+    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD) + r"[^\n]*", run)
     write = run.find(IMPORTS_WRITE)
     if write == -1 or build is None or write > build.start():
         found.append("does not write the imports file before the shard build")
+    if build is None or MACOS_SHARD_FILTERS not in build.group(0).split():
+        found.append(f"does not pass {MACOS_SHARD_FILTERS} to the shard build")
     # The same proof Linux's shard 0 gives: only `zig build test` runs the
     # session manager, fuzz seed, flight recorder lab, and benchmark tests.
     if shards.outside_problems(ci_yml_text=run):
@@ -666,13 +660,17 @@ class UnitTestShardTests(unittest.TestCase):
         ):
             with self.subTest(needle=needle):
                 self.assertNotEqual([], macos_unit_problems(with_line_commented(workflow, needle)))
+        with self.subTest(dropped=MACOS_SHARD_FILTERS):
+            unfiltered = workflow.replace(f" {MACOS_SHARD_FILTERS}", "", 1)
+            self.assertNotEqual(workflow, unfiltered)
+            self.assertNotEqual([], macos_unit_problems(unfiltered))
         relabeled = workflow.replace('label: "2/4"', 'label: "2/3"', 1)
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
         # A matrix job's result is success only when every shard succeeds.
-        summary = workflow_job(MACOS_YML.read_text(encoding="utf-8"), "macos")
+        summary = workflow_job(without_yaml_comments(MACOS_YML.read_text(encoding="utf-8")), "macos")
         needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", summary)
         self.assertIsNotNone(needs)
         assert needs is not None
