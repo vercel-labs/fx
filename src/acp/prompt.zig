@@ -3578,6 +3578,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -4437,6 +4438,15 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .display_target = display_target,
     });
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
+        try ctx.toolContext(arena),
+        advertised_dynamic_tool_names,
+    );
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {

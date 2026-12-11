@@ -3904,6 +3904,24 @@ fn toolboxSubject(
     return marked;
 }
 
+/// Puts the names of the MCP tool a ready call runs, directly or through a
+/// toolbox run, on that call (`deps.mcp_permission_for_call`), so its tool
+/// hooks match either name and its admission reads the same names. Any other
+/// call, and a toolbox open, stays as it is.
+fn setHookMcpNames(deps: *const AgentRuntimeDeps, arena: Allocator, prepared: *runtime_lifecycle.PreparedToolCall, subject: *?ToolCall, advertised_names: []const []const u8) Allocator.Error!void {
+    const resolve = deps.mcp_permission_for_call orelse return;
+    const target: *ToolCall = if (subject.*) |*carried| carried else switch (prepared.*) {
+        .ready => |*ready| ready,
+        else => return,
+    };
+    if (target.mcp_permission != null or !types.isMcpToolName(target.name)) return;
+    if (!tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_names, target.name)) return;
+    target.mcp_permission = resolve(deps.ctx, arena, target.*, advertised_names) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
 /// The call a subagent's live authority decides: a toolbox open or search as
 /// the tool it replaced, so a profile without `skill` reads no skill through
 /// toolbox; any other call as it is.
@@ -14416,6 +14434,7 @@ fn processQueuedPromptLoop(
         @memset(hook_permissions, .none);
         if (user_hooks.active()) {
             for (prepared_tool_calls, toolbox_subjects, 0..) |*prepared, *subject, call_index| {
+                try setHookMcpNames(deps, arena, prepared, subject, advertised_dynamic_tool_names);
                 const applied = try user_hooks.preToolUse(arena, prepared, subject);
                 hook_permissions[call_index] = applied.permission;
                 if (hook_stop_reason == null) hook_stop_reason = applied.stop_reason;
@@ -14950,7 +14969,7 @@ fn processQueuedPromptLoop(
                             decision.denialReason() orelse .user_denied;
                         // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                         const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                            user_hooks.permissionDenied(arena, parallel_call, @tagName(reason));
+                            user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
                         if (!hook_retry) try turn_review_cache.remember(
                             arena,
                             parallel_call,
@@ -14990,7 +15009,7 @@ fn processQueuedPromptLoop(
 
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, target_path, permission_outcome.human_approval.shell_epoch);
+                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -16217,7 +16236,7 @@ fn processQueuedPromptLoop(
                     decision.denialReason() orelse .user_denied;
                 // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                 const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
-                    user_hooks.permissionDenied(arena, execution_call, @tagName(reason));
+                    user_hooks.permissionDenied(arena, execution_call, permission_outcome.mcp_permission, @tagName(reason));
                 if (!hook_retry) try turn_review_cache.remember(
                     arena,
                     tool_call,
@@ -16382,13 +16401,14 @@ fn processQueuedPromptLoop(
                             &local_grants,
                             config.workspace_root,
                             tool_call,
+                            permission_outcome.mcp_permission,
                             target.canonical_path,
                             permission_outcome.human_approval.shell_epoch,
                         );
                     }
                 } else {
                     const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, target_path, permission_outcome.human_approval.shell_epoch);
+                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
 
