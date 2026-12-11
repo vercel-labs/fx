@@ -53,6 +53,19 @@ function runFixture(fixture: Fixture): ReturnType<typeof spawnSync> {
   }
 }
 
+/** The names of the fixtures that the audit does not accept or reject as each expects. */
+function failedFixtures(fixtures: Fixture[]): string[] {
+  const failed: string[] = [];
+  for (const fixture of fixtures) {
+    const result = runFixture(fixture);
+    const held = fixture.accepted
+      ? result.status === 0 && String(result.stdout).includes("frame_commit=1")
+      : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`);
+    if (!held) failed.push(fixture.name);
+  }
+  return failed;
+}
+
 function zigSources(root: string): Array<{ path: string; source: string }> {
   const files: Array<{ path: string; source: string }> = [];
   const visit = (dir: string): void => {
@@ -425,15 +438,87 @@ describe("tui: direct-write audit", () => {
       },
     ];
 
-    const failed: string[] = [];
-    for (const fixture of fixtures) {
-      const result = runFixture(fixture);
-      const held = fixture.accepted
-        ? result.status === 0 && String(result.stdout).includes("frame_commit=1")
-        : result.status !== 0 && String(result.stderr).includes(`unclassified_direct_write ${fixture.path}`);
-      if (!held) failed.push(fixture.name);
-    }
-    expect(failed).toEqual([]);
+    expect(failedFixtures(fixtures)).toEqual([]);
+  });
+
+  test("reads a signature whose inline types declare methods, nest parentheses, or break lines", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "stdout in a function whose struct return type spans lines",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            x: usize,
+          ) struct {
+            width: usize,
+          } {
+            _ = x;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        // zig fmt keeps "} {" on one line, which hides a type brace read as
+        // the body's; here the body's brace has a line of its own.
+        name: "stdout in a function whose packed struct return type nests its backing type three deep",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue() packed struct(std.meta.Int(.unsigned, @bitSizeOf(u32))) {
+            width: u32,
+          }
+          {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose struct return type declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue() struct {
+            fn helper() void {}
+          } {
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        name: "stdout in a function whose struct parameter declares a method",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: `const std = @import("std");
+          fn rogue(
+            options: struct {
+              fn helper() void {}
+            },
+          ) void {
+            _ = options;
+            const s = std.Io.File.stdout();
+            _ = s;
+          }`,
+      },
+      {
+        // "struct" starts its line, so only the line break parts it from "packed".
+        name: "stdout in a function whose return type breaks the line between packed and struct",
+        path: "src/ui/transcript/runtime.zig",
+        accepted: false,
+        source: [
+          `const std = @import("std");`,
+          `fn rogue() packed`,
+          `struct {`,
+          `    width: u8,`,
+          `}`,
+          `{`,
+          `    const s = std.Io.File.stdout();`,
+          `    _ = s;`,
+          `}`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
   });
 
   test("requires exactly one normal interactive frame commit", () => {
