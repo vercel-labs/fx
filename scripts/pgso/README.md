@@ -68,14 +68,46 @@ python3 -m scripts.pgso all \
 `all` runs the complete fresh-build path: training, profile use, candidate verification, the candidate behavior corpus, four startup comparisons, and six heavy-workload comparisons. It is the canonical CI entry point. `report --output-dir <path>` is the only command that may reuse an existing directory, and it only reads a complete eligible manifest.
 
 The production workflow runs the same gate as a distributed DAG. One seed job
-builds the control, bitcode, and instrumented binary. Up to twenty training
-jobs execute non-overlapping corpus assignments, one coordinator validates and
+builds the control, bitcode, and instrumented binary. Training jobs execute
+non-overlapping corpus assignments, one coordinator validates and
 merges every shard profile, builds three dedicated heavy-workload benchmark
 pairs, adds their hash-compatible speed evidence to the production profile,
-and builds the candidate. Up to twenty behavior jobs then verify
-non-overlapping candidate assignments. The four startup and six heavy-workload
-comparisons run on ten fresh machines. Every performance job measures its
+and builds the candidate. Behavior jobs then verify non-overlapping candidate
+assignments, and two measure jobs run the four startup and six heavy-workload
+comparisons. A measure job runs its comparisons one after
+another, each with its own fresh binary copies, runner probe, and evidence
+document, as a job that measured only that one would, and it measures every
+assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
+
+`SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
+build target, and `plan --target` reads it. macOS runners are few and each
+job waits for one, so macOS uses 5 training and 7 behavior jobs. Linux
+runners do not wait, so Linux uses 7 training and 9 behavior jobs, as many as
+bring its longest job down to its longest single scenario.
+[`shard-weights.json`](shard-weights.json) holds the measured run time in
+seconds of each training and verification scenario, under `scenarios`, and of
+each startup command and heavy workload, under `measurements`. The planner
+puts the heaviest item first into the lightest job so far, so jobs finish
+close together and the longest is near the longest single item:
+`verify-tui-resume` alone takes about 34 minutes of behavior on macOS. A
+scenario's weight is the longest `elapsed_seconds` it took in a training or
+behavior shard manifest on any of the three platforms; a measurement's weight
+is the longest its measure step took. The plan fails on a scenario or
+measurement without a weight and on a weight for one that no longer exists,
+and the PGSO driver tests that pull request CI runs check both, so a new
+corpus entry needs its weight in the same change. Until a PGSO run measures a
+new scenario, use its weight in `tests/e2e/ci-shard-weights.json`.
+
+The same weights limit each scenario in a training or behavior job: one run
+of a scenario fails as hung once it takes three times its weight
+(`SCENARIO_TIME_LIMIT_FACTOR`), or 120 seconds for a shorter one
+(`SCENARIO_TIME_LIMIT_FLOOR_SECONDS`), and never gets longer than its corpus
+timeout. A job as a whole so gets about three times its normal time. A
+scenario past its limit is stopped with its process group, and fails its job
+like any other failure, never as a skip or a pass; the error names the job,
+the scenario, the limit, and the weight it came from. A tmux E2E scenario
+keeps its one retry, which has the same limit.
 
 The fx candidate applies the accepted whole-program profile-use pipeline, then
 runs LLVM's IR outliner once over the whole optimized program. Generated IR

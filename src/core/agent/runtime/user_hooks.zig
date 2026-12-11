@@ -114,7 +114,7 @@ pub const TurnHooks = struct {
     /// root's, as `permissionModeForAction` chooses it for a tool call. Only
     /// an event that a hook listens for asks it, so a turn without hooks
     /// never looks it up.
-    pub fn reportedMode(self: *const TurnHooks, arena: std.mem.Allocator) types.PermissionMode {
+    fn reportedMode(self: *const TurnHooks, arena: std.mem.Allocator) types.PermissionMode {
         const child_live = if (self.deps.live_tool_authority) |provider| provider.livePermissionMode(arena) else null;
         const root_live = if (self.deps.snapshot_root_permission_mode) |snapshot| snapshot(self.deps.ctx) else null;
         return deps_mod.permissionModeForAction(self.captured_mode, root_live, child_live);
@@ -454,7 +454,9 @@ pub const TurnHooks = struct {
             .session_id = session_id,
             .surface = self.surface,
             .cwd = self.workspace_root,
-            .permission_mode = self.reportedMode(arena).label(),
+            // Only a SessionEnd at `deinit` reads it, and a surface that ends its session passes the mode it
+            // ends in, so the start needs no live lookup.
+            .permission_mode = self.captured_mode.label(),
             .trust_required = self.trust_required,
         }) catch |err| {
             debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
@@ -1796,6 +1798,55 @@ test "applyNotices falls back to a system notice when the host has no hook tone"
 
 const guard_hooks_text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}]}}";
 const two_hooks_text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"guard\"}]}],\"PostToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"true\",\"id\":\"log\"}]}]}}";
+
+test "a session start looks up no child mode, with hooks off or with no hook file" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const Child = struct {
+        mode_lookups: usize = 0,
+
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: types.ToolCall, _: []const u8, _: []const u8, _: @import("../../tooling/tool_dispatch.zig").PermissionTargetKind) !deps_mod.ResolvedLiveToolAuthority {
+            return error.Unexpected;
+        }
+
+        fn mode(raw: *anyopaque, _: std.mem.Allocator) anyerror!types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mode_lookups += 1;
+            return .auto;
+        }
+    };
+
+    for ([_]bool{ false, true }) |enabled| {
+        var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = enabled, .home = home, .workspace_root = workspace });
+        defer runtime.deinit();
+        runtime.refresh();
+        var lifecycle = testLifecycle(.interactive);
+        lifecycle.user_hooks = &runtime;
+        lifecycle.scope.session_id = "session-no-lookup";
+        lifecycle.scope.workspace_root = workspace;
+
+        var child = Child{};
+        var deps = testDeps();
+        deps.ctx = &ignoring_notice_ctx;
+        deps.push_system_notice = ignoreSystemNoticeForTest;
+        deps.push_hook_notice = ignoreHookNoticeForTest;
+        deps.live_tool_authority = .{ .context = &child, .resolve_fn = Child.resolve, .permission_mode_fn = Child.mode };
+        var turn = TurnHooks.init(lifecycle, &deps, 1, null, .ask);
+        turn.sessionStart(arena_state.allocator(), false);
+        turn.sessionStart(arena_state.allocator(), false);
+
+        try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
+    }
+}
 
 /// Runs `turns` session starts of one session in a workspace whose `.fx/hooks.json` is `hooks_text`
 /// (empty: no file). What the host was shown lands in `capture`; its texts live in `arena`.
