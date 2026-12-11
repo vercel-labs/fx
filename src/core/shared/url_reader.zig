@@ -239,19 +239,26 @@ const PartWalk = struct {
         const value: ?[]const u8 = if (equals) |at| part[at + 1 ..] else null;
         if (!isPlainPart(key, .pair)) return self.hide();
         const value_plain = if (value) |v| isPlainPart(v, .pair) else true;
-        if (!value_plain) return if (text_utils.hasSecretToken(key)) self.hide() else self.hideValue(key);
-        if (text_utils.hasSecretToken(key)) {
+        // A part that holds a known token shape hides whole, its key too: a
+        // token scanner reads the shape in the part, not in its value alone.
+        if (holdsSecretToken(part, key, value)) {
             _ = try self.hide();
-            return true;
+            return value_plain;
         }
+        if (!value_plain) return self.hideValue(key);
         if (value) |v| {
-            if ((isCredentialKey(key) or text_utils.hasSecretToken(v)) and !std.mem.eql(u8, v, redacted_text)) {
+            if (isCredentialKey(key) and !std.mem.eql(u8, v, redacted_text)) {
                 _ = try self.hideValue(key);
                 return true;
             }
         }
         try self.writer.writeAll(part);
         return true;
+    }
+
+    fn holdsSecretToken(part: []const u8, key: []const u8, value: ?[]const u8) bool {
+        if (text_utils.hasSecretToken(part) or text_utils.hasSecretToken(key)) return true;
+        return if (value) |v| text_utils.hasSecretToken(v) else false;
     }
 
     /// Writes `[redacted]` in a part's place, and gives false, which ends
@@ -935,7 +942,7 @@ test "url_reader hides user info and credential values and keeps the rest" {
         "https://example.com/p?key=[redacted]&sig=[redacted]&X-Amz-Signature=[redacted]&%74oken=[redacted]&Api_Key=[redacted]",
         "https://example.com/p?key=a&sig=b&X-Amz-Signature=c&%74oken=d&Api_Key=e",
     );
-    try expectDisplay("https://example.com/p?q=[redacted]", "https://example.com/p?q=sk-abcdefghijklmnopqrstuvwxyz123456");
+    try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?q=sk-abcdefghijklmnopqrstuvwxyz123456");
     try expectDisplay("https://example.com/p?flag&=x&a=&token=[redacted]", "https://example.com/p?flag&=x&a=&token=");
     try expectDisplay("https://example.com/p?token=[redacted]", "https://example.com/p?token=x=y");
     try expectDisplay("https://example.com/p?sig=[redacted]", "https://example.com/p?sig=x=HOSTILE");
@@ -945,6 +952,17 @@ test "url_reader hides user info and credential values and keeps the rest" {
     try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?ghp_" ++ fake_github_token_body ++ "=1");
     try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#sk-" ++ fake_api_key_body);
     try expectDisplay("https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=[redacted]", "https://example.com/p?" ++ text_utils.repeat("k", 300) ++ "=v");
+}
+
+// A reader that scans for token shapes reads them in the whole pair, not in
+// its value alone, so the key of such a pair is part of what hides.
+test "url_reader hides the whole pair that holds a known token shape, its key too" {
+    // A plain pair hides alone, and the walk goes on.
+    try expectDisplay("https://example.com/p?[redacted]&b=2", "https://example.com/p?note=sk-" ++ fake_api_key_body ++ "&b=2");
+    // A pair whose value is not plain hides, and nothing after it shows.
+    try expectDisplay("https://example.com/p?[redacted]", "https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectDisplay("https://example.com/p#[redacted]", "https://example.com/p#next=https://%3A;sk-" ++ fake_api_key_body ++ "&b=2");
+    try expectStableDisplay("https://example.com/p?redirect_uri=x/sk-" ++ fake_api_key_body ++ "&b=2");
 }
 
 test "maskSecrets keeps a shown URL whole and masks the text around it" {

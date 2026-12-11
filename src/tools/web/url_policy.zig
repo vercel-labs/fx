@@ -1014,6 +1014,12 @@ test "url_reader shows no marked secret and only the host fx fetches, on fuzzed 
             // that ends the outer pair, so nothing after the first part that
             // is not plain may show: the stop rule.
             "https://example.com/p?next=https://a.com/x;token=y&tok_test_ST1",
+            // A URL nested in a path, raw or percent-encoded: each reader
+            // splits its parts on the same `/`, so each part shows by its
+            // own rule.
+            "https://example.com/r/https://%3Atok_test_NP1/x",
+            "https://example.com/r/https%3A%2F%2Fuser:tok_test_NP2%40b.com/x",
+            "https://example.com/r/https%3A//a.com/x%3Ftoken=tok_test_NP3/y?q=1",
         }) ++ @import("fuzz_corpus").url_reader.*),
     });
 }
