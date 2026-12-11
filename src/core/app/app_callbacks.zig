@@ -1847,17 +1847,10 @@ pub fn Bindings(comptime App: type) type {
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
                 // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model".
-                if (comptime @hasField(App, "model_choice_target")) {
-                    if (agent.role == .subagent) {
-                        return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
-                    }
-                }
-                // The picker borrows the composer as its query box; the
-                // person's draft goes back when the pick or the close is done.
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
-                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
-                try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
+                // first, as it does for a card's "Change model". Main's own
+                // worker picks the model on screen.
+                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
             }
         }
 
