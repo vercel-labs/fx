@@ -9756,7 +9756,11 @@ test "a /compact resolves capabilities that name no context window, and keeps th
         }
     };
     var unused: u8 = 0;
-    var deps: AgentRuntimeDeps = .{ .ctx = &unused, .available_model_capabilities = Stand.available, .resolve_model_capabilities = Stand.resolve };
+    // Only the capability callbacks are read.
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &unused;
+    deps.available_model_capabilities = Stand.available;
+    deps.resolve_model_capabilities = Stand.resolve;
     try std.testing.expectEqual(@as(?u32, 65536), manualCompactionCapabilities(&deps, std.testing.allocator, "fixture/model").context_window);
     try std.testing.expectEqual(@as(usize, 1), Stand.resolves);
 
