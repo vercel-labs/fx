@@ -1230,11 +1230,40 @@ fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
     try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
-    try hooks.push_event(hooks.ctx, .{ .session_grant = .{
-        .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
-        .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
-        .shell_epoch = grant.shell_epoch,
-    } });
+    try pushGrantEvent(hooks, std.heap.c_allocator, grant);
+}
+
+/// Pushes a copy of `grant` as a worker event. `alloc` is the allocator
+/// `push_event` frees the event with.
+fn pushGrantEvent(hooks: *const AgentRuntimeDeps, alloc: Allocator, grant: PermissionGrant) !void {
+    try hooks.push_event(hooks.ctx, .{ .session_grant = try types.dupePermissionGrant(alloc, grant) });
+}
+
+test "a grant event frees what it copied when an allocation fails" {
+    // From #5517's and #5767's deep reviews: when the target path's copy
+    // failed, the tool name's copy was never freed, and no test drove the
+    // push itself.
+    const support = @import("tests/support.zig");
+    const worker_runtime = @import("../worker_runtime.zig");
+    const Sweep = struct {
+        var event_alloc: Allocator = undefined;
+
+        fn push(_: *anyopaque, event: worker_runtime.WorkerEvent) anyerror!void {
+            defer worker_runtime.freeWorkerEvent(event_alloc, event);
+            try std.testing.expectEqualStrings("/tmp/a", event.session_grant.target_path);
+        }
+
+        fn run(alloc: Allocator) !void {
+            event_alloc = alloc;
+            var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+            defer fake.deinit();
+            var deps = fake.deps();
+            deps.push_event = push;
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            try pushGrantEvent(&deps, alloc, grant);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

@@ -274,6 +274,27 @@ function outerFittingCommandCall() {
   ]);
 }
 
+// A combining mark between two spaces: at 11 columns the command rows hold
+// 7 columns, so the wrap breaks right before the mark and leaves it alone.
+const MARK_COMMAND = "echo ab \u0301 cdefghi";
+
+function outerMarkCommandCall() {
+  return outerToolCalls([
+    {
+      id: "mark_command_outer_1",
+      name: "shell",
+      input: {
+        request: {
+          action: "run",
+          command: MARK_COMMAND,
+          yield_time_ms: 30_000,
+          timeout_ms: 600_000,
+        },
+      },
+    },
+  ]);
+}
+
 const QUESTION_CALL = {
   id: "question_outer_1",
   name: "ask_user_question",
@@ -2219,6 +2240,39 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // From #5639's deep review (FXC-4027): a mark that the wrap left alone
+  // drew a row of its own in the command rows, with only its indent.
+  test(
+    "command approval draws no row for a mark that the wrap leaves alone, after a resize too",
+    async () => {
+      const ctx = await launchScenario([outerMarkCommandCall()]);
+      await ctx.session.sendText("Request the mark command approval fixture.");
+      await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+
+      const expectNarrowRows = async (label: string) => {
+        const pane = await waitForPaneState(ctx.session, label, (value) => value.includes("cdefghi"), TIMEOUT);
+        const rows = pane.split("\n").map((row) => row.trimEnd());
+        const first = rows.findIndex((row) => row === "    echo ab");
+        expect(first, pane).toBeGreaterThan(-1);
+        expect(rows[first + 1], pane).toBe("    cdefghi");
+      };
+      await ctx.session.resizeWindow(11, 40);
+      await expectNarrowRows("mark command rows at 11 columns");
+      await ctx.session.resizeWindow(40, 40);
+      await waitForPaneState(ctx.session, "mark command on one row at 40 columns", (value) =>
+        value.split("\n").some((row) => row.trimEnd() === `    ${MARK_COMMAND}`), TIMEOUT);
+      await ctx.session.resizeWindow(11, 40);
+      await expectNarrowRows("mark command rows back at 11 columns");
+
+      await ctx.session.resizeWindow(120, 40);
+      await ctx.session.sendKeys("Escape");
+      await ctx.session.waitForText(CANCELLED_NOTICE, TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   test(
     "permission prompt growth preserves displaced transcript history",
     async () => {
@@ -2267,7 +2321,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         "Would you like to run the following command?",
         TIMEOUT,
       );
-      expect(pane).toContain("# shell.run profile=user shell=");
+      expect(pane).toContain("# runs in your shell (");
+      expect(pane).not.toContain("shell.run profile");
       expect(pane).toContain("touch generic-preview-accepted.txt");
       expectApprovalSelection(pane, 1, COMMAND_YES_CHOICE);
 

@@ -89,22 +89,22 @@ function startDynamicFakeGateway(...args: Parameters<typeof startDynamicFakeGate
 
 let tui: TmuxSession | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
-let cleanupRoot: string | null = null;
+/** Every folder the running test made, which `afterEach` removes, also when a test makes more than one. */
+const cleanupRoots: string[] = [];
 
 afterEach(async () => {
   const activeTui = tui;
   const activeGateway = gateway;
-  const activeCleanupRoot = cleanupRoot;
+  const activeCleanupRoots = cleanupRoots.splice(0);
   tui = null;
   gateway = null;
-  cleanupRoot = null;
 
   if (activeTui) await activeTui.kill();
   activeGateway?.stop();
   // A gateway the test stopped itself stops again here, which does nothing.
   for (const started of startedGateways.splice(0)) started.stop();
-  if (activeCleanupRoot) {
-    rmSync(activeCleanupRoot, { recursive: true, force: true });
+  for (const dir of activeCleanupRoots) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -217,7 +217,7 @@ function createRoot(
 ): FixtureRoot {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-mcp-${label}-`)));
-  cleanupRoot = root;
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLogPath = join(root, "mcp-wire.jsonl");
@@ -643,7 +643,7 @@ describe("modern MCP stdio compatibility", () => {
 
   test("repository-local MCP configuration never launches a process or network request", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mcp-project-trust-")));
-    cleanupRoot = root;
+    cleanupRoots.push(root);
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const marker = join(root, "project-mcp-launched");
@@ -1095,7 +1095,6 @@ describe("modern MCP stdio compatibility", () => {
     "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
     async () => {
       const root = createRoot("idle-words", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
@@ -1138,7 +1137,6 @@ describe("modern MCP stdio compatibility", () => {
     "an open /mcp shows the idle stop as it happens, with no key pressed",
     async () => {
       const root = createRoot("idle-redraw", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       // Long enough for the open list to show the server ready before it stops.
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "2000" };
@@ -1158,7 +1156,6 @@ describe("modern MCP stdio compatibility", () => {
     "Ctrl+O over /mcp gives the frame back to the menu, and Esc then closes the menu",
     async () => {
       const root = createRoot("ctrl-o-menu", MODERN_FIXTURE);
-      cleanupRoot = root.root;
       gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,full_transcript" };
       const trace = () => (existsSync(root.traceLogPath) ? readFileSync(root.traceLogPath, "utf8") : "");
@@ -1625,7 +1622,9 @@ describe("modern MCP stdio compatibility", () => {
         },
       );
       if (result.code !== 0) {
-        cleanupRoot = null;
+        // The failed run's folder stays for its diagnostics; the test's other folders still go.
+        const kept = cleanupRoots.indexOf(root.root);
+        if (kept >= 0) cleanupRoots.splice(kept, 1);
         writeFileSync(join(root.root, "scoped-refresh-stdout.log"), result.stdout);
         writeFileSync(join(root.root, "scoped-refresh-stderr.log"), result.stderr);
         writeFileSync(
@@ -5454,27 +5453,26 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     }
   }, 15_000);
 
-  test("a SIGINT stops fx ask while a toolbox open's permission check waits on a tools/list that never answers", async () => {
-    // The open's admission reads the server's list to learn the tool's names; the list stalls, and the cancel must
-    // end that read at once instead of after the 30-second operation timeout.
-    const root = createRoot("permission-lookup-cancel", MODERN_FIXTURE, { mode: "stall_list", operationTimeoutMs: 30_000 });
+  // Sends one toolbox call to fx ask against a server whose tools/list never answers, then a SIGINT once fx has traced
+  // the model's call and the server has the list request the call waits on: fx starts the server for the call itself,
+  // so the run's one tools/list is that read.
+  async function cancelDuringStalledList(label: string, id: string, args: Record<string, unknown>, tool = "toolbox") {
+    const root = createRoot(label, MODERN_FIXTURE, { mode: "stall_list", operationTimeoutMs: 30_000 });
     const tracePath = join(root.root, "trace.log");
     gateway = startFakeGateway([
-      fakeGatewayToolCall("open_stalled", "toolbox", { open: "mcp_fixture_echo" }),
+      fakeGatewayToolCall(id, tool, args),
       fakeGatewayFinalText("Unexpected continuation."),
     ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Open the fixture tool"], {
+    const proc = bunSpawnFx(["ask", "--json", "--auto", "--no-save", "Use the fixture tool"], {
       cwd: root.workspace,
       env: fxChildEnv({ ...fixtureEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool" }),
       stdout: "ignore",
       stderr: "ignore",
     });
     try {
-      // fx starts the server for the open itself, so the run's one tools/list, written after fx traced the open's
-      // call, is the read the open's permission check waits on.
-      const opened = () => existsSync(tracePath) && /event=tool_call [^\n]*call_id=open_stalled/.test(readFileSync(tracePath, "utf8"));
+      const traced = () => existsSync(tracePath) && new RegExp(`event=returned_tool_call [^\\n]*call_id=${id}`).test(readFileSync(tracePath, "utf8"));
       const listed = () => existsSync(root.wireLogPath) && readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list");
-      expect(await waitForCondition(() => opened() && listed(), 10_000)).toBe(true);
+      expect(await waitForCondition(() => traced() && listed(), 10_000)).toBe(true);
       expect(gateway.requests).toHaveLength(1);
       const sent = Date.now();
       proc.kill("SIGINT");
@@ -5492,6 +5490,23 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       await proc.exited;
       if (existsSync(root.wireLogPath)) await expectFixtureProcessesExited(readWire(root.wireLogPath));
     }
+  }
+
+  test("a SIGINT stops fx ask while a toolbox open's permission check waits on a tools/list that never answers", async () => {
+    // The open's admission reads the server's list to learn the tool's names; the list stalls, and the cancel must
+    // end that read at once instead of after the 30-second operation timeout.
+    await cancelDuringStalledList("permission-lookup-cancel", "open_stalled", { open: "mcp_fixture_echo" });
+  }, 30_000);
+
+  test("a SIGINT stops fx ask while a toolbox run's check that the tool exists waits on a tools/list that never answers", async () => {
+    // A run asks the catalog whether it has the tool before its permission check; that read stops at the cancel too.
+    await cancelDuringStalledList("run-lookup-cancel", "run_stalled", { run: "mcp_fixture_echo", arguments: { text: "hi" } });
+  }, 30_000);
+
+  test("a SIGINT stops fx ask while a direct MCP call's check that the tool exists waits on a tools/list that never answers", async () => {
+    // A call by the MCP alias itself asks the catalog whether it has the tool before any permission check; that read
+    // reads the server's list, and the cancel must end it at once.
+    await cancelDuringStalledList("direct-lookup-cancel", "direct_stalled", { text: "hi" }, "mcp_fixture_echo");
   }, 30_000);
 
   test.skipIf(!tmuxAvailable())(
